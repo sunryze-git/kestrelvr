@@ -4,8 +4,8 @@
 use std::io::{self, ErrorKind};
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -34,6 +34,12 @@ use crate::{
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How often the datagram receiver checks whether the server was dropped.
+/// Events queued for the application before new ones are dropped.
+const EVENT_QUEUE: usize = 1024;
+
+/// Handshakes running at once; further connections are closed unanswered.
+const MAX_HANDSHAKES: usize = 4;
+
 const POLL: Duration = Duration::from_millis(100);
 
 /// Server settings. [`ServerConfig::new`] fills in defaults; change fields
@@ -137,6 +143,7 @@ impl Server {
             udp,
             slot: Mutex::new(Slot::Empty),
             stopping: AtomicBool::new(false),
+            handshakes: AtomicUsize::new(0),
         });
         let (sender, incoming) = mpsc::channel();
         let threads = vec![
@@ -259,7 +266,7 @@ impl Incoming {
         let Some((link, link_events)) = self.link.take() else {
             return Err(Error::SessionClosed);
         };
-        let (events, receiver) = mpsc::channel();
+        let (events, receiver) = mpsc::sync_channel(EVENT_QUEUE);
         let session = Arc::new(SessionCore {
             server: Arc::clone(&self.core),
             token: SessionToken(token),
@@ -487,9 +494,10 @@ struct ServerCore {
     udp_port: u16,
     slot: Mutex<Slot>,
     stopping: AtomicBool,
+    handshakes: AtomicUsize,
 }
 
-/// Phase 1 serves one headset at a time.
+/// The server serves one headset at a time.
 #[derive(Debug)]
 enum Slot {
     Empty,
@@ -564,7 +572,7 @@ struct SessionCore {
     token: SessionToken,
     hello: Hello,
     capabilities: Capabilities,
-    events: Sender<ServerEvent>,
+    events: SyncSender<ServerEvent>,
     state: Mutex<LinkState>,
     counter: PacketCounter,
     frame_indexes: [AtomicU32; 2],
@@ -597,7 +605,9 @@ impl SessionCore {
     }
 
     fn send_event(&self, event: ServerEvent) {
-        let _ = self.events.send(event);
+        if let Err(TrySendError::Full(event)) = self.events.try_send(event) {
+            tracing::debug!("event queue full, dropped {event:?}");
+        }
     }
 
     fn is_link_lost(&self) -> bool {
@@ -766,13 +776,13 @@ impl SessionCore {
         while !self.server.stopping() {
             thread::sleep(clock::QUERY_INTERVAL);
             let now_ns = monotonic_ns();
-            let silent_since = self.last_datagram_ns.load(Ordering::Relaxed);
             let (query_to, silent, expired) = match &*self.state() {
                 LinkState::Connected {
                     client_udp,
                     generation,
                     ..
                 } => {
+                    let silent_since = self.last_datagram_ns.load(Ordering::Relaxed);
                     let silent =
                         Duration::from_nanos(now_ns.saturating_sub(silent_since)) > LINK_TIMEOUT;
                     (Some(*client_udp), silent.then_some(*generation), false)
@@ -867,6 +877,26 @@ fn merge(current: Settings, update: Settings) -> Settings {
     }
 }
 
+/// One of [`MAX_HANDSHAKES`], released when the handshake ends.
+struct HandshakeSlot(Arc<ServerCore>);
+
+impl HandshakeSlot {
+    fn take(core: &Arc<ServerCore>) -> Option<Self> {
+        core.handshakes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |running| {
+                (running < MAX_HANDSHAKES).then_some(running + 1)
+            })
+            .ok()
+            .map(|_| Self(Arc::clone(core)))
+    }
+}
+
+impl Drop for HandshakeSlot {
+    fn drop(&mut self) {
+        self.0.handshakes.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn accept_loop(
     listener: &TcpListener,
     core: &Arc<ServerCore>,
@@ -884,9 +914,13 @@ fn accept_loop(
                 continue;
             }
         };
+        let Some(slot) = HandshakeSlot::take(core) else {
+            tracing::warn!("too many handshakes, closed a connection");
+            continue;
+        };
         let (core, incoming) = (Arc::clone(core), incoming.clone());
         if let Err(error) = spawn("kestrel-handshake", move || {
-            handshake(&core, stream, &incoming);
+            handshake(&core, stream, &incoming, slot);
         }) {
             tracing::warn!("cannot start a handshake thread: {error}");
         }
@@ -899,6 +933,7 @@ fn handshake(
     core: &Arc<ServerCore>,
     stream: TcpStream,
     incoming: &Sender<Result<Incoming, Error>>,
+    slot: HandshakeSlot,
 ) {
     let (link, link_events) = match ControlLink::open(stream) {
         Ok(opened) => opened,
@@ -934,6 +969,7 @@ fn handshake(
     let client_udp = SocketAddr::new(link.peer().ip(), request.udp_port);
     match core.claim(request.resume) {
         Claim::Resume(session) => {
+            drop(slot);
             if let Some(generation) = session.connect(link, client_udp, true) {
                 session.dispatch(&link_events, generation);
             }

@@ -8,7 +8,6 @@ use std::num::NonZeroI64;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use kestrel_proto::clock::ClockSync;
@@ -41,6 +40,9 @@ const POLL: Duration = Duration::from_millis(50);
 /// Reassembled frames waiting for the app, per eye. A frame that finds the
 /// queue full is dropped and the eye waits for a keyframe.
 const FRAME_QUEUE: usize = 4;
+
+/// Events queued for the application before new ones are dropped.
+const EVENT_QUEUE: usize = 1024;
 
 /// Every this many media datagrams one gets its receive time reported.
 const SAMPLE_EVERY: u64 = 8;
@@ -142,13 +144,14 @@ pub struct ClientReceivers {
     pub events: Receiver<ClientEvent>,
 }
 
-/// The connection to one server. Dropping it ends the session.
+/// The connection to one server. Dropping it ends the session without
+/// waiting for the background threads, which stop within a poll interval or
+/// an unanswered connect attempt.
 #[derive(Debug)]
 pub struct Client {
     core: Arc<ClientCore>,
     wake: Sender<()>,
     local_udp: SocketAddr,
-    threads: Vec<JoinHandle<()>>,
 }
 
 impl Client {
@@ -162,7 +165,7 @@ impl Client {
     pub fn connect(config: ClientConfig) -> Result<(Self, ClientReceivers), Error> {
         let udp = udp::bind(config.udp_bind)?;
         let local_udp = udp.local_addr()?;
-        let (events, event_receiver) = mpsc::channel();
+        let (events, event_receiver) = mpsc::sync_channel(EVENT_QUEUE);
         let (left, left_receiver) = mpsc::sync_channel(FRAME_QUEUE);
         let (right, right_receiver) = mpsc::sync_channel(FRAME_QUEUE);
         let core = Arc::new(ClientCore {
@@ -178,22 +181,19 @@ impl Client {
             closed: AtomicBool::new(false),
         });
         let (wake, woken) = mpsc::channel();
-        let threads = vec![
-            spawn("kestrel-client-control", {
-                let core = Arc::clone(&core);
-                move || core.supervise(&woken)
-            })?,
-            spawn("kestrel-client-udp", {
-                let core = Arc::clone(&core);
-                move || core.receive_loop(&[left, right])
-            })?,
-        ];
+        spawn("kestrel-client-control", {
+            let core = Arc::clone(&core);
+            move || core.supervise(&woken)
+        })?;
+        spawn("kestrel-client-udp", {
+            let core = Arc::clone(&core);
+            move || core.receive_loop(&[left, right])
+        })?;
         Ok((
             Self {
                 core,
                 wake,
                 local_udp,
-                threads,
             },
             ClientReceivers {
                 left: left_receiver,
@@ -291,9 +291,6 @@ impl Drop for Client {
                 .close(CloseReason::NORMAL, Some("the headset ended the session"));
         }
         let _ = self.wake.send(());
-        for thread in self.threads.drain(..) {
-            let _ = thread.join();
-        }
     }
 }
 
@@ -309,7 +306,7 @@ struct ClientCore {
     epochs: AtomicU64,
     /// Smallest `XrTime` minus server time seen in clock queries.
     server_clock: Mutex<MinWindow<i64, i64>>,
-    events: Sender<ClientEvent>,
+    events: SyncSender<ClientEvent>,
     stopping: AtomicBool,
     closed: AtomicBool,
 }
@@ -352,7 +349,9 @@ impl ClientCore {
     }
 
     fn send_event(&self, event: ClientEvent) {
-        let _ = self.events.send(event);
+        if let Err(TrySendError::Full(event)) = self.events.try_send(event) {
+            tracing::debug!("event queue full, dropped {event:?}");
+        }
     }
 
     fn send_control(&self, message: ControlMessage) -> Result<(), Error> {

@@ -5,15 +5,13 @@
 //! The server side is a [`Server`] that hands out one [`ServerSession`] per
 //! headset. The client side is a [`Client`] that connects, and reconnects
 //! after a lost link, in the background. Both report what happens through
-//! channels and never block the caller longer than a socket write.
+//! channels. Only [`ServerSession::send_frame`] blocks the caller longer
+//! than a socket write: it encodes the frame's parity and sends every shard.
 //!
-//! Every type here is synchronous. Each side runs a few named threads:
-//! a reader and a writer per control connection, one datagram receiver, and
-//! on the server a timer per session. Blocking sockets with timeouts and
-//! `std::sync::mpsc` channels are enough for one TCP and one UDP socket per
-//! side, keep an async runtime out of the C++ bridge and the headset build,
-//! and let the datagram receiver handle a shard as soon as `recvfrom`
-//! returns.
+//! The types are synchronous and run named threads: a reader and a writer
+//! per control connection, one datagram receiver per side, and a timer per
+//! server session. Event channels are bounded and drop events when the
+//! application stops draining them.
 //!
 //! Pairing and authentication (protocol.md sections 4.6 and 4.7) are not
 //! implemented: `SessionRequest` follows `Welcome` directly, and datagrams
