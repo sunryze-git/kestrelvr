@@ -129,20 +129,20 @@ Client times are converted with the clock sync offset. Windows without frames ar
 
 ## Measurements
 
-One run on an RX 9070 XT (RADV, Mesa 26.3.1): `hello_xr` against the session, and `kestrel-client --headless --motion --frames 2700` on the same machine, paired beforehand, which turns the head so that every frame changes. Both eyes decoded all 2700 frames; 2697 per eye were presented and 4 superseded at startup. The session's second 5 s window:
+One run on an RX 9070 XT (RADV, Mesa 26.3.1): `hello_xr` against the session, and `kestrel-client --headless --motion --frames 2700` on the same machine, paired beforehand, which turns the head so that every frame changes. Each eye has 2701 frame records: 2699 presented and 2 superseded at startup. The session's second 5 s window:
 
 | Stage | p50 | p99 |
 |---|---|---|
 | `submit_frame` to encode start | 0.01 ms | 0.02 ms |
-| Encode, first eye on the queue | 1.60 ms | 3.09 ms |
-| Encode, second eye on the queue | 3.04 ms | 3.10 ms |
-| GPU encode | 1.45 ms | 1.45 ms |
-| Send, including encryption | 0.04 ms | 0.08 ms |
-| `submit_frame` to client reassembled | 1.72 ms | 3.16 ms |
-| Client decode (libavcodec, software) | 2.05 ms | 2.76 ms |
-| `submit_frame` to client decode end | 4.72 ms | 5.81 ms |
+| Encode, first eye on the queue | 1.60 ms | 3.10 ms |
+| Encode, second eye on the queue | 3.05 ms | 3.10 ms |
+| GPU encode | 1.45 ms | 1.46 ms |
+| Send, including encryption | 0.04 ms | 0.09 ms |
+| `submit_frame` to client reassembled | 1.79 ms | 3.17 ms |
+| Client decode (libavcodec, software) | 2.05 ms | 2.65 ms |
+| `submit_frame` to client decode end | 4.74 ms | 5.74 ms |
 
-90.0 frames per second per eye, 7.9 Mbit/s for both eyes. From the client's records of all presented frames, decode end to present took 2.25 ms at p50 and 3.75 ms at p99; the headless client presents at its own 90 Hz tick.
+89.8 frames per second per eye, 8.0 Mbit/s for both eyes. From the client's records of all presented frames, decode end to present took 2.71 ms at p50 and 15.3 ms at p99. The tail comes from the first 2 s; after frame 450 it was 2.06 ms and 3.57 ms. The headless client presents at its own 90 Hz tick.
 
 RADV exposes one encode queue, so the eyes share it and encode one after the other: whichever eye reaches the queue second waits for the first. The left and right rows swap from window to window.
 
