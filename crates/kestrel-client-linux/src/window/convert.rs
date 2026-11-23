@@ -1,10 +1,8 @@
 //! NV12 to RGB on the CPU, scaled to the window as it converts, so the cost
 //! follows the window size rather than the stream size.
 
-use std::num::NonZeroUsize;
-use std::thread;
-
 use kestrel_decode::Nv12Planes;
+use rayon::prelude::*;
 
 /// BT.709 full range, the colour space `kestrel-encode` signals (encode.md),
 /// as 16.16 fixed point.
@@ -30,35 +28,23 @@ pub fn nv12_to_rgb(planes: &Nv12Planes, scale: Scale, out: &mut [u32]) {
     if width == 0 || height == 0 || source_width < 2 || source_height < 2 {
         return;
     }
-    let columns: Vec<usize> = (0..width)
-        .map(|x| (x * source_width / width).min(source_width - 2))
-        .collect();
-    let threads = thread::available_parallelism()
-        .map_or(1, NonZeroUsize::get)
-        .min(8);
-    let rows_per_thread = height.div_ceil(threads);
-    thread::scope(|scope| {
-        for (chunk, rows) in out[..width * height]
-            .chunks_mut(rows_per_thread * width)
-            .enumerate()
-        {
-            let columns = &columns;
-            scope.spawn(move || {
-                for (offset, row) in rows.chunks_exact_mut(width).enumerate() {
-                    let y = chunk * rows_per_thread + offset;
-                    let source_y = (y * source_height / height).min(source_height - 2);
-                    convert_row(planes, source_y, columns, row);
-                }
-            });
-        }
-    });
+    out[..width * height]
+        .par_chunks_exact_mut(width)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let source_y = (y * source_height / height).min(source_height - 2);
+            convert_row(planes, scale, source_y, row);
+        });
 }
 
-fn convert_row(planes: &Nv12Planes, source_y: usize, columns: &[usize], row: &mut [u32]) {
+fn convert_row(planes: &Nv12Planes, scale: Scale, source_y: usize, row: &mut [u32]) {
+    let (width, _) = scale.target;
+    let source_width = scale.source.0;
     let luma = &planes.y[source_y * planes.y_stride..];
     let luma_below = &planes.y[(source_y + 1) * planes.y_stride..];
     let chroma = &planes.uv[source_y / 2 * planes.uv_stride..];
-    for (pixel, &x) in row.iter_mut().zip(columns) {
+    for (column, pixel) in row.iter_mut().enumerate() {
+        let x = (column * source_width / width).min(source_width - 2);
         let y = (u32::from(luma[x])
             + u32::from(luma[x + 1])
             + u32::from(luma_below[x])

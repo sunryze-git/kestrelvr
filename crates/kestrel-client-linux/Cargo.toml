@@ -19,6 +19,7 @@ kestrel-client.workspace = true
 kestrel-decode = { workspace = true, features = ["ffmpeg"] }
 kestrel-proto.workspace = true
 kestrel-transport.workspace = true
+rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 softbuffer.workspace = true
