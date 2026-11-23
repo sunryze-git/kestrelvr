@@ -89,7 +89,7 @@ The first case matches the session.md statement that a session serves one connec
 
 ## Run 4: windowed client
 
-The windowed `kestrel-client --motion` ran for 10 s against the session with `hello_xr`. The status bar read 90 fps, decode 2.7 ms, latency 5.8 ms, missing 0. The window is in [phase1-client-window.png](../images/phase1-client-window.png) is the window, 77 KB, captured with spectacle's active window mode on KDE Wayland.
+The windowed `kestrel-client --motion` ran for 10 s against the session with `hello_xr`. The status bar read 90 fps, decode 2.7 ms, latency 5.8 ms, missing 0. [phase1-client-window.png](../images/phase1-client-window.png) (77 KB) was captured with spectacle's active window mode on KDE Wayland.
 
 ![The client window showing hello_xr's cubes in both eyes](../images/phase1-client-window.png)
 
