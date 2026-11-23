@@ -45,11 +45,21 @@ A `hello_xr` run with the Khronos validation layer and synchronization validatio
 - Head poses are converted to server time with the clock sync offset and go into the pose history; samples before the first clock sync are dropped. `predicted_head_pose` interpolates within the history and extrapolates past it for at most 50 ms. Before any sample the head stands still at 1.6 m.
 - `IdrRequested` makes that eye's next frame an IDR picture; `Resumed` does so for both eyes.
 - `LinkLost` pauses encoding: `submit_frame` returns at once until `Resumed`.
-- `FrameTimes` feedback goes into the telemetry.
+- `FrameTimes` feedback goes into the telemetry and, with the frame's commit time, into the pacer. `DisplayTiming` feedback goes into the pacer.
 - `Closed(Replaced)` means a headset without the session's token connected during the grace period ([protocol.md](protocol.md) section 4.8), for example a restarted client process. The session accepts it with the first headset's settings, since Monado's HMD keeps that eye size and refresh rate, and streams to it; Monado and the apps keep running. Each encoder makes its first frame for the new headset an IDR picture.
 - Any other `Closed` sends SIGTERM to the process. Monado's main loop exits and destroys the compositor, which calls `end_session`: the encoder threads stop, the Vulkan device is destroyed, and the stream closes. When Monado stops first, on SIGTERM or SIGINT, `end_session` closes the stream and the headset receives `Close`.
 
-Every bridge function catches panics and returns them as errors. The C++ layer catches `rust::Error` and logs it; `submit_frame` errors are logged once.
+Every bridge function catches panics and returns them as errors. The C++ layer catches `rust::Error` and logs it; `submit_frame` errors are logged once. `predicted_head_pose` and `predict_frame` log the error themselves and answer with the stationary head and a frame one 90 Hz period away.
+
+## Pacing
+
+`comp_multi`'s thread asks the target for each frame's wake-up and display time, sleeps until the wake-up time and commits the app's layers. The target's `predict_frame` asks the Rust core's pacer (`pacing.rs`), which places frames so that both eyes are decoded just before the headset takes them:
+
+- The client sends a display timing record for every frame it composes ([protocol.md](protocol.md) section 7): the predicted display time, the display period and the latch time, when it takes the newest decoded frames. The pacer converts the times with the clock sync offset. The display times form its grid. Of the last 90 records it keeps the earliest latch relative to its display time, so a late wake-up of the client's render loop does not move the deadline.
+- For each frame whose eyes were both decoded, the pacer measures `submit_frame` to the later eye's decode end. That covers both encodes, which wait for each other on RADV's single encode queue, sending, the network, reassembly and decoding. The estimate is the 99th percentile of the last 180 frames, and 8 ms before the first.
+- The next frame is the first display time on the grid whose latch is at least the estimate plus a 1 ms margin away, and at least half a period after the previous frame. The compositor wakes that long before the latch. Apps render for the display time, so head poses are predicted for when the headset shows the frame, and the frame metadata carries that time.
+
+Frames decoded more than half a period before their display time wait in the client ([client.md](client.md#core-loop)), so an estimate that is too high costs latency, not frames. The latch and decode end are both headset times converted with the same offset, so a clock sync error cancels out. Until the client reports its timing, for example a client of protocol 0.0, frames follow a grid at the stream's refresh rate that starts at the first prediction, with the latch at the display time.
 
 ## Stopping
 
@@ -127,7 +137,6 @@ RADV exposes one encode queue, so the eyes share it and encode one after the oth
 
 - A second encode queue where the hardware has one is used, but on RADV both eyes share one, which costs about 1.5 ms per frame.
 - Only the first projection layer is streamed. Other layers, views that do not fill their swapchain image, and swapchains of another size are dropped with a warning logged once. There is no layer squashing, foveation or compute pass of KestrelVR's own.
-- Pacing uses Monado's fake pacer (`u_pc_fake`) at the stream's refresh rate. Predicted display times do not account for encode, network and decode time, and the headset's display timing is not fed back, so nothing keeps frame arrival clear of the headset's refresh ([client.md](client.md#desktop-window)).
 - Controllers and input, haptics, `SettingsRequested`, and bitrate changes while streaming.
 - After `Error::Timeout` the encoder's GPU work may still read the image, but `layer_commit` releases it anyway.
 - A session serves one headset at a time and stops when the headset sends `Close` or the grace period runs out. `kestrel-server` spawning sessions and owning the listening sockets is not done.

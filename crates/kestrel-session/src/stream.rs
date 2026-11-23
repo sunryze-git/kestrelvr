@@ -24,9 +24,10 @@ use kestrel_transport::{
 };
 use tracing::{info, warn};
 
-use crate::HEAD_POSES;
 use crate::ffi::StreamConfig;
+use crate::pacing::HeadsetTiming;
 use crate::telemetry::{ClientTimes, Telemetry};
+use crate::{HEAD_POSES, frame_pacer};
 
 /// Eye size when the headset reports none: the Quest 2's.
 const DEFAULT_EYE_SIZE: ViewSize = ViewSize {
@@ -358,9 +359,29 @@ fn handle_event(event: &ServerEvent, state: &StreamState) {
         }
         ServerEvent::Feedback(FeedbackRecord::FrameTimes(times)) => {
             if let (Some(eye), Some(clock)) = (Eye::from_stream(times.stream), clock()) {
-                state
-                    .telemetry()
-                    .record_client(eye, times.frame_index, client_times(times, clock));
+                let client = client_times(times, clock);
+                let mut telemetry = state.telemetry();
+                if let (Some(commit_ns), Some(decoded_ns)) = (
+                    telemetry.commit_ns(eye, times.frame_index),
+                    client.decode_end_ns,
+                ) {
+                    frame_pacer().record_decoded(
+                        eye,
+                        commit_ns.cast_signed(),
+                        decoded_ns.cast_signed(),
+                    );
+                }
+                telemetry.record_client(eye, times.frame_index, client);
+            }
+        }
+        ServerEvent::Feedback(FeedbackRecord::DisplayTiming(timing)) => {
+            if let Some(clock) = clock() {
+                let server_ns = |xr_time| clock.to_server_ns(xr_time).cast_signed();
+                frame_pacer().set_headset_timing(HeadsetTiming {
+                    display_ns: server_ns(timing.predicted_display_time),
+                    period_ns: timing.predicted_display_period_ns,
+                    latch_ns: server_ns(timing.latch_time),
+                });
             }
         }
         ServerEvent::IdrRequested { eye, frame_index } => {

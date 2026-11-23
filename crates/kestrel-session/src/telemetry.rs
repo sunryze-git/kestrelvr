@@ -129,7 +129,10 @@ impl Telemetry {
         }
     }
 
-    fn commit_ns(&self, eye: Eye, frame_index: u32) -> Option<u64> {
+    /// When the frame of `eye` with `frame_index` was committed, if it was
+    /// sent recently.
+    #[must_use]
+    pub fn commit_ns(&self, eye: Eye, frame_index: u32) -> Option<u64> {
         self.sent[eye as usize][frame_index as usize % SENT_FRAMES]
             .filter(|(index, _)| *index == frame_index)
             .map(|(_, commit_ns)| commit_ns)

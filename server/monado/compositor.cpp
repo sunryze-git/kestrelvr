@@ -11,7 +11,6 @@
 #include "util/u_handles.h"
 #include "util/u_logging.h"
 #include "util/u_pacing.h"
-#include "util/u_time.h"
 #include "vk/vk_helpers.h"
 #include "xrt/xrt_device.h"
 
@@ -24,7 +23,6 @@ namespace {
 struct Compositor {
     struct comp_base base;
     StreamConfig config;
-    u_pacing_compositor *upc;
     xrt_view_config view_config;
     xrt_system_compositor_info sys_info;
     // Monado's queue mutexes and the swapchain command pool exist.
@@ -35,10 +33,6 @@ struct Compositor {
 };
 
 Compositor &compositor(xrt_compositor *xc) { return *reinterpret_cast<Compositor *>(xc); }
-
-int64_t frame_interval_ns(const StreamConfig &config) {
-    return U_TIME_1S_IN_NS * int64_t{1000} / config.refresh_millihertz;
-}
 
 void warn_once(bool &warned, const char *message) {
     if (!warned) {
@@ -151,26 +145,21 @@ xrt_result_t compositor_begin_session(xrt_compositor * /*xc*/,
 
 xrt_result_t compositor_end_session(xrt_compositor * /*xc*/) { return XRT_SUCCESS; }
 
-xrt_result_t compositor_predict_frame(xrt_compositor *xc, int64_t *out_frame_id,
+xrt_result_t compositor_predict_frame(xrt_compositor * /*xc*/, int64_t *out_frame_id,
                                       int64_t *out_wake_time_ns, int64_t *out_predicted_gpu_time_ns,
                                       int64_t *out_predicted_display_time_ns,
                                       int64_t *out_predicted_display_period_ns) {
-    Compositor &c = compositor(xc);
-    int64_t desired_present_time_ns = 0;
-    int64_t present_slop_ns = 0;
-    int64_t min_display_period_ns = 0;
-    u_pc_predict(c.upc, os_monotonic_get_ns(), out_frame_id, out_wake_time_ns,
-                 &desired_present_time_ns, &present_slop_ns, out_predicted_display_time_ns,
-                 out_predicted_display_period_ns, &min_display_period_ns);
+    const FramePrediction prediction = predict_frame(os_monotonic_get_ns());
+    *out_frame_id = prediction.frame_id;
+    *out_wake_time_ns = prediction.wake_up_time_ns;
     *out_predicted_gpu_time_ns = 0;
+    *out_predicted_display_time_ns = prediction.display_time_ns;
+    *out_predicted_display_period_ns = prediction.display_period_ns;
     return XRT_SUCCESS;
 }
 
-xrt_result_t compositor_mark_frame(xrt_compositor *xc, int64_t frame_id,
-                                   xrt_compositor_frame_point point, int64_t when_ns) {
-    if (point == XRT_COMPOSITOR_FRAME_POINT_WOKE) {
-        u_pc_mark_point(compositor(xc).upc, U_TIMING_POINT_WAKE_UP, frame_id, when_ns);
-    }
+xrt_result_t compositor_mark_frame(xrt_compositor * /*xc*/, int64_t /*frame_id*/,
+                                   xrt_compositor_frame_point /*point*/, int64_t /*when_ns*/) {
     return XRT_SUCCESS;
 }
 
@@ -188,11 +177,7 @@ xrt_result_t compositor_layer_commit(xrt_compositor *xc, xrt_graphics_sync_handl
     // passes no sync handle.
     u_graphics_sync_unref(&sync_handle);
 
-    const int64_t frame_id = c.base.layer_accum.data.frame_id;
-    u_pc_mark_point(c.upc, U_TIMING_POINT_BEGIN, frame_id, os_monotonic_get_ns());
-    u_pc_mark_point(c.upc, U_TIMING_POINT_SUBMIT_BEGIN, frame_id, os_monotonic_get_ns());
     stream_frame(c);
-    u_pc_mark_point(c.upc, U_TIMING_POINT_SUBMIT_END, frame_id, os_monotonic_get_ns());
 
     comp_swapchain_shared_garbage_collect(&c.base.cscs);
     return XRT_SUCCESS;
@@ -212,7 +197,6 @@ void compositor_destroy(xrt_compositor *xc) {
         vk_deinit_mutex(vk);
     }
     comp_base_fini(&c->base);
-    u_pc_destroy(&c->upc);
     delete c;
 }
 
@@ -332,9 +316,7 @@ xrt_result_t create_system_compositor(xrt_device *head, const StreamConfig &conf
 
     bool ready = false;
     try {
-        ready = u_pc_fake_create(frame_interval_ns(config), os_monotonic_get_ns(), &c->upc) ==
-                    XRT_SUCCESS &&
-                init_vulkan(*c);
+        ready = init_vulkan(*c);
     } catch (const rust::Error &error) {
         U_LOG_E("Cannot set up Vulkan for streaming: %s", error.what());
     }
