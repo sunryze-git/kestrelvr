@@ -18,5 +18,9 @@ jobs:
         run: nix develop --command cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: nix develop --command cargo nextest run --workspace --no-tests=pass
+      - name: Clippy with ffmpeg
+        run: nix develop --command cargo clippy -p kestrel-decode --all-targets --features ffmpeg -- -D warnings
+      - name: Test with ffmpeg
+        run: nix develop --command cargo nextest run -p kestrel-decode --features ffmpeg --run-ignored all
       - name: Dependencies
         run: nix develop --command cargo deny check
