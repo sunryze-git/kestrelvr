@@ -66,7 +66,7 @@ corrosion_import_crate(
 )
 corrosion_add_cxxbridge(kestrel-session-bridge CRATE kestrel_session FILES lib.rs)
 
-add_executable(kestrel-session main.cpp instance.cpp hmd.cpp compositor.cpp)
+add_executable(kestrel-session main.cpp instance.cpp hmd.cpp controller.cpp compositor.cpp)
 target_compile_options(kestrel-session PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(
     kestrel-session
