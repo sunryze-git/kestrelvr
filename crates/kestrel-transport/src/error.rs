@@ -1,0 +1,54 @@
+use std::io;
+
+use kestrel_proto::control::{CloseReason, ProtocolVersion};
+use thiserror::Error;
+
+/// Why a transport call failed.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum Error {
+    #[error("network I/O failed: {0}")]
+    Io(#[from] io::Error),
+    #[error("invalid transport configuration: {0}")]
+    Config(&'static str),
+    #[error("invalid settings: {0}")]
+    Settings(&'static str),
+    #[error("cannot encode the message: {0}")]
+    Encode(#[from] kestrel_proto::EncodeError),
+    #[error("frame payload of {len} bytes needs more than 255 FEC blocks; raise the shard size")]
+    FrameTooLarge { len: usize },
+    #[error("the session has ended")]
+    SessionClosed,
+    #[error("the server has stopped accepting connections")]
+    ServerStopped,
+    #[error(
+        "the headset speaks protocol {}.{} and this server {}.{}; update the side with the older major version",
+        peer.major, peer.minor, local.major, local.minor
+    )]
+    VersionMismatch {
+        local: ProtocolVersion,
+        peer: ProtocolVersion,
+    },
+}
+
+/// Why a session ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloseCause {
+    /// The peer sent `Close`.
+    Peer {
+        reason: CloseReason,
+        detail: Option<String>,
+    },
+    /// The peers have different major protocol versions. The side with the
+    /// older one needs an update.
+    VersionMismatch {
+        local: ProtocolVersion,
+        peer: ProtocolVersion,
+    },
+    /// The link stayed lost for the whole grace period on the server, or the
+    /// client could not reconnect within its reconnect window.
+    LinkLost,
+    /// A headset without this session's token started a new session while
+    /// this one was waiting for its client to come back.
+    Replaced,
+}

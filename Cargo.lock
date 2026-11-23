@@ -568,6 +568,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "kestrel-transport"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+ "kestrel-fec",
+ "kestrel-netsim",
+ "kestrel-proto",
+ "nix",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
