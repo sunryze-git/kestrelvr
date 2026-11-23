@@ -40,4 +40,4 @@ PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1 \
 
 Run outside SLR4, the probe still reports Vulkan and V4L2, and reports OpenXR as unavailable because the loader is missing.
 
-Not yet tested on a Frame: the compatibility tool's name in the Steam UI, where Steam installs the runtime, and whether `PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES` is needed with the `run` script on SteamOS.
+Not yet tested on a Frame: the compatibility tool's name in the Steam UI, where Steam installs the runtime, whether `PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES` is needed with the `run` script on SteamOS, whether a relative `--output` path lands in the shortcut's start-in directory, and whether the OpenXR session reports all supported refresh rates (the Frame may report one).
