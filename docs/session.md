@@ -106,4 +106,3 @@ RADV exposes one encode queue, so the eyes share it and encode one after the oth
 - After `Error::Timeout` the encoder's GPU work may still read the image, but `layer_commit` releases it anyway.
 - The process blocks in `xrt_instance_create` until a headset connects. Monado installs its signal handlers after that, so SIGTERM during the wait ends the process without cleanup.
 - A session serves one connection: when the stream closes, the whole process stops. `kestrel-server` spawning sessions and owning the listening sockets is not done.
-- Pausing the desktop client with SIGSTOP for 4 s and resuming it brings the session back (`Resumed`, keyframes sent), but the client then counts every frame as missing. `kestrel-test-server` shows the same, so the fault is on the client or transport side. A TCP cut, as in the client's loopback test, recovers.

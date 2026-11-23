@@ -94,6 +94,7 @@ impl Worker {
                         slot,
                         pending: VecDeque::new(),
                         next_index: None,
+                        first_frame: true,
                         output: Vec::new(),
                     };
                     // Held until the thread ends; the next worker waits for it.
@@ -142,6 +143,8 @@ struct DecodeLoop {
     /// order: KestrelVR streams have no B-frames.
     pending: VecDeque<FrameInfo>,
     next_index: Option<u32>,
+    /// Whether no frame has reached this decoder yet.
+    first_frame: bool,
     output: Vec<DecodedFrame>,
 }
 
@@ -182,6 +185,13 @@ impl DecodeLoop {
         frame: &ReceivedFrame,
     ) -> Result<(), DecodeError> {
         self.record_gap(frame.frame_index);
+        // A decoder started mid-stream drops frames until a keyframe without
+        // an error. The keyframe the server sent at the start of the session
+        // may have gone to the decoder this one replaced.
+        if mem::take(&mut self.first_frame) && !frame.metadata.flags.contains(FrameFlags::KEYFRAME)
+        {
+            self.request_keyframe(frame.frame_index);
+        }
         if self.pending.len() == MAX_PENDING
             && let Some(oldest) = self.pending.pop_front()
         {
@@ -207,13 +217,7 @@ impl DecodeLoop {
                     self.eye,
                     frame.frame_index
                 );
-                if let Err(error) = self
-                    .shared
-                    .transport
-                    .request_idr(self.eye, Some(frame.frame_index))
-                {
-                    tracing::debug!("keyframe request not sent: {error}");
-                }
+                self.request_keyframe(frame.frame_index);
                 // The decoder has dropped every frame it held.
                 let failed = self.pending.pop_back();
                 self.skip_pending_before(None);
@@ -229,6 +233,16 @@ impl DecodeLoop {
             }
         }
         Ok(())
+    }
+
+    fn request_keyframe(&self, frame_index: u32) {
+        if let Err(error) = self
+            .shared
+            .transport
+            .request_idr(self.eye, Some(frame_index))
+        {
+            tracing::debug!("keyframe request not sent: {error}");
+        }
     }
 
     /// Records the frames the transport never delivered.

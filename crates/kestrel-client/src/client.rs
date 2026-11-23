@@ -46,6 +46,8 @@ pub struct Client {
     eyes: [EyeState; 2],
     state: State,
     generation: u64,
+    /// The codec the running decoders were opened for.
+    decoder_codec: Option<Codec>,
     /// The failure of the current decoders, returned by every `run_frame`
     /// until they restart.
     decoder_failure: Option<(Eye, DecodeError)>,
@@ -93,6 +95,7 @@ impl Client {
             eyes: [eye(receivers.left), eye(receivers.right)],
             state: State::Connecting,
             generation: 0,
+            decoder_codec: None,
             decoder_failure: None,
             records: Vec::new(),
             input: Vec::new(),
@@ -204,9 +207,16 @@ impl Client {
                     if let Some(refresh) = info.settings.refresh_millihertz {
                         sink.set_refresh_rate(refresh);
                     }
-                    // Each eye restarts at a keyframe, so the decoders start
-                    // fresh too.
-                    self.start_decoders(info.settings.codec)?;
+                    // A resumed session continues the same streams, and the
+                    // transport passes on frames from the resumed stream's
+                    // keyframe before this event is handled. Restarting the
+                    // decoders here would throw that keyframe away.
+                    if !resumed
+                        || self.decoder_codec != info.settings.codec
+                        || self.decoder_failure.is_some()
+                    {
+                        self.start_decoders(info.settings.codec)?;
+                    }
                     self.state = State::Streaming(info);
                 }
                 ClientEvent::Settings(settings) => self.apply_settings(settings, sink)?,
@@ -259,7 +269,7 @@ impl Client {
     }
 
     fn start_decoders(&mut self, codec: Option<Codec>) -> Result<(), Error> {
-        let codec = match codec {
+        let decoder_codec = match codec {
             Some(Codec::H264) => kestrel_decode::Codec::H264,
             Some(Codec::H265) => kestrel_decode::Codec::H265,
             Some(other) => return Err(Error::UnsupportedCodec(other)),
@@ -268,6 +278,7 @@ impl Client {
         };
         self.stop_decoders();
         self.decoder_failure = None;
+        self.decoder_codec = codec;
         self.generation += 1;
         for (eye, state) in Eye::BOTH.into_iter().zip(&mut self.eyes) {
             // A frame decoded by the previous workers must not be presented.
@@ -278,7 +289,7 @@ impl Client {
                 .take();
             state.worker = Some(Worker::spawn(
                 eye,
-                codec,
+                decoder_codec,
                 Arc::clone(&state.frames),
                 Arc::clone(&state.slot),
                 self.shared.clone(),
@@ -289,6 +300,7 @@ impl Client {
     }
 
     fn stop_decoders(&mut self) {
+        self.decoder_codec = None;
         for eye in &mut self.eyes {
             if let Some(worker) = eye.worker.take() {
                 worker.stop();
