@@ -310,6 +310,26 @@ fn rejects_invalid_config() {
 }
 
 #[test]
+fn reports_whether_parity_rebuilt_the_frame() {
+    let config = config(16, 4);
+    let original = frame(100);
+    let shards = Encoder::new(config)
+        .encode(&original, 0.5)
+        .expect("encodes");
+    let decode = |shards: Vec<Shard>| {
+        let mut decoder = Decoder::new(config);
+        let frame = shards
+            .into_iter()
+            .find_map(|shard| decoder.push(shard).expect("valid shard"));
+        (frame, decoder.used_parity())
+    };
+    assert_eq!(decode(shards.clone()), (Some(original.clone()), false));
+    let mut without_one = shards;
+    without_one.remove(1);
+    assert_eq!(decode(without_one), (Some(original), true));
+}
+
+#[test]
 fn ignores_shards_after_delivery() {
     let config = config(16, 4);
     let original = frame(100);
