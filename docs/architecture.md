@@ -144,7 +144,7 @@ On session start, set the active OpenXR runtime and `openvrpaths.vrpath`; restor
 ### Compositor stage (one compute pass)
 
 - Foveation warp: non-uniform resampling toward a configurable center, codec-independent. Fixed in the MVP, eye-tracked later. The warp parameters travel with each frame.
-- Color conversion to YUV 4:2:0. On AMD the result is written directly into the encoder's input planes. On NVIDIA and other drivers it goes to an intermediate image followed by a plane copy, as WiVRn does, and the copy is counted in the compositor budget (section 8). On RADV, evaluate `VK_VALVE_video_encode_rgb_conversion` to skip the compute conversion on GPUs whose encoder has AMD's format converter (EFC).
+- Color conversion to YUV 4:2:0, BT.709 full range as in WiVRn. On AMD the result is written directly into the encoder's input planes. On NVIDIA and other drivers it goes to an intermediate image followed by a plane copy, as WiVRn does, and the copy is counted in the compositor budget (section 8). On RADV, evaluate `VK_VALVE_video_encode_rgb_conversion` to skip the compute conversion on GPUs whose encoder has AMD's format converter (EFC); it is exposed on the RX 9070 XT and needs the compositor's output image to be created with the video profile and encode-source usage.
 - Output: one image array with left and right eye layers, double or triple buffered.
 
 ### Encode
@@ -155,7 +155,7 @@ On session start, set the active OpenXR runtime and `openvrpaths.vrpath`; restor
   3. A software fallback (x264) for development and CI, behind a build feature. x264 is GPL-2.0-or-later and compatible with the project license; it stays off by default because it is too slow for users.
 - VAAPI is deliberately not a target: it is the backend with the most distro-specific breakage in both projects (research.md section 7).
 - One encoder session per eye, as WiVRn does, so the two eyes can use separate encode queues where hardware has them. Side-by-side remains an experiment, since no evidence favors either.
-- Rate control: CBR with a VBV of about one frame where the driver supports it. Probe capabilities at startup and keep a quirk table (for example `maxBitrate == 0`).
+- Rate control: CBR with a VBV of about one frame where the driver supports it. Probe capabilities at startup and keep a quirk table (for example `maxBitrate == 0`). RADV pads every CBR picture with filler data; `kestrel-encode` drops it, so the bitrate is an upper bound ([encode.md](encode.md)).
 - Recovery tools, in order of preference, chosen per loss event by the streaming core:
   1. Reference-frame recovery: Vulkan Video has the application manage the decoded picture buffer, so the encoder can reference the last frame the client confirmed. This costs much less than an IDR. Decoder behavior on each headset must be tested.
   2. Intra refresh (`VK_KHR_video_encode_intra_refresh`, exposed by RADV and ANV): spreads the recovery cost over several frames.
@@ -250,7 +250,7 @@ Shared design:
 - Quest decoder setup probes `FEATURE_LowLatency`, `KEY_LOW_LATENCY` and the Qualcomm vendor key, logs which were accepted, and reports measured decode time in feedback. Hold `WIFI_MODE_FULL_LOW_LATENCY` on API 29 and later.
 - Rendering: defoveation pass into the swapchain, submitted as a projection layer carrying the pose the frame was rendered with, so the headset runtime reprojects to the latest pose.
 - Depth submission and `FB_space_warp` / `EXT_frame_synthesis` are later research items: they need depth and motion vectors from the server, which neither existing project sends.
-- The same `kestrel-client-linux` binary runs on an x86_64 desktop with the `ffmpeg` backend (software or VAAPI decode) for development and CI without a headset. The Frame build is that binary cross-compiled for ARM64 with the `v4l2` backend.
+- The same `kestrel-client-linux` binary runs on an x86_64 desktop with the `ffmpeg` backend (software decode; VAAPI later) for development and CI without a headset. The Frame build is that binary cross-compiled for ARM64 with the `v4l2` backend.
 - `kestrel-probe` reports the OpenXR runtime, extensions, views, blend modes and refresh rates, Vulkan external-memory and video-decode support, and V4L2 decoder formats. Running it on each headset replaces the unverified rows in the table above; see [frame.md](frame.md) for the Frame.
 
 ## 8. Latency budget
@@ -262,7 +262,7 @@ Targets at 90 Hz (11.1 ms frame). These are planning targets based on rules of t
 | Tracking sample to server | 2-5 ms | UDP uplink, sent as soon as sampled |
 | Wait for frame start and app render | about 11 ms | One frame; app-dependent |
 | Compositor stage (squash, warp, YUV) | under 1 ms | One compute pass, plus a plane copy on non-AMD paths |
-| Encode (per eye, in parallel) | 2-5 ms | Hardware-dependent |
+| Encode (per eye, in parallel) | 2-5 ms | Measured 1.5 ms GPU time at 1832x1920 and 1.9 ms at 2160x2160 on an RX 9070 XT ([encode.md](encode.md)) |
 | Packetize, FEC, pacing | under 1 ms, plus pacing spread | Pacing overlaps network time |
 | Network | 2-6 ms | Wi-Fi 6, good conditions |
 | Reassembly and FEC decode | under 1 ms | |
@@ -297,7 +297,7 @@ Rust is the default. A part is written in C++ only when C++ is clearly the bette
   - The layer is kept thin: it translates between Monado and the Rust core and holds no streaming policy.
 - **Everything else on the server: Rust.** Transport, FEC, congestion control, clock sync, pose prediction, telemetry, protocol, audio, encoder control, the daemon and the CLI. Network parsing is the main attack surface, and memory safety there is worth the boundary.
 - **Boundary:** the `cxx` crate generates a typed, checked bridge between the C++ layer and the Rust core. The bridge stays narrow: submit frame, get predicted pose, push input, report timing.
-- **Compositor stage and encoding:** planned in Rust with `ash` on Monado's `VkDevice`, taking Monado's queue mutex for every submission. In the phase 0 spike an uncommitted experiment loaded Monado's handles with `ash`, submitted under the mutex and created an H.265 encode session ([spikes/monado.md](spikes/monado.md)); phase 1 confirms this with committed code. If it proves awkward, these parts move to C++ and Rust keeps rate control and everything after the encoded bitstream. One encode queue per eye requires creating the Vulkan device ourselves and passing it to Monado with `vk_init_from_given`, as WiVRn does.
+- **Compositor stage and encoding:** planned in Rust with `ash` on Monado's `VkDevice`, taking Monado's queue mutex for every submission. `kestrel-encode` implements the conversion and H.265 encoding with `ash` behind a caller-supplied queue lock ([encode.md](encode.md)); running it on Monado's own device is part of the session work. If it proves awkward, these parts move to C++ and Rust keeps rate control and everything after the encoded bitstream. One encode queue per eye requires creating the Vulkan device ourselves and passing it to Monado with `vk_init_from_given`, as WiVRn does.
 - **Client: Rust** on both headsets. ALVR shows that MediaCodec decoding works in pure Rust. The non-Rust pieces are the Android manifest, possibly a minimal Gradle project for packaging, and the vendor OpenXR loader.
 - **Build:** the `kestrel-session` binary has a CMake top level that builds the pinned Monado and the C++ layer and links the Rust core through Corrosion. Every other crate builds with plain Cargo. `cargo xtask` wraps multi-step jobs (APK packaging, the Frame cross-build in the Steam Runtime container, the loopback harness).
 
@@ -308,6 +308,7 @@ crates/
   kestrel-proto        wire types, versioning, (de)serialization; no I/O
   kestrel-fec          Reed-Solomon blocks (reed-solomon-simd); no I/O
   kestrel-transport    sockets, pacing, congestion control, clock sync, crypto, session lifecycle
+  kestrel-netsim       dev-only relays that add loss, delay and jitter or cut the link, for loopback tests
   kestrel-telemetry    per-frame stage timestamps, export and opt-in reports
   kestrel-encode       Encoder trait; vulkan-video and nvenc backends behind features
   kestrel-decode       Decoder trait; mediacodec, v4l2 and ffmpeg backends behind features
@@ -406,7 +407,7 @@ Done:
 Remaining:
 
 - Run `kestrel-probe` on the Steam Frame and record the results.
-- Loopback harness: server streams to the desktop client on the same machine, with `tc netem` to inject loss, delay and jitter. It needs the phase 1 transport, so it is built alongside it.
+- Loopback harness: server streams to the desktop client on the same machine through `kestrel-netsim` relays, which inject loss, burst loss, delay and jitter without root.
 
 ### Phase 1: MVP on the Steam Frame
 
@@ -455,7 +456,7 @@ Remaining:
 
 ## 15. Testing
 
-- The loopback harness with `netem` profiles is the regression gate for transport changes.
+- The loopback harness with `kestrel-netsim` impairment profiles is the regression gate for transport changes.
 - A headset smoke test per supported headset OS version, run before each release, to catch firmware-update breakage (WiVRn #560, #826).
 - Per-vendor GPU runners (self-hosted) for encoder tests, starting with AMD.
 

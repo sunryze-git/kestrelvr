@@ -91,6 +91,8 @@ A peer that receives a malformed frame, or a message it does not expect in the c
 
 ### 4.4 Connection flow
 
+v0 has no encryption yet: until pairing and authentication land, `SessionRequest` follows `Welcome` directly.
+
 ```
 client                               server
   Hello             ------------->
@@ -154,7 +156,7 @@ FEC set:
 
 | Bit | Scheme |
 |---|---|
-| 0 | systematic Reed-Solomon over GF(2^16) as in Leopard-RS (`reed-solomon-simd`), `k + m <= 255` per block, even shard payload |
+| 0 | systematic Reed-Solomon over GF(2^16) as in Leopard-RS (`reed-solomon-simd`), `k` and `m` within the codec's limits, even shard payload |
 
 Tracking set:
 
@@ -260,7 +262,7 @@ The client sends `IdrRequest` when a frame cannot be reassembled or decoded. The
 | 4 | `PROTOCOL_ERROR` | A frame was malformed or unexpected. |
 | 5 | `BUSY` | Another headset is streaming. |
 
-A receiver shows an unknown reason as its number. The sender closes the TCP connection after `Close`.
+Any `Close` ends the session without a grace period; only a lost link starts one. A receiver shows an unknown reason as its number. The sender closes the TCP connection after `Close`.
 
 ## 5. Datagrams
 
@@ -275,7 +277,7 @@ One UDP socket on each side carries every stream. Each datagram is one header fo
 | 2 | 1 | stream id |
 | 3 | 8 | packet counter, `u64` |
 
-The packet counter counts every datagram one side sends in a session, across all streams. The first datagram has counter 0, and a counter never repeats within a session. The receiver uses it for loss detection and feedback; with encryption it becomes part of the AEAD nonce.
+The packet counter counts every datagram one side sends in a session, across all streams. The first datagram has counter 0, and a counter never repeats within a connection; it restarts at 0 after every `SessionAccept`, including on resume. The receiver uses it for loss detection and feedback; with encryption it becomes part of the AEAD nonce.
 
 `H` is 11 for non-media streams and 26 for media streams in v0. A minor version may append header fields, making `H` larger; a receiver skips bytes between the fields it knows and `H`. The receiver drops a datagram whose version differs from its own major, whose `H` is smaller than its stream requires, or that is shorter than `H`.
 
