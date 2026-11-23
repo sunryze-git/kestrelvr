@@ -83,7 +83,7 @@ The superseded share (about 15% under loss against 0.07% clean and in the delay 
 | Case | Result |
 |---|---|
 | `kill -9` the client at 15 s, start a new client process 3 s later | The new client is declined (`the server declined the session`). The session logs `stream closed (Replaced); stopping the session`, exits, and `hello_xr` goes to `EXITING`. No resume. |
-| `SIGSTOP` the client for 4 s, then `SIGCONT` | The session logs `link lost` after 1.5 s, then `headset resumed` and keyframe requests for both eyes. `hello_xr` and the session kept running. The client reports a resumed session, but the left eye presents 45 frames per second and the right eye never presents again: 1762 right-eye frames after frame 1500 were `skipped`. The session itself returned to 90 fps. |
+| `SIGSTOP` the client for 4 s, then `SIGCONT` | The session logs `link lost` after 1.5 s, then `headset resumed` and keyframe requests for both eyes. `hello_xr` and the session kept running. The client reports a resumed session, but the right eye never presents again: 1762 right-eye frames after frame 1500 were `skipped`. The session itself returned to 90 fps. |
 
 The first case matches the session.md statement that a session serves one connection. A restarted client process starts a new session with a new `Hello`, and the session treats it as a replacement of the live connection and stops. Resume works only within one client process. The second case shows the defect described under "Not done" in session.md, in a stricter form: after the resume one eye is lost for good.
 
@@ -96,10 +96,14 @@ The windowed `kestrel-client --motion` ran for 10 s against the session with `he
 ## Defects
 
 1. A restarted client process cannot rejoin. The session stops and `hello_xr` exits.
-2. After a resume following a silent link, the right eye stays in `skipped` for the rest of the run and the left eye presents at half rate, although the session sends keyframes and streams at 90 fps. Reproduced with `SIGSTOP`.
+2. After a resume following a silent link, the right eye stays in `skipped` for the rest of the run, although the session sends keyframes and streams at 90 fps. Reproduced with `SIGSTOP`.
 3. The session names no UDP port to advertise, so the client-to-server UDP path cannot go through a relay and cannot be impaired.
 4. The transport counts no FEC recoveries, so FEC and keyframe recovery cannot be compared directly.
 5. The session leaves `$XDG_RUNTIME_DIR/kestrel_comp_ipc` behind when it receives SIGTERM while it is already shutting down, and the next start fails with `Address already in use`. This happened once, when a run script sent SIGTERM to a session that was stopping itself; the later runs waited for the session to exit and left no socket.
+
+## Follow-up, 2026-11-23
+
+Defect 2 was fixed on `phase1/transport-fixes`: the client restarted its decoders on resume and dropped the resumed stream's keyframe, so an eye stayed dark. The original report that the left eye presented at half rate was a misreading: the fps figure averages both eyes ([client.md](../client.md)), so one dark eye halves it.
 
 ## Not covered
 
