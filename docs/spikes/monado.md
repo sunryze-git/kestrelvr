@@ -8,7 +8,7 @@ Sources below are paths in Monado at commit `8b259763fdd23c46592fd4cdd30b4eea997
 
 | Piece | Where | Notes |
 |---|---|---|
-| CMake top level | `server/monado/CMakeLists.txt` | Fetches Monado with `FetchContent` at the pinned commit and Corrosion v0.6.1, configures Monado with `monado_set_options`, builds `kestrel-session` and the OpenXR runtime library `libopenxr_kestrel.so` |
+| CMake top level | `server/monado/CMakeLists.txt` | Fetches Monado and Corrosion (v0.6.1, pinned by commit) with `FetchContent`, configures Monado with `monado_set_options`, builds `kestrel-session` and the OpenXR runtime library `libopenxr_kestrel.so` |
 | Instance | `server/monado/instance.cpp` | Implements `xrt_instance_create`. `create_system` builds a `b_system`, static system devices with one HMD, the legacy space overseer and Monado's null compositor |
 | HMD | `server/monado/hmd.cpp` | Stereo HMD, 1832x1920 per eye. `get_tracked_pose` calls the Rust core |
 | Session main | `server/monado/main.cpp` | Calls `ipc_server_main` |
@@ -27,7 +27,7 @@ nix develop --command cmake -S server/monado -B build/session -G Ninja -DCMAKE_B
 nix develop --command cmake --build build/session
 ```
 
-The first configure clones Monado from gitlab.freedesktop.org and Corrosion from GitHub. The first build also runs `cargo install cxxbridge-cmd` at the `cxx` version in `Cargo.lock`, unless a matching `cxxbridge` is on `PATH`. Outputs:
+The first configure clones Monado from gitlab.freedesktop.org and Corrosion from GitHub, and the first build runs `cargo install cxxbridge-cmd` at the `cxx` version in `Cargo.lock`, unless a matching `cxxbridge` is on `PATH`. Both need network access. Corrosion is pinned by commit; `cxxbridge-cmd` is fetched from crates.io by version. Outputs:
 
 - `build/session/kestrel-session`, the service
 - `build/session/openxr_kestrel-dev.json`, a runtime manifest pointing at the build tree
@@ -41,14 +41,14 @@ nix develop --command env XR_RUNTIME_JSON=$PWD/build/session/openxr_kestrel-dev.
 
 `hello_xr` quits on any input or EOF on stdin, so a scripted run must keep its stdin open, for example `(sleep 3; echo) | hello_xr ...`. The service stops on SIGINT or SIGTERM. Useful log variables: `RUST_LOG` for the Rust core, `XRT_COMPOSITOR_LOG=trace` for per-frame compositor calls, `XRT_COMPOSITOR_NULL_FPS` for the null compositor's frame rate (default 20).
 
-An `xtask` was not added: the two commands above are the whole build.
+An `xtask` was not added: the two commands above are the whole build. CI does not build `server/monado` yet, so the C++ formatting and `-Werror` build are not checked there.
 
 ## Result
 
-[monado-session.log](monado-session.log) and [monado-hello_xr.log](monado-hello_xr.log) are from one run on an RX 9070 XT (RADV), with `RUST_LOG=kestrel_session=trace XRT_COMPOSITOR_LOG=trace` and `hello_xr` running for 3 seconds:
+[monado-session.log](monado-session.log) (an excerpt: startup, supported semaphores, the first frame, shutdown) and [monado-hello_xr.log](monado-hello_xr.log) are from one run on an RX 9070 XT (RADV), with `RUST_LOG=kestrel_session=trace XRT_COMPOSITOR_LOG=trace` and `hello_xr` running for 3 seconds:
 
 - `hello_xr` selects "Monado: KestrelVR HMD", creates a Vulkan session and two 1832x1920 swapchains, reaches `XR_SESSION_STATE_FOCUSED` and exits with status 0.
-- The service logs 61 `LAYER_COMMIT` frames (20 Hz for about 3 s), 236 swapchain acquire and release pairs from the app, and 180 head pose queries answered by the Rust core.
+- The full service log, not committed, shows 61 `LAYER_COMMIT` frames (20 Hz for about 3 s), 236 swapchain acquire and release pairs from the app, and 180 head pose queries answered by the Rust core.
 - The service shuts down cleanly on SIGTERM with status 0.
 
 ## Build dependencies
@@ -105,7 +105,7 @@ Consequences for KestrelVR:
 
 ## Vulkan from Rust with ash on Monado's device
 
-Tested in a throwaway build that was not committed: after `null_compositor_create_system`, C++ passed the handles from the compositor's `vk_bundle` to a Rust function through the bridge, and Rust loaded them with ash 0.38:
+Unreproduced: the results in this section come from a throwaway build whose code was not committed, so nothing here can be rebuilt from the repository. After `null_compositor_create_system`, C++ passed the handles from the compositor's `vk_bundle` to a Rust function through the bridge, and Rust loaded them with ash 0.38:
 
 - Handles: `vk_bundle` (`src/xrt/auxiliary/vk/vk_helpers.h`) holds `vkGetInstanceProcAddr`, `instance`, `physical_device`, `device`, `main_queue` and `encode_queue` (`struct vk_bundle_queue`: `queue`, `family_index`, `index`, `mutex`). From the system compositor, the bundle is `((struct comp_base *)multi_system_compositor(xsysc)->xcn)->vk`. In a KestrelVR `comp_base` target the target owns the bundle directly.
 - Loading: `ash::Entry::from_static_fn(StaticFn { get_instance_proc_addr })`, `ash::Instance::load(entry.static_fn(), instance)`, `ash::Device::load(instance.fp_v1_0(), device)`. No ash-side instance or device creation is needed.
@@ -118,7 +118,7 @@ Driving Vulkan from Rust with ash on Monado's device works, with these limits:
 - Every Rust submission must take the Monado queue mutex. The bridge has to expose it as a raw pointer whose lifetime the C++ side guarantees, which needs `unsafe` on the Rust side.
 - ash 0.38 has the video extensions only as raw function pointer tables (`ash::khr::video_queue::Device::fp()`), so encoder code calls them through `unsafe` function pointers. ash master, which architecture.md section 11 plans to pin, adds AV1 encode and intra refresh.
 
-For the open point in architecture.md section 11, this supports keeping the compositor stage and Vulkan Video encoding in Rust. Encoding real frames is still untested.
+For the open point in architecture.md section 11, these results point toward keeping the compositor stage and Vulkan Video encoding in Rust, pending a committed probe that reproduces them. Encoding real frames is untested.
 
 ## Size of the C++ layer
 
@@ -134,4 +134,4 @@ Estimate for KestrelVR's layer at phase 1: instance and session main about 150 l
 - The bridge exposes only the two spike functions. Frame submission, input and timing come with the real compositor and devices.
 - `openxr_kestrel-dev.json` points at `libmonado.so`, which is not built because nothing needs it yet.
 - The IPC server creates its own listening socket and refuses to start while another service holds `kestrel.pid` in the runtime directory (`u_process_create_if_not_running`, `ipc_server_process.c:331`). When `kestrel-server` spawns sessions it will want to own the socket. WiVRn patches Monado to accept a listening socket from its parent (`patches/monado/0002-Use-extern-socket-fd.patch`); Monado's alternative is systemd socket activation, which needs `XRT_HAVE_SYSTEMD` (`get_systemd_socket` in `ipc_server_mainloop_linux.c`).
-- No `clang-tidy` config yet; the C++ is formatted with the repository `.clang-format` and built with `-Wall -Wextra -Werror`.
+- No `clang-tidy` config yet; the C++ is formatted with the repository `.clang-format` and built with `-Wall -Wextra -Werror`. No CI job builds it.

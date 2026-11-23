@@ -299,7 +299,7 @@ Rust is the default. A part is written in C++ only when C++ is clearly the bette
 - **Boundary:** the `cxx` crate generates a typed, checked bridge between the C++ layer and the Rust core. The bridge stays narrow: submit frame, get predicted pose, push input, report timing.
 - **Open point for the phase 0 spike:** the compositor stage and Vulkan Video encoding share Monado's `VkDevice` and queue lock. If driving them from Rust with `ash` on handles from the C++ side proves awkward, they move to C++ too, and Rust keeps rate control and everything after the encoded bitstream.
 - **Client: Rust** on both headsets. ALVR shows that MediaCodec decoding works in pure Rust. The non-Rust pieces are the Android manifest, possibly a minimal Gradle project for packaging, and the vendor OpenXR loader.
-- **Build:** the `kestrel-session` binary has a CMake top level that builds the pinned Monado and the C++ layer and links the Rust core through Corrosion. Every other crate builds with plain Cargo. `cargo xtask` wraps multi-step jobs (the server build, APK packaging, the Frame cross-build in the Steam Runtime container, the loopback harness).
+- **Build:** the `kestrel-session` binary has a CMake top level that builds the pinned Monado and the C++ layer and links the Rust core through Corrosion. Every other crate builds with plain Cargo. `cargo xtask` wraps multi-step jobs (APK packaging, the Frame cross-build in the Steam Runtime container, the loopback harness).
 
 ### Crate layout
 
@@ -331,7 +331,7 @@ Rule: only `server/monado/`, `kestrel-session` and the platform backends need na
 - `rustfmt` with default settings, checked in CI.
 - Lints in `[workspace.lints]`: `clippy::pedantic` as warnings with a short list of documented allows, `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks` denied, `clippy::unwrap_used` denied outside tests. CI runs `cargo clippy --all-targets -- -D warnings`.
 - `unsafe` only in FFI and platform backends, each block with a `// SAFETY:` comment.
-- C++: C++20, `clang-format` and `clang-tidy` configs in the repo, warnings as errors in CI. No streaming logic in C++ beyond what the Monado layer needs.
+- C++: C++20, `clang-format` config in the repo (`clang-tidy` is not set up yet), `-Wall -Wextra -Werror` on every build, and no CI job for it yet. No streaming logic in C++ beyond what the Monado layer needs.
 - Errors: `thiserror` in libraries, `anyhow` in binaries. Logging and spans: `tracing`.
 - `cargo-deny` checks licenses (an allow list compatible with the project license), advisories and duplicate dependencies.
 - Tests: unit tests per crate, property tests for `kestrel-proto` and `kestrel-fec` (round trips, any-k-of-n recovery), and the loopback harness for transport.
