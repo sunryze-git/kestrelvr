@@ -1021,6 +1021,7 @@ dependencies = [
  "anyhow",
  "clap",
  "font8x8",
+ "glam",
  "kestrel-client",
  "kestrel-decode",
  "kestrel-netsim",

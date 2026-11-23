@@ -15,6 +15,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 font8x8.workspace = true
+glam.workspace = true
 kestrel-client.workspace = true
 kestrel-decode = { workspace = true, features = ["ffmpeg"] }
 kestrel-proto.workspace = true

@@ -12,13 +12,16 @@ use std::thread::{self, JoinHandle};
 
 use anyhow::{Context, anyhow};
 use kestrel_client::{Client, FrameSink, State};
+use kestrel_proto::Hand;
 use kestrel_transport::XrClock;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
-use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
+use crate::controls::{Control, Held};
 use crate::poses::{DesktopPoses, Look};
 use crate::telemetry::Telemetry;
 use sink::{Connection, WindowSink};
@@ -29,11 +32,18 @@ const LOOK_PER_PIXEL: f32 = 0.004;
 /// How far mouse look tilts the head up or down, in radians.
 const MAX_PITCH: f32 = 1.4;
 
+/// What the head and controllers do on their own.
+#[derive(Debug, Clone, Copy)]
+pub struct Scripts {
+    pub motion: bool,
+    pub press_buttons: bool,
+}
+
 /// What the render thread needs, handed over when the window exists.
 struct Renderer {
     client: Client,
     clock: XrClock,
-    motion: bool,
+    scripts: Scripts,
     telemetry: Telemetry,
     server: String,
 }
@@ -41,6 +51,7 @@ struct Renderer {
 struct App {
     renderer: Option<Renderer>,
     look: Arc<Mutex<Look>>,
+    keys: Arc<Mutex<Held>>,
     closing: Arc<AtomicBool>,
     window: Option<Arc<Window>>,
     render_thread: Option<JoinHandle<anyhow::Result<()>>>,
@@ -54,7 +65,7 @@ struct App {
 pub fn run(
     client: Client,
     clock: XrClock,
-    motion: bool,
+    scripts: Scripts,
     telemetry: Telemetry,
     server: String,
 ) -> anyhow::Result<()> {
@@ -63,11 +74,12 @@ pub fn run(
         renderer: Some(Renderer {
             client,
             clock,
-            motion,
+            scripts,
             telemetry,
             server,
         }),
         look: Arc::default(),
+        keys: Arc::default(),
         closing: Arc::default(),
         window: None,
         render_thread: None,
@@ -105,9 +117,14 @@ impl ApplicationHandler for App {
         };
         let thread = thread::Builder::new().name("kestrel-render".into()).spawn({
             let window = Arc::clone(&window);
-            let look = Arc::clone(&self.look);
+            let poses = DesktopPoses::new(
+                renderer.scripts.motion,
+                Arc::clone(&self.look),
+                Arc::clone(&self.keys),
+                renderer.scripts.press_buttons,
+            );
             let closing = Arc::clone(&self.closing);
-            move || render(&window, renderer, look, &closing)
+            move || render(&window, renderer, poses, &closing)
         });
         match thread {
             Ok(thread) => self.render_thread = Some(thread),
@@ -122,6 +139,30 @@ impl ApplicationHandler for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        physical_key: PhysicalKey::Code(key),
+                        state,
+                        ..
+                    },
+                ..
+            } => {
+                if let Some(control) = control_for(key) {
+                    let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+                    match state {
+                        ElementState::Pressed => keys.insert(control),
+                        ElementState::Released => keys.remove(&control),
+                    };
+                }
+            }
+            // Keys released while another window has focus never arrive.
+            WindowEvent::Focused(false) => {
+                self.keys
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clear();
+            }
             WindowEvent::MouseInput {
                 state,
                 button: MouseButton::Left,
@@ -164,22 +205,21 @@ impl ApplicationHandler for App {
 fn render(
     window: &Arc<Window>,
     renderer: Renderer,
-    look: Arc<Mutex<Look>>,
+    mut poses: DesktopPoses,
     closing: &AtomicBool,
 ) -> anyhow::Result<()> {
     let Renderer {
         mut client,
         clock,
-        motion,
         mut telemetry,
         server,
+        ..
     } = renderer;
     let context = softbuffer::Context::new(Arc::clone(window))
         .map_err(|error| anyhow!("cannot draw to the window: {error}"))?;
     let surface = softbuffer::Surface::new(&context, Arc::clone(window))
         .map_err(|error| anyhow!("cannot draw to the window: {error}"))?;
     let mut sink = WindowSink::new(Arc::clone(window), surface, clock, server);
-    let mut poses = DesktopPoses::new(motion, look);
     let mut running = true;
     while !closing.load(Ordering::Relaxed) {
         if running {
@@ -213,4 +253,35 @@ fn render(
         }
     }
     telemetry.flush(client.reassembly_stats())
+}
+
+/// The controller control a key presses: Q and E for the left trigger and
+/// grip, U and O for the right ones, X, Y, A and B for those buttons, M for
+/// the left menu button, T, F, G and H for the left thumbstick and the arrow
+/// keys for the right one.
+fn control_for(key: KeyCode) -> Option<(Hand, Control)> {
+    use Control::{
+        Menu, Primary, Secondary, Squeeze, StickDown, StickLeft, StickRight, StickUp, Trigger,
+    };
+    use Hand::{Left, Right};
+    Some(match key {
+        KeyCode::KeyQ => (Left, Trigger),
+        KeyCode::KeyE => (Left, Squeeze),
+        KeyCode::KeyU => (Right, Trigger),
+        KeyCode::KeyO => (Right, Squeeze),
+        KeyCode::KeyX => (Left, Primary),
+        KeyCode::KeyY => (Left, Secondary),
+        KeyCode::KeyA => (Right, Primary),
+        KeyCode::KeyB => (Right, Secondary),
+        KeyCode::KeyM => (Left, Menu),
+        KeyCode::KeyT => (Left, StickUp),
+        KeyCode::KeyF => (Left, StickLeft),
+        KeyCode::KeyG => (Left, StickDown),
+        KeyCode::KeyH => (Left, StickRight),
+        KeyCode::ArrowUp => (Right, StickUp),
+        KeyCode::ArrowLeft => (Right, StickLeft),
+        KeyCode::ArrowDown => (Right, StickDown),
+        KeyCode::ArrowRight => (Right, StickRight),
+        _ => return None,
+    })
 }

@@ -1,6 +1,7 @@
 //! `kestrel-client`: the KestrelVR client on a Linux desktop. It shows both
 //! eyes in a window, or runs headless and prints statistics.
 
+mod controls;
 mod headless;
 mod pacer;
 mod poses;
@@ -48,6 +49,10 @@ struct Args {
     /// Turn the head slowly from side to side instead of holding it still.
     #[arg(long)]
     motion: bool,
+    /// Press the grips, the triggers and the A, B, X and Y buttons in turn,
+    /// one each second for half a second.
+    #[arg(long)]
+    press_buttons: bool,
     /// Local UDP port; any free port by default.
     #[arg(long, value_name = "PORT")]
     udp_port: Option<u16>,
@@ -70,7 +75,7 @@ fn main() -> anyhow::Result<()> {
         Capabilities {
             codecs: CodecSet::H264 | CodecSet::H265,
             fec: FecSet::REED_SOLOMON_GF8,
-            tracking: TrackingSet::empty(),
+            tracking: TrackingSet::all(),
         },
         // Quest 2 eye size, so servers stream what a headset would get.
         ViewSize {
@@ -101,10 +106,19 @@ fn main() -> anyhow::Result<()> {
     .context("cannot start the client")?;
     let telemetry = Telemetry::new(args.stats_json.as_deref(), args.frames)?;
     if args.headless {
-        let poses = DesktopPoses::new(args.motion, Arc::default());
+        let poses = DesktopPoses::new(
+            args.motion,
+            Arc::default(),
+            Arc::default(),
+            args.press_buttons,
+        );
         headless::run(client, clock, poses, telemetry, args.snapshot)
     } else {
-        window::run(client, clock, args.motion, telemetry, args.server)
+        let scripts = window::Scripts {
+            motion: args.motion,
+            press_buttons: args.press_buttons,
+        };
+        window::run(client, clock, scripts, telemetry, args.server)
     }
 }
 

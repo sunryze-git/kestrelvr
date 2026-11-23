@@ -20,10 +20,25 @@ cargo run --release -p kestrel-client-linux -- 127.0.0.1:9870 --motion
 | `--snapshot DIR` | With `--frames`: save the last decoded image of each eye as `left.ppm` and `right.ppm` in `DIR`. |
 | `--stats-json FILE` | One JSON object per frame and eye (JSON Lines): outcome, keyframe flag, the server's display time and the client stage times, all as `XrTime` nanoseconds. Readers must skip lines without an `"eye"` key. Every second and at exit, one such line holds the reassembly counts so far: `{"reassembly":{"left":{"complete":…,"lost":…,"recovered":…},"right":{…}}}`. |
 | `--motion` | Turn the head 0.35 rad to each side over 8 s instead of holding it still. |
+| `--press-buttons` | Press, for the first half of each second in turn: left grip, right grip, left trigger, right trigger, X, Y, A, B. |
 | `--udp-port PORT` | Bind this local UDP port instead of a free one. |
 | `--advertise-udp-port PORT` | Name this UDP port to the server, for port forwarding or relays. |
 
 In the window, dragging with the left mouse button turns the head, on top of `--motion`. The client keeps reconnecting until it is stopped.
+
+The client sends a left and a right controller with the buttons of the Oculus Touch profile. Each follows the head: the grip sits 0.2 m to the side, 0.45 m below and 0.35 m in front of the eyes, the aim 5 cm in front of the grip, and both face where the head faces. In the window, these keys hold controls, in addition to `--press-buttons`:
+
+| Keys | Control |
+|---|---|
+| Q, E | left trigger, left grip |
+| U, O | right trigger, right grip |
+| X, Y | X and Y on the left controller |
+| A, B | A and B on the right controller |
+| M | left menu button |
+| T, F, G, H | left thumbstick up, left, down, right |
+| Arrow keys | right thumbstick |
+
+A held trigger or grip reads 1.0. Holding a button or the trigger also sets its touch bit, and moving a thumbstick sets the thumbstick touch bit. The log says which controls are held whenever that changes, and names each vibration the server starts or stops.
 
 `kestrel-test-server` takes `--listen` (default `0.0.0.0:9870`), `--size` (default `1832x1920`), `--refresh` in Hz (90), `--bitrate` in Mbit/s per eye (30) and `--corrupt-frame INDEX`, which sends that left-eye frame cut to 8 bytes. The content scrolls on its own and moves with the head pose the client sends. The left eye is tinted warm and the right eye cool.
 
@@ -36,7 +51,7 @@ In the window, dragging with the left mouse button turns the head, on top of `--
 
 `Client::run_frame` is one iteration of the render loop, in the order an OpenXR loop needs:
 
-1. Apply transport events. `Connected` restarts both decoders with the session's codec, since each eye restarts at a keyframe. After a resume with the same codec and working decoders they keep running instead: the transport passes on the resumed stream's keyframe as soon as it arrives, often before the render loop sees the event, and restarted decoders would not get it. `LinkLost` sets the state to `Reconnecting`; the transport reconnects and resumes in the background. `Closed` stops the decoders and makes this and every later call return `Error::Closed`. `Haptics` goes to the pose source.
+1. Apply transport events. `Connected` restarts both decoders with the session's codec, since each eye restarts at a keyframe. After a resume with the same codec and working decoders they keep running instead: the transport passes on the resumed stream's keyframe as soon as it arrives, often before the render loop sees the event, and restarted decoders would not get it. `LinkLost` sets the state to `Reconnecting`; the transport reconnects and resumes in the background. `Closed` stops the decoders and makes this and every later call return `Error::Closed`. A `Haptics` event goes to `PoseSource::haptics`.
 2. `wait_frame`.
 3. Take the newest decoded frame of each eye. An eye with nothing new shows its previous frame, which stays alive until a newer frame of that eye has been presented, so a GPU sink can keep sampling it.
 4. `present`, then send each new frame's stage times with `send_frame_times`: first shard received, reassembled, decode start and end, composited, and the predicted display time.
@@ -86,7 +101,7 @@ Headless against the test server on loopback, release build: 90 presented frames
 ## Not done
 
 - OpenXR sink and pose source, and the Android and Frame binaries.
-- Controller poses and input on the desktop; haptics are received and ignored.
+- The desktop shows no vibration; it only logs it.
 - `SettingsRequest` from the client.
 - Zero-copy GPU presentation of dmabuf and `AHardwareBuffer` frames; the window shows only CPU frames.
 - libavcodec does not flag every corrupt frame. Slice data overwritten with garbage decoded without an error in RADV streams, so the test server cuts the frame short instead. A corrupt frame that decodes is shown as is.
