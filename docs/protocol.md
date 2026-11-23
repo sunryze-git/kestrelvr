@@ -269,7 +269,7 @@ The client sends `IdrRequest` when a frame cannot be reassembled or decoded. The
 | 4 | `PROTOCOL_ERROR` | A frame was malformed or unexpected. |
 | 5 | `BUSY` | Another headset is streaming. |
 
-Any `Close` ends the session without a grace period; only a lost link starts one. A receiver shows an unknown reason as its number. The sender closes the TCP connection after `Close`. Before `AuthResponse` a `Close` ends only its connection, since that connection belongs to no session yet; after it, `Close` is only accepted inside `Sealed`.
+Inside a session only `NORMAL` ends it. A `Close` with any other reason ends the connection and counts as a lost link (section 4.10), so the server keeps the session for the grace period and the client may reconnect. A receiver shows an unknown reason as its number. The sender closes the TCP connection after `Close`. Before `AuthResponse` a `Close` ends only its connection, since that connection belongs to no session yet; after it, `Close` is only accepted inside `Sealed`.
 
 ## 5. Datagrams
 
