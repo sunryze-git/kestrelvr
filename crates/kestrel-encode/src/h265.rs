@@ -347,12 +347,12 @@ const FILLER_DATA_NAL: u8 = 38;
 pub(crate) fn append_without_filler(stream: &[u8], out: &mut Vec<u8>) {
     // Offsets of NAL unit headers, each right after a 00 00 01 start code. Emulation
     // prevention keeps that sequence out of NAL unit payloads.
-    let headers: Vec<usize> = stream
+    let mut headers = stream
         .windows(3)
         .enumerate()
         .filter(|(_, window)| *window == [0, 0, 1])
         .map(|(offset, _)| offset + 3)
-        .collect();
+        .peekable();
     // A unit starts at its start code, including the leading zero of a 4-byte one.
     let unit_start = |header: usize| {
         if header >= 4 && stream[header - 4] == 0 {
@@ -361,14 +361,14 @@ pub(crate) fn append_without_filler(stream: &[u8], out: &mut Vec<u8>) {
             header - 3
         }
     };
-    let Some(&first) = headers.first() else {
+    let Some(&first) = headers.peek() else {
         out.extend_from_slice(stream);
         return;
     };
     out.extend_from_slice(&stream[..unit_start(first)]);
-    for (index, &header) in headers.iter().enumerate() {
+    while let Some(header) = headers.next() {
         let end = headers
-            .get(index + 1)
+            .peek()
             .map_or(stream.len(), |&next| unit_start(next));
         let nal_type = stream.get(header).map(|byte| (byte >> 1) & 0x3f);
         if nal_type != Some(FILLER_DATA_NAL) {
