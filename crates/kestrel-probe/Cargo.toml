@@ -11,7 +11,8 @@ publish.workspace = true
 anyhow.workspace = true
 ash.workspace = true
 clap.workspace = true
-nix = { workspace = true, features = ["feature", "ioctl"] }
+kestrel-decode = { workspace = true, features = ["v4l2"] }
+nix = { workspace = true, features = ["feature", "fs", "ioctl", "mman"] }
 openxr.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -10,6 +10,8 @@ mod frame;
 
 #[cfg(feature = "ffmpeg")]
 pub mod ffmpeg;
+#[cfg(all(feature = "v4l2", target_os = "linux"))]
+pub mod v4l2;
 
 pub use annexb::contains_keyframe;
 pub use frame::{DecodedFrame, Dmabuf, DmabufPlane, FrameStorage, HardwareBuffer, Nv12Planes};

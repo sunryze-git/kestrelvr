@@ -1,6 +1,6 @@
 # Decoding
 
-`kestrel-decode` defines the client `Decoder` trait ([architecture.md](architecture.md) section 7) and the desktop backend. The `mediacodec` and `v4l2` backends are not written yet.
+`kestrel-decode` defines the client `Decoder` trait ([architecture.md](architecture.md) section 7), the desktop backend and the Steam Frame backend. The `mediacodec` backend is not written yet.
 
 ## Trait and frame storage
 
@@ -26,6 +26,22 @@ Enabled with the `ffmpeg` cargo feature, off by default so the workspace builds 
 - Output is 8-bit 4:2:0 only. Planar YUV is interleaved into NV12 on the CPU, into recycled buffers, and the conversion counts toward `decode_end`.
 - VAAPI is not implemented. `ffmpeg-next` has no safe API for hardware device contexts, so it needs a `get_format` callback through `ffmpeg-sys-next`.
 
+## v4l2 backend
+
+Enabled with the `v4l2` cargo feature, on Linux only. `V4l2Decoder` drives a stateful V4L2 memory-to-memory decoder, the interface of the Frame's Iris hardware decoder, as the kernel's `Documentation/userspace-api/media/v4l/dev-decoder.rst` describes it. The behaviour follows WiVRn's `client/decoder/v4l2/v4l2_decoder.cpp`.
+
+- Binding: raw ioctls through `nix`, with the `videodev2.h` structures written out in `v4l2/ioctl.rs` and their sizes checked at compile time against the 7.3 kernel headers (identical on x86_64 and aarch64). `v4l2r` 0.0.8 would need a `videodev2.h` path for bindgen on NixOS and in the Frame cross-build and a `cargo-deny` license clarification, for about 15 ioctls. `kestrel-probe` already uses raw ioctls.
+- Device: the first `/dev/video*` node that is a multi-planar M2M device with streaming I/O and lists the codec (`H264` or `HEVC`) among its OUTPUT formats, or the node in `V4l2Options::device`. The node is opened again after the check, so the decoder gets a fresh context.
+- Setup: subscribe to `V4L2_EVENT_SOURCE_CHANGE`, set the OUTPUT format with a size hint (default 2160x2160) and buffers of at least 4 MiB, ask for display delay 0 (`V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE` and `_DELAY`; the upstream Iris driver has neither control, so an error setting them is logged and ignored), allocate and mmap 4 OUTPUT buffers and start the OUTPUT queue.
+- Input before the first keyframe is dropped without error, as in the ffmpeg backend. Each access unit is copied into a free OUTPUT buffer, with a sequence number in its timestamp that the driver copies to the CAPTURE buffer decoded from it.
+- CAPTURE is set up when the source change event arrives, for H.264 as for H.265. WiVRn sets up CAPTURE before the first event for H.264 and replaces it at the event; the kernel interface does not need that. The format the driver proposes is kept if it is NV12 or P010, otherwise NV12 is requested. The visible size comes from `VIDIOC_G_SELECTION`. The decoder allocates `V4L2_CID_MIN_BUFFERS_FOR_CAPTURE` (4 if not reported) plus 4 buffers, exports each once with `VIDIOC_EXPBUF` and checks that it holds the plane layout.
+- Frames are `FrameStorage::Dmabuf` with a duplicate of the buffer's fd, `DRM_FORMAT_NV12` (or `DRM_FORMAT_P010`), `DRM_FORMAT_MOD_LINEAR`, and two planes in one buffer: luma at offset 0 and chroma at stride times the coded height, both with the driver's `bytesperline`. Width and height are the visible size. The renderer must finish with a frame before 4 newer frames of the same decoder are returned. `recycle` requeues a buffer at once; a frame that is dropped instead is requeued when the fourth newer frame comes out.
+- `decode` waits up to 40 ms for the picture of its access unit. When pictures come out only after more input is queued, the decoder stops waiting for them: each call then waits until the access units before the held ones are out. The next picture that comes out with no newer input queued resets this.
+- `NeedKeyframe` is returned when the driver flags a CAPTURE buffer with `V4L2_BUF_FLAG_ERROR`, returns an empty picture, returns a later picture before an earlier one (the earlier one was dropped), or for an empty access unit. Frames returned by the same call are taken back, and pictures of input already queued are requeued unseen.
+- `flush` sends `V4L2_DEC_CMD_STOP`, returns every picture until the buffer marked `V4L2_BUF_FLAG_LAST`, then sends `V4L2_DEC_CMD_START` and waits for a keyframe. It fails after 500 ms without the last buffer. A resolution change pending when the last buffer arrives is applied first and does not cancel the drain. Before CAPTURE is set up it restarts the OUTPUT queue instead.
+- A source change in mid-stream is handled when the buffer marked last arrives: CAPTURE is stopped, its buffers freed and allocated again for the new format. Frames the renderer still holds keep their dmabufs, since the kernel orphans buffers that are still mapped or exported.
+- An access unit larger than the OUTPUT buffer, a missing or unusable CAPTURE format, and ioctl failures are `Backend` errors.
+
 ## Tests
 
 Tests that need the `ffmpeg` CLI with `libx264` and `libx265` are `#[ignore]`d. Run them with:
@@ -37,3 +53,7 @@ cargo nextest run -p kestrel-decode --features ffmpeg --run-ignored all
 They encode streams with `testsrc`, no B-frames and an IDR every 30 frames, split them at access unit delimiters, and check one frame out per access unit, dimensions, ids, timestamps, and recovery after missing, empty, picture-less or corrupt data, plus rejection of 4:4:4 input and buffer reuse. CI runs them.
 
 `per_frame_decode_time_at_headset_resolution` prints decode time at 1832x1920 (software, Ryzen 7 7800X3D, up to 8 decoder threads, `ultrafast` streams, so a lower bound for real game content). Run it with `--no-capture`.
+
+The `v4l2` backend's state machine runs against a simulated device in `v4l2/fake.rs`, with plain `cargo test --features v4l2`. The fake follows the kernel interface: input waits for a keyframe to raise the source change, pictures need queued CAPTURE buffers, a drain ends with a buffer marked last, and it panics on buffers queued twice or allocated while streaming. Marker bytes in the input make it flag a picture as corrupt or produce none, and it can hold pictures back or change resolution at the next keyframe. The tests cover setup, dropping input before the first keyframe, the dmabuf layout, one frame per call over 100 frames without recycling, recycling, `NeedKeyframe` for corrupt, missing and empty pictures, held pictures, flush with and without CAPTURE, resolution change, CAPTURE format choice including P010, and undersized buffers. Request codes and the sequence round trip through the timestamp are checked against the kernel headers.
+
+Untested until the backend runs on a Frame: every ioctl against a real driver (the development machine has no M2M decoder, and loading `vicodec` needs root), whether Iris accepts the OUTPUT size hint and buffer size, whether it emits the source change for H.264 without CAPTURE set up, the CAPTURE format and coded height it reports (the plane layout assumes NV12 with chroma at `bytesperline` times the coded height, as WiVRn does), whether it flags corrupt input, whether it holds pictures back, whether it lets CAPTURE buffers be freed while frames still hold their dmabufs, how long decoding takes, and whether its dmabufs import into Vulkan. `kestrel-probe --decode` checks most of this on the headset ([frame.md](frame.md)).

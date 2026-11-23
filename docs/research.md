@@ -259,7 +259,7 @@ Community comparisons (unverified, secondary): WiVRn is described as easier and 
 | `ndk` | 0.9.0 (April 2024); MediaCodec, ImageReader and hardware buffers | [docs.rs](https://docs.rs/ndk/latest/ndk/media/media_codec/index.html) |
 | `android-activity` | 0.6.1; ALVR pins `=0.6.0` because 0.6.1 causes freezes with a dependency | [ALVR Cargo.toml](https://github.com/alvr-org/ALVR/blob/master/alvr/client_openxr/Cargo.toml) |
 | `cargo-apk` | Deprecated in favor of `xbuild` | [docs.rs](https://docs.rs/crate/cargo-apk/latest) |
-| `v4l2r` | 0.0.8, July 2026; fit for the Iris decoder unverified | [crates.io](https://crates.io/crates/v4l2r) |
+| `v4l2r` | 0.0.8, July 2026; not used, the V4L2 backend uses raw ioctls | [crates.io](https://crates.io/crates/v4l2r) |
 
 - ALVR's Android decoder is pure Rust: `ndk::media::MediaCodec` into `ImageReader`, with `image.hardware_buffer()` passed to the renderer and no JNI ([android.rs](https://github.com/alvr-org/ALVR/blob/master/alvr/client_core/src/video_decoder/android.rs)).
 

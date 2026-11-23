@@ -1041,7 +1041,9 @@ name = "kestrel-decode"
 version = "0.0.0"
 dependencies = [
  "ffmpeg-next",
+ "nix",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -1081,6 +1083,7 @@ dependencies = [
  "anyhow",
  "ash",
  "clap",
+ "kestrel-decode",
  "nix",
  "openxr",
  "serde",

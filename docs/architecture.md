@@ -346,7 +346,7 @@ Sources are in research.md section 8.
 - Vulkan bindings: `ash` pinned to a git revision of master (headers 1.4.352), because the latest release, 0.38 (April 2024, headers 1.3.281), predates `VK_KHR_video_encode_av1` and `VK_KHR_video_encode_intra_refresh`. Switch to the crates.io release once one includes them. `vulkanalia` 0.35 has both extensions and was the alternative; `ash` won on ecosystem size.
 - `ndk` 0.9.0 (April 2024) covers MediaCodec and ImageReader. ALVR pins `android-activity` to `=0.6.0` because 0.6.1 causes freezes with one of its dependencies; test before upgrading.
 - `cargo-apk` is deprecated. Use `cargo-ndk` with a minimal Gradle project, or `xbuild`.
-- V4L2 stateful decode: `v4l2r` (0.0.8, July 2026) is the candidate; its fit for the Frame's Iris decoder is unverified. It runs bindgen against the system `videodev2.h` at build time and declares its license only as a file, so it needs a header path on NixOS and in cross builds and a `cargo-deny` clarification. `kestrel-probe` uses raw ioctls instead.
+- V4L2 stateful decode: raw ioctls through `nix`, as in `kestrel-probe`. `v4l2r` (0.0.8, July 2026) runs bindgen against the system `videodev2.h` at build time and declares its license only as a file, so it would need a header path on NixOS and in cross builds and a `cargo-deny` clarification, for about 15 ioctls.
 
 ### Contributions
 
@@ -411,7 +411,7 @@ Remaining:
 
 ### Phase 1: MVP on the Steam Frame
 
-Status: the server and a desktop client stream `hello_xr` end to end on one machine at 90 fps per eye, with 4.8 ms p50 from app commit to client decode ([results/phase1-loopback.md](results/phase1-loopback.md)). Remaining: the Frame client (V4L2 decode and OpenXR presentation), controller input, and the 30-minute exit run on the headset.
+Status: the server and a desktop client stream `hello_xr` end to end on one machine at 90 fps per eye, with 4.8 ms p50 from app commit to client decode ([results/phase1-loopback.md](results/phase1-loopback.md)). Remaining: the Frame client (OpenXR presentation and its on-device V4L2 decode test), controller input, and the 30-minute exit run on the headset.
 
 - Headset: Steam Frame over Wi-Fi. GPU: AMD RDNA4 on RADV.
 - Monado layer with head and controller tracking, single projection layer fast path, fixed foveation.

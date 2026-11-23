@@ -3,6 +3,7 @@
 use std::io::{self, Write};
 
 use crate::{
+    decode::DecodeReport,
     report::{Report, Section},
     v4l2::{Device, DeviceKind, FrameSize, V4l2Report},
     vulkan::{PhysicalDevice, VulkanReport},
@@ -20,7 +21,12 @@ pub fn write(out: &mut impl Write, report: &Report) -> io::Result<()> {
     writeln!(out)?;
     section(out, 0, "Vulkan", &report.vulkan, vulkan)?;
     writeln!(out)?;
-    section(out, 0, "V4L2", &report.v4l2, v4l2)
+    section(out, 0, "V4L2", &report.v4l2, v4l2)?;
+    if let Some(decode_report) = &report.decode {
+        writeln!(out)?;
+        section(out, 0, "decode test", decode_report, decode)?;
+    }
+    Ok(())
 }
 
 /// Writes `label: unavailable: <reason>` for a missing section, or lets `body` write it.
@@ -235,6 +241,91 @@ fn v4l2_device(out: &mut impl Write, label: &str, device: &Device) -> io::Result
     Ok(())
 }
 
+fn decode(out: &mut impl Write, report: &DecodeReport) -> io::Result<()> {
+    writeln!(out, "decode test")?;
+    writeln!(
+        out,
+        "  device: {} ({}, {})",
+        report.device, report.card, report.driver
+    )?;
+    writeln!(out, "  clip: {}", report.clip)?;
+    writeln!(
+        out,
+        "  pictures: {} of {} access units, first after {:.1} ms",
+        report.pictures, report.access_units, report.first_picture_ms
+    )?;
+    let timing = &report.decode_ms;
+    writeln!(
+        out,
+        "  decode time: median {:.2} ms, p95 {:.2} ms, max {:.2} ms",
+        timing.median, timing.p95, timing.max
+    )?;
+    if let Some(layout) = &report.layout {
+        let planes: Vec<String> = layout
+            .planes
+            .iter()
+            .map(|[offset, stride]| format!("offset {offset} stride {stride}"))
+            .collect();
+        writeln!(
+            out,
+            "  layout: {} {}x{}, modifier {:#x}, {}",
+            layout.fourcc,
+            layout.width,
+            layout.height,
+            layout.modifier,
+            planes.join("; ")
+        )?;
+    }
+    section(
+        out,
+        2,
+        "pictures match",
+        &report.pictures_match,
+        |out, check| {
+            writeln!(
+                out,
+                "  pictures match the software decode: {}, differ: {:?}",
+                check.matched, check.mismatched
+            )
+        },
+    )?;
+    section(
+        out,
+        2,
+        "resume after flush",
+        &report.resume_after_flush,
+        |out, check| {
+            writeln!(
+                out,
+                "  resume after flush: {} drained, first picture {}, {} pictures",
+                check.drained,
+                frame_number(check.first_picture),
+                check.pictures
+            )
+        },
+    )?;
+    section(
+        out,
+        2,
+        "corrupt input",
+        &report.corrupt_input,
+        |out, check| {
+            writeln!(
+                out,
+                "  corrupt frame 1: keyframe requested at {}, {} pictures before the keyframe, \
+             recovered at {}",
+                frame_number(check.keyframe_requested_at),
+                check.pictures_before_keyframe,
+                frame_number(check.recovered_at)
+            )
+        },
+    )
+}
+
+fn frame_number(frame: Option<u64>) -> String {
+    frame.map_or_else(|| "none".to_owned(), |frame| format!("frame {frame}"))
+}
+
 fn frame_size(size: &FrameSize) -> String {
     match *size {
         FrameSize::Discrete { width, height } => format!("{width}x{height}"),
@@ -276,6 +367,7 @@ mod tests {
             v4l2: Section::Available(V4l2Report {
                 devices: Vec::new(),
             }),
+            decode: None,
         };
         let mut text = Vec::new();
         write(&mut text, &report).expect("writing to a Vec cannot fail");
