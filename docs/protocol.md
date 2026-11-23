@@ -11,6 +11,7 @@ v0 has no encryption. Control frames and datagrams are plaintext; the crypto lay
 - `XrTime` is the headset's OpenXR time in nanoseconds, as `i64`. The server converts it with clock sync (section 8).
 - Server times named `_ns` are the server's monotonic clock in nanoseconds, as `u64`.
 - `_us` timestamps are the sender's monotonic clock in microseconds, as `u32` that wraps. They are only compared with other timestamps from the same sender.
+- Poses and velocities are in one tracking space that the client chooses: right-handed, +Y up, in meters, like an OpenXR reference space. The client locates head and controllers in it (section 6) and submits each frame in it with the eye pose from the frame metadata (section 5.3), so the server never needs to know which space it is. The server takes y = 0 as the floor, so the client uses a floor-level space, such as OpenXR's `STAGE`, where the headset runtime has one.
 
 ## 2. Versioning
 
@@ -128,7 +129,7 @@ Before `AuthResponse`, only `Hello`, `Welcome`, `Close`, the pairing messages, `
 | 4 | tracking | `u32`, tracking set | yes |
 | 5 | device name, for the server's device list | `string` | no |
 | 6 | recommended render size | `view_size` | yes |
-| 7 | supported refresh rates, millihertz | `u32[]` | yes |
+| 7 | supported refresh rates, millihertz; empty if the headset runtime does not report them | `u32[]` | yes |
 
 `Welcome`:
 
