@@ -62,6 +62,13 @@
               pkgs.lib.makeLibraryPath [
                 pkgs.openxr-loader
                 pkgs.vulkan-loader
+                # winit and softbuffer, for the desktop client window
+                pkgs.wayland
+                pkgs.libxkbcommon
+                pkgs.libx11
+                pkgs.libxcursor
+                pkgs.libxi
+                pkgs.libxrandr
               ]
             }''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
           '';
