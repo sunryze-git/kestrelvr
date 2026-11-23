@@ -170,16 +170,18 @@ impl Decoder {
         let prefix = data
             .and_then(|data| data.first_chunk::<LENGTH_PREFIX>())
             .ok_or(DecodeError::Inconsistent("block 0 has no length prefix"))?;
-        let length = u32::from_le_bytes(*prefix) as usize;
-        let total = (LENGTH_PREFIX + length).div_ceil(self.config.shard_payload());
+        let inconsistent = || DecodeError::Inconsistent("length prefix contradicts the blocks");
+        let length = usize::try_from(u32::from_le_bytes(*prefix)).map_err(|_| inconsistent())?;
+        let total = LENGTH_PREFIX
+            .checked_add(length)
+            .ok_or_else(inconsistent)?
+            .div_ceil(self.config.shard_payload());
         let block_zero = self.blocks[&0].shape.data;
         if total < block_zero
             || total > MAX_BLOCKS * usize::from(self.config.max_data_shards())
             || self.covered_data_shards() > total
         {
-            return Err(DecodeError::Inconsistent(
-                "length prefix contradicts the blocks",
-            ));
+            return Err(inconsistent());
         }
         self.frame_length = Some(length);
         Ok(())

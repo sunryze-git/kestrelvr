@@ -31,7 +31,10 @@ impl Encoder {
         let too_large = || EncodeError::FrameTooLarge(frame.len());
         let length = u32::try_from(frame.len()).map_err(|_| too_large())?;
         let payload = self.config.shard_payload();
-        let data_shards = (LENGTH_PREFIX + frame.len()).div_ceil(payload);
+        let data_shards = LENGTH_PREFIX
+            .checked_add(frame.len())
+            .ok_or_else(too_large)?
+            .div_ceil(payload);
         let blocks = data_shards.div_ceil(usize::from(self.config.max_data_shards()));
         if blocks > MAX_BLOCKS {
             return Err(too_large());
