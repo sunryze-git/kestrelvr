@@ -1,0 +1,16 @@
+[package]
+name = "kestrel-netsim"
+version = "0.0.0"
+description = "Userspace UDP and TCP relays that impair loopback traffic for transport tests"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+fastrand.workspace = true
+nix = { workspace = true, features = ["socket"] }
+tracing.workspace = true
+
+[lints]
+workspace = true

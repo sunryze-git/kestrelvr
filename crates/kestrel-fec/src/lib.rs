@@ -4,9 +4,10 @@
 //! [`Decoder`] collects the shards of one frame, in any order, and returns the
 //! original bytes once every block holds at least `k` of its `k + m` shards.
 //!
-//! The frame is prefixed with its length as a little-endian `u32` and
-//! zero-padded to a whole number of shards. The prefix travels inside the first
-//! data shard, so FEC protects it like any other data.
+//! A frame starts with its own length in bytes, prefix included, as a
+//! little-endian `u32`: the frame payload of `docs/protocol.md` section 5.3.
+//! The decoder reads that length from the first data shard, which FEC protects
+//! like any other data, and truncates the zero padding of the last shard.
 //!
 //! Parity comes from `reed-solomon-simd` (GF(2^16), Leopard-RS), so a block can
 //! hold far more than 255 shards and most frames fit in one block.
@@ -19,8 +20,8 @@ pub use encoder::Encoder;
 
 use reed_solomon_simd::ReedSolomonEncoder;
 
-/// Bytes of the frame length prefix.
-const LENGTH_PREFIX: usize = size_of::<u32>();
+/// Bytes of the length prefix every frame starts with.
+pub const LENGTH_PREFIX: usize = size_of::<u32>();
 
 /// Most FEC blocks in one frame: block indexes are a `u8`.
 pub const MAX_BLOCKS: usize = 256;
@@ -83,6 +84,15 @@ impl Config {
     pub fn max_data_shards(&self) -> u16 {
         self.max_data_shards
     }
+
+    /// Number of FEC blocks [`Encoder::encode`] splits a frame of
+    /// `frame_len` bytes into.
+    #[must_use]
+    pub fn block_count(&self, frame_len: usize) -> usize {
+        frame_len
+            .div_ceil(self.shard_payload)
+            .div_ceil(usize::from(self.max_data_shards))
+    }
 }
 
 /// An invalid [`Config`].
@@ -102,8 +112,15 @@ pub enum EncodeError {
     /// The parity ratio is not a number in `0.0..=1.0`.
     #[error("parity ratio must be within 0.0 and 1.0, got {0}")]
     ParityRatio(f32),
-    /// The frame needs more than [`MAX_BLOCKS`] blocks, or is longer than a
-    /// `u32` can count.
+    /// The frame does not start with its own length.
+    #[error("frame of {actual} bytes does not start with its length as a little-endian u32")]
+    LengthPrefix {
+        /// Value of the prefix, or `None` if the frame is shorter than it.
+        declared: Option<u32>,
+        /// Length of the frame.
+        actual: usize,
+    },
+    /// The frame needs more than [`MAX_BLOCKS`] blocks.
     #[error("frame of {0} bytes does not fit in {MAX_BLOCKS} blocks with this configuration")]
     FrameTooLarge(usize),
 }
@@ -119,8 +136,9 @@ pub enum DecodeError {
         /// Length of the rejected shard.
         got: usize,
     },
-    /// `data_count` or `parity_count` is zero, above the configured block
-    /// size, or a combination the codec does not support.
+    /// `data_count` is zero, `data_count` or `parity_count` is above the
+    /// configured block size, or the combination is one the codec does not
+    /// support.
     #[error("block of {data} data and {parity} parity shards is not valid")]
     BlockShape {
         /// Data shards claimed by the shard.

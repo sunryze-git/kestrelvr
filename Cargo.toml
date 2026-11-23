@@ -15,6 +15,11 @@ bitflags = "2.13"
 clap = { version = "4.6", features = ["derive"] }
 criterion = { version = "0.8", default-features = false }
 cxx = "1.0"
+fastrand = "2.5"
+getrandom = "0.4"
+kestrel-fec = { path = "crates/kestrel-fec" }
+kestrel-netsim = { path = "crates/kestrel-netsim" }
+kestrel-proto = { path = "crates/kestrel-proto" }
 nix = "0.32"
 openxr = { version = "0.22", default-features = false, features = ["loaded"] }
 proptest = "1.12"

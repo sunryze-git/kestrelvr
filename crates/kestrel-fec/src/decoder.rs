@@ -12,7 +12,8 @@ use crate::{Config, DecodeError, LENGTH_PREFIX, MAX_BLOCKS, Shard};
 pub struct Decoder {
     config: Config,
     blocks: BTreeMap<u8, Block>,
-    /// Frame length in bytes, known once block 0 is recovered.
+    /// Frame length in bytes, prefix included, known once block 0 is
+    /// recovered.
     frame_length: Option<usize>,
     delivered: bool,
     failure: Option<DecodeError>,
@@ -102,10 +103,9 @@ impl Decoder {
         };
         let max = usize::from(self.config.max_data_shards());
         if shape.data == 0
-            || shape.parity == 0
             || shape.data > max
             || shape.parity > max
-            || !ReedSolomonDecoder::supports(shape.data, shape.parity)
+            || (shape.parity > 0 && !ReedSolomonDecoder::supports(shape.data, shape.parity))
         {
             return Err(DecodeError::BlockShape {
                 data: shard.data_count,
@@ -158,7 +158,7 @@ impl Decoder {
 
     fn frame_data_shards(&self) -> Option<usize> {
         self.frame_length
-            .map(|length| (LENGTH_PREFIX + length).div_ceil(self.config.shard_payload()))
+            .map(|length| length.div_ceil(self.config.shard_payload()))
     }
 
     fn covered_data_shards(&self) -> usize {
@@ -172,12 +172,10 @@ impl Decoder {
             .ok_or(DecodeError::Inconsistent("block 0 has no length prefix"))?;
         let inconsistent = || DecodeError::Inconsistent("length prefix contradicts the blocks");
         let length = usize::try_from(u32::from_le_bytes(*prefix)).map_err(|_| inconsistent())?;
-        let total = LENGTH_PREFIX
-            .checked_add(length)
-            .ok_or_else(inconsistent)?
-            .div_ceil(self.config.shard_payload());
+        let total = length.div_ceil(self.config.shard_payload());
         let block_zero = self.blocks[&0].shape.data;
-        if total < block_zero
+        if length < LENGTH_PREFIX
+            || total < block_zero
             || total > MAX_BLOCKS * usize::from(self.config.max_data_shards())
             || self.covered_data_shards() > total
         {
@@ -213,7 +211,6 @@ impl Decoder {
         {
             frame.extend_from_slice(data);
         }
-        frame.drain(..LENGTH_PREFIX);
         frame.truncate(length);
         self.delivered = true;
         self.blocks.clear();

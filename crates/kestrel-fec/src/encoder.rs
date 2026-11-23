@@ -13,36 +13,41 @@ impl Encoder {
         Self { config }
     }
 
-    /// Encodes one frame.
+    /// Encodes one frame, which starts with its length as a little-endian
+    /// `u32`.
     ///
-    /// Each block gets `ceil(k * parity_ratio)` parity shards, at least one.
-    /// Data shards are spread evenly over the fewest blocks that respect
-    /// [`Config::max_data_shards`]. Shards come out block by block, data
-    /// before parity.
+    /// Each block gets `ceil(k * parity_ratio)` parity shards, so a ratio of
+    /// 0 sends data shards only. Data shards are spread evenly over the
+    /// fewest blocks that respect [`Config::max_data_shards`]. Shards come out
+    /// block by block, data before parity.
     ///
     /// # Errors
     ///
-    /// Returns [`EncodeError`] if `parity_ratio` is outside `0.0..=1.0` or the
-    /// frame needs more than [`MAX_BLOCKS`] blocks.
+    /// Returns [`EncodeError`] if `parity_ratio` is outside `0.0..=1.0`, the
+    /// length prefix does not match the frame, or the frame needs more than
+    /// [`MAX_BLOCKS`] blocks.
     pub fn encode(&self, frame: &[u8], parity_ratio: f32) -> Result<Vec<Shard>, EncodeError> {
         if !(0.0..=1.0).contains(&parity_ratio) {
             return Err(EncodeError::ParityRatio(parity_ratio));
         }
-        let too_large = || EncodeError::FrameTooLarge(frame.len());
-        let length = u32::try_from(frame.len()).map_err(|_| too_large())?;
-        let payload = self.config.shard_payload();
-        let data_shards = LENGTH_PREFIX
-            .checked_add(frame.len())
-            .ok_or_else(too_large)?
-            .div_ceil(payload);
-        let blocks = data_shards.div_ceil(usize::from(self.config.max_data_shards()));
+        let declared = frame
+            .first_chunk::<LENGTH_PREFIX>()
+            .map(|prefix| u32::from_le_bytes(*prefix));
+        if declared.and_then(|len| usize::try_from(len).ok()) != Some(frame.len()) {
+            return Err(EncodeError::LengthPrefix {
+                declared,
+                actual: frame.len(),
+            });
+        }
+        let blocks = self.config.block_count(frame.len());
         if blocks > MAX_BLOCKS {
-            return Err(too_large());
+            return Err(EncodeError::FrameTooLarge(frame.len()));
         }
 
+        let payload = self.config.shard_payload();
+        let data_shards = frame.len().div_ceil(payload);
         let mut padded = vec![0; data_shards * payload];
-        padded[..LENGTH_PREFIX].copy_from_slice(&length.to_le_bytes());
-        padded[LENGTH_PREFIX..LENGTH_PREFIX + frame.len()].copy_from_slice(frame);
+        padded[..frame.len()].copy_from_slice(frame);
 
         let (base, longer) = (data_shards / blocks, data_shards % blocks);
         let mut remaining = padded.as_slice();
@@ -62,12 +67,15 @@ impl Encoder {
         let parity_count = parity_count(data_count, ratio);
         // `Config::new` checked that the codec supports the largest block
         // with as many parity shards as data shards.
-        let parity = reed_solomon_simd::encode(
-            usize::from(data_count),
-            usize::from(parity_count),
-            data.chunks_exact(payload),
-        )
-        .expect("block shape is supported by the codec");
+        let parity = match parity_count {
+            0 => Vec::new(),
+            _ => reed_solomon_simd::encode(
+                usize::from(data_count),
+                usize::from(parity_count),
+                data.chunks_exact(payload),
+            )
+            .expect("block shape is supported by the codec"),
+        };
         let block = u8::try_from(block).expect("block index is below MAX_BLOCKS");
         let all = data.chunks_exact(payload).map(<[u8]>::to_vec).chain(parity);
         shards.extend(all.zip(0..).map(|(payload, index)| Shard {
@@ -84,5 +92,5 @@ fn parity_count(data_count: u16, ratio: f32) -> u16 {
     let wanted = (ratio * f32::from(data_count)).ceil();
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let wanted = wanted as u16;
-    wanted.clamp(1, data_count)
+    wanted.min(data_count)
 }
