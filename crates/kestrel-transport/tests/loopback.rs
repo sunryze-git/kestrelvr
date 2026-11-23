@@ -58,6 +58,29 @@ fn handshake_negotiates_capabilities_and_delivers_settings() {
 }
 
 #[test]
+fn accept_timeout_returns_none_until_a_headset_arrives() {
+    let link = Link::new(15, |_| {});
+    let waited = Instant::now();
+    assert!(
+        link.server
+            .accept_timeout(Duration::from_millis(100))
+            .expect("server runs")
+            .is_none()
+    );
+    assert!(waited.elapsed() >= Duration::from_millis(100));
+    let (_client, _receivers) = link.connect(link.client_config());
+    let incoming = link
+        .server
+        .accept_timeout(common::TIMEOUT)
+        .expect("server runs")
+        .expect("client arrives");
+    assert_eq!(
+        incoming.hello().device_name.as_deref(),
+        Some("test headset")
+    );
+}
+
+#[test]
 fn settings_with_a_codec_the_client_lacks_are_refused() {
     let link = Link::new(2, |_| {});
     let (_client, receivers) = link.connect(link.client_config());
