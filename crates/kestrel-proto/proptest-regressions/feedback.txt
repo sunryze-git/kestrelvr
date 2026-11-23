@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 844c66e2be7b9b60623670483af0149916dc0be7876ff9c3694bcc5577e44e56 # shrinks to records = [Loss(LossReport { highest_counter: 0, bitmap: [] })], tag = 4, value = []

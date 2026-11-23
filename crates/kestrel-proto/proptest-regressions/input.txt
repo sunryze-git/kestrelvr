@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc eccc60df8db5fc9123937009de008e4affc8061915421d548be884a727b1c069 # shrinks to records = [HeadPose(HeadPose { time: 0, flags: PoseFlags(0x0), pose: Pose { orientation: [0.0, 0.0, 0.0, 0.0], position: [0.0, 0.0, 0.0] }, velocity: Velocity { linear: [0.0, 0.0, 0.0], angular: [0.0, 0.0, 0.0] } })], tag = 5, value = []

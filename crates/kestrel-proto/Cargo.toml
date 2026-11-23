@@ -1,0 +1,18 @@
+[package]
+name = "kestrel-proto"
+description = "KestrelVR wire types and their encoding, without I/O"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+bitflags.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,259 @@
+//! The byte layout of one video frame before it is split into shards.
+
+use bitflags::bitflags;
+
+use crate::codec::{FieldReader, FieldValue, FieldWriter, Put, Reader};
+use crate::error::{DecodeError, EncodeError};
+use crate::types::{Fov, Pose};
+
+bitflags! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct FrameFlags: u8 {
+        /// The frame decodes without earlier frames (IDR).
+        const KEYFRAME = 1 << 0;
+    }
+}
+
+impl FieldValue for FrameFlags {
+    fn decode(value: &[u8]) -> Result<Self, DecodeError> {
+        u8::decode(value).map(Self::from_bits_retain)
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.put_u8(self.bits());
+    }
+}
+
+/// What the client needs to present one eye's frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameMetadata {
+    /// Predicted display time the frame was rendered for, as headset `XrTime`.
+    pub display_time: i64,
+    /// Eye pose the frame was rendered with.
+    pub view_pose: Pose,
+    pub fov: Fov,
+    pub flags: FrameFlags,
+}
+
+impl FrameMetadata {
+    const DISPLAY_TIME: u16 = 1;
+    const VIEW_POSE: u16 = 2;
+    const FOV: u16 = 3;
+    const FLAGS: u16 = 4;
+
+    fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+        let mut fields = FieldWriter::new(out);
+        fields.put(Self::DISPLAY_TIME, &self.display_time)?;
+        fields.put(Self::VIEW_POSE, &self.view_pose)?;
+        fields.put(Self::FOV, &self.fov)?;
+        fields.put(Self::FLAGS, &self.flags)
+    }
+
+    fn decode(body: &[u8]) -> Result<Self, DecodeError> {
+        let fields = FieldReader::new(body)?;
+        Ok(Self {
+            display_time: fields.required(Self::DISPLAY_TIME)?,
+            view_pose: fields.required(Self::VIEW_POSE)?,
+            fov: fields.required(Self::FOV)?,
+            flags: fields.required(Self::FLAGS)?,
+        })
+    }
+}
+
+/// The fixed start of a frame payload. It lies in the first data shard of
+/// block 0, so the receiver learns the block count from that shard alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FramePrefix {
+    /// Payload length in bytes, prefix included. Bytes past it are padding.
+    pub frame_len: u32,
+    pub block_count: u8,
+}
+
+impl FramePrefix {
+    pub const LEN: usize = 7;
+
+    /// Reads the prefix from the start of a frame payload or its first shard.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `buf` is shorter than the prefix or the prefix declares zero
+    /// blocks.
+    pub fn decode(buf: &[u8]) -> Result<Self, DecodeError> {
+        Self::read(&mut Reader::new(buf))
+    }
+
+    fn read(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let frame_len = reader.u32()?;
+        let block_count = reader.u8()?;
+        if block_count == 0 {
+            return Err(DecodeError::InvalidValue {
+                what: "block count",
+                value: 0,
+            });
+        }
+        Ok(Self {
+            frame_len,
+            block_count,
+        })
+    }
+}
+
+/// A reassembled frame: metadata plus the encoded bitstream.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FramePayload<'a> {
+    /// Number of FEC blocks the frame is sent in, at least 1.
+    pub block_count: u8,
+    pub metadata: FrameMetadata,
+    pub bitstream: &'a [u8],
+}
+
+impl<'a> FramePayload<'a> {
+    /// Appends the payload. The caller splits it into shards afterwards.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the payload exceeds 4 GiB.
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+        let start = out.len();
+        out.put_u32(0);
+        out.put_u8(self.block_count);
+        out.put_u16(0);
+        self.metadata.encode(out)?;
+        let len = out.len() - start - FramePrefix::LEN;
+        let metadata_len = u16::try_from(len).map_err(|_| EncodeError::RecordTooLong { len })?;
+        out.extend_from_slice(self.bitstream);
+        let frame_len = out.len() - start;
+        let Ok(frame_len32) = u32::try_from(frame_len) else {
+            out.truncate(start);
+            return Err(EncodeError::PayloadTooLarge { len: frame_len });
+        };
+        out[start..start + 4].copy_from_slice(&frame_len32.to_le_bytes());
+        out[start + 5..start + 7].copy_from_slice(&metadata_len.to_le_bytes());
+        Ok(())
+    }
+
+    /// Parses a reassembled frame, ignoring padding after `frame_len`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `buf` is shorter than the declared lengths or the metadata
+    /// is malformed or incomplete.
+    pub fn decode(buf: &'a [u8]) -> Result<Self, DecodeError> {
+        let prefix = FramePrefix::decode(buf)?;
+        let frame = usize::try_from(prefix.frame_len)
+            .ok()
+            .and_then(|len| buf.get(..len))
+            .ok_or(DecodeError::Truncated)?;
+        let mut reader = Reader::new(frame);
+        FramePrefix::read(&mut reader)?;
+        let metadata_len = reader.u16()?;
+        let metadata = FrameMetadata::decode(reader.bytes(usize::from(metadata_len))?)?;
+        Ok(Self {
+            block_count: prefix.block_count,
+            metadata,
+            bitstream: reader.rest(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::codec::put_record;
+    use crate::types::strategy;
+
+    fn metadata() -> impl Strategy<Value = FrameMetadata> {
+        (
+            any::<i64>(),
+            strategy::pose(),
+            strategy::fov(),
+            any::<u8>().prop_map(FrameFlags::from_bits_retain),
+        )
+            .prop_map(|(display_time, view_pose, fov, flags)| FrameMetadata {
+                display_time,
+                view_pose,
+                fov,
+                flags,
+            })
+    }
+
+    #[test]
+    fn prefix_layout() {
+        let metadata = FrameMetadata {
+            display_time: 0,
+            view_pose: Pose::default(),
+            fov: Fov::default(),
+            flags: FrameFlags::KEYFRAME,
+        };
+        let mut out = Vec::new();
+        FramePayload {
+            block_count: 3,
+            metadata,
+            bitstream: &[0xaa; 10],
+        }
+        .encode(&mut out)
+        .unwrap();
+        // Four metadata records: 8 + 28 + 16 + 1 value bytes, 4 header bytes each.
+        assert_eq!(out[..7], [86, 0, 0, 0, 3, 69, 0]);
+        assert_eq!(out.len(), 86);
+        assert_eq!(
+            FramePrefix::decode(&out),
+            Ok(FramePrefix {
+                frame_len: 86,
+                block_count: 3
+            })
+        );
+    }
+
+    #[test]
+    fn zero_blocks_is_rejected() {
+        assert!(matches!(
+            FramePrefix::decode(&[7, 0, 0, 0, 0, 0, 0]),
+            Err(DecodeError::InvalidValue { .. })
+        ));
+    }
+
+    proptest! {
+        #[test]
+        fn round_trip_ignores_padding(
+            block_count in 1u8..,
+            metadata in metadata(),
+            bitstream in proptest::collection::vec(any::<u8>(), 0..256),
+            padding in 0usize..64,
+        ) {
+            let payload = FramePayload { block_count, metadata, bitstream: &bitstream };
+            let mut out = Vec::new();
+            payload.encode(&mut out).unwrap();
+            out.resize(out.len() + padding, 0);
+            prop_assert_eq!(FramePayload::decode(&out), Ok(payload));
+        }
+
+        #[test]
+        fn unknown_metadata_fields_are_skipped(
+            metadata in metadata(),
+            tag in 5u16..,
+            value in proptest::collection::vec(any::<u8>(), 0..16),
+        ) {
+            let mut fields = Vec::new();
+            put_record(&mut fields, tag, |out| out.extend_from_slice(&value)).unwrap();
+            metadata.encode(&mut fields).unwrap();
+            prop_assert_eq!(FrameMetadata::decode(&fields), Ok(metadata));
+        }
+
+        #[test]
+        fn truncated_payload_is_rejected(metadata in metadata(), cut in 0usize..96) {
+            let mut out = Vec::new();
+            FramePayload { block_count: 1, metadata, bitstream: &[1, 2, 3] }
+                .encode(&mut out)
+                .unwrap();
+            prop_assert!(FramePayload::decode(&out[..cut.min(out.len() - 1)]).is_err());
+        }
+
+        #[test]
+        fn garbage_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..128)) {
+            let _ = FramePayload::decode(&bytes);
+        }
+    }
+}
