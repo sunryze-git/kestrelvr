@@ -1,0 +1,116 @@
+use std::ffi::c_void;
+use std::fmt;
+use std::os::fd::OwnedFd;
+use std::ptr::NonNull;
+use std::time::Duration;
+
+/// A decoded picture and the metadata of the access unit it came from.
+#[derive(Debug)]
+pub struct DecodedFrame {
+    /// [`AccessUnit::frame_id`](crate::AccessUnit::frame_id) of the input.
+    pub frame_id: u64,
+    /// [`AccessUnit::timestamp_us`](crate::AccessUnit::timestamp_us) of the
+    /// input.
+    pub timestamp_us: u64,
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// Time from handing the access unit to the backend until this frame was
+    /// ready, including any wait inside the decoder.
+    pub decode_time: Duration,
+    /// Where the pixels are.
+    pub storage: FrameStorage,
+}
+
+/// Memory holding a decoded picture.
+///
+/// Software decoders produce [`Cpu`](Self::Cpu) planes that the renderer
+/// uploads. Hardware decoders hand out buffers the GPU imports without a copy.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum FrameStorage {
+    /// NV12 planes in system memory.
+    Cpu(Nv12Planes),
+    /// Linux dmabuf, from V4L2.
+    Dmabuf(Dmabuf),
+    /// Android hardware buffer, from `MediaCodec`.
+    HardwareBuffer(HardwareBuffer),
+}
+
+/// 8-bit 4:2:0 picture in two planes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Nv12Planes {
+    /// Luma, `height` rows of `y_stride` bytes.
+    pub y: Vec<u8>,
+    /// Interleaved Cb and Cr, `height / 2` rows of `uv_stride` bytes.
+    pub uv: Vec<u8>,
+    /// Bytes per luma row.
+    pub y_stride: usize,
+    /// Bytes per chroma row.
+    pub uv_stride: usize,
+}
+
+/// One plane of a [`Dmabuf`].
+#[derive(Debug)]
+pub struct DmabufPlane {
+    /// Offset of the plane in the buffer.
+    pub offset: u32,
+    /// Bytes per row.
+    pub stride: u32,
+}
+
+/// Decoded picture in a dmabuf, importable as Vulkan external memory.
+#[derive(Debug)]
+pub struct Dmabuf {
+    /// Buffer file descriptor.
+    pub fd: OwnedFd,
+    /// DRM fourcc of the pixel layout.
+    pub fourcc: u32,
+    /// DRM format modifier.
+    pub modifier: u64,
+    /// Plane layout.
+    pub planes: Vec<DmabufPlane>,
+}
+
+/// Reference to an `AHardwareBuffer`, importable as Vulkan external memory.
+///
+/// Dropping the value drops the release guard the backend supplied.
+pub struct HardwareBuffer {
+    raw: NonNull<c_void>,
+    _release: Box<dyn Send>,
+}
+
+impl HardwareBuffer {
+    /// Wraps an `AHardwareBuffer` pointer.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must point to a live `AHardwareBuffer` that stays valid until
+    /// `release` is dropped, and dropping `release` must give up the reference
+    /// that keeps it alive. `AHardwareBuffer` is reference counted and usable
+    /// from any thread.
+    #[must_use]
+    pub unsafe fn new(raw: NonNull<c_void>, release: Box<dyn Send>) -> Self {
+        Self {
+            raw,
+            _release: release,
+        }
+    }
+
+    /// The `AHardwareBuffer*`.
+    #[must_use]
+    pub fn as_ptr(&self) -> *mut c_void {
+        self.raw.as_ptr()
+    }
+}
+
+// SAFETY: `HardwareBuffer::new` requires a pointer that is valid from any
+// thread, and the release guard is `Send`.
+unsafe impl Send for HardwareBuffer {}
+
+impl fmt::Debug for HardwareBuffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("HardwareBuffer").field(&self.raw).finish()
+    }
+}
