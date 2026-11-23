@@ -5,7 +5,7 @@ use std::io::{self, ErrorKind};
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -187,6 +187,20 @@ impl Server {
     /// headset. Returns [`Error::ServerStopped`] if the listener failed.
     pub fn accept(&self) -> Result<Incoming, Error> {
         self.incoming.recv().map_err(|_| Error::ServerStopped)?
+    }
+
+    /// Like [`accept`](Self::accept), but returns `Ok(None)` if no headset
+    /// arrives within `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// As [`accept`](Self::accept).
+    pub fn accept_timeout(&self, timeout: Duration) -> Result<Option<Incoming>, Error> {
+        match self.incoming.recv_timeout(timeout) {
+            Ok(incoming) => incoming.map(Some),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Err(Error::ServerStopped),
+        }
     }
 }
 

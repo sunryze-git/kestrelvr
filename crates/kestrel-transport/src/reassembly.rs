@@ -53,6 +53,20 @@ impl ReceivedFrame {
     }
 }
 
+/// What became of one eye's frames in reassembly, counted since the client
+/// started. A frame that reassembles counts once, even if the client then
+/// drops it while waiting for a keyframe.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReassemblyStats {
+    /// Rebuilt from data shards alone.
+    pub complete: u64,
+    /// Rebuilt with at least one block recovered from parity shards.
+    pub recovered: u64,
+    /// Never rebuilt: given up at its deadline, overtaken by a newer frame
+    /// that completed first, or not a single shard arrived.
+    pub lost: u64,
+}
+
 #[derive(Debug)]
 pub(crate) enum Outcome {
     Delivered(ReceivedFrame),
@@ -87,9 +101,19 @@ impl Reassembler {
     }
 
     /// Forgets every frame, for a new or resumed session. Each stream then
-    /// waits for a keyframe.
+    /// waits for a keyframe. The counts are kept.
     pub(crate) fn reset(&mut self) {
-        self.streams = [StreamState::new(), StreamState::new()];
+        for stream in &mut self.streams {
+            *stream = StreamState {
+                stats: stream.stats,
+                ..StreamState::new()
+            };
+        }
+    }
+
+    /// The counts of each eye, left first.
+    pub(crate) fn stats(&self) -> [ReassemblyStats; 2] {
+        self.streams.each_ref().map(|stream| stream.stats)
     }
 
     pub(crate) fn push(
@@ -142,8 +166,16 @@ impl Reassembler {
             parity_count: header.parity_shards,
             payload: payload.to_vec(),
         };
-        match stream.pending[position].decoder.push(shard) {
-            Ok(Some(bytes)) => stream.complete(eye, frame_index, bytes, at, deadline, out),
+        let decoder = &mut stream.pending[position].decoder;
+        match decoder.push(shard) {
+            Ok(Some(bytes)) => {
+                if decoder.used_parity() {
+                    stream.stats.recovered += 1;
+                } else {
+                    stream.stats.complete += 1;
+                }
+                stream.complete(eye, frame_index, bytes, at, deadline, out);
+            }
             Ok(None) => {}
             Err(DecodeError::Inconsistent(_)) => {
                 stream.fail(eye, frame_index, at.0, deadline, out);
@@ -191,6 +223,7 @@ struct StreamState {
     last_finished: Option<u32>,
     awaiting_keyframe: bool,
     last_idr_request: Option<Instant>,
+    stats: ReassemblyStats,
 }
 
 #[derive(Debug)]
@@ -208,6 +241,7 @@ impl StreamState {
             last_finished: None,
             awaiting_keyframe: true,
             last_idr_request: None,
+            stats: ReassemblyStats::default(),
         }
     }
 
@@ -243,6 +277,7 @@ impl StreamState {
         out: &mut Vec<Outcome>,
     ) -> (Option<i64>, Option<u32>) {
         let mut first_shard = None;
+        let mut dropped = 0;
         self.pending.retain(|frame| {
             if frame.index == frame_index {
                 first_shard = Some(frame.first_shard_received);
@@ -253,11 +288,22 @@ impl StreamState {
                     frame_index: frame.index,
                     first_shard_received: frame.first_shard_received,
                 });
+                dropped += 1;
                 false
             } else {
                 true
             }
         });
+        // Every frame between the previous finished one and this one was
+        // lost, whether shards of it arrived or not. Before the first
+        // finished frame only the dropped ones are known.
+        self.stats.lost += match self.last_finished {
+            Some(last) if is_newer(frame_index, last) => {
+                u64::from(frame_index.wrapping_sub(last) - 1)
+            }
+            Some(_) => 0,
+            None => dropped,
+        };
         let first_missing = self
             .last_finished
             .map(|last| last.wrapping_add(1))
@@ -326,6 +372,7 @@ impl StreamState {
         out: &mut Vec<Outcome>,
     ) {
         let (first_shard, first_missing) = self.finish(eye, frame_index, out);
+        self.stats.lost += 1;
         if let Some(first_shard_received) = first_shard {
             out.push(Outcome::Dropped {
                 eye,
@@ -554,6 +601,40 @@ mod tests {
         assert_eq!(
             summary(&harness.push_all(10, shards(3, false, 500))),
             ["dropped 3", "idr 3"]
+        );
+    }
+
+    #[test]
+    fn counts_complete_recovered_and_lost_frames() {
+        let mut harness = Harness::new();
+        harness.push_all(0, shards(0, true, 3000));
+        let mut recovered = shards(1, false, 3000);
+        recovered.remove(1);
+        harness.push_all(10, recovered);
+        // Frame 2 never arrives, and frame 3 is still incomplete at its
+        // deadline.
+        let mut partial = shards(3, false, 3000);
+        partial.truncate(5);
+        harness.push_all(20, partial);
+        harness.expire(70);
+        harness.reassembler.reset();
+        harness.push_all(80, shards(9, true, 500));
+        // Frame 11 completes before frame 10.
+        let mut overtaken = shards(10, false, 3000);
+        overtaken.truncate(5);
+        harness.push_all(90, overtaken);
+        harness.push_all(100, shards(11, false, 500));
+
+        assert_eq!(
+            harness.reassembler.stats(),
+            [
+                ReassemblyStats {
+                    complete: 3,
+                    recovered: 1,
+                    lost: 3,
+                },
+                ReassemblyStats::default(),
+            ]
         );
     }
 }

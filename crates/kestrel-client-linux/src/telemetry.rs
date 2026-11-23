@@ -1,5 +1,6 @@
-//! What the desktop client does with frame records: per-second summaries,
-//! the `--stats-json` file and the `--frames` check.
+//! What the desktop client does with frame records and the transport's
+//! reassembly counts: per-second summaries, the `--stats-json` file and the
+//! `--frames` check.
 
 use std::fs::File;
 use std::io::{LineWriter, Write};
@@ -9,8 +10,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use kestrel_client::{FrameOutcome, FrameRecord, Stats, Summary};
-use kestrel_transport::Eye;
+use kestrel_transport::{Eye, ReassemblyStats};
 use serde::Serialize;
+use serde_json::json;
 
 /// Summaries cover this long.
 const SUMMARY_INTERVAL: Duration = Duration::from_secs(1);
@@ -21,7 +23,17 @@ pub struct Telemetry {
     json: Option<LineWriter<File>>,
     stats: Stats,
     since: Instant,
+    /// Reassembly counts at the start of the current interval.
+    reassembly_since: [ReassemblyStats; 2],
     pub check: Option<FrameCheck>,
+}
+
+/// What happened during one summary interval.
+#[derive(Debug, Clone, Copy)]
+pub struct Interval {
+    pub frames: Summary,
+    /// Frames each eye reassembled or lost in the transport, left first.
+    pub reassembly: [ReassemblyStats; 2],
 }
 
 impl Telemetry {
@@ -37,6 +49,7 @@ impl Telemetry {
             json,
             stats: Stats::default(),
             since: Instant::now(),
+            reassembly_since: [ReassemblyStats::default(); 2],
             check: frames.map(FrameCheck::new),
         })
     }
@@ -47,32 +60,71 @@ impl Telemetry {
             if let Some(check) = &mut self.check {
                 check.add(record);
             }
-            if let Some(json) = &mut self.json {
-                let mut line = serde_json::to_vec(&JsonRecord::from(record))?;
-                line.push(b'\n');
-                json.write_all(&line)?;
-            }
+            self.write_json(&JsonRecord::from(record))?;
         }
         Ok(())
     }
 
-    /// The summary of the last second, once a second has passed.
-    pub fn summary_due(&mut self) -> Option<Summary> {
+    /// The summary of the last second, once a second has passed. Then also
+    /// writes `reassembly`, the transport's counts so far, to the stats
+    /// file.
+    pub fn summary_due(
+        &mut self,
+        reassembly: [ReassemblyStats; 2],
+    ) -> anyhow::Result<Option<Interval>> {
         let elapsed = self.since.elapsed();
-        (elapsed >= SUMMARY_INTERVAL).then(|| {
-            let summary = self.stats.summary(elapsed);
-            self.stats = Stats::default();
-            self.since = Instant::now();
-            summary
-        })
+        if elapsed < SUMMARY_INTERVAL {
+            return Ok(None);
+        }
+        let interval = Interval {
+            frames: self.stats.summary(elapsed),
+            reassembly: [0, 1].map(|eye| since(reassembly[eye], self.reassembly_since[eye])),
+        };
+        self.stats = Stats::default();
+        self.since = Instant::now();
+        self.reassembly_since = reassembly;
+        self.write_json(&reassembly_json(reassembly))?;
+        Ok(Some(interval))
     }
 
-    pub fn flush(&mut self) -> anyhow::Result<()> {
+    /// Writes the transport's final counts and flushes the stats file.
+    pub fn flush(&mut self, reassembly: [ReassemblyStats; 2]) -> anyhow::Result<()> {
+        self.write_json(&reassembly_json(reassembly))?;
         if let Some(json) = &mut self.json {
             json.flush().context("cannot write the stats file")?;
         }
         Ok(())
     }
+
+    fn write_json(&mut self, value: &impl Serialize) -> anyhow::Result<()> {
+        if let Some(json) = &mut self.json {
+            let mut line = serde_json::to_vec(value)?;
+            line.push(b'\n');
+            json.write_all(&line)?;
+        }
+        Ok(())
+    }
+}
+
+/// The counts in `now` that were added after `earlier`.
+fn since(now: ReassemblyStats, earlier: ReassemblyStats) -> ReassemblyStats {
+    ReassemblyStats {
+        complete: now.complete - earlier.complete,
+        recovered: now.recovered - earlier.recovered,
+        lost: now.lost - earlier.lost,
+    }
+}
+
+/// The `--stats-json` line with the transport's counts.
+fn reassembly_json([left, right]: [ReassemblyStats; 2]) -> serde_json::Value {
+    let counts = |stats: ReassemblyStats| {
+        json!({
+            "complete": stats.complete,
+            "recovered": stats.recovered,
+            "lost": stats.lost,
+        })
+    };
+    json!({ "reassembly": { "left": counts(left), "right": counts(right) } })
 }
 
 /// Counts the first `target` frames of each eye, from the first frame that
@@ -228,5 +280,51 @@ mod tests {
         )))
         .expect("serializes");
         assert!(line.starts_with(r#"{"eye":"right","frame":3,"outcome":"skipped""#));
+    }
+
+    #[test]
+    fn intervals_count_reassembly_since_the_previous_one() {
+        let path = std::env::temp_dir().join(format!(
+            "kestrel-client-telemetry-{}.jsonl",
+            std::process::id()
+        ));
+        let mut telemetry = Telemetry::new(Some(&path), None).expect("file created");
+        let counts = |complete, recovered, lost| ReassemblyStats {
+            complete,
+            recovered,
+            lost,
+        };
+        telemetry.since -= SUMMARY_INTERVAL;
+        let first = telemetry
+            .summary_due([counts(80, 9, 1), counts(90, 0, 0)])
+            .expect("written")
+            .expect("due");
+        assert_eq!(first.reassembly, [counts(80, 9, 1), counts(90, 0, 0)]);
+        assert!(
+            telemetry
+                .summary_due([counts(81, 9, 1), counts(91, 0, 0)])
+                .expect("written")
+                .is_none()
+        );
+        telemetry.since -= SUMMARY_INTERVAL;
+        let second = telemetry
+            .summary_due([counts(160, 19, 1), counts(178, 1, 1)])
+            .expect("written")
+            .expect("due");
+        assert_eq!(second.reassembly, [counts(80, 10, 0), counts(88, 1, 1)]);
+        telemetry
+            .flush([counts(170, 19, 1), counts(188, 1, 1)])
+            .expect("flushed");
+
+        let lines = std::fs::read_to_string(&path).expect("file read");
+        std::fs::remove_file(&path).expect("file removed");
+        assert_eq!(lines.lines().count(), 3);
+        assert_eq!(
+            lines.lines().last(),
+            Some(concat!(
+                r#"{"reassembly":{"left":{"complete":170,"lost":1,"recovered":19},"#,
+                r#""right":{"complete":188,"lost":1,"recovered":1}}}"#
+            ))
+        );
     }
 }

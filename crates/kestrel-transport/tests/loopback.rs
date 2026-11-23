@@ -12,7 +12,9 @@ use kestrel_proto::control::{Capabilities, CloseReason, Codec, CodecSet, FecSet,
 use kestrel_proto::feedback::{FeedbackRecord, FrameTimes};
 use kestrel_proto::input::{Buttons, ControllerInput, Haptics, HeadPose, InputRecord};
 use kestrel_proto::{Hand, Pose, PoseFlags, Velocity};
-use kestrel_transport::{ClientEvent, CloseCause, Error, Eye, ServerEvent, XrClock, monotonic_ns};
+use kestrel_transport::{
+    ClientEvent, CloseCause, Error, Eye, ReassemblyStats, ServerEvent, XrClock, monotonic_ns,
+};
 
 #[test]
 fn handshake_negotiates_capabilities_and_delivers_settings() {
@@ -55,6 +57,29 @@ fn handshake_negotiates_capabilities_and_delivers_settings() {
         _ => None,
     });
     assert_eq!(received, change);
+}
+
+#[test]
+fn accept_timeout_returns_none_until_a_headset_arrives() {
+    let link = Link::new(15, |_| {});
+    let waited = Instant::now();
+    assert!(
+        link.server
+            .accept_timeout(Duration::from_millis(100))
+            .expect("server runs")
+            .is_none()
+    );
+    assert!(waited.elapsed() >= Duration::from_millis(100));
+    let (_client, _receivers) = link.connect(link.client_config());
+    let incoming = link
+        .server
+        .accept_timeout(common::TIMEOUT)
+        .expect("server runs")
+        .expect("client arrives");
+    assert_eq!(
+        incoming.hello().device_name.as_deref(),
+        Some("test headset")
+    );
 }
 
 #[test]
@@ -154,6 +179,10 @@ fn parity_recovers_most_frames_at_5_percent_loss() {
     assert!(dropped_permille >= 40, "{dropped_permille}\u{2030} dropped");
     assert!(delivered >= 185, "{delivered} of 200 frames delivered");
     assert!(idr_requests <= 10, "{idr_requests} IDR requests");
+    let [left, right] = session.client.reassembly_stats();
+    assert!(left.recovered >= 150, "{left:?}");
+    assert!(left.lost <= 15, "{left:?}");
+    assert_eq!(right, ReassemblyStats::default());
 }
 
 #[test]
@@ -168,6 +197,9 @@ fn without_parity_the_same_loss_breaks_most_frames() {
     eprintln!("{delivered}/40 frames delivered, {idr_requests} IDR requests");
     assert!(delivered <= 10, "{delivered} of 40 frames delivered");
     assert!(idr_requests >= 10, "{idr_requests} IDR requests");
+    let [left, _] = session.client.reassembly_stats();
+    assert_eq!(left.recovered, 0, "{left:?}");
+    assert!(left.lost >= 30, "{left:?}");
 }
 
 #[test]

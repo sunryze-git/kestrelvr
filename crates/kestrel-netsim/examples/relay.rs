@@ -1,9 +1,10 @@
 //! Puts relays with a chosen impairment between a client and a running
 //! server, for runs of `kestrel-client` against `kestrel-session`.
 //!
-//! The relays listen on loopback. Start `kestrel-client` with the printed
-//! arguments. Only datagrams the server sends pass through the UDP relay,
-//! because the client sends to the UDP port the server names.
+//! The relays listen on loopback. The server must bind the UDP port given
+//! with `--server-udp`. Start it with the printed `--advertise-udp-port`, so
+//! that the client's datagrams pass through the UDP relay too, and start
+//! `kestrel-client` with the printed arguments.
 
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::thread;
@@ -36,6 +37,9 @@ struct Args {
     /// Largest extra random delay, in milliseconds.
     #[arg(long, default_value_t = 0)]
     jitter_ms: u64,
+    /// Impair datagrams from the client to the server as well.
+    #[arg(long)]
+    both_directions: bool,
     /// Seconds to run before printing the datagram counts.
     #[arg(long)]
     seconds: u64,
@@ -68,6 +72,9 @@ fn main() -> Result<()> {
     let args = Args::parse();
     let udp = UdpProxy::new(args.seed).context("cannot bind the UDP relay")?;
     udp.set_downstream(args.impairment());
+    if args.both_directions {
+        udp.set_upstream(args.impairment());
+    }
     udp.set_server(args.server_udp);
     let tcp = TcpProxy::new(args.server_tcp).context("cannot bind the TCP relay")?;
 
@@ -77,6 +84,7 @@ fn main() -> Result<()> {
         .port();
     udp.set_client(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), client_port));
 
+    println!("server: --advertise-udp-port {}", udp.client_side().port());
     println!(
         "kestrel-client {} --udp-port {client_port} --advertise-udp-port {}",
         tcp.addr(),

@@ -15,7 +15,8 @@ The compositor offers apps only the colour formats the encoder reads (8-bit RGBA
 
 | Thread | Created by | Work |
 |---|---|---|
-| Main | Monado | IPC accept loop; stops on SIGTERM or SIGINT |
+| Main | Monado | IPC accept loop |
+| Signals | `main.cpp` | Takes SIGTERM and SIGINT with `sigwait` and stops the session |
 | One per app | Monado IPC | App requests, swapchain creation, head pose queries through `predicted_head_pose` |
 | Multi Client Module | `comp_multi` | `predict_frame` and `layer_commit` of the target, which calls `submit_frame` |
 | Waiter, one per app | `comp_multi` | Waits for the app's GPU work before its layers reach `layer_commit` |
@@ -45,9 +46,14 @@ A `hello_xr` run with the Khronos validation layer and synchronization validatio
 - `IdrRequested` makes that eye's next frame an IDR picture; `Resumed` does so for both eyes.
 - `LinkLost` pauses encoding: `submit_frame` returns at once until `Resumed`.
 - `FrameTimes` feedback goes into the telemetry.
-- `Closed` sends SIGTERM to the process. Monado's main loop exits and destroys the compositor, which calls `end_session`: the encoder threads stop, the Vulkan device is destroyed, and the stream closes. When Monado stops first, on SIGTERM or SIGINT, `end_session` closes the stream and the headset receives `Close`.
+- `Closed(Replaced)` means a headset without the session's token connected during the grace period ([protocol.md](protocol.md) section 4.8), for example a restarted client process. The session accepts it with the first headset's settings, since Monado's HMD keeps that eye size and refresh rate, and streams to it; Monado and the apps keep running. Each encoder makes its first frame for the new headset an IDR picture.
+- Any other `Closed` sends SIGTERM to the process. Monado's main loop exits and destroys the compositor, which calls `end_session`: the encoder threads stop, the Vulkan device is destroyed, and the stream closes. When Monado stops first, on SIGTERM or SIGINT, `end_session` closes the stream and the headset receives `Close`.
 
 Every bridge function catches panics and returns them as errors. The C++ layer catches `rust::Error` and logs it; `submit_frame` errors are logged once.
+
+## Stopping
+
+`main.cpp` blocks SIGTERM and SIGINT in every thread before Monado starts, and its signal thread takes them with `sigwait`, so Monado's own handlers never run. While `start_session` waits for a headset, a signal makes it give up within 0.5 s: Monado logs the failed start and the process exits with status 0. Once Monado's main loop runs, a signal calls `ipc_server_stop`, and Monado asks the apps to exit, destroys the compositor and removes its IPC socket. Further signals while it stops change nothing.
 
 ## Running
 
@@ -59,7 +65,26 @@ nix develop --command cargo run --release -p kestrel-client-linux -- 127.0.0.1:9
 nix develop --command env XR_RUNTIME_JSON=$PWD/build/session/openxr_kestrel-dev.json hello_xr -g Vulkan2 -ff Hmd -vc Stereo
 ```
 
-The session refuses to start while another one holds `$XDG_RUNTIME_DIR/kestrel.pid`. `--snapshot` saves the last decoded image of each eye as `left.ppm` and `right.ppm`. `hello_xr` quits on any input or EOF on stdin, so a scripted run keeps its stdin open, as in [spikes/monado.md](spikes/monado.md). Without `--frames`, the client streams until it is stopped.
+Monado is built without libbsd, so it writes no pid file. A second session in the same `$XDG_RUNTIME_DIR` fails only once its headset connects, when it cannot bind `kestrel_comp_ipc` (`Address already in use`). A session killed with SIGKILL leaves that socket behind; delete it before the next start. `--snapshot` saves the last decoded image of each eye as `left.ppm` and `right.ppm`. `hello_xr` quits on any input or EOF on stdin, so a scripted run keeps its stdin open, as in [spikes/monado.md](spikes/monado.md). Without `--frames`, the client streams until it is stopped.
+
+| Flag | Environment | Effect |
+|---|---|---|
+| `--listen ADDR` | `KESTREL_LISTEN` | TCP address headsets connect to (default `0.0.0.0:9770`). UDP binds the same IP. |
+| `--udp-port PORT` | `KESTREL_UDP_PORT` | UDP port to bind instead of a free one. |
+| `--advertise-udp-port PORT` | `KESTREL_ADVERTISE_UDP_PORT` | Name this UDP port to headsets instead of the bound one, for port forwarding or relays. |
+
+### Impaired links
+
+`crates/kestrel-netsim/examples/relay.rs` puts a TCP and a UDP relay between the client and the session. The session binds a fixed UDP port so that the relay can be started first:
+
+```sh
+nix develop --command cargo run --release -p kestrel-netsim --example relay -- \
+  --server-tcp 127.0.0.1:9770 --server-udp 127.0.0.1:9771 --seconds 60 --loss 0.01 --both-directions
+nix develop --command build/session/kestrel-session --listen 127.0.0.1:9770 --udp-port 9771 --advertise-udp-port <port the relay printed>
+nix develop --command target/release/kestrel-client <arguments the relay printed> --headless
+```
+
+The session names the relay's UDP port to the client, and the client names the relay's other UDP port to the session, so datagrams in both directions pass through the relay. `--both-directions` impairs both; without it, only datagrams from the session are impaired. The relay prints how many datagrams it forwarded and dropped in each direction.
 
 ## Telemetry
 
@@ -101,9 +126,7 @@ RADV exposes one encode queue, so the eyes share it and encode one after the oth
 
 - A second encode queue where the hardware has one is used, but on RADV both eyes share one, which costs about 1.5 ms per frame.
 - Only the first projection layer is streamed. Other layers, views that do not fill their swapchain image, and swapchains of another size are dropped with a warning logged once. There is no layer squashing, foveation or compute pass of KestrelVR's own.
-- Pacing uses Monado's fake pacer (`u_pc_fake`) at the stream's refresh rate. Predicted display times do not account for encode, network and decode time, and the headset's display timing is not fed back.
+- Pacing uses Monado's fake pacer (`u_pc_fake`) at the stream's refresh rate. Predicted display times do not account for encode, network and decode time, and the headset's display timing is not fed back, so nothing keeps frame arrival clear of the headset's refresh ([client.md](client.md#desktop-window)).
 - Controllers and input, haptics, `SettingsRequested`, and bitrate changes while streaming.
 - After `Error::Timeout` the encoder's GPU work may still read the image, but `layer_commit` releases it anyway.
-- The process blocks in `xrt_instance_create` until a headset connects. Monado installs its signal handlers after that, so SIGTERM during the wait ends the process without cleanup.
-- A session serves one connection: when the stream closes, the whole process stops. `kestrel-server` spawning sessions and owning the listening sockets is not done.
-- Pausing the desktop client with SIGSTOP for 4 s and resuming it brings the session back (`Resumed`, keyframes sent), but the client then counts every frame as missing. `kestrel-test-server` shows the same, so the fault is on the client or transport side. A TCP cut, as in the client's loopback test, recovers.
+- A session serves one headset at a time and stops when the headset sends `Close` or the grace period runs out. `kestrel-server` spawning sessions and owning the listening sockets is not done.

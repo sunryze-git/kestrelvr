@@ -1,12 +1,12 @@
-//! The network side: one headset's transport session and the thread that
-//! applies its events.
+//! The network side: the transport session of the headset being streamed to
+//! and the thread that applies its events.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroI64;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::thread;
 use std::time::Duration;
 
@@ -19,10 +19,9 @@ use kestrel_proto::feedback::{FeedbackRecord, FrameTimes};
 use kestrel_proto::input::InputRecord;
 use kestrel_proto::{DEFAULT_PORT, ViewSize};
 use kestrel_transport::{
-    ClockOffset, Error, Eye, Server, ServerConfig, ServerEvent, ServerSession, monotonic_ns,
+    ClockOffset, CloseCause, Error, Eye, Incoming, Server, ServerConfig, ServerEvent,
+    ServerSession, monotonic_ns,
 };
-use nix::sys::signal::{Signal, kill};
-use nix::unistd::Pid;
 use tracing::{info, warn};
 
 use crate::HEAD_POSES;
@@ -41,7 +40,8 @@ const REFRESH_MILLIHERTZ: u32 = 90_000;
 const BITRATE_BPS: u64 = 50_000_000;
 
 /// How long the event thread waits for an event before checking whether a
-/// telemetry summary is due.
+/// telemetry summary is due, and how long a wait for a headset goes before
+/// checking whether to give up.
 const IDLE_POLL: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Parser)]
@@ -50,88 +50,106 @@ const IDLE_POLL: Duration = Duration::from_millis(500);
     about = "KestrelVR session: Monado's OpenXR service streaming to one headset"
 )]
 struct Args {
-    /// TCP address headsets connect to; UDP binds a free port on the same IP.
+    /// TCP address headsets connect to. UDP binds the same IP.
     #[arg(long, env = "KESTREL_LISTEN", default_value_t = SocketAddr::from((Ipv4Addr::UNSPECIFIED, DEFAULT_PORT)))]
     listen: SocketAddr,
+    /// UDP port to bind; 0 picks a free one.
+    #[arg(long, env = "KESTREL_UDP_PORT", default_value_t = 0)]
+    udp_port: u16,
+    /// UDP port named to headsets instead of the bound one, for port
+    /// forwarding or relays.
+    #[arg(long, env = "KESTREL_ADVERTISE_UDP_PORT")]
+    advertise_udp_port: Option<u16>,
 }
 
-/// One headset's stream and what the encoders and the event thread share.
+/// Binds the server headsets connect to, as the command line or the
+/// environment says.
+///
+/// # Errors
+///
+/// Fails if the sockets cannot be bound.
+pub fn bind() -> Result<Server> {
+    bind_with(&Args::parse())
+}
+
+fn bind_with(args: &Args) -> Result<Server> {
+    let mut config = server_config(args.listen);
+    config.udp_port = args.udp_port;
+    config.advertised_udp_port = args.advertise_udp_port;
+    let server = Server::bind(config).with_context(|| {
+        format!(
+            "cannot listen on {} and UDP port {}",
+            args.listen, args.udp_port
+        )
+    })?;
+    if let Some(port) = args.advertise_udp_port {
+        info!("naming UDP port {port} to headsets");
+    }
+    Ok(server)
+}
+
+fn server_config(listen: SocketAddr) -> ServerConfig {
+    let mut config = ServerConfig::new(
+        listen,
+        Capabilities {
+            codecs: CodecSet::H265,
+            fec: FecSet::REED_SOLOMON_GF8,
+            tracking: TrackingSet::empty(),
+        },
+    );
+    config.name = Some("kestrel-session".into());
+    config
+}
+
+/// The stream to the current headset and what the encoders and the event
+/// thread share.
 #[derive(Debug)]
 pub struct Stream {
-    session: Arc<ServerSession>,
     state: Arc<StreamState>,
-    config: StreamConfig,
 }
 
 #[derive(Debug)]
 struct StreamState {
+    /// The current headset's session. A headset that replaces one waiting
+    /// for its client gets a new session.
+    session: RwLock<Arc<ServerSession>>,
+    /// Dropped after the session, so that a headset that loses its link can
+    /// resume until the stream ends.
+    server: Mutex<Server>,
+    config: StreamConfig,
     /// The headset is reachable. Frames are not encoded while it is away.
     link_up: AtomicBool,
     /// Make the next frame of each eye a keyframe.
     keyframe_wanted: [AtomicBool; 2],
-    /// The session is shutting down on Monado's request, so a closed stream
-    /// must not stop Monado again.
+    /// The session is ending on Monado's request, so a closed stream must
+    /// not stop Monado again.
     ending: AtomicBool,
     telemetry: Mutex<Telemetry>,
 }
 
 impl Stream {
-    /// Listens on `--listen` or `KESTREL_LISTEN` and waits for a headset to
-    /// start a session. The server must outlive the stream, so that a
-    /// headset that loses its link can resume.
+    /// Waits for a headset on `server` and starts streaming to it. The event
+    /// thread calls `stop` once the stream has ended for good, unless
+    /// [`end`](Self::end) was called first.
     ///
     /// # Errors
     ///
-    /// Fails if the sockets cannot be bound or the session cannot start.
-    pub fn start() -> Result<(Self, Server)> {
-        let args = Args::parse();
-        let mut server_config = ServerConfig::new(
-            args.listen,
-            Capabilities {
-                codecs: CodecSet::H265,
-                fec: FecSet::REED_SOLOMON_GF8,
-                tracking: TrackingSet::empty(),
-            },
-        );
-        server_config.name = Some("kestrel-session".into());
-        let server = Server::bind(server_config)
-            .with_context(|| format!("cannot listen on {}", args.listen))?;
+    /// Fails if `cancel` is set before a headset arrives, the server stops,
+    /// or the session cannot start.
+    pub fn start(server: Server, cancel: &AtomicBool, stop: fn()) -> Result<Self> {
         info!(
             "waiting for a headset on {} (UDP {})",
             server.local_addr(),
             server.udp_addr()
         );
-        let incoming = loop {
-            match server.accept() {
-                Ok(incoming) if incoming.capabilities().codecs.contains(CodecSet::H265) => {
-                    break incoming;
-                }
-                Ok(incoming) => warn!(
-                    "turned away {}: it cannot decode H.265",
-                    incoming.peer_addr()
-                ),
-                Err(error @ Error::VersionMismatch { .. }) => warn!("{error}"),
-                Err(error) => return Err(error).context("cannot accept headsets"),
-            }
-        };
+        let incoming =
+            accept_headset(&server, cancel)?.context("stopped while waiting for a headset")?;
         let config = stream_config(incoming.hello());
-        info!(
-            "{} connected from {}; streaming {}x{} per eye at {} Hz",
-            incoming
-                .hello()
-                .device_name
-                .as_deref()
-                .unwrap_or("a headset"),
-            incoming.peer_addr(),
-            config.eye_width,
-            config.eye_height,
-            f64::from(config.refresh_millihertz) / 1000.0
-        );
-        let (session, events) = incoming
-            .accept(settings(&config))
-            .context("cannot start the session")?;
-        let session = Arc::new(session);
+        let (session, events) = start_streaming(incoming, &config)?;
         let state = Arc::new(StreamState {
+            session: RwLock::new(Arc::new(session)),
+            server: Mutex::new(server),
+            config,
             link_up: AtomicBool::new(true),
             keyframe_wanted: [AtomicBool::new(false), AtomicBool::new(false)],
             ending: AtomicBool::new(false),
@@ -140,37 +158,35 @@ impl Stream {
         thread::Builder::new()
             .name("kestrel-events".into())
             .spawn({
-                let session = Arc::downgrade(&session);
-                let state = Arc::clone(&state);
-                move || handle_events(&events, &session, &state)
+                let state = Arc::downgrade(&state);
+                move || {
+                    if handle_events(events, &state).is_break() {
+                        stop();
+                    }
+                }
             })
             .context("cannot start the event thread")?;
-        Ok((
-            Self {
-                session,
-                state,
-                config,
-            },
-            server,
-        ))
+        Ok(Self { state })
     }
 
     pub fn config(&self) -> StreamConfig {
-        self.config
+        self.state.config
     }
 
     /// Encoder settings for each eye.
     pub fn encoder_config(&self) -> kestrel_encode::Config {
         kestrel_encode::Config {
-            width: self.config.eye_width,
-            height: self.config.eye_height,
-            frame_rate: self.config.refresh_millihertz.div_ceil(1000),
+            width: self.state.config.eye_width,
+            height: self.state.config.eye_height,
+            frame_rate: self.state.config.refresh_millihertz.div_ceil(1000),
             bitrate: BITRATE_BPS,
         }
     }
 
-    pub fn session(&self) -> &ServerSession {
-        &self.session
+    /// The current headset's session. The first frame of each eye sent to
+    /// a new session must be a keyframe.
+    pub fn session(&self) -> Arc<ServerSession> {
+        self.state.session()
     }
 
     pub fn is_link_up(&self) -> bool {
@@ -183,30 +199,82 @@ impl Stream {
         self.state.keyframe_wanted[eye as usize].swap(false, Ordering::Relaxed)
     }
 
-    /// `server_ns` on the headset's clock, or unchanged before the first
-    /// clock sync.
-    pub fn to_xr_time(&self, server_ns: u64) -> i64 {
-        self.session
-            .clock_offset()
-            .map_or(server_ns.cast_signed(), |clock| clock.to_xr_time(server_ns))
-    }
-
     pub fn telemetry(&self) -> MutexGuard<'_, Telemetry> {
         self.state.telemetry()
     }
 
-    /// Marks the shutdown as Monado's, before the stream is dropped.
+    /// Marks the end as Monado's, before the stream is dropped.
     pub fn end(&self) {
         self.state.ending.store(true, Ordering::Relaxed);
     }
 }
 
 impl StreamState {
+    fn session(&self) -> Arc<ServerSession> {
+        Arc::clone(&self.session.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
     fn telemetry(&self) -> MutexGuard<'_, Telemetry> {
         self.telemetry
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// Streams to the headset that replaced the current one and returns the
+    /// new session's events, or `None` if the stream ends first.
+    fn replace_headset(&self) -> Result<Option<Receiver<ServerEvent>>> {
+        let server = self.server.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(incoming) = accept_headset(&server, &self.ending)? else {
+            return Ok(None);
+        };
+        let (session, events) = start_streaming(incoming, &self.config)?;
+        *self.session.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(session);
+        self.link_up.store(true, Ordering::Relaxed);
+        Ok(Some(events))
+    }
+}
+
+/// Waits for a headset that decodes H.265. Returns `None` once `give_up` is
+/// set.
+fn accept_headset(server: &Server, give_up: &AtomicBool) -> Result<Option<Incoming>> {
+    while !give_up.load(Ordering::Relaxed) {
+        match server.accept_timeout(IDLE_POLL) {
+            Ok(Some(incoming)) if incoming.capabilities().codecs.contains(CodecSet::H265) => {
+                return Ok(Some(incoming));
+            }
+            Ok(None) => {}
+            Ok(Some(incoming)) => warn!(
+                "turned away {}: it cannot decode H.265",
+                incoming.peer_addr()
+            ),
+            Err(error @ Error::VersionMismatch { .. }) => warn!("{error}"),
+            Err(error) => return Err(error).context("cannot accept headsets"),
+        }
+    }
+    Ok(None)
+}
+
+/// Starts `incoming`'s session with `config`. Monado's HMD keeps the first
+/// headset's eye size, so a later headset gets that size too.
+fn start_streaming(
+    incoming: Incoming,
+    config: &StreamConfig,
+) -> Result<(ServerSession, Receiver<ServerEvent>)> {
+    info!(
+        "{} connected from {}; streaming {}x{} per eye at {} Hz",
+        incoming
+            .hello()
+            .device_name
+            .as_deref()
+            .unwrap_or("a headset"),
+        incoming.peer_addr(),
+        config.eye_width,
+        config.eye_height,
+        f64::from(config.refresh_millihertz) / 1000.0
+    );
+    incoming
+        .accept(settings(config))
+        .context("cannot start the session")
 }
 
 /// The headset's eye size, rounded down to even sizes for the encoder, at
@@ -239,32 +307,44 @@ fn settings(config: &StreamConfig) -> Settings {
     }
 }
 
-fn handle_events(
-    events: &Receiver<ServerEvent>,
-    session: &Weak<ServerSession>,
-    state: &StreamState,
-) {
+/// Applies events until the stream has ended. Breaks if Monado has to stop.
+fn handle_events(mut events: Receiver<ServerEvent>, state: &Weak<StreamState>) -> ControlFlow<()> {
     loop {
-        match events.recv_timeout(IDLE_POLL) {
-            Ok(event) => {
-                if handle_event(event, session, state).is_break() {
-                    return;
+        let received = events.recv_timeout(IDLE_POLL);
+        let Some(state) = state.upgrade() else {
+            return ControlFlow::Continue(());
+        };
+        match received {
+            Ok(ServerEvent::Closed(cause)) => {
+                state.link_up.store(false, Ordering::Relaxed);
+                if state.ending.load(Ordering::Relaxed) {
+                    return ControlFlow::Continue(());
+                }
+                if cause != CloseCause::Replaced {
+                    info!("stream closed ({cause:?}); stopping the session");
+                    return ControlFlow::Break(());
+                }
+                info!("a new headset replaced the one that lost its link");
+                match state.replace_headset() {
+                    Ok(Some(replaced)) => events = replaced,
+                    Ok(None) => return ControlFlow::Continue(()),
+                    Err(error) => {
+                        warn!("{error:#}; stopping the session");
+                        return ControlFlow::Break(());
+                    }
                 }
             }
+            Ok(event) => handle_event(&event, &state),
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Disconnected) => return ControlFlow::Continue(()),
         }
         state.telemetry().report_if_due(monotonic_ns());
     }
 }
 
-/// Applies one event. Breaks once the session has closed.
-fn handle_event(
-    event: ServerEvent,
-    session: &Weak<ServerSession>,
-    state: &StreamState,
-) -> ControlFlow<()> {
-    let clock = || session.upgrade().and_then(|session| session.clock_offset());
+/// Applies one event other than `Closed`.
+fn handle_event(event: &ServerEvent, state: &StreamState) {
+    let clock = || state.session().clock_offset();
     match event {
         ServerEvent::Input(InputRecord::HeadPose(head)) => {
             // Samples before the first clock sync cannot be placed in time.
@@ -278,16 +358,14 @@ fn handle_event(
         }
         ServerEvent::Feedback(FeedbackRecord::FrameTimes(times)) => {
             if let (Some(eye), Some(clock)) = (Eye::from_stream(times.stream), clock()) {
-                state.telemetry().record_client(
-                    eye,
-                    times.frame_index,
-                    client_times(&times, clock),
-                );
+                state
+                    .telemetry()
+                    .record_client(eye, times.frame_index, client_times(times, clock));
             }
         }
         ServerEvent::IdrRequested { eye, frame_index } => {
             info!("{eye:?} eye asked for a keyframe after frame {frame_index:?}");
-            state.keyframe_wanted[eye as usize].store(true, Ordering::Relaxed);
+            state.keyframe_wanted[*eye as usize].store(true, Ordering::Relaxed);
         }
         ServerEvent::LinkLost => {
             info!("link lost; pausing encoding until the headset resumes");
@@ -300,17 +378,11 @@ fn handle_event(
             }
             state.link_up.store(true, Ordering::Relaxed);
         }
-        ServerEvent::Closed(cause) => {
-            state.link_up.store(false, Ordering::Relaxed);
-            if !state.ending.load(Ordering::Relaxed) {
-                info!("stream closed ({cause:?}); stopping the session");
-                stop_monado();
-            }
-            return ControlFlow::Break(());
-        }
-        ServerEvent::Input(_) | ServerEvent::Feedback(_) | ServerEvent::SettingsRequested(_) => {}
+        ServerEvent::Input(_)
+        | ServerEvent::Feedback(_)
+        | ServerEvent::SettingsRequested(_)
+        | ServerEvent::Closed(_) => {}
     }
-    ControlFlow::Continue(())
 }
 
 fn client_times(times: &FrameTimes, clock: ClockOffset) -> ClientTimes {
@@ -322,19 +394,169 @@ fn client_times(times: &FrameTimes, clock: ClockOffset) -> ClientTimes {
     }
 }
 
-/// Asks Monado's IPC main loop to shut down: its SIGTERM handler sets a flag
-/// that the loop polls.
-fn stop_monado() {
-    if let Err(error) = kill(Pid::this(), Signal::SIGTERM) {
-        warn!("cannot stop the session with SIGTERM: {error}");
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
+    use kestrel_netsim::{TcpProxy, UdpProxy};
     use kestrel_proto::control::ProtocolVersion;
+    use kestrel_proto::frame::{FrameFlags, FrameMetadata};
+    use kestrel_proto::{Fov, Pose};
+    use kestrel_transport::{Client, ClientConfig, ClientEvent, ClientReceivers};
 
     use super::*;
+
+    const TIMEOUT: Duration = Duration::from_secs(15);
+
+    fn loopback() -> SocketAddr {
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
+    }
+
+    fn client_config(server: SocketAddr) -> ClientConfig {
+        let mut config = ClientConfig::new(
+            server,
+            hello(0, 0).capabilities,
+            ViewSize {
+                width: 1832,
+                height: 1920,
+            },
+            vec![90_000],
+        );
+        config.udp_bind = loopback();
+        config
+    }
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + TIMEOUT;
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_for_connected(receivers: &ClientReceivers) -> bool {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match receivers.events.recv_timeout(left) {
+                Ok(ClientEvent::Connected { resumed, .. }) => return resumed,
+                Ok(_) => {}
+                Err(error) => panic!("no session: {error}"),
+            }
+        }
+    }
+
+    static REPLACED_STOPPED: AtomicBool = AtomicBool::new(false);
+
+    #[test]
+    fn new_headset_takes_over_without_stopping_monado() {
+        // The first headset goes through relays, so that it can go silent
+        // like a killed client process.
+        let udp = UdpProxy::new(1).expect("UDP relay binds");
+        let mut config = server_config(loopback());
+        config.advertised_udp_port = Some(udp.client_side().port());
+        let server = Server::bind(config).expect("server binds");
+        udp.set_server(server.udp_addr());
+        let tcp = TcpProxy::new(server.local_addr()).expect("TCP relay binds");
+        let direct = server.local_addr();
+
+        let mut first_config = client_config(tcp.addr());
+        first_config.advertised_udp_port = Some(udp.server_side().port());
+        let (first, _first_receivers) = Client::connect(first_config).expect("client starts");
+        udp.set_client(first.local_udp_addr());
+        let stream = Stream::start(server, &AtomicBool::new(false), || {
+            REPLACED_STOPPED.store(true, Ordering::Relaxed);
+        })
+        .expect("stream starts");
+        let first_session = stream.session();
+
+        tcp.set_stalled(true);
+        udp.set_blackhole(true);
+        wait_until("link loss", || !stream.is_link_up());
+
+        let (_second, second_receivers) =
+            Client::connect(client_config(direct)).expect("client starts");
+        assert!(!wait_for_connected(&second_receivers));
+        wait_until("the new session", || {
+            stream.is_link_up() && !Arc::ptr_eq(&stream.session(), &first_session)
+        });
+        let metadata = FrameMetadata {
+            display_time: 0,
+            view_pose: Pose::default(),
+            fov: Fov::default(),
+            flags: FrameFlags::KEYFRAME,
+        };
+        let index = stream
+            .session()
+            .send_frame(Eye::Left, &metadata, &[7; 3000])
+            .expect("frame sent");
+        assert_eq!(index, 0);
+        let frame = second_receivers
+            .left
+            .recv_timeout(TIMEOUT)
+            .expect("frame arrives");
+        assert_eq!(frame.frame_index, 0);
+        assert!(!REPLACED_STOPPED.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn headsets_send_to_the_advertised_udp_port() {
+        let udp = UdpProxy::new(2).expect("UDP relay binds");
+        let relay_port = udp.client_side().port().to_string();
+        let args = Args::try_parse_from([
+            "kestrel-session",
+            "--listen",
+            "127.0.0.1:0",
+            "--advertise-udp-port",
+            &relay_port,
+        ])
+        .expect("arguments parse");
+        let server = bind_with(&args).expect("server binds");
+        udp.set_server(server.udp_addr());
+        let (client, _receivers) =
+            Client::connect(client_config(server.local_addr())).expect("client starts");
+        udp.set_client(client.local_udp_addr());
+        let stream = Stream::start(server, &AtomicBool::new(false), || {}).expect("stream starts");
+        // Clock sync answers are the client's first datagrams.
+        wait_until("a clock sync through the relay", || {
+            stream.session().clock_offset().is_some()
+        });
+        assert!(udp.upstream_stats().forwarded > 0);
+    }
+
+    #[test]
+    fn waiting_for_a_headset_ends_when_cancelled() {
+        let server = Server::bind(server_config(loopback())).expect("server binds");
+        let cancel = AtomicBool::new(false);
+        let waited = Instant::now();
+        let error = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(100));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            Stream::start(server, &cancel, || {}).expect_err("no headset connects")
+        });
+        assert_eq!(error.to_string(), "stopped while waiting for a headset");
+        assert!(waited.elapsed() < Duration::from_secs(2));
+    }
+
+    static CLOSED_STOPPED: AtomicBool = AtomicBool::new(false);
+
+    #[test]
+    fn headset_closing_the_session_stops_monado() {
+        let server = Server::bind(server_config(loopback())).expect("server binds");
+        let (client, receivers) =
+            Client::connect(client_config(server.local_addr())).expect("client starts");
+        let _stream = Stream::start(server, &AtomicBool::new(false), || {
+            CLOSED_STOPPED.store(true, Ordering::Relaxed);
+        })
+        .expect("stream starts");
+        wait_for_connected(&receivers);
+        client.close();
+        wait_until("Monado to be stopped", || {
+            CLOSED_STOPPED.load(Ordering::Relaxed)
+        });
+    }
 
     fn hello(width: u16, height: u16) -> Hello {
         Hello {

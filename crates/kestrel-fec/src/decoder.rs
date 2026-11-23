@@ -16,6 +16,7 @@ pub struct Decoder {
     /// recovered.
     frame_length: Option<usize>,
     delivered: bool,
+    used_parity: bool,
     failure: Option<DecodeError>,
 }
 
@@ -36,6 +37,7 @@ impl Decoder {
             blocks: BTreeMap::new(),
             frame_length: None,
             delivered: false,
+            used_parity: false,
             failure: None,
         }
     }
@@ -64,6 +66,13 @@ impl Decoder {
                 self.failure = Some(*error);
             }
         })
+    }
+
+    /// Whether a block was rebuilt from parity shards because some of its
+    /// data shards had not arrived.
+    #[must_use]
+    pub fn used_parity(&self) -> bool {
+        self.used_parity
     }
 
     /// Reports the shortfall if the frame has not been delivered.
@@ -149,7 +158,7 @@ impl Decoder {
         if block.received.len() < shape.data {
             return Ok(None);
         }
-        block.recover(self.config.shard_payload())?;
+        self.used_parity |= block.recover(self.config.shard_payload())?;
         if shard.block == 0 && self.frame_length.is_none() {
             self.read_frame_length()?;
         }
@@ -248,7 +257,8 @@ impl Block {
     }
 
     /// Rebuilds the data shards from the `k` shards held and frees the rest.
-    fn recover(&mut self, shard_payload: usize) -> Result<(), DecodeError> {
+    /// Returns whether that needed parity.
+    fn recover(&mut self, shard_payload: usize) -> Result<bool, DecodeError> {
         let BlockShape { data: k, parity: m } = self.shape;
         let mut shards = std::mem::take(&mut self.received);
         let all_data = shards.range(..k).count() == k;
@@ -264,6 +274,6 @@ impl Block {
             data.extend_from_slice(shard);
         }
         self.data = Some(data);
-        Ok(())
+        Ok(!all_data)
     }
 }

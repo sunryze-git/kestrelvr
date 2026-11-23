@@ -127,7 +127,7 @@ fn loopback() -> SocketAddr {
 
 fn capabilities() -> Capabilities {
     Capabilities {
-        codecs: CodecSet::H265,
+        codecs: CodecSet::H264 | CodecSet::H265,
         fec: FecSet::REED_SOLOMON_GF8,
         tracking: TrackingSet::empty(),
     }
@@ -230,6 +230,54 @@ impl Harness {
             .iter()
             .find(|record| record.eye == eye && record.frame_index == frame_index)
             .map(|record| record.outcome)
+    }
+
+    /// Waits until the client answers clock queries on the current
+    /// connection, so frames sent from now on reach its reassembler.
+    fn wait_for_datagrams(&self) {
+        let deadline = Instant::now() + TIMEOUT;
+        while self.session.clock_offset().is_none() {
+            assert!(Instant::now() < deadline, "timed out waiting for datagrams");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Waits until a decoder reports having decoded `frame_index` of `eye`.
+    fn wait_for_decode(&self, eye: Eye, frame_index: u32) {
+        self.wait_for_server("the frame decoded", |event| match event {
+            ServerEvent::Feedback(FeedbackRecord::FrameTimes(times))
+                if times.stream == eye.stream()
+                    && times.frame_index == frame_index
+                    && times.decode_end.is_some() =>
+            {
+                Some(())
+            }
+            _ => None,
+        });
+    }
+
+    /// Streams delta frames of `eye`, answering keyframe requests with a
+    /// keyframe as a server does, until one of them is presented. Returns
+    /// its index.
+    fn stream_until_presented(&mut self, eye: Eye) -> u32 {
+        let deadline = Instant::now() + TIMEOUT;
+        let mut kind = b'P';
+        loop {
+            assert!(Instant::now() < deadline, "no {eye:?} frame was presented");
+            let index = self.send(eye, kind);
+            let wait_until = Instant::now() + Duration::from_millis(100);
+            self.run_until("the frame", |harness| {
+                harness.outcome(eye, index) == Some(FrameOutcome::Presented)
+                    || Instant::now() > wait_until
+            });
+            if self.outcome(eye, index) == Some(FrameOutcome::Presented) {
+                return index;
+            }
+            let requested = self.events.try_iter().any(|event| {
+                matches!(event, ServerEvent::IdrRequested { eye: requested, .. } if requested == eye)
+            });
+            kind = if requested { b'K' } else { b'P' };
+        }
     }
 
     fn wait_for_server<T>(&self, what: &str, mut pick: impl FnMut(ServerEvent) -> Option<T>) -> T {
@@ -360,4 +408,60 @@ fn resumes_after_the_link_drops() {
     harness.run_until("the resumed state", |harness| {
         matches!(harness.client.state(), State::Streaming(_))
     });
+}
+
+#[test]
+fn decodes_after_a_resume_whose_keyframe_beat_the_resume_event() {
+    let mut harness = Harness::new();
+    let before = harness.send(Eye::Right, b'K');
+    harness.run_until("the first frame", |harness| {
+        harness.outcome(Eye::Right, before).is_some()
+    });
+
+    // The render loop stays paused until the decoders have taken the resumed
+    // stream's keyframe, as after the client process was stopped and
+    // continued: the transport and decoder threads run first.
+    harness.tcp.cut();
+    harness.wait_for_server("the resume", |event| {
+        matches!(event, ServerEvent::Resumed).then_some(())
+    });
+    harness.wait_for_datagrams();
+    harness.send(Eye::Right, b'K');
+    let delta = harness.send(Eye::Right, b'P');
+    let last = harness.send(Eye::Right, b'P');
+    harness.wait_for_decode(Eye::Right, delta);
+
+    // The decoders that took the keyframe keep decoding, so the next delta
+    // frame is shown without another keyframe.
+    assert_eq!(harness.stream_until_presented(Eye::Right), last + 1);
+}
+
+#[test]
+fn restarted_decoders_ask_for_a_keyframe() {
+    let mut harness = Harness::new();
+    let first = harness.send(Eye::Left, b'K');
+    harness.run_until("the first frame", |harness| {
+        harness.outcome(Eye::Left, first).is_some()
+    });
+
+    // A codec change restarts the decoders after the frames that follow it
+    // may already have reached the old ones.
+    harness
+        .session
+        .send_settings(Settings {
+            codec: Some(Codec::H264),
+            ..Settings::default()
+        })
+        .expect("settings sent");
+    let delta = harness.send(Eye::Left, b'P');
+    let last = harness.send(Eye::Left, b'P');
+    harness.wait_for_decode(Eye::Left, delta);
+    harness.run_until("the new decoders", |harness| {
+        matches!(
+            harness.client.state(),
+            State::Streaming(info) if info.settings.codec == Some(Codec::H264)
+        )
+    });
+
+    assert!(harness.stream_until_presented(Eye::Left) > last);
 }

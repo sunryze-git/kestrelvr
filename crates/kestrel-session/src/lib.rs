@@ -7,11 +7,14 @@
 use std::any::Any;
 use std::io::{self, IsTerminal};
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result, anyhow};
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
 use tracing::level_filters::LevelFilter;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 mod encode;
@@ -21,7 +24,6 @@ pub mod telemetry;
 pub mod vulkan;
 
 use encode::EyeEncoders;
-use kestrel_transport::Server;
 use pose::PoseHistory;
 use stream::Stream;
 use vulkan::{MonadoQueueLock, Vulkan};
@@ -107,6 +109,10 @@ mod ffi {
         /// a session. Monado calls this once, when it creates the instance.
         fn start_session() -> Result<StreamConfig>;
 
+        /// Makes a running or later `start_session` fail instead of waiting
+        /// for a headset. Safe to call from any thread.
+        fn cancel_session_start();
+
         /// Creates the Vulkan instance and device that Monado's compositor
         /// and the encoders share.
         fn create_vulkan_device() -> Result<VulkanDevice>;
@@ -139,32 +145,37 @@ mod ffi {
 /// Head poses the headset reported, behind the lock Monado's threads share.
 static HEAD_POSES: Mutex<PoseHistory> = Mutex::new(PoseHistory::new());
 
+/// Set when the process is asked to stop before a headset has connected.
+static START_CANCELLED: AtomicBool = AtomicBool::new(false);
+
 /// The process serves one headset, so the bridge functions share one session.
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
 /// Everything the session owns. Fields drop in order: the encoders before
-/// the device they run on, and the stream before its server.
+/// the device they run on.
 #[derive(Debug)]
 struct Session {
     encoders: Option<EyeEncoders>,
     vulkan: Option<Vulkan>,
     stream: Arc<Stream>,
-    _server: Server,
 }
 
 fn start_session() -> Result<ffi::StreamConfig> {
     init_logging();
     guarded(|| {
-        let (stream, server) = Stream::start()?;
+        let stream = Stream::start(stream::bind()?, &START_CANCELLED, stop_monado)?;
         let config = stream.config();
         *session() = Some(Session {
             encoders: None,
             vulkan: None,
             stream: Arc::new(stream),
-            _server: server,
         });
         Ok(config)
     })
+}
+
+fn cancel_session_start() {
+    START_CANCELLED.store(true, Ordering::Relaxed);
 }
 
 fn create_vulkan_device() -> Result<ffi::VulkanDevice> {
@@ -236,6 +247,13 @@ fn end_session() {
     });
     if let Err(error) = ended {
         error!("{error:#}");
+    }
+}
+
+/// Asks Monado's IPC main loop to stop. `main.cpp` handles SIGTERM.
+fn stop_monado() {
+    if let Err(error) = kill(Pid::this(), Signal::SIGTERM) {
+        warn!("cannot stop the session with SIGTERM: {error}");
     }
 }
 
