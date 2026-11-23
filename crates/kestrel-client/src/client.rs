@@ -13,7 +13,7 @@ use kestrel_transport::{
 };
 
 use crate::error::Error;
-use crate::pose::PoseSource;
+use crate::pose::{self, PoseSource};
 use crate::sink::{EyeFrame, EyeView, FrameSink};
 use crate::stats::{FrameOutcome, FrameRecord};
 use crate::worker::{Report, Shared, Slot, Worker};
@@ -127,8 +127,8 @@ impl Client {
         mem::take(&mut self.records)
     }
 
-    /// Runs one iteration of the render loop: handles connection events,
-    /// waits for the sink's next frame, presents the newest decoded frame of
+    /// Runs one iteration of the render loop: handles connection events and
+    /// passes haptics to `poses`, waits for the sink's next frame, presents the newest decoded frame of
     /// each eye, reports their stage times, then samples `poses` at the
     /// predicted display time and sends them.
     ///
@@ -147,7 +147,7 @@ impl Client {
         sink: &mut dyn FrameSink,
         poses: &mut dyn PoseSource,
     ) -> Result<(), Error> {
-        self.handle_events(sink)?;
+        self.handle_events(sink, poses)?;
         self.handle_reports()?;
 
         let timing = sink.wait_frame().map_err(Error::Sink)?;
@@ -191,16 +191,24 @@ impl Client {
 
         self.input.clear();
         poses.sample(timing.predicted_display_time, &mut self.input);
-        if !self.input.is_empty()
-            && matches!(self.state, State::Streaming(_))
-            && let Err(error) = self.transport.send_input(&self.input)
-        {
-            tracing::debug!("poses not sent: {error}");
+        if let State::Streaming(info) = &self.state {
+            let tracking = info.capabilities.tracking;
+            self.input
+                .retain(|record| pose::is_agreed(record, tracking));
+            if !self.input.is_empty()
+                && let Err(error) = self.transport.send_input(&self.input)
+            {
+                tracing::debug!("poses not sent: {error}");
+            }
         }
         Ok(())
     }
 
-    fn handle_events(&mut self, sink: &mut dyn FrameSink) -> Result<(), Error> {
+    fn handle_events(
+        &mut self,
+        sink: &mut dyn FrameSink,
+        poses: &mut dyn PoseSource,
+    ) -> Result<(), Error> {
         if let State::Closed(cause) = &self.state {
             return Err(Error::Closed(cause.clone()));
         }
@@ -229,9 +237,7 @@ impl Client {
                     self.state = State::Streaming(info);
                 }
                 ClientEvent::Settings(settings) => self.apply_settings(settings, sink)?,
-                ClientEvent::Haptics(haptics) => {
-                    tracing::trace!("haptics are not rendered yet: {haptics:?}");
-                }
+                ClientEvent::Haptics(haptics) => poses.haptics(&haptics),
                 ClientEvent::LinkLost => {
                     tracing::info!("link lost; reconnecting");
                     self.state = State::Reconnecting;

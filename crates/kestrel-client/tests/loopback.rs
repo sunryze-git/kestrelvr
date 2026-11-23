@@ -19,8 +19,10 @@ use kestrel_proto::control::{
 };
 use kestrel_proto::feedback::{FeedbackRecord, FrameTimes};
 use kestrel_proto::frame::{FrameFlags, FrameMetadata};
-use kestrel_proto::input::{HeadPose, InputRecord};
-use kestrel_proto::{Fov, Pose, PoseFlags, Velocity, ViewSize};
+use kestrel_proto::input::{
+    Buttons, ControllerInput, ControllerPose, Haptics, HeadPose, InputRecord,
+};
+use kestrel_proto::{Fov, Hand, Pose, PoseFlags, Velocity, ViewSize};
 use kestrel_transport::{
     ClientConfig, Eye, Server, ServerConfig, ServerEvent, ServerSession, XrClock,
 };
@@ -105,19 +107,48 @@ impl FrameSink for RecordingSink {
     }
 }
 
-struct StillHead;
+/// A still head, a left controller pose, right controller buttons, and the
+/// haptics received.
+#[derive(Default)]
+struct StillPoses {
+    haptics: Vec<Haptics>,
+}
 
-impl PoseSource for StillHead {
+impl PoseSource for StillPoses {
     fn sample(&mut self, time: i64, records: &mut Vec<InputRecord>) {
-        records.push(InputRecord::HeadPose(HeadPose {
-            time,
-            flags: PoseFlags::ORIENTATION_VALID | PoseFlags::POSITION_VALID,
-            pose: Pose {
-                orientation: [0.0, 0.0, 0.0, 1.0],
-                position: [0.0, 1.6, 0.0],
-            },
-            velocity: Velocity::default(),
-        }));
+        let flags = PoseFlags::ORIENTATION_VALID | PoseFlags::POSITION_VALID;
+        let pose = |height| Pose {
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            position: [0.0, height, 0.0],
+        };
+        records.extend([
+            InputRecord::HeadPose(HeadPose {
+                time,
+                flags,
+                pose: pose(1.6),
+                velocity: Velocity::default(),
+            }),
+            InputRecord::ControllerPose(ControllerPose {
+                time,
+                hand: Hand::Left,
+                flags,
+                grip: pose(1.2),
+                aim: pose(1.2),
+                velocity: Velocity::default(),
+            }),
+            InputRecord::ControllerInput(ControllerInput {
+                time,
+                hand: Hand::Right,
+                buttons: Buttons::PRIMARY_CLICK | Buttons::PRIMARY_TOUCH,
+                trigger: 1.0,
+                squeeze: 0.0,
+                thumbstick: [0.0; 2],
+            }),
+        ]);
+    }
+
+    fn haptics(&mut self, haptics: &Haptics) {
+        self.haptics.push(*haptics);
     }
 }
 
@@ -125,11 +156,11 @@ fn loopback() -> SocketAddr {
     SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)
 }
 
-fn capabilities() -> Capabilities {
+fn capabilities(tracking: TrackingSet) -> Capabilities {
     Capabilities {
         codecs: CodecSet::H264 | CodecSet::H265,
         fec: FecSet::REED_SOLOMON_GF8,
-        tracking: TrackingSet::empty(),
+        tracking,
     }
 }
 
@@ -142,16 +173,25 @@ struct Harness {
     events: Receiver<ServerEvent>,
     client: Client,
     sink: RecordingSink,
+    poses: StillPoses,
     records: Vec<FrameRecord>,
 }
 
 impl Harness {
+    /// A server without controller support.
     fn new() -> Self {
-        let server = Server::bind(ServerConfig::new(loopback(), capabilities())).expect("binds");
+        Self::with_server_tracking(TrackingSet::empty())
+    }
+
+    /// A server that supports `tracking`, and a client that supports
+    /// controllers and haptics.
+    fn with_server_tracking(tracking: TrackingSet) -> Self {
+        let server =
+            Server::bind(ServerConfig::new(loopback(), capabilities(tracking))).expect("binds");
         let tcp = TcpProxy::new(server.local_addr()).expect("relay binds");
         let mut config = ClientConfig::new(
             tcp.addr(),
-            capabilities(),
+            capabilities(TrackingSet::all()),
             ViewSize {
                 width: 64,
                 height: 64,
@@ -189,6 +229,7 @@ impl Harness {
             events,
             client,
             sink: RecordingSink::default(),
+            poses: StillPoses::default(),
             records: Vec::new(),
         };
         harness.run_until("the session", |harness| {
@@ -219,7 +260,7 @@ impl Harness {
         while !done(self) {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
             self.client
-                .run_frame(&mut self.sink, &mut StillHead)
+                .run_frame(&mut self.sink, &mut self.poses)
                 .expect("the render loop runs");
             self.records.extend(self.client.take_records());
         }
@@ -464,4 +505,61 @@ fn restarted_decoders_ask_for_a_keyframe() {
     });
 
     assert!(harness.stream_until_presented(Eye::Left) > last);
+}
+
+#[test]
+fn controllers_reach_the_server_and_haptics_come_back() {
+    let mut harness = Harness::with_server_tracking(TrackingSet::all());
+    let pose = harness.wait_for_server("a controller pose", |event| match event {
+        ServerEvent::Input(InputRecord::ControllerPose(pose)) => Some(pose),
+        _ => None,
+    });
+    assert_eq!(pose.hand, Hand::Left);
+    let input = harness.wait_for_server("controller buttons", |event| match event {
+        ServerEvent::Input(InputRecord::ControllerInput(input)) => Some(input),
+        _ => None,
+    });
+    assert_eq!(
+        (input.hand, input.buttons, input.trigger),
+        (
+            Hand::Right,
+            Buttons::PRIMARY_CLICK | Buttons::PRIMARY_TOUCH,
+            1.0
+        )
+    );
+
+    harness.wait_for_datagrams();
+    let vibration = Haptics {
+        hand: Hand::Right,
+        duration_ns: -1,
+        frequency_hz: 0.0,
+        amplitude: 0.5,
+    };
+    harness
+        .session
+        .send_haptics(&[vibration])
+        .expect("haptics sent");
+    harness.run_until("the haptics", |harness| !harness.poses.haptics.is_empty());
+    assert_eq!(harness.poses.haptics, [vibration]);
+}
+
+#[test]
+fn controller_records_need_the_tracking_bits() {
+    let mut harness = Harness::with_server_tracking(TrackingSet::CONTROLLER_INPUT);
+    let mut head_poses = 0;
+    let mut controller_inputs = 0;
+    harness.run_until("20 frames", |_| {
+        head_poses += 1;
+        head_poses > 20
+    });
+    harness.wait_for_server("controller buttons", |event| match event {
+        ServerEvent::Input(InputRecord::ControllerPose(_)) => {
+            panic!("a controller pose was sent without its tracking bit")
+        }
+        ServerEvent::Input(InputRecord::ControllerInput(_)) => {
+            controller_inputs += 1;
+            (controller_inputs == 10).then_some(())
+        }
+        _ => None,
+    });
 }
