@@ -21,6 +21,9 @@ use crate::{
 /// Most decoder threads. Slice threading helps little past this on one frame.
 const MAX_THREADS: usize = 8;
 
+/// Most recycled frame buffers kept for reuse.
+const MAX_SPARE_PLANES: usize = 4;
+
 /// Software H.264 and H.265 decoder configured for low latency.
 ///
 /// Frame threading and output reordering are off, so each access unit yields
@@ -32,6 +35,14 @@ pub struct FfmpegDecoder {
     next_sequence: i64,
     awaiting_keyframe: bool,
     scratch: VideoFrame,
+    spare_planes: Vec<Nv12Planes>,
+}
+
+/// Why [`FfmpegDecoder::drain`] stopped.
+enum DrainError {
+    /// The decoder lost its references or flagged the picture.
+    BadPicture(String),
+    Backend(DecodeError),
 }
 
 /// An access unit that went in and has not come out yet.
@@ -75,19 +86,22 @@ impl FfmpegDecoder {
             next_sequence: 0,
             awaiting_keyframe: true,
             scratch: VideoFrame::empty(),
+            spare_planes: Vec::new(),
         })
     }
 
-    fn drain(&mut self, output: &mut Vec<DecodedFrame>, frame_id: u64) -> Result<(), DecodeError> {
+    fn drain(&mut self, output: &mut Vec<DecodedFrame>) -> Result<(), DrainError> {
         loop {
             match self.context.receive_frame(&mut self.scratch) {
                 Ok(()) => {}
                 Err(ffmpeg::Error::Other { errno }) if errno == EAGAIN => return Ok(()),
                 Err(ffmpeg::Error::Eof) => return Ok(()),
-                Err(error) => return Err(self.recover(frame_id, &error.to_string())),
+                Err(error) => return Err(DrainError::BadPicture(error.to_string())),
             }
             if self.scratch.is_corrupt() || self.scratch.has_decode_errors() {
-                return Err(self.recover(frame_id, "decoder reported errors in the picture"));
+                return Err(DrainError::BadPicture(
+                    "decoder reported errors in the picture".to_owned(),
+                ));
             }
             let sequence = self.scratch.pts().unwrap_or(-1);
             while self
@@ -101,17 +115,20 @@ impl FfmpegDecoder {
                 .pending
                 .pop_front_if(|front| front.sequence == sequence)
             else {
-                return Err(DecodeError::Backend(format!(
+                return Err(DrainError::Backend(DecodeError::Backend(format!(
                     "libavcodec returned a frame with unknown sequence {sequence}"
-                )));
+                ))));
             };
+            let mut planes = self.spare_planes.pop().unwrap_or_default();
+            fill_nv12(&self.scratch, &mut planes).map_err(DrainError::Backend)?;
             output.push(DecodedFrame {
                 frame_id: pending.frame_id,
                 timestamp_us: pending.timestamp_us,
                 width: self.scratch.width(),
                 height: self.scratch.height(),
-                decode_time: pending.started.elapsed(),
-                storage: FrameStorage::Cpu(to_nv12(&self.scratch)?),
+                decode_start: pending.started,
+                decode_end: Instant::now(),
+                storage: FrameStorage::Cpu(planes),
             });
         }
     }
@@ -135,17 +152,14 @@ impl Decoder for FfmpegDecoder {
         output: &mut Vec<DecodedFrame>,
     ) -> Result<(), DecodeError> {
         let started = Instant::now();
-        if unit.data.is_empty() {
-            return Err(self.recover(unit.frame_id, "empty access unit"));
-        }
         if self.awaiting_keyframe {
             if !contains_keyframe(self.codec, unit.data) {
-                return Err(DecodeError::NeedKeyframe {
-                    frame_id: unit.frame_id,
-                    reason: "no IDR frame received yet".to_owned(),
-                });
+                return Ok(());
             }
             self.awaiting_keyframe = false;
+        }
+        if unit.data.is_empty() {
+            return Err(self.recover(unit.frame_id, "empty access unit"));
         }
 
         let sequence = self.next_sequence;
@@ -160,14 +174,12 @@ impl Decoder for FfmpegDecoder {
         });
 
         match self.context.send_packet(&packet) {
-            Ok(()) => {
-                self.drain(output, unit.frame_id)?;
-                if self.pending.is_empty() {
-                    Ok(())
-                } else {
-                    Err(self.recover(unit.frame_id, "access unit produced no picture"))
-                }
-            }
+            Ok(()) => match self.drain(output) {
+                Ok(()) if self.pending.is_empty() => Ok(()),
+                Ok(()) => Err(self.recover(unit.frame_id, "access unit produced no picture")),
+                Err(DrainError::BadPicture(reason)) => Err(self.recover(unit.frame_id, &reason)),
+                Err(DrainError::Backend(error)) => Err(error),
+            },
             Err(ffmpeg::Error::InvalidData) => {
                 Err(self.recover(unit.frame_id, "invalid bitstream"))
             }
@@ -177,13 +189,24 @@ impl Decoder for FfmpegDecoder {
 
     fn flush(&mut self, output: &mut Vec<DecodedFrame>) -> Result<(), DecodeError> {
         let result = match self.context.send_eof() {
-            Ok(()) => self.drain(output, 0),
+            Ok(()) => self.drain(output).map_err(|error| match error {
+                DrainError::BadPicture(reason) => DecodeError::Backend(reason),
+                DrainError::Backend(error) => error,
+            }),
             Err(error) => Err(backend_error(error)),
         };
         self.context.flush();
         self.pending.clear();
         self.awaiting_keyframe = true;
         result
+    }
+
+    fn recycle(&mut self, frame: DecodedFrame) {
+        if let FrameStorage::Cpu(planes) = frame.storage
+            && self.spare_planes.len() < MAX_SPARE_PLANES
+        {
+            self.spare_planes.push(planes);
+        }
     }
 }
 
@@ -200,37 +223,37 @@ fn backend_error(error: ffmpeg::Error) -> DecodeError {
     DecodeError::Backend(error.to_string())
 }
 
-/// Copies a decoded 8-bit 4:2:0 frame into NV12 planes.
-fn to_nv12(frame: &VideoFrame) -> Result<Nv12Planes, DecodeError> {
+/// Copies a decoded 8-bit 4:2:0 frame into `planes`, reusing their buffers.
+fn fill_nv12(frame: &VideoFrame, planes: &mut Nv12Planes) -> Result<(), DecodeError> {
     let height = frame.height() as usize;
-    let y_stride = frame.stride(0);
-    let y = frame.data(0)[..y_stride * height].to_vec();
     let chroma_height = height.div_ceil(2);
+    planes.y_stride = frame.stride(0);
+    planes.y.clear();
+    planes
+        .y
+        .extend_from_slice(&frame.data(0)[..planes.y_stride * height]);
     match frame.format() {
         Pixel::NV12 => {
-            let uv_stride = frame.stride(1);
-            Ok(Nv12Planes {
-                y,
-                uv: frame.data(1)[..uv_stride * chroma_height].to_vec(),
-                y_stride,
-                uv_stride,
-            })
+            planes.uv_stride = frame.stride(1);
+            planes.uv.clear();
+            planes
+                .uv
+                .extend_from_slice(&frame.data(1)[..planes.uv_stride * chroma_height]);
+            Ok(())
         }
         Pixel::YUV420P | Pixel::YUVJ420P => {
             let chroma_width = frame.plane_width(1) as usize;
-            let uv_stride = chroma_width * 2;
-            let mut uv = Vec::with_capacity(uv_stride * chroma_height);
-            for row in 0..chroma_height {
+            planes.uv_stride = chroma_width * 2;
+            planes.uv.clear();
+            planes.uv.resize(planes.uv_stride * chroma_height, 0);
+            for (row, uv_row) in planes.uv.chunks_exact_mut(planes.uv_stride).enumerate() {
                 let cb = &frame.data(1)[row * frame.stride(1)..][..chroma_width];
                 let cr = &frame.data(2)[row * frame.stride(2)..][..chroma_width];
-                uv.extend(cb.iter().zip(cr).flat_map(|(&cb, &cr)| [cb, cr]));
+                for ((pair, &cb), &cr) in uv_row.as_chunks_mut::<2>().0.iter_mut().zip(cb).zip(cr) {
+                    pair.copy_from_slice(&[cb, cr]);
+                }
             }
-            Ok(Nv12Planes {
-                y,
-                uv,
-                y_stride,
-                uv_stride,
-            })
+            Ok(())
         }
         other => Err(DecodeError::Backend(format!(
             "unsupported pixel format {other:?}; only 8-bit 4:2:0 is handled"

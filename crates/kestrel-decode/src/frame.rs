@@ -2,7 +2,7 @@ use std::ffi::c_void;
 use std::fmt;
 use std::os::fd::OwnedFd;
 use std::ptr::NonNull;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A decoded picture and the metadata of the access unit it came from.
 #[derive(Debug)]
@@ -16,11 +16,22 @@ pub struct DecodedFrame {
     pub width: u32,
     /// Height in pixels.
     pub height: u32,
-    /// Time from handing the access unit to the backend until this frame was
-    /// ready, including any wait inside the decoder.
-    pub decode_time: Duration,
+    /// When the backend received the access unit.
+    pub decode_start: Instant,
+    /// When this frame was ready for the renderer, including any wait inside
+    /// the decoder and any conversion to the output layout.
+    pub decode_end: Instant,
     /// Where the pixels are.
     pub storage: FrameStorage,
+}
+
+impl DecodedFrame {
+    /// Time from [`decode_start`](Self::decode_start) to
+    /// [`decode_end`](Self::decode_end).
+    #[must_use]
+    pub fn decode_time(&self) -> Duration {
+        self.decode_end.saturating_duration_since(self.decode_start)
+    }
 }
 
 /// Memory holding a decoded picture.
@@ -39,7 +50,7 @@ pub enum FrameStorage {
 }
 
 /// 8-bit 4:2:0 picture in two planes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Nv12Planes {
     /// Luma, `height` rows of `y_stride` bytes.
     pub y: Vec<u8>,

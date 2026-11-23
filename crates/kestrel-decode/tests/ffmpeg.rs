@@ -18,6 +18,17 @@ const GOP: usize = 30;
 /// `noise` added to make the pictures costly to decode, and
 /// returns the access units.
 fn encode(codec: Codec, width: u32, height: u32, frames: usize, noise: bool) -> Vec<Vec<u8>> {
+    encode_as(codec, width, height, frames, noise, "yuv420p")
+}
+
+fn encode_as(
+    codec: Codec,
+    width: u32,
+    height: u32,
+    frames: usize,
+    noise: bool,
+    pix_fmt: &str,
+) -> Vec<Vec<u8>> {
     let (encoder, params_flag, params, format) = match codec {
         Codec::H264 => (
             "libx264",
@@ -40,7 +51,7 @@ fn encode(codec: Codec, width: u32, height: u32, frames: usize, noise: bool) -> 
             "testsrc=size={width}x{height}:rate=90{}",
             if noise { ",noise=alls=40:allf=t" } else { "" }
         ))
-        .args(["-frames:v", &frames.to_string(), "-pix_fmt", "yuv420p"])
+        .args(["-frames:v", &frames.to_string(), "-pix_fmt", pix_fmt])
         .args([
             "-c:v",
             encoder,
@@ -118,7 +129,7 @@ fn check_one_in_one_out(codec: Codec) {
         assert_eq!(frame.frame_id, 1000 + index as u64);
         assert_eq!(frame.timestamp_us, 11_111 * index as u64);
         assert_eq!((frame.width, frame.height), (width, height));
-        assert!(frame.decode_time > Duration::ZERO);
+        assert!(frame.decode_time() > Duration::ZERO);
         let FrameStorage::Cpu(planes) = &frame.storage else {
             panic!("expected CPU planes");
         };
@@ -147,8 +158,8 @@ fn check_waits_for_keyframe(codec: Codec) {
     let units = encode(codec, 320, 240, GOP + 5, false);
     let mut decoder = FfmpegDecoder::new(codec).unwrap();
     for (index, unit) in units.iter().enumerate().skip(1).take(3) {
-        let error = decode_one(&mut decoder, index, unit).unwrap_err();
-        assert!(error.needs_keyframe(), "{error}");
+        let frames = decode_one(&mut decoder, index, unit).unwrap();
+        assert!(frames.is_empty(), "frame {index} decoded without an IDR");
     }
     let frames = decode_one(&mut decoder, GOP, &units[GOP]).unwrap();
     assert_eq!(frames.len(), 1);
@@ -158,13 +169,13 @@ fn check_waits_for_keyframe(codec: Codec) {
 
 #[test]
 #[ignore = "needs the ffmpeg CLI with libx264 and libx265"]
-fn h265_without_keyframe_asks_for_one() {
+fn h265_discards_input_until_a_keyframe() {
     check_waits_for_keyframe(Codec::H265);
 }
 
 #[test]
 #[ignore = "needs the ffmpeg CLI with libx264 and libx265"]
-fn h264_without_keyframe_asks_for_one() {
+fn h264_discards_input_until_a_keyframe() {
     check_waits_for_keyframe(Codec::H264);
 }
 
@@ -179,13 +190,22 @@ fn check_corruption_recovers(codec: Codec) {
         *byte = offset.to_le_bytes()[0].wrapping_mul(151) ^ 0xa5;
     }
     match decode_one(&mut decoder, 1, &garbage) {
-        Err(error) => assert!(error.needs_keyframe(), "{error}"),
+        Err(error) => {
+            assert!(error.needs_keyframe(), "{error}");
+            if codec == Codec::H264 {
+                // libavcodec conceals the damage and flags the picture.
+                assert!(
+                    error.to_string().contains("errors in the picture"),
+                    "{error}"
+                );
+            }
+        }
         Ok(frames) => panic!("garbage decoded to {} frames", frames.len()),
     }
 
-    let error = decode_one(&mut decoder, 2, &units[2]).unwrap_err();
+    let frames = decode_one(&mut decoder, 2, &units[2]).unwrap();
     assert!(
-        error.needs_keyframe(),
+        frames.is_empty(),
         "decoder must wait for an IDR after an error"
     );
     let frames = decode_one(&mut decoder, GOP, &units[GOP]).unwrap();
@@ -214,6 +234,138 @@ fn empty_access_unit_does_not_panic() {
     assert!(error.needs_keyframe(), "{error}");
 }
 
+/// The access unit delimiter alone: a valid unit that carries no picture.
+fn delimiter_only(unit: &[u8]) -> &[u8] {
+    let second_start = unit[3..]
+        .windows(3)
+        .position(|window| window == [0, 0, 1])
+        .map(|position| position + 3)
+        .unwrap();
+    let end = if unit[second_start - 1] == 0 {
+        second_start - 1
+    } else {
+        second_start
+    };
+    &unit[..end]
+}
+
+fn check_missing_picture_asks_once(codec: Codec) {
+    let units = encode(codec, 320, 240, GOP + 2, false);
+    let mut decoder = FfmpegDecoder::new(codec).unwrap();
+    decode_one(&mut decoder, 0, &units[0]).unwrap();
+
+    let error = decode_one(&mut decoder, 1, delimiter_only(&units[1])).unwrap_err();
+    assert!(
+        matches!(&error, DecodeError::NeedKeyframe { frame_id: 1001, .. }),
+        "{error}"
+    );
+    assert!(decode_one(&mut decoder, 2, &units[2]).unwrap().is_empty());
+    assert_eq!(decode_one(&mut decoder, GOP, &units[GOP]).unwrap().len(), 1);
+}
+
+#[test]
+#[ignore = "needs the ffmpeg CLI with libx264 and libx265"]
+fn h265_access_unit_without_picture_asks_for_a_keyframe() {
+    check_missing_picture_asks_once(Codec::H265);
+}
+
+#[test]
+#[ignore = "needs the ffmpeg CLI with libx264 and libx265"]
+fn h264_access_unit_without_picture_asks_for_a_keyframe() {
+    check_missing_picture_asks_once(Codec::H264);
+}
+
+fn check_unsupported_format_is_a_backend_error(codec: Codec) {
+    let units = encode_as(codec, 320, 240, 2, false, "yuv444p");
+    let mut decoder = FfmpegDecoder::new(codec).unwrap();
+    let error = decode_one(&mut decoder, 0, &units[0]).unwrap_err();
+    assert!(
+        matches!(&error, DecodeError::Backend(message) if message.contains("unsupported pixel format")),
+        "{error}"
+    );
+}
+
+#[test]
+#[ignore = "needs the ffmpeg CLI with libx264 and libx265"]
+fn h265_rejects_4_4_4() {
+    check_unsupported_format_is_a_backend_error(Codec::H265);
+}
+
+#[test]
+#[ignore = "needs the ffmpeg CLI with libx264 and libx265"]
+fn h264_rejects_4_4_4() {
+    check_unsupported_format_is_a_backend_error(Codec::H264);
+}
+
+fn check_flush_after_drop_waits_for_keyframe(codec: Codec) {
+    let units = encode(codec, 320, 240, GOP + 2, false);
+    let mut decoder = FfmpegDecoder::new(codec).unwrap();
+    decode_one(&mut decoder, 0, &units[0]).unwrap();
+    decode_one(&mut decoder, 1, delimiter_only(&units[1])).unwrap_err();
+
+    let mut rest = Vec::new();
+    decoder.flush(&mut rest).unwrap();
+    assert!(rest.is_empty());
+    assert!(decode_one(&mut decoder, 2, &units[2]).unwrap().is_empty());
+    assert_eq!(decode_one(&mut decoder, GOP, &units[GOP]).unwrap().len(), 1);
+}
+
+#[test]
+#[ignore = "needs the ffmpeg CLI with libx264 and libx265"]
+fn h265_flush_after_a_drop_waits_for_a_keyframe() {
+    check_flush_after_drop_waits_for_keyframe(Codec::H265);
+}
+
+#[test]
+#[ignore = "needs the ffmpeg CLI with libx264 and libx265"]
+fn h264_flush_after_a_drop_waits_for_a_keyframe() {
+    check_flush_after_drop_waits_for_keyframe(Codec::H264);
+}
+
+fn check_lost_frame_recovers_at_next_keyframe(codec: Codec) {
+    let units = encode(codec, 320, 240, GOP + 2, false);
+    let mut decoder = FfmpegDecoder::new(codec).unwrap();
+    decode_one(&mut decoder, 0, &units[0]).unwrap();
+    decode_one(&mut decoder, 1, &units[1]).unwrap();
+    // Unit 2 never arrives; the decoder cannot tell and must not panic.
+    let _ = decode_one(&mut decoder, 3, &units[3]);
+    let frames = decode_one(&mut decoder, GOP, &units[GOP]).unwrap();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].frame_id, 1000 + GOP as u64);
+}
+
+#[test]
+#[ignore = "needs the ffmpeg CLI with libx264 and libx265"]
+fn h265_recovers_at_the_keyframe_after_a_lost_frame() {
+    check_lost_frame_recovers_at_next_keyframe(Codec::H265);
+}
+
+#[test]
+#[ignore = "needs the ffmpeg CLI with libx264 and libx265"]
+fn h264_recovers_at_the_keyframe_after_a_lost_frame() {
+    check_lost_frame_recovers_at_next_keyframe(Codec::H264);
+}
+
+#[test]
+#[ignore = "needs the ffmpeg CLI with libx264 and libx265"]
+fn recycled_planes_are_reused() {
+    let units = encode(Codec::H264, 320, 240, 3, false);
+    let mut decoder = FfmpegDecoder::new(Codec::H264).unwrap();
+    let mut frames = decode_one(&mut decoder, 0, &units[0]).unwrap();
+    let frame = frames.pop().unwrap();
+    let FrameStorage::Cpu(planes) = &frame.storage else {
+        panic!("expected CPU planes");
+    };
+    let address = planes.y.as_ptr();
+    decoder.recycle(frame);
+
+    let mut frames = decode_one(&mut decoder, 1, &units[1]).unwrap();
+    let FrameStorage::Cpu(planes) = &frames.pop().unwrap().storage else {
+        panic!("expected CPU planes");
+    };
+    assert_eq!(planes.y.as_ptr(), address);
+}
+
 #[test]
 #[ignore = "needs the ffmpeg CLI with libx264 and libx265; run with --no-capture to see timings"]
 fn per_frame_decode_time_at_headset_resolution() {
@@ -224,7 +376,7 @@ fn per_frame_decode_time_at_headset_resolution() {
         for (index, unit) in units.iter().enumerate() {
             let frames = decode_one(&mut decoder, index, unit).unwrap();
             assert_eq!(frames.len(), 1);
-            times.push(frames[0].decode_time);
+            times.push(frames[0].decode_time());
         }
         times.sort();
         let ms = |time: Duration| time.as_secs_f64() * 1e3;

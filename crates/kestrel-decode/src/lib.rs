@@ -47,9 +47,10 @@ pub trait Decoder {
     ///
     /// # Errors
     ///
-    /// Returns [`DecodeError::NeedKeyframe`] when the stream cannot continue
-    /// until the next IDR frame, and [`DecodeError::Backend`] for failures a
-    /// new IDR does not fix.
+    /// Returns [`DecodeError::NeedKeyframe`] once, when the stream cannot
+    /// continue until the next IDR frame. Input discarded while waiting for
+    /// that IDR returns `Ok` with no output, so the caller sends one request.
+    /// Returns [`DecodeError::Backend`] for failures a new IDR does not fix.
     fn decode(
         &mut self,
         unit: &AccessUnit<'_>,
@@ -63,6 +64,10 @@ pub trait Decoder {
     ///
     /// Returns [`DecodeError::Backend`] if the backend fails while draining.
     fn flush(&mut self, output: &mut Vec<DecodedFrame>) -> Result<(), DecodeError>;
+
+    /// Takes back a frame the renderer has finished with, so the backend can
+    /// reuse its buffers. Dropping the frame instead is always correct.
+    fn recycle(&mut self, _frame: DecodedFrame) {}
 }
 
 /// A decoding failure.
