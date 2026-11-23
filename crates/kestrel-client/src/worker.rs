@@ -57,6 +57,14 @@ pub(crate) struct Shared {
     pub reports: Sender<Report>,
 }
 
+impl Shared {
+    pub fn send_frame_times(&self, times: FrameTimes) {
+        if let Err(error) = self.transport.send_frame_times(times) {
+            tracing::debug!("frame times not sent: {error}");
+        }
+    }
+}
+
 impl fmt::Debug for Shared {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Shared")
@@ -354,17 +362,16 @@ impl DecodeLoop {
     fn finish(&self, mut frame: FrameInfo, outcome: FrameOutcome) {
         if outcome == FrameOutcome::Skipped {
             frame.times.decode_start = None;
-        } else if let Err(error) = self.shared.transport.send_frame_times(frame.times) {
-            tracing::debug!("frame times not sent: {error}");
+        } else {
+            self.shared.send_frame_times(frame.times);
         }
-        self.report(Report::Record(FrameRecord {
-            eye: self.eye,
-            frame_index: frame.frame_index,
+        self.report(Report::Record(FrameRecord::new(
+            self.eye,
+            frame.frame_index,
             outcome,
-            keyframe: frame.metadata.flags.contains(FrameFlags::KEYFRAME),
-            display_time: Some(frame.metadata.display_time),
-            times: frame.times,
-        }));
+            &frame.metadata,
+            frame.times,
+        )));
     }
 
     fn report(&self, report: Report) {

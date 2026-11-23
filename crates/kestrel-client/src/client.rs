@@ -5,9 +5,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use kestrel_decode::{DecodeError, Decoder};
-use kestrel_proto::control::{Codec, Settings};
+use kestrel_proto::control::{Codec, ProtocolVersion, Settings};
 use kestrel_proto::feedback::DisplayTiming;
-use kestrel_proto::frame::FrameFlags;
 use kestrel_proto::input::InputRecord;
 use kestrel_transport::{
     ClientConfig, ClientEvent, CloseCause, Eye, ReassemblyStats, ReceivedFrame, SessionInfo,
@@ -23,6 +22,11 @@ use crate::worker::{Report, Shared, Slot, Worker};
 /// composed is shown at once rather than held: its display time cannot be
 /// right, as before the server's first clock sync.
 const MAX_WAIT_NS: i64 = 100_000_000;
+
+/// Whether a server of `version` understands display timing records.
+fn accepts_display_timing(version: ProtocolVersion) -> bool {
+    version.minor >= DisplayTiming::SINCE_MINOR
+}
 
 /// Opens a decoder for a codec. Called on a decoder thread whenever a
 /// session starts or changes codec.
@@ -176,17 +180,14 @@ impl Client {
             let Some(mut frame) = frame else { continue };
             frame.times.composited = NonZeroI64::new(composited);
             frame.times.displayed = NonZeroI64::new(timing.predicted_display_time);
-            if let Err(error) = self.transport.send_frame_times(frame.times) {
-                tracing::debug!("frame times not sent: {error}");
-            }
-            self.records.push(FrameRecord {
-                eye: frame.eye,
-                frame_index: frame.frame_index,
-                outcome: FrameOutcome::Presented,
-                keyframe: frame.metadata.flags.contains(FrameFlags::KEYFRAME),
-                display_time: Some(frame.metadata.display_time),
-                times: frame.times,
-            });
+            self.shared.send_frame_times(frame.times);
+            self.records.push(FrameRecord::new(
+                frame.eye,
+                frame.frame_index,
+                FrameOutcome::Presented,
+                &frame.metadata,
+                frame.times,
+            ));
             if let (Some(previous), Some(worker)) = (eye.shown.replace(frame), &eye.worker) {
                 worker.recycle(previous);
             }
@@ -224,17 +225,14 @@ impl Client {
             }
         }
         for frame in superseded {
-            self.records.push(FrameRecord {
-                eye: frame.eye,
-                frame_index: frame.frame_index,
-                outcome: FrameOutcome::Superseded,
-                keyframe: frame.metadata.flags.contains(FrameFlags::KEYFRAME),
-                display_time: Some(frame.metadata.display_time),
-                times: frame.times,
-            });
-            if let Err(error) = self.transport.send_frame_times(frame.times) {
-                tracing::debug!("frame times not sent: {error}");
-            }
+            self.shared.send_frame_times(frame.times);
+            self.records.push(FrameRecord::new(
+                frame.eye,
+                frame.frame_index,
+                FrameOutcome::Superseded,
+                &frame.metadata,
+                frame.times,
+            ));
             if let Some(worker) = &self.eyes[index].worker {
                 worker.recycle(frame);
             }
@@ -248,7 +246,7 @@ impl Client {
         let State::Streaming(info) = &self.state else {
             return;
         };
-        if info.server_version.minor < DisplayTiming::SINCE_MINOR {
+        if !accepts_display_timing(info.server_version) {
             return;
         }
         let sent = self.transport.send_display_timing(DisplayTiming {
@@ -401,5 +399,20 @@ impl Client {
 impl Drop for Client {
     fn drop(&mut self) {
         self.stop_decoders();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_timing_goes_to_servers_that_understand_it() {
+        let version = |minor| ProtocolVersion { major: 0, minor };
+        assert!(!accepts_display_timing(version(0)));
+        assert!(accepts_display_timing(version(DisplayTiming::SINCE_MINOR)));
+        assert!(accepts_display_timing(version(
+            DisplayTiming::SINCE_MINOR + 1
+        )));
     }
 }

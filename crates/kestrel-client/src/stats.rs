@@ -2,6 +2,7 @@ use std::num::NonZeroI64;
 use std::time::Duration;
 
 use kestrel_proto::feedback::FrameTimes;
+use kestrel_proto::frame::{FrameFlags, FrameMetadata};
 use kestrel_transport::Eye;
 
 /// What happened to one frame of one eye.
@@ -46,6 +47,24 @@ pub struct FrameRecord {
 }
 
 impl FrameRecord {
+    /// The record of a frame that reached the decoder or the slot.
+    pub(crate) fn new(
+        eye: Eye,
+        frame_index: u32,
+        outcome: FrameOutcome,
+        metadata: &FrameMetadata,
+        times: FrameTimes,
+    ) -> Self {
+        Self {
+            eye,
+            frame_index,
+            outcome,
+            keyframe: metadata.flags.contains(FrameFlags::KEYFRAME),
+            display_time: Some(metadata.display_time),
+            times,
+        }
+    }
+
     /// Display time of the presented frame minus the display time the
     /// server rendered it for.
     #[must_use]
