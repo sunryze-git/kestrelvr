@@ -1,13 +1,16 @@
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
-use kestrel_fec::{Config, Decoder, Encoder};
+use kestrel_fec::{Config, Decoder, Encoder, LENGTH_PREFIX};
 
 const FRAME_SIZES: [usize; 2] = [100_000, 500_000];
 const PARITY_RATIO: f32 = 0.1;
 
 fn frame(size: usize) -> Vec<u8> {
-    (0..size)
+    let mut frame: Vec<u8> = (0..size)
         .map(|i| u8::try_from(i * 31 % 251).expect("below 251"))
-        .collect()
+        .collect();
+    let prefix = u32::try_from(size).expect("frame fits a u32");
+    frame[..LENGTH_PREFIX].copy_from_slice(&prefix.to_le_bytes());
+    frame
 }
 
 fn throughput(c: &mut Criterion) {
