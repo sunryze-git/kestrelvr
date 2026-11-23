@@ -1,0 +1,557 @@
+//! Server and client over 127.0.0.1, through relays that add loss, delay and
+//! link failures.
+
+mod common;
+
+use std::num::NonZeroI64;
+use std::time::{Duration, Instant};
+
+use common::{Link, bitstream, metadata, settings, wait_for, wait_for_frame};
+use kestrel_netsim::Impairment;
+use kestrel_proto::control::{Capabilities, CloseReason, Codec, CodecSet, FecSet, TrackingSet};
+use kestrel_proto::feedback::{FeedbackRecord, FrameTimes};
+use kestrel_proto::input::{Buttons, ControllerInput, Haptics, HeadPose, InputRecord};
+use kestrel_proto::{Hand, Pose, PoseFlags, Velocity};
+use kestrel_transport::{ClientEvent, CloseCause, Error, Eye, ServerEvent, XrClock, monotonic_ns};
+
+#[test]
+fn handshake_negotiates_capabilities_and_delivers_settings() {
+    let link = Link::new(1, |_| {});
+    let (_client, receivers) = link.connect(link.client_config());
+    let incoming = link.server.accept().expect("client arrives");
+    let both = Capabilities {
+        codecs: CodecSet::H265,
+        fec: FecSet::REED_SOLOMON_GF8,
+        tracking: TrackingSet::CONTROLLER_POSE | TrackingSet::CONTROLLER_INPUT,
+    };
+    assert_eq!(incoming.capabilities(), both);
+    assert_eq!(
+        incoming.hello().device_name.as_deref(),
+        Some("test headset")
+    );
+    assert_eq!(
+        incoming.hello().refresh_rates_millihertz,
+        [72_000, 90_000, 120_000]
+    );
+    let (session, _events) = incoming.accept(settings()).expect("session starts");
+    assert_eq!(session.capabilities(), both);
+
+    let (info, resumed) = wait_for(&receivers.events, "the session", |event| match event {
+        ClientEvent::Connected { info, resumed } => Some((info, resumed)),
+        _ => None,
+    });
+    assert!(!resumed);
+    assert_eq!(info.capabilities, both);
+    assert_eq!(info.settings, settings());
+    assert_eq!(info.server_name.as_deref(), Some("test server"));
+
+    let change = kestrel_proto::control::Settings {
+        bitrate_bps: Some(50_000_000),
+        ..Default::default()
+    };
+    session.send_settings(change).expect("settings sent");
+    let received = wait_for(&receivers.events, "new settings", |event| match event {
+        ClientEvent::Settings(settings) => Some(settings),
+        _ => None,
+    });
+    assert_eq!(received, change);
+}
+
+#[test]
+fn settings_with_a_codec_the_client_lacks_are_refused() {
+    let link = Link::new(2, |_| {});
+    let (_client, receivers) = link.connect(link.client_config());
+    let incoming = link.server.accept().expect("client arrives");
+    let mut h264 = settings();
+    h264.codec = Some(Codec::H264);
+    assert!(matches!(incoming.accept(h264), Err(Error::Settings(_))));
+    let cause = wait_for(&receivers.events, "the refusal", |event| match event {
+        ClientEvent::Closed(cause) => Some(cause),
+        _ => None,
+    });
+    assert!(matches!(
+        cause,
+        CloseCause::Peer {
+            reason: CloseReason::NORMAL,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn frames_from_1_kb_to_500_kb_arrive_intact() {
+    // Without the relay: its extra hop can overflow a default 208 KiB
+    // socket buffer during a 500 KB burst, which is not transport loss.
+    let (_server, session) = common::direct_session();
+    for eye in Eye::BOTH {
+        let keyframe = metadata(1, true);
+        let frame = session.round_trip(eye, &keyframe, &bitstream(1000, 0));
+        assert_eq!(frame.metadata, keyframe);
+        for (n, len) in [1_000, 10_000, 100_000, 250_000, 500_000]
+            .into_iter()
+            .enumerate()
+        {
+            let seed = u8::try_from(n + 1).expect("few frames");
+            let sent_metadata = metadata(i64::from(seed) * 11_111_111, false);
+            let sent = bitstream(len, seed);
+            let frame = session.round_trip(eye, &sent_metadata, &sent);
+            assert_eq!(frame.eye, eye);
+            assert_eq!(frame.metadata, sent_metadata);
+            assert!(
+                frame.bitstream() == sent.as_slice(),
+                "{len} byte frame differs"
+            );
+            assert!(frame.first_shard_received <= frame.reassembled);
+        }
+    }
+}
+
+/// Sends `count` frames of `len` bytes to the left eye, answering IDR
+/// requests with keyframes. Returns how many frames arrived and how many
+/// IDR requests came back.
+fn stream_frames(session: &common::Session, count: u32, len: usize) -> (u32, u32) {
+    let (mut delivered, mut idr_requests) = (0, 0);
+    let mut keyframe = true;
+    for n in 0..count {
+        let seed = u8::try_from(n % 256).expect("below 256");
+        let sent = bitstream(len, seed);
+        session
+            .server
+            .send_frame(Eye::Left, &metadata(i64::from(n), keyframe), &sent)
+            .expect("frame sent");
+        keyframe = false;
+        if let Some(frame) = wait_for_frame(&session.receivers.left, Duration::from_millis(80)) {
+            assert!(frame.bitstream() == sent.as_slice());
+            delivered += 1;
+        }
+        for event in session.events.try_iter() {
+            if let ServerEvent::IdrRequested { eye, .. } = event {
+                assert_eq!(eye, Eye::Left);
+                idr_requests += 1;
+                keyframe = true;
+            }
+        }
+    }
+    (delivered, idr_requests)
+}
+
+#[test]
+fn parity_recovers_most_frames_at_5_percent_loss() {
+    let link = Link::new(4, |config| config.parity_ratio = 0.1);
+    let session = link.session();
+    link.udp.set_downstream(Impairment {
+        loss: 0.05,
+        ..Impairment::default()
+    });
+    // 100 KB is 84 data and 9 parity shards. Without parity almost every
+    // frame would lose a shard.
+    let (delivered, idr_requests) = stream_frames(&session, 200, 100_000);
+    let stats = link.udp.downstream_stats();
+    let dropped_permille = stats.dropped * 1000 / (stats.dropped + stats.forwarded);
+    eprintln!(
+        "{delivered}/200 frames delivered, {idr_requests} IDR requests, {dropped_permille}\u{2030} of datagrams dropped"
+    );
+    assert!(dropped_permille >= 40, "{dropped_permille}\u{2030} dropped");
+    assert!(delivered >= 185, "{delivered} of 200 frames delivered");
+    assert!(idr_requests <= 10, "{idr_requests} IDR requests");
+}
+
+#[test]
+fn without_parity_the_same_loss_breaks_most_frames() {
+    let link = Link::new(4, |config| config.parity_ratio = 0.0);
+    let session = link.session();
+    link.udp.set_downstream(Impairment {
+        loss: 0.05,
+        ..Impairment::default()
+    });
+    let (delivered, idr_requests) = stream_frames(&session, 40, 100_000);
+    eprintln!("{delivered}/40 frames delivered, {idr_requests} IDR requests");
+    assert!(delivered <= 10, "{delivered} of 40 frames delivered");
+    assert!(idr_requests >= 10, "{idr_requests} IDR requests");
+}
+
+#[test]
+fn unrecoverable_frame_requests_an_idr() {
+    let link = Link::new(5, |_| {});
+    let session = link.session();
+    session.round_trip(Eye::Right, &metadata(0, true), &bitstream(50_000, 0));
+
+    link.udp.set_downstream(Impairment {
+        loss: 0.5,
+        ..Impairment::default()
+    });
+    let lost = session
+        .server
+        .send_frame(Eye::Right, &metadata(1, false), &bitstream(100_000, 1))
+        .expect("frame sent");
+    std::thread::sleep(Duration::from_millis(20));
+    link.udp.set_downstream(Impairment::default());
+
+    // Feedback travels by datagram and may overtake the IDR request.
+    let (mut requested, mut times) = (None, None);
+    wait_for(&session.events, "an IDR request and feedback", |event| {
+        match event {
+            ServerEvent::IdrRequested { eye, frame_index } => requested = Some((eye, frame_index)),
+            ServerEvent::Feedback(FeedbackRecord::FrameTimes(frame_times))
+                if frame_times.frame_index == lost =>
+            {
+                times = Some(frame_times);
+            }
+            _ => {}
+        }
+        (requested.is_some() && times.is_some()).then_some(())
+    });
+    assert_eq!(requested, Some((Eye::Right, Some(lost))));
+    assert!(session.receivers.right.try_recv().is_err());
+    // The client reported the frame as received but never reassembled.
+    let times = times.expect("feedback arrived");
+    assert!(times.first_shard_received.is_some());
+    assert_eq!(times.reassembled, None);
+
+    let frame = session.round_trip(Eye::Right, &metadata(2, true), &bitstream(50_000, 2));
+    assert_eq!(frame.frame_index, lost + 1);
+}
+
+#[test]
+fn silent_link_is_reported_lost() {
+    let link = Link::new(6, |_| {});
+    let session = link.session();
+    let silenced = Instant::now();
+    link.tcp.set_stalled(true);
+    link.udp.set_blackhole(true);
+    wait_for(&session.events, "link loss on the server", |event| {
+        matches!(event, ServerEvent::LinkLost).then_some(())
+    });
+    let server_after = silenced.elapsed();
+    wait_for(
+        &session.receivers.events,
+        "link loss on the client",
+        |event| matches!(event, ClientEvent::LinkLost).then_some(()),
+    );
+    let client_after = silenced.elapsed();
+    for elapsed in [server_after, client_after] {
+        assert!(
+            (Duration::from_millis(1400)..Duration::from_millis(3000)).contains(&elapsed),
+            "link loss reported after {elapsed:?}"
+        );
+    }
+    // Frames are dropped while the link is down.
+    session
+        .server
+        .send_frame(Eye::Left, &metadata(0, true), &bitstream(1000, 0))
+        .expect("dropped without error");
+}
+
+#[test]
+fn client_resumes_within_the_grace_period() {
+    let link = Link::new(7, |_| {});
+    let session = link.session();
+    let first = session.round_trip(Eye::Left, &metadata(0, true), &bitstream(20_000, 0));
+
+    link.tcp.set_stalled(true);
+    link.udp.set_blackhole(true);
+    wait_for(&session.events, "link loss", |event| {
+        matches!(event, ServerEvent::LinkLost).then_some(())
+    });
+    link.tcp.set_stalled(false);
+    link.udp.set_blackhole(false);
+
+    wait_for(&session.events, "the resume", |event| {
+        matches!(event, ServerEvent::Resumed).then_some(())
+    });
+    let resumed = wait_for(
+        &session.receivers.events,
+        "the resume",
+        |event| match event {
+            ClientEvent::Connected { resumed, .. } => Some(resumed),
+            _ => None,
+        },
+    );
+    assert!(resumed);
+
+    // Frame indexes continue and the client waits for a keyframe.
+    session
+        .server
+        .send_frame(Eye::Left, &metadata(1, false), &bitstream(20_000, 1))
+        .expect("frame sent");
+    let frame = session.round_trip(Eye::Left, &metadata(2, true), &bitstream(20_000, 2));
+    assert_eq!(frame.frame_index, first.frame_index + 2);
+}
+
+#[test]
+fn cut_connection_resumes_at_once() {
+    let link = Link::new(8, |_| {});
+    let session = link.session();
+    let cut = Instant::now();
+    link.tcp.cut();
+    wait_for(&session.events, "the resume", |event| {
+        matches!(event, ServerEvent::Resumed).then_some(())
+    });
+    assert!(
+        cut.elapsed() < Duration::from_secs(1),
+        "took {:?}",
+        cut.elapsed()
+    );
+    session.round_trip(Eye::Right, &metadata(0, true), &bitstream(5000, 0));
+}
+
+#[test]
+fn session_ends_when_the_grace_period_runs_out() {
+    let link = Link::new(9, |config| config.grace_period = Duration::from_secs(1));
+    let session = link.session();
+    link.tcp.set_stalled(true);
+    link.udp.set_blackhole(true);
+    let cause = wait_for(
+        &session.events,
+        "the end of the session",
+        |event| match event {
+            ServerEvent::Closed(cause) => Some(cause),
+            _ => None,
+        },
+    );
+    assert_eq!(cause, CloseCause::LinkLost);
+    assert!(matches!(
+        session
+            .server
+            .send_frame(Eye::Left, &metadata(0, true), &[0; 10]),
+        Err(Error::SessionClosed)
+    ));
+
+    // The client's token no longer names a session, so it gets a new one.
+    link.tcp.set_stalled(false);
+    link.udp.set_blackhole(false);
+    let incoming = link.server.accept().expect("client comes back");
+    let (_session, _events) = incoming.accept(settings()).expect("new session");
+    let resumed = wait_for(
+        &session.receivers.events,
+        "the new session",
+        |event| match event {
+            ClientEvent::Connected { resumed, .. } => Some(resumed),
+            _ => None,
+        },
+    );
+    assert!(!resumed);
+}
+
+#[test]
+fn new_headset_replaces_a_session_waiting_for_its_client() {
+    let link = Link::new(14, |_| {});
+    let session = link.session();
+    link.tcp.set_stalled(true);
+    link.udp.set_blackhole(true);
+    wait_for(&session.events, "link loss", |event| {
+        matches!(event, ServerEvent::LinkLost).then_some(())
+    });
+    // A second headset reaches the server directly, without a token.
+    let mut config = link.client_config();
+    config.server = link.server.local_addr();
+    let (_other, _receivers) = kestrel_transport::Client::connect(config).expect("client starts");
+    let incoming = link.server.accept().expect("second headset arrives");
+    let cause = wait_for(
+        &session.events,
+        "the end of the first session",
+        |event| match event {
+            ServerEvent::Closed(cause) => Some(cause),
+            _ => None,
+        },
+    );
+    assert_eq!(cause, CloseCause::Replaced);
+    incoming.accept(settings()).expect("second session starts");
+}
+
+#[test]
+fn second_headset_is_turned_away_while_one_streams() {
+    let link = Link::new(10, |_| {});
+    let _session = link.session();
+    let mut config = link.client_config();
+    config.reconnect_window = Duration::from_millis(500);
+    let (_other, receivers) = kestrel_transport::Client::connect(config).expect("client starts");
+    let cause = wait_for(&receivers.events, "the refusal", |event| match event {
+        ClientEvent::Closed(cause) => Some(cause),
+        _ => None,
+    });
+    assert!(matches!(
+        cause,
+        CloseCause::Peer {
+            reason: CloseReason::BUSY,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn closing_either_side_ends_the_session() {
+    let link = Link::new(11, |_| {});
+    let session = link.session();
+    session.client.close();
+    let cause = wait_for(
+        &session.events,
+        "the end of the session",
+        |event| match event {
+            ServerEvent::Closed(cause) => Some(cause),
+            _ => None,
+        },
+    );
+    assert!(matches!(
+        cause,
+        CloseCause::Peer {
+            reason: CloseReason::NORMAL,
+            ..
+        }
+    ));
+
+    let session = link.session();
+    session.server.close();
+    let cause = wait_for(
+        &session.receivers.events,
+        "the end of the session",
+        |event| match event {
+            ClientEvent::Closed(cause) => Some(cause),
+            _ => None,
+        },
+    );
+    assert!(matches!(
+        cause,
+        CloseCause::Peer {
+            reason: CloseReason::NORMAL,
+            ..
+        }
+    ));
+    assert!(matches!(
+        session.client.send_input(&[]),
+        Err(Error::SessionClosed)
+    ));
+}
+
+#[test]
+fn input_feedback_and_haptics_cross_the_link() {
+    let link = Link::new(12, |_| {});
+    let session = link.session();
+    let pose = Pose {
+        orientation: [0.0, 0.6, 0.0, 0.8],
+        position: [0.0, 1.7, 0.0],
+    };
+    let records = [
+        InputRecord::HeadPose(HeadPose {
+            time: 1_000,
+            flags: PoseFlags::ORIENTATION_VALID | PoseFlags::POSITION_VALID,
+            pose,
+            velocity: Velocity::default(),
+        }),
+        InputRecord::ControllerInput(ControllerInput {
+            time: 1_001,
+            hand: Hand::Right,
+            buttons: Buttons::PRIMARY_CLICK | Buttons::TRIGGER_TOUCH,
+            trigger: 0.75,
+            squeeze: 0.0,
+            thumbstick: [0.5, -0.5],
+        }),
+    ];
+    session.client.send_input(&records).expect("input sent");
+    for expected in records {
+        let received = wait_for(&session.events, "input", |event| match event {
+            ServerEvent::Input(record) => Some(record),
+            _ => None,
+        });
+        assert_eq!(received, expected);
+    }
+
+    let frame = session.round_trip(Eye::Left, &metadata(0, true), &bitstream(3000, 0));
+    let automatic = wait_for(&session.events, "receive feedback", |event| match event {
+        ServerEvent::Feedback(FeedbackRecord::FrameTimes(times)) => Some(times),
+        _ => None,
+    });
+    assert_eq!(automatic, frame.frame_times());
+    let decoded = FrameTimes {
+        decode_start: NonZeroI64::new(frame.reassembled + 100),
+        decode_end: NonZeroI64::new(frame.reassembled + 2_000_000),
+        ..frame.frame_times()
+    };
+    session
+        .client
+        .send_frame_times(decoded)
+        .expect("feedback sent");
+    let received = wait_for(&session.events, "decode feedback", |event| match event {
+        ServerEvent::Feedback(FeedbackRecord::FrameTimes(times)) if times.decode_end.is_some() => {
+            Some(times)
+        }
+        _ => None,
+    });
+    assert_eq!(received, decoded);
+
+    let haptics = Haptics {
+        hand: Hand::Left,
+        duration_ns: 20_000_000,
+        frequency_hz: 160.0,
+        amplitude: 0.5,
+    };
+    session
+        .server
+        .send_haptics(&[haptics])
+        .expect("haptics sent");
+    let received = wait_for(&session.receivers.events, "haptics", |event| match event {
+        ClientEvent::Haptics(haptics) => Some(haptics),
+        _ => None,
+    });
+    assert_eq!(received, haptics);
+
+    session
+        .client
+        .request_idr(Eye::Right, None)
+        .expect("request sent");
+    let requested = wait_for(&session.events, "an IDR request", |event| match event {
+        ServerEvent::IdrRequested { eye, frame_index } => Some((eye, frame_index)),
+        _ => None,
+    });
+    assert_eq!(requested, (Eye::Right, None));
+}
+
+#[test]
+fn clock_sync_converges_through_a_delayed_link() {
+    const AHEAD_NS: i64 = 7_000_000_000;
+    const ONE_WAY: Duration = Duration::from_millis(15);
+    let link = Link::new(13, |_| {});
+    let impairment = Impairment {
+        delay: ONE_WAY,
+        jitter: Duration::from_millis(3),
+        ..Impairment::default()
+    };
+    link.udp.set_upstream(impairment);
+    link.udp.set_downstream(impairment);
+    let mut config = link.client_config();
+    config.clock = XrClock::new(|| monotonic_ns().cast_signed() + AHEAD_NS);
+    let (client, receivers) = link.connect(config);
+    let (session, _events) = link
+        .server
+        .accept()
+        .expect("client arrives")
+        .accept(settings())
+        .expect("session starts");
+    wait_for(&receivers.events, "the session", |event| {
+        matches!(event, ClientEvent::Connected { .. }).then_some(())
+    });
+    std::thread::sleep(Duration::from_millis(1500));
+
+    let offset = session.clock_offset().expect("clock synced");
+    let error_ns = (offset.offset_ns - AHEAD_NS).abs();
+    eprintln!(
+        "server offset error {error_ns} ns, round trip {} ns",
+        offset.round_trip_ns
+    );
+    assert!(error_ns < 2_000_000, "offset is off by {error_ns} ns");
+    assert!(offset.round_trip_ns >= 30_000_000);
+    let now = monotonic_ns();
+    assert_eq!(offset.to_server_ns(offset.to_xr_time(now)), now);
+
+    // The client's estimate trails by the one-way delay (protocol.md v0
+    // sends it no round trip).
+    let xr_now = monotonic_ns().cast_signed() + AHEAD_NS;
+    let true_server = monotonic_ns();
+    let estimate = client.to_server_ns(xr_now).expect("queries arrived");
+    let behind = Duration::from_nanos(true_server.saturating_sub(estimate));
+    eprintln!("client estimate behind by {behind:?}");
+    assert!(
+        (Duration::from_millis(14)..Duration::from_millis(19)).contains(&behind),
+        "client estimate is behind by {behind:?}"
+    );
+}
