@@ -209,7 +209,8 @@ impl Client {
     fn take_due(&mut self, index: usize, timing: &FrameTiming) -> Option<EyeFrame> {
         let due_by = timing.predicted_display_time + timing.predicted_display_period_ns / 2;
         let untrusted_after = timing.predicted_display_time + MAX_WAIT_NS;
-        let mut due = Vec::new();
+        let mut newest = None;
+        let mut superseded = Vec::new();
         {
             let mut slot = self.eyes[index]
                 .slot
@@ -219,11 +220,10 @@ impl Client {
                 let display_time = frame.metadata.display_time;
                 display_time <= due_by || display_time > untrusted_after
             }) {
-                due.push(frame);
+                superseded.extend(newest.replace(frame));
             }
         }
-        let newest = due.pop();
-        for frame in due {
+        for frame in superseded {
             self.records.push(FrameRecord {
                 eye: frame.eye,
                 frame_index: frame.frame_index,
