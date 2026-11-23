@@ -128,12 +128,35 @@ impl Telemetry {
     }
 
     /// Logs the summary and starts a new window once five seconds have
-    /// passed since the last one.
+    /// passed since the last one. Windows without frames are not logged.
     pub fn report_if_due(&mut self, now_ns: u64) {
         let elapsed_ns = now_ns.saturating_sub(self.window_start_ns);
         if elapsed_ns < REPORT_INTERVAL_NS {
             return;
         }
+        if self.frames > 0 {
+            self.log(elapsed_ns);
+        }
+        self.window_start_ns = now_ns;
+        self.frames = 0;
+        self.bytes = 0;
+        let [left, right] = &mut self.encode;
+        for series in [
+            &mut self.commit_to_encode,
+            left,
+            right,
+            &mut self.gpu_encode,
+            &mut self.send,
+            &mut self.commit_to_sent,
+            &mut self.commit_to_received,
+            &mut self.decode,
+            &mut self.commit_to_decoded,
+        ] {
+            series.clear();
+        }
+    }
+
+    fn log(&mut self, elapsed_ns: u64) {
         #[expect(
             clippy::cast_precision_loss,
             reason = "frame counts and byte totals over five seconds fit an f64"
@@ -159,23 +182,6 @@ impl Telemetry {
             commit_to_decoded = %Percentiles::of(&mut self.commit_to_decoded),
             "stream timing, p50/p99 in ms"
         );
-        self.window_start_ns = now_ns;
-        self.frames = 0;
-        self.bytes = 0;
-        let [left, right] = &mut self.encode;
-        for series in [
-            &mut self.commit_to_encode,
-            left,
-            right,
-            &mut self.gpu_encode,
-            &mut self.send,
-            &mut self.commit_to_sent,
-            &mut self.commit_to_received,
-            &mut self.decode,
-            &mut self.commit_to_decoded,
-        ] {
-            series.clear();
-        }
     }
 }
 
