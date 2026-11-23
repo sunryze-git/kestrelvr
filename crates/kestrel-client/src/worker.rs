@@ -1,0 +1,349 @@
+//! One decoder thread per eye. It takes reassembled frames from the
+//! transport, decodes them and leaves the newest in a slot for the render
+//! loop.
+
+use std::collections::VecDeque;
+use std::num::NonZeroI64;
+use std::panic;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use std::{fmt, mem};
+
+use kestrel_decode::{AccessUnit, Codec, DecodeError, DecodedFrame, Decoder};
+use kestrel_proto::feedback::FrameTimes;
+use kestrel_proto::frame::{FrameFlags, FrameMetadata};
+use kestrel_transport::{Eye, ReceivedFrame, XrClock};
+
+use crate::client::DecoderFactory;
+use crate::sink::EyeFrame;
+use crate::stats::{FrameOutcome, FrameRecord};
+
+/// How often a waiting worker checks whether it should stop.
+const POLL: Duration = Duration::from_millis(20);
+
+/// A jump in frame index larger than this is a new stream, not lost frames.
+const MAX_GAP: u32 = 100_000;
+
+/// Frames in the decoder without output before the oldest counts as
+/// skipped. Hardware decoders hold a few; a decoder waiting for a keyframe
+/// holds none but returns nothing either.
+const MAX_PENDING: usize = 16;
+
+/// The newest decoded frame of one eye, not yet presented.
+pub(crate) type Slot = Arc<Mutex<Option<EyeFrame>>>;
+
+/// What workers tell the render loop.
+#[derive(Debug)]
+pub(crate) enum Report {
+    Record(FrameRecord),
+    /// The decoder failed in a way a keyframe does not fix. The worker has
+    /// stopped decoding.
+    Failed(Eye, DecodeError),
+}
+
+/// What a worker needs from the client.
+#[derive(Clone)]
+pub(crate) struct Shared {
+    pub transport: Arc<kestrel_transport::Client>,
+    pub clock: XrClock,
+    pub decoders: DecoderFactory,
+    pub reports: Sender<Report>,
+}
+
+impl fmt::Debug for Shared {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Shared")
+            .field("transport", &self.transport)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A running decoder thread.
+#[derive(Debug)]
+pub(crate) struct Worker {
+    stop: Arc<AtomicBool>,
+    recycle: Sender<DecodedFrame>,
+    generation: u64,
+    thread: JoinHandle<()>,
+}
+
+impl Worker {
+    /// Starts decoding `frames` of `eye` with a new decoder for `codec`.
+    pub fn spawn(
+        eye: Eye,
+        codec: Codec,
+        frames: Arc<Mutex<Receiver<ReceivedFrame>>>,
+        slot: Slot,
+        shared: Shared,
+        generation: u64,
+    ) -> std::io::Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (recycle, recycled) = mpsc::channel();
+        let thread = thread::Builder::new()
+            .name(format!("kestrel-decode-{eye:?}").to_lowercase())
+            .spawn({
+                let stop = Arc::clone(&stop);
+                move || {
+                    let mut state = DecodeLoop {
+                        eye,
+                        generation,
+                        shared,
+                        slot,
+                        pending: VecDeque::new(),
+                        next_index: None,
+                        output: Vec::new(),
+                    };
+                    // Held until the thread ends; the next worker waits for it.
+                    let frames = frames.lock().unwrap_or_else(PoisonError::into_inner);
+                    state.run(codec, &frames, &recycled, &stop);
+                }
+            })?;
+        Ok(Self {
+            stop,
+            recycle,
+            generation,
+            thread,
+        })
+    }
+
+    /// Hands a presented frame back to the decoder that made it.
+    pub fn recycle(&self, frame: EyeFrame) {
+        if frame.generation == self.generation {
+            let _ = self.recycle.send(frame.decoded);
+        }
+    }
+
+    /// Stops the thread and waits for it.
+    pub fn stop(self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Err(payload) = self.thread.join() {
+            panic::resume_unwind(payload);
+        }
+    }
+}
+
+/// What the client knows about a frame apart from its pixels.
+#[derive(Clone, Copy)]
+struct FrameInfo {
+    frame_index: u32,
+    metadata: FrameMetadata,
+    times: FrameTimes,
+}
+
+struct DecodeLoop {
+    eye: Eye,
+    generation: u64,
+    shared: Shared,
+    slot: Slot,
+    /// Frames inside the decoder, in decode order, which is also output
+    /// order: KestrelVR streams have no B-frames.
+    pending: VecDeque<FrameInfo>,
+    next_index: Option<u32>,
+    output: Vec<DecodedFrame>,
+}
+
+impl DecodeLoop {
+    fn run(
+        &mut self,
+        codec: Codec,
+        frames: &Receiver<ReceivedFrame>,
+        recycled: &Receiver<DecodedFrame>,
+        stop: &AtomicBool,
+    ) {
+        let mut decoder = match (self.shared.decoders)(codec) {
+            Ok(decoder) => decoder,
+            Err(error) => {
+                self.report(Report::Failed(self.eye, error));
+                return;
+            }
+        };
+        while !stop.load(Ordering::Relaxed) {
+            for frame in recycled.try_iter() {
+                decoder.recycle(frame);
+            }
+            let frame = match frames.recv_timeout(POLL) {
+                Ok(frame) => frame,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return,
+            };
+            if let Err(error) = self.decode(decoder.as_mut(), &frame) {
+                self.report(Report::Failed(self.eye, error));
+                return;
+            }
+        }
+    }
+
+    fn decode(
+        &mut self,
+        decoder: &mut dyn Decoder,
+        frame: &ReceivedFrame,
+    ) -> Result<(), DecodeError> {
+        self.record_gap(frame.frame_index);
+        if self.pending.len() == MAX_PENDING
+            && let Some(oldest) = self.pending.pop_front()
+        {
+            self.finish(oldest, FrameOutcome::Skipped);
+        }
+        let mut times = frame.frame_times();
+        times.decode_start = NonZeroI64::new(self.shared.clock.now());
+        self.pending.push_back(FrameInfo {
+            frame_index: frame.frame_index,
+            metadata: frame.metadata,
+            times,
+        });
+        let unit = AccessUnit {
+            frame_id: frame.frame_index.into(),
+            timestamp_us: u64::try_from(frame.metadata.display_time / 1000).unwrap_or(0),
+            data: frame.bitstream(),
+        };
+        match decoder.decode(&unit, &mut self.output) {
+            Ok(()) => {}
+            Err(DecodeError::NeedKeyframe { reason, .. }) => {
+                tracing::info!(
+                    "{:?} eye frame {} cannot be decoded ({reason}); asking for a keyframe",
+                    self.eye,
+                    frame.frame_index
+                );
+                if let Err(error) = self
+                    .shared
+                    .transport
+                    .request_idr(self.eye, Some(frame.frame_index))
+                {
+                    tracing::debug!("keyframe request not sent: {error}");
+                }
+                // The decoder has dropped every frame it held.
+                let failed = self.pending.pop_back();
+                self.skip_pending_before(None);
+                if let Some(failed) = failed {
+                    self.finish(failed, FrameOutcome::Undecodable);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        for decoded in mem::take(&mut self.output) {
+            if let Some(superseded) = self.deliver(decoded) {
+                decoder.recycle(superseded);
+            }
+        }
+        Ok(())
+    }
+
+    /// Records the frames the transport never delivered.
+    fn record_gap(&mut self, frame_index: u32) {
+        if let Some(expected) = self.next_index {
+            let gap = frame_index.wrapping_sub(expected);
+            if gap < MAX_GAP {
+                for offset in 0..gap {
+                    self.lost(expected.wrapping_add(offset));
+                }
+            }
+        }
+        self.next_index = Some(frame_index.wrapping_add(1));
+    }
+
+    fn lost(&self, frame_index: u32) {
+        self.report(Report::Record(FrameRecord {
+            eye: self.eye,
+            frame_index,
+            outcome: FrameOutcome::Lost,
+            keyframe: false,
+            display_time: None,
+            times: FrameTimes {
+                stream: self.eye.stream(),
+                frame_index,
+                first_shard_received: None,
+                reassembled: None,
+                decode_start: None,
+                decode_end: None,
+                composited: None,
+                displayed: None,
+            },
+        }));
+    }
+
+    /// Records frames before `frame_index`, or every pending frame, as
+    /// dropped by the decoder.
+    fn skip_pending_before(&mut self, frame_index: Option<u32>) {
+        while let Some(skipped) = self
+            .pending
+            .pop_front_if(|front| frame_index.is_none_or(|index| front.frame_index != index))
+        {
+            self.finish(skipped, FrameOutcome::Skipped);
+        }
+    }
+
+    /// Puts a decoded frame in the slot and returns the unpresented frame it
+    /// replaced, for recycling.
+    fn deliver(&mut self, decoded: DecodedFrame) -> Option<DecodedFrame> {
+        let Ok(frame_index) = u32::try_from(decoded.frame_id) else {
+            return Some(decoded);
+        };
+        self.skip_pending_before(Some(frame_index));
+        let Some(mut info) = self.pending.pop_front() else {
+            tracing::warn!(
+                "{:?} decoder returned unknown frame {frame_index}",
+                self.eye
+            );
+            return Some(decoded);
+        };
+        info.times.decode_start = NonZeroI64::new(self.xr_time_at(decoded.decode_start));
+        info.times.decode_end = NonZeroI64::new(self.xr_time_at(decoded.decode_end));
+        let frame = EyeFrame {
+            eye: self.eye,
+            frame_index,
+            metadata: info.metadata,
+            decoded,
+            times: info.times,
+            generation: self.generation,
+        };
+        let replaced = self
+            .slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(frame)?;
+        self.finish(
+            FrameInfo {
+                frame_index: replaced.frame_index,
+                metadata: replaced.metadata,
+                times: replaced.times,
+            },
+            FrameOutcome::Superseded,
+        );
+        (replaced.generation == self.generation).then_some(replaced.decoded)
+    }
+
+    /// Reports a frame that will not be presented to the server and the
+    /// application. The transport has already reported the receive stages
+    /// of skipped frames, and they have nothing to add.
+    fn finish(&self, mut frame: FrameInfo, outcome: FrameOutcome) {
+        if outcome == FrameOutcome::Skipped {
+            frame.times.decode_start = None;
+        } else if let Err(error) = self.shared.transport.send_frame_times(frame.times) {
+            tracing::debug!("frame times not sent: {error}");
+        }
+        self.report(Report::Record(FrameRecord {
+            eye: self.eye,
+            frame_index: frame.frame_index,
+            outcome,
+            keyframe: frame.metadata.flags.contains(FrameFlags::KEYFRAME),
+            display_time: Some(frame.metadata.display_time),
+            times: frame.times,
+        }));
+    }
+
+    fn report(&self, report: Report) {
+        let _ = self.shared.reports.send(report);
+    }
+
+    /// The `XrTime` of an `Instant` in the past.
+    fn xr_time_at(&self, instant: Instant) -> i64 {
+        let ago = Instant::now().saturating_duration_since(instant);
+        self.shared
+            .clock
+            .now()
+            .saturating_sub(i64::try_from(ago.as_nanos()).unwrap_or(i64::MAX))
+    }
+}

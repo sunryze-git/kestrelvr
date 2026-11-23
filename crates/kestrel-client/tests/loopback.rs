@@ -1,0 +1,363 @@
+//! The client core against a transport server on 127.0.0.1, with a decoder
+//! that reads a made-up bitstream: `K` starts a keyframe, `P` a delta frame
+//! and `X` a frame the decoder rejects.
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use kestrel_client::{
+    Client, EyeView, FrameOutcome, FrameRecord, FrameSink, FrameTiming, PoseSource, SinkError,
+    State,
+};
+use kestrel_decode::{AccessUnit, DecodeError, DecodedFrame, Decoder, FrameStorage, Nv12Planes};
+use kestrel_netsim::TcpProxy;
+use kestrel_proto::control::{
+    BitrateMode, Capabilities, Codec, CodecSet, FecSet, Settings, TrackingSet,
+};
+use kestrel_proto::feedback::{FeedbackRecord, FrameTimes};
+use kestrel_proto::frame::{FrameFlags, FrameMetadata};
+use kestrel_proto::input::{HeadPose, InputRecord};
+use kestrel_proto::{Fov, Pose, PoseFlags, Velocity, ViewSize};
+use kestrel_transport::{
+    ClientConfig, Eye, Server, ServerConfig, ServerEvent, ServerSession, XrClock,
+};
+
+const TIMEOUT: Duration = Duration::from_secs(15);
+
+struct FakeDecoder {
+    awaiting_keyframe: bool,
+}
+
+impl Decoder for FakeDecoder {
+    fn decode(
+        &mut self,
+        unit: &AccessUnit<'_>,
+        output: &mut Vec<DecodedFrame>,
+    ) -> Result<(), DecodeError> {
+        let start = Instant::now();
+        match unit.data.first() {
+            Some(b'K') => self.awaiting_keyframe = false,
+            _ if self.awaiting_keyframe => return Ok(()),
+            Some(b'P') => {}
+            _ => {
+                self.awaiting_keyframe = true;
+                return Err(DecodeError::NeedKeyframe {
+                    frame_id: unit.frame_id,
+                    reason: "test corruption".into(),
+                });
+            }
+        }
+        output.push(DecodedFrame {
+            frame_id: unit.frame_id,
+            timestamp_us: unit.timestamp_us,
+            width: 2,
+            height: 2,
+            decode_start: start,
+            decode_end: Instant::now(),
+            storage: FrameStorage::Cpu(Nv12Planes {
+                y: vec![0; 4],
+                uv: vec![128; 2],
+                y_stride: 2,
+                uv_stride: 2,
+            }),
+        });
+        Ok(())
+    }
+
+    fn flush(&mut self, _output: &mut Vec<DecodedFrame>) -> Result<(), DecodeError> {
+        self.awaiting_keyframe = true;
+        Ok(())
+    }
+}
+
+/// Paces at 500 Hz and remembers which frames it showed.
+#[derive(Default)]
+struct RecordingSink {
+    shown: Vec<(Eye, u32)>,
+    refresh_millihertz: Option<u32>,
+}
+
+impl FrameSink for RecordingSink {
+    fn set_refresh_rate(&mut self, millihertz: u32) {
+        self.refresh_millihertz = Some(millihertz);
+    }
+
+    fn wait_frame(&mut self) -> Result<FrameTiming, SinkError> {
+        thread::sleep(Duration::from_millis(2));
+        Ok(FrameTiming {
+            predicted_display_time: XrClock::monotonic().now() + 1_000_000,
+        })
+    }
+
+    fn present(
+        &mut self,
+        _timing: &FrameTiming,
+        eyes: [Option<EyeView<'_>>; 2],
+    ) -> Result<i64, SinkError> {
+        for view in eyes.into_iter().flatten().filter(|view| view.is_new) {
+            assert_eq!(view.frame.decoded.width, 2);
+            self.shown.push((view.frame.eye, view.frame.frame_index));
+        }
+        Ok(XrClock::monotonic().now())
+    }
+}
+
+struct StillHead;
+
+impl PoseSource for StillHead {
+    fn sample(&mut self, time: i64, records: &mut Vec<InputRecord>) {
+        records.push(InputRecord::HeadPose(HeadPose {
+            time,
+            flags: PoseFlags::ORIENTATION_VALID | PoseFlags::POSITION_VALID,
+            pose: Pose {
+                orientation: [0.0, 0.0, 0.0, 1.0],
+                position: [0.0, 1.6, 0.0],
+            },
+            velocity: Velocity::default(),
+        }));
+    }
+}
+
+fn loopback() -> SocketAddr {
+    SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)
+}
+
+fn capabilities() -> Capabilities {
+    Capabilities {
+        codecs: CodecSet::H265,
+        fec: FecSet::REED_SOLOMON_GF8,
+        tracking: TrackingSet::empty(),
+    }
+}
+
+/// A server, a client core reaching it through a TCP relay, and the
+/// accepted session.
+struct Harness {
+    _server: Server,
+    tcp: TcpProxy,
+    session: ServerSession,
+    events: Receiver<ServerEvent>,
+    client: Client,
+    sink: RecordingSink,
+    records: Vec<FrameRecord>,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let server = Server::bind(ServerConfig::new(loopback(), capabilities())).expect("binds");
+        let tcp = TcpProxy::new(server.local_addr()).expect("relay binds");
+        let mut config = ClientConfig::new(
+            tcp.addr(),
+            capabilities(),
+            ViewSize {
+                width: 64,
+                height: 64,
+            },
+            vec![90_000],
+        );
+        config.udp_bind = loopback();
+        let client = Client::connect(
+            config,
+            Arc::new(|_| {
+                Ok(Box::new(FakeDecoder {
+                    awaiting_keyframe: true,
+                }) as Box<dyn Decoder>)
+            }),
+        )
+        .expect("client starts");
+        let (session, events) = server
+            .accept()
+            .expect("client arrives")
+            .accept(Settings {
+                codec: Some(Codec::H265),
+                view_size: Some(ViewSize {
+                    width: 64,
+                    height: 64,
+                }),
+                refresh_millihertz: Some(90_000),
+                bitrate_bps: Some(10_000_000),
+                bitrate_mode: Some(BitrateMode::Fixed),
+            })
+            .expect("session starts");
+        let mut harness = Self {
+            _server: server,
+            tcp,
+            session,
+            events,
+            client,
+            sink: RecordingSink::default(),
+            records: Vec::new(),
+        };
+        harness.run_until("the session", |harness| {
+            matches!(harness.client.state(), State::Streaming(_))
+        });
+        harness
+    }
+
+    fn send(&self, eye: Eye, kind: u8) -> u32 {
+        let metadata = FrameMetadata {
+            display_time: XrClock::monotonic().now(),
+            view_pose: Pose::default(),
+            fov: Fov::default(),
+            flags: if kind == b'K' {
+                FrameFlags::KEYFRAME
+            } else {
+                FrameFlags::empty()
+            },
+        };
+        self.session
+            .send_frame(eye, &metadata, &[kind; 3000])
+            .expect("frame sent")
+    }
+
+    /// Runs the render loop until `done` holds.
+    fn run_until(&mut self, what: &str, mut done: impl FnMut(&Self) -> bool) {
+        let deadline = Instant::now() + TIMEOUT;
+        while !done(self) {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            self.client
+                .run_frame(&mut self.sink, &mut StillHead)
+                .expect("the render loop runs");
+            self.records.extend(self.client.take_records());
+        }
+    }
+
+    fn outcome(&self, eye: Eye, frame_index: u32) -> Option<FrameOutcome> {
+        self.records
+            .iter()
+            .find(|record| record.eye == eye && record.frame_index == frame_index)
+            .map(|record| record.outcome)
+    }
+
+    fn wait_for_server<T>(&self, what: &str, mut pick: impl FnMut(ServerEvent) -> Option<T>) -> T {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let event = self
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+            if let Some(picked) = pick(event) {
+                return picked;
+            }
+        }
+    }
+}
+
+#[test]
+fn presents_frames_and_reports_their_stages() {
+    let mut harness = Harness::new();
+    assert_eq!(harness.sink.refresh_millihertz, Some(90_000));
+    for index in 0..10 {
+        for eye in Eye::BOTH {
+            let kind = if index == 0 { b'K' } else { b'P' };
+            harness.send(eye, kind);
+        }
+        // One frame per present, so none is superseded.
+        harness.run_until("the frame", |harness| {
+            Eye::BOTH
+                .iter()
+                .all(|&eye| harness.outcome(eye, index).is_some())
+        });
+    }
+    for eye in Eye::BOTH {
+        for index in 0..10 {
+            assert_eq!(harness.outcome(eye, index), Some(FrameOutcome::Presented));
+        }
+    }
+    let record = harness.records.first().expect("a record");
+    assert!(record.keyframe);
+    assert!(record.decode_time().is_some());
+    assert!(record.latency().is_some());
+
+    let complete = |times: &FrameTimes| {
+        times.first_shard_received.is_some()
+            && times.reassembled.is_some()
+            && times.decode_start.is_some()
+            && times.decode_end.is_some()
+            && times.composited.is_some()
+            && times.displayed.is_some()
+    };
+    harness.wait_for_server("full frame times", |event| match event {
+        ServerEvent::Feedback(FeedbackRecord::FrameTimes(times)) => complete(&times).then_some(()),
+        _ => None,
+    });
+    harness.wait_for_server("a head pose", |event| {
+        matches!(event, ServerEvent::Input(InputRecord::HeadPose(_))).then_some(())
+    });
+}
+
+#[test]
+fn decoder_error_asks_for_a_keyframe_and_recovers() {
+    let mut harness = Harness::new();
+    let first = harness.send(Eye::Left, b'K');
+    harness.send(Eye::Left, b'P');
+    let corrupt = harness.send(Eye::Left, b'X');
+    let skipped = harness.send(Eye::Left, b'P');
+    let requested = harness.wait_for_server("a keyframe request", |event| match event {
+        ServerEvent::IdrRequested { eye, frame_index } => Some((eye, frame_index)),
+        _ => None,
+    });
+    assert_eq!(requested, (Eye::Left, Some(corrupt)));
+
+    let keyframe = harness.send(Eye::Left, b'K');
+    // Workers report frames they drop on their own, so records can arrive
+    // out of frame order.
+    harness.run_until("the keyframe", |harness| {
+        harness.outcome(Eye::Left, keyframe).is_some()
+            && harness.outcome(Eye::Left, skipped).is_some()
+    });
+    assert_eq!(
+        harness
+            .outcome(Eye::Left, first)
+            .map(FrameOutcome::is_decoded),
+        Some(true)
+    );
+    assert_eq!(
+        harness.outcome(Eye::Left, corrupt),
+        Some(FrameOutcome::Undecodable)
+    );
+    assert_eq!(
+        harness.outcome(Eye::Left, skipped),
+        Some(FrameOutcome::Skipped)
+    );
+    assert_eq!(
+        harness.outcome(Eye::Left, keyframe),
+        Some(FrameOutcome::Presented)
+    );
+    assert!(harness.sink.shown.contains(&(Eye::Left, keyframe)));
+}
+
+#[test]
+fn resumes_after_the_link_drops() {
+    let mut harness = Harness::new();
+    let before = harness.send(Eye::Right, b'K');
+    harness.run_until("the first frame", |harness| {
+        harness.outcome(Eye::Right, before).is_some()
+    });
+
+    harness.tcp.cut();
+    harness.wait_for_server("the resume", |event| {
+        matches!(event, ServerEvent::Resumed).then_some(())
+    });
+    // Frames sent before the client has taken the new connection are lost,
+    // so keep sending keyframes, as a server does after a resume.
+    let deadline = Instant::now() + TIMEOUT;
+    let presented = loop {
+        assert!(Instant::now() < deadline, "no frame after the resume");
+        let index = harness.send(Eye::Right, b'K');
+        let wait_until = Instant::now() + Duration::from_millis(100);
+        harness.run_until("the keyframe", |harness| {
+            harness.outcome(Eye::Right, index).is_some() || Instant::now() > wait_until
+        });
+        if harness.outcome(Eye::Right, index) == Some(FrameOutcome::Presented) {
+            break index;
+        }
+    };
+    assert!(presented > before);
+    harness.run_until("the resumed state", |harness| {
+        matches!(harness.client.state(), State::Streaming(_))
+    });
+}

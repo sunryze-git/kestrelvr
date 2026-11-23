@@ -1,0 +1,87 @@
+# Client
+
+The client is split as [architecture.md](architecture.md) section 7 describes. `kestrel-client` is the platform-independent core. `kestrel-client-linux` builds the `kestrel-client` binary, which shows the stream in a desktop window or runs headless for CI. `kestrel-test-server` stands in for `kestrel-session` until the session streams video: it encodes moving test content with `kestrel-encode` and sends it with `kestrel-transport`.
+
+## Usage
+
+Run inside the dev shell, in release builds for timing work:
+
+```sh
+cargo run --release -p kestrel-test-server -- --listen 127.0.0.1:9870
+cargo run --release -p kestrel-client-linux -- 127.0.0.1:9870 --motion
+```
+
+`kestrel-client <HOST:PORT> [flags]`:
+
+| Flag | Effect |
+|---|---|
+| `--headless` | No window. Prints a summary line every second. |
+| `--frames N` | With `--headless`: exit after the first N frames of each eye. The exit status is nonzero if any of them was not decoded. Gives up after 10 s without frames. |
+| `--stats-json FILE` | One JSON object per frame and eye (JSON Lines): outcome, keyframe flag, the server's display time and the client stage times, all as `XrTime` nanoseconds. |
+| `--motion` | Turn the head 0.35 rad to each side over 8 s instead of holding it still. |
+| `--udp-port PORT` | Bind this local UDP port instead of a free one. |
+| `--advertise-udp-port PORT` | Name this UDP port to the server, for port forwarding or relays. |
+
+In the window, dragging with the left mouse button turns the head, on top of `--motion`. The client keeps reconnecting until it is stopped.
+
+`kestrel-test-server` takes `--listen` (default `0.0.0.0:9870`), `--size` (default `1832x1920`), `--refresh` in Hz (90), `--bitrate` in Mbit/s per eye (30) and `--corrupt-frame INDEX`, which sends that left-eye frame cut to 8 bytes. The content scrolls on its own and moves with the head pose the client sends. The left eye is tinted warm and the right eye cool.
+
+## Core loop
+
+`kestrel_client::Client` owns a `kestrel_transport::Client` and one decoder thread per eye. The platform supplies two traits:
+
+- `FrameSink`: `wait_frame` blocks until the next frame and returns its predicted display time, like `xrWaitFrame`. `present` composes and submits both eyes and returns when composition finished. `set_refresh_rate` passes on the session's refresh rate.
+- `PoseSource`: `sample(time)` appends head pose, and controller records where the source has them, located at `time`.
+
+`Client::run_frame` is one iteration of the render loop, in the order an OpenXR loop needs:
+
+1. Apply transport events. `Connected` restarts both decoders with the session's codec, since each eye restarts at a keyframe. `LinkLost` sets the state to `Reconnecting`; the transport reconnects and resumes in the background. `Closed` stops the decoders and makes this and every later call return `Error::Closed`.
+2. `wait_frame`.
+3. Take the newest decoded frame of each eye. An eye with nothing new shows its previous frame, which stays alive until a newer frame of that eye has been presented, so a GPU sink can keep sampling it.
+4. `present`, then send each new frame's stage times with `send_frame_times`: first shard received, reassembled, decode start and end, composited, and the predicted display time.
+5. Sample the pose at the predicted display time and send it.
+
+Each decoder thread reads reassembled frames from the transport, decodes them and leaves the newest in a slot for the render loop. On `DecodeError::NeedKeyframe` it sends `IdrRequest` for that frame. The decoder then drops frames until a keyframe arrives. A decoded frame that is replaced in the slot before a present counts as superseded, and its times are sent with composition left empty.
+
+Every frame index of each eye gets one `FrameRecord`, which the application takes with `take_records`. The outcome is `presented`, `superseded`, `undecodable`, `skipped` (dropped by the decoder while waiting for a keyframe) or `lost` (a gap in frame indexes: the transport could not reassemble the frame, or the server dropped it while the link was down). `Stats` sums records into a `Summary`: presented frames per eye per second, mean decode time, mean latency and the number of missing frames.
+
+Latency is the display time of the presentation minus the display time the server put in the frame metadata. The test server stamps frames with the time it captured them, so with it this is capture to display. A server that predicts the display time ahead of capture lowers the number, to the prediction error in the ideal case.
+
+## Desktop window
+
+winit runs the event loop on the main thread. The render loop runs on its own thread and draws with softbuffer. The window shows the two eyes side by side, scaled to fit, above a status bar with the connection state, the server address, frames per second, mean decode time, latency and missing frames over the last second. Without frames, the middle of the window says what the client is doing: connecting, waiting for the first keyframe, reconnecting after a lost link, or why it stopped.
+
+NV12 to RGB conversion runs on the CPU (BT.709 full range, the colour space `kestrel-encode` signals). Each window pixel averages a 2x2 luma block at its source position, so the cost follows the window size, and the work is split over up to 8 threads. Release build, Ryzen 7 7800X3D, one 1832x1920 eye:
+
+| Shown at | Median | p95 |
+|---|---|---|
+| 636x666 (1280x720 window) | 0.32 ms | 0.44 ms |
+| 956x1001 | 0.53 ms | 0.56 ms |
+| 1832x1920, unscaled | 1.53 ms | 1.59 ms |
+
+Both eyes at full size take about 3 ms of the 11.1 ms frame at 90 Hz, so a GPU path is not needed for a development tool. In an 8 s run of the window against the test server at 1832x1920 and 90 Hz, it presented 90 frames per second per eye. Converting, drawing and presenting took 0.97 ms median and 2.4 ms at most.
+
+The desktop sinks have no display timing. They pace at the session's refresh rate with a timer, and the predicted display time is the tick time.
+
+Headless against the test server on loopback, release build: 90 presented frames per eye per second, decode 3.7 ms mean (software HEVC, libavcodec), latency 15 ms mean, and 12.5 ms from the first shard to display, most of which is waiting for the next 90 Hz tick.
+
+## Tests
+
+- `crates/kestrel-client/tests/loopback.rs` runs the core against a `kestrel-transport` server with a stand-in decoder: frame times and poses reach the server, a decoder error sends an `IdrRequest` and decoding resumes at the next keyframe, and the session resumes after the TCP connection is cut. These run with plain `cargo test`.
+- `crates/kestrel-client-linux/tests/loopback.rs` runs the `kestrel-client` binary headless against `kestrel-test-server` through `kestrel-netsim` relays. They need a GPU with Vulkan Video H.265 encode, so they are ignored by default:
+
+  ```sh
+  nix develop --command cargo nextest run -p kestrel-client-linux --run-ignored only --test-threads 1
+  ```
+
+  At 0% loss every one of 450 frames per eye is decoded, at least 75% are presented (server and client tick on separate 90 Hz timers, so when their phases nearly match about one frame in ten is superseded), and every presented frame has all stage times. At 2% loss in both directions at least 95% are decoded, keyframe requests are answered, and the stream is decoding at the end. With `--corrupt-frame 100` the left eye reports frame 100 as undecodable, the server receives `IdrRequest` for frame 100, and the next frame is a keyframe the client decodes; the client exits nonzero and names the missing frame.
+
+`kestrel-decode` is built with `opt-level = 3` in dev builds. Unoptimized, its NV12 copy made decoding take 26 ms per frame at 1832x1920, so a debug client fell behind and the transport dropped frames it did not take in time.
+
+## Not done
+
+- OpenXR sink and pose source, and the Android and Frame binaries.
+- Controller poses and input on the desktop; haptics are received and ignored.
+- `SettingsRequest` from the client.
+- Zero-copy GPU presentation of dmabuf and `AHardwareBuffer` frames; the window shows only CPU frames.
+- libavcodec does not flag every corrupt frame. Slice data overwritten with garbage decoded without an error in RADV streams, so the test server cuts the frame short instead. A corrupt frame that decodes is shown as is.
