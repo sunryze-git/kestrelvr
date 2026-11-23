@@ -11,8 +11,10 @@ use kestrel_proto::control::{
     ProtocolVersion, Received, TrackingSet, Welcome,
 };
 use kestrel_transport::{
-    Client, ClientConfig, ClientEvent, CloseCause, Error, Server, ServerConfig,
+    Client, ClientConfig, ClientEvent, ClientKeys, CloseCause, Error, PublicKey, Server,
+    ServerConfig, ServerKeys,
 };
+use tempfile::TempDir;
 
 const NEXT_MAJOR: ProtocolVersion = ProtocolVersion {
     major: ProtocolVersion::CURRENT.major + 1,
@@ -58,7 +60,13 @@ fn receive(stream: &mut TcpStream, buf: &mut Vec<u8>) -> ControlMessage {
     }
 }
 
-fn client_to(server: SocketAddr) -> (Client, Receiver<ClientEvent>) {
+/// A client of a server that only gets as far as `Welcome`, so the key it
+/// trusts does not matter.
+fn client_to(server: SocketAddr) -> (Client, Receiver<ClientEvent>, TempDir) {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let keys = ClientKeys::open(dir.path()).expect("client keys");
+    keys.add_server(&server.to_string(), None, PublicKey([9; 32]))
+        .expect("server stored");
     let mut config = ClientConfig::new(
         server,
         capabilities(),
@@ -67,10 +75,18 @@ fn client_to(server: SocketAddr) -> (Client, Receiver<ClientEvent>) {
             height: 1920,
         },
         vec![90_000],
+        keys,
     );
     config.udp_bind = loopback();
     let (client, receivers) = Client::connect(config).expect("client starts");
-    (client, receivers.events)
+    (client, receivers.events, dir)
+}
+
+fn server() -> (Server, TempDir) {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let keys = ServerKeys::open(dir.path()).expect("server keys");
+    let server = Server::bind(ServerConfig::new(loopback(), capabilities(), keys)).expect("binds");
+    (server, dir)
 }
 
 fn closed(events: &Receiver<ClientEvent>) -> CloseCause {
@@ -83,7 +99,7 @@ fn closed(events: &Receiver<ClientEvent>) -> CloseCause {
 
 #[test]
 fn server_turns_away_a_newer_major_version() {
-    let server = Server::bind(ServerConfig::new(loopback(), capabilities())).expect("binds");
+    let (server, _keys) = server();
     let mut stream = TcpStream::connect(server.local_addr()).expect("connects");
     send(
         &mut stream,
@@ -119,7 +135,7 @@ fn server_turns_away_a_newer_major_version() {
 #[test]
 fn client_stops_when_the_server_reports_a_mismatch() {
     let listener = TcpListener::bind(loopback()).expect("binds");
-    let (_client, events) = client_to(listener.local_addr().expect("addr"));
+    let (_client, events, _keys) = client_to(listener.local_addr().expect("addr"));
     let (mut stream, _) = listener.accept().expect("client connects");
     let hello = receive(&mut stream, &mut Vec::new());
     assert!(
@@ -145,7 +161,7 @@ fn client_stops_when_the_server_reports_a_mismatch() {
 #[test]
 fn client_closes_on_a_welcome_with_another_major_version() {
     let listener = TcpListener::bind(loopback()).expect("binds");
-    let (_client, events) = client_to(listener.local_addr().expect("addr"));
+    let (_client, events, _keys) = client_to(listener.local_addr().expect("addr"));
     let (mut stream, _) = listener.accept().expect("client connects");
     let mut buf = Vec::new();
     receive(&mut stream, &mut buf);
@@ -176,7 +192,7 @@ fn client_closes_on_a_welcome_with_another_major_version() {
 
 #[test]
 fn server_reads_the_version_of_a_hello_it_cannot_decode() {
-    let server = Server::bind(ServerConfig::new(loopback(), capabilities())).expect("binds");
+    let (server, _keys) = server();
     let mut stream = TcpStream::connect(server.local_addr()).expect("connects");
     // A Hello with only the version field, which every major version keeps.
     let mut frame = Vec::new();

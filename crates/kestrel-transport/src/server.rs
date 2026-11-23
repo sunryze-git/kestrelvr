@@ -5,7 +5,9 @@ use std::io::{self, ErrorKind};
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
+use std::sync::mpsc::{
+    self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError,
+};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -13,27 +15,28 @@ use std::time::{Duration, Instant};
 use kestrel_fec::Encoder;
 use kestrel_proto::clock::ClockSync;
 use kestrel_proto::control::{
-    Capabilities, CloseReason, CodecSet, ControlMessage, FecSet, Hello, ProtocolVersion,
-    SessionAccept, SessionToken, Settings, Welcome,
+    AuthMessage, Capabilities, CloseReason, CodecSet, ControlMessage, FecSet, Hello, PairStart,
+    ProtocolVersion, SessionAccept, SessionRequest, SessionToken, Settings, Welcome,
 };
-use kestrel_proto::datagram::{Datagram, ShardHeader, StreamId};
+use kestrel_proto::datagram::{Header, ShardHeader, StreamId, TAG_LEN};
 use kestrel_proto::feedback::{self, FeedbackRecord};
 use kestrel_proto::frame::{FrameFlags, FrameMetadata, FramePayload};
 use kestrel_proto::input::{self, Haptics, InputRecord};
 use kestrel_proto::{Fov, PROTOCOL_MAJOR, Pose};
 
 use crate::clock::{self, ClockOffset, MinWindow};
-use crate::control::{self, ControlLink, Interrupted, LinkEvent, LinkLoss};
+use crate::control::{self, ControlLink, Interrupted, LinkEvent, LinkLoss, Role};
+use crate::keys::{PublicKey, ServerKeys};
+use crate::noise::{self, ConnectionKeys, Responder, Transcript};
+use crate::pairing::{PairingCode, PairingError, PairingRequest, RunFailure, ServerRun};
+use crate::seal::{DatagramOpener, DatagramSealer, Direction, Dropped};
 use crate::time::{monotonic_ns, monotonic_us};
-use crate::udp::{self, PacketCounter};
+use crate::udp;
 use crate::{
-    CloseCause, Error, Eye, LINK_TIMEOUT, MAX_BLOCK_SHARDS, MAX_DATAGRAM, is_complete, lock, spawn,
+    CloseCause, Error, Eye, HANDSHAKE_TIMEOUT, LINK_TIMEOUT, MAX_BLOCK_SHARDS, MAX_DATAGRAM,
+    PAIRING_TIMEOUT, is_complete, lock, spawn,
 };
 
-/// How long a new connection may take to reach `SessionRequest`.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// How often the datagram receiver checks whether the server was dropped.
 /// Events queued for the application before new ones are dropped.
 const EVENT_QUEUE: usize = 1024;
 
@@ -67,11 +70,15 @@ pub struct ServerConfig {
     /// How long a session waits for its client to come back after the link
     /// is lost.
     pub grace_period: Duration,
+    /// The PC's key and its paired headsets.
+    pub keys: ServerKeys,
+    /// What a headset that asks to pair is told while pairing is off.
+    pub pairing_off_detail: String,
 }
 
 impl ServerConfig {
     #[must_use]
-    pub fn new(listen: SocketAddr, capabilities: Capabilities) -> Self {
+    pub fn new(listen: SocketAddr, capabilities: Capabilities, keys: ServerKeys) -> Self {
         Self {
             listen,
             udp_port: 0,
@@ -81,6 +88,8 @@ impl ServerConfig {
             shard_payload: 1200,
             parity_ratio: 0.1,
             grace_period: Duration::from_secs(30),
+            keys,
+            pairing_off_detail: "Pairing is off on this PC.".into(),
         }
     }
 
@@ -144,6 +153,8 @@ impl Server {
             slot: Mutex::new(Slot::Empty),
             stopping: AtomicBool::new(false),
             handshakes: AtomicUsize::new(0),
+            pairing: Mutex::new(None),
+            pairing_busy: AtomicBool::new(false),
         });
         let (sender, incoming) = mpsc::channel();
         let threads = vec![
@@ -189,6 +200,17 @@ impl Server {
         self.incoming.recv().map_err(|_| Error::ServerStopped)?
     }
 
+    /// Turns pairing on until the returned receiver is dropped. Each headset
+    /// that asks to pair arrives there as a [`PairingRequest`], one at a
+    /// time. While pairing is off, headsets that ask are told
+    /// [`ServerConfig::pairing_off_detail`].
+    #[must_use]
+    pub fn accept_pairing(&self) -> Receiver<PairingRequest> {
+        let (requests, receiver) = mpsc::channel();
+        *lock(&self.core.pairing) = Some(requests);
+        receiver
+    }
+
     /// Like [`accept`](Self::accept), but returns `Ok(None)` if no headset
     /// arrives within `timeout`.
     ///
@@ -226,12 +248,14 @@ impl Drop for Server {
     }
 }
 
-/// A headset that completed the handshake and asked for a new session.
-/// Dropping it turns the headset away.
+/// A headset that authenticated and asked for a new session. Dropping it
+/// turns the headset away.
 #[derive(Debug)]
 pub struct Incoming {
     core: Arc<ServerCore>,
     link: Option<(ControlLink, Receiver<LinkEvent>)>,
+    keys: ConnectionKeys,
+    client_key: PublicKey,
     hello: Hello,
     capabilities: Capabilities,
     peer: SocketAddr,
@@ -256,6 +280,12 @@ impl Incoming {
     #[must_use]
     pub fn peer_addr(&self) -> SocketAddr {
         self.peer
+    }
+
+    /// The headset's static key, which it proved it holds.
+    #[must_use]
+    pub fn client_key(&self) -> PublicKey {
+        self.client_key
     }
 
     /// Starts the session with `settings`, which must set every field and
@@ -286,12 +316,12 @@ impl Incoming {
             token: SessionToken(token),
             hello: self.hello.clone(),
             capabilities: self.capabilities,
+            client_key: self.client_key,
             events,
             state: Mutex::new(LinkState::Lost {
                 since: Instant::now(),
-                client_ip: self.client_udp.ip(),
             }),
-            counter: PacketCounter::default(),
+            opener: Mutex::new(None),
             frame_indexes: [AtomicU32::new(0), AtomicU32::new(0)],
             clock: Mutex::new(MinWindow::new()),
             last_datagram_ns: AtomicU64::new(0),
@@ -299,7 +329,7 @@ impl Incoming {
             generations: AtomicU64::new(0),
         });
         let generation = session
-            .connect(link, self.client_udp, false)
+            .connect(link, &self.keys, self.client_udp, false)
             .ok_or(Error::SessionClosed)?;
         *self.core.slot() = Slot::Active(Arc::clone(&session));
         spawn("kestrel-session-timer", {
@@ -387,7 +417,7 @@ impl ServerSession {
         let session = &self.core;
         let server = &session.server;
         let frame_index = session.frame_indexes[eye.index()].fetch_add(1, Ordering::Relaxed);
-        let Some(to) = session.client_udp()? else {
+        let Some((to, sealer)) = session.client_udp()? else {
             return Ok(frame_index);
         };
         let mut payload = FramePayload {
@@ -408,14 +438,16 @@ impl ServerSession {
         let shards = Encoder::new(server.fec)
             .encode(&bytes, ratio)
             .map_err(|_| Error::FrameTooLarge { len })?;
-        let mut datagram =
-            Vec::with_capacity(usize::from(ShardHeader::LEN) + server.fec.shard_payload());
+        let mut datagram = Vec::with_capacity(
+            usize::from(ShardHeader::LEN) + server.fec.shard_payload() + TAG_LEN,
+        );
         let mut first_error = None;
         for shard in shards {
+            let reserved = sealer.reserve().map_err(|_| Error::CountersExhausted)?;
             datagram.clear();
             ShardHeader {
                 stream: eye.stream(),
-                counter: session.counter.next(),
+                counter: reserved.counter,
                 frame_index,
                 block_index: shard.block,
                 shard_index: shard.index,
@@ -425,6 +457,7 @@ impl ServerSession {
             }
             .encode(&mut datagram);
             datagram.extend_from_slice(&shard.payload);
+            reserved.seal(&mut datagram, usize::from(ShardHeader::LEN));
             if let Err(error) = server.udp.send_to(&datagram, to) {
                 first_error.get_or_insert(error);
             }
@@ -443,20 +476,14 @@ impl ServerSession {
     /// Fails if the session has ended or the datagram cannot be sent.
     pub fn send_haptics(&self, haptics: &[Haptics]) -> Result<(), Error> {
         let session = &self.core;
-        let Some(to) = session.client_udp()? else {
+        let Some((to, sealer)) = session.client_udp()? else {
             return Ok(());
         };
-        udp::send_message(
-            &session.server.udp,
-            to,
-            &session.counter,
-            StreamId::INPUT,
-            |body| {
-                haptics
-                    .iter()
-                    .try_for_each(|haptics| InputRecord::Haptics(*haptics).encode(body))
-            },
-        )
+        udp::send_message(&session.server.udp, to, &sealer, StreamId::INPUT, |body| {
+            haptics
+                .iter()
+                .try_for_each(|haptics| InputRecord::Haptics(*haptics).encode(body))
+        })
     }
 
     /// Tells the client which settings are now in effect. Fields left out
@@ -509,6 +536,10 @@ struct ServerCore {
     slot: Mutex<Slot>,
     stopping: AtomicBool,
     handshakes: AtomicUsize,
+    /// Where pairing requests go while pairing is on.
+    pairing: Mutex<Option<Sender<PairingRequest>>>,
+    /// A pairing run is in progress.
+    pairing_busy: AtomicBool,
 }
 
 /// The server serves one headset at a time.
@@ -539,15 +570,18 @@ impl ServerCore {
         self.config.advertised_udp_port.unwrap_or(self.udp_port)
     }
 
-    /// Decides what a `SessionRequest` gets (protocol.md section 4.8).
-    fn claim(&self, resume: Option<SessionToken>) -> Claim {
+    /// Decides what a `SessionRequest` from `client` gets (protocol.md
+    /// section 4.8).
+    fn claim(&self, resume: Option<SessionToken>, client: PublicKey) -> Claim {
         let mut slot = self.slot();
         match &*slot {
             Slot::Active(session) if session.is_closed() => {
                 *slot = Slot::Pending;
                 Claim::New
             }
-            Slot::Active(session) if resume == Some(session.token) => {
+            Slot::Active(session)
+                if resume == Some(session.token) && session.client_key == client =>
+            {
                 Claim::Resume(Arc::clone(session))
             }
             Slot::Active(session) if session.is_link_lost() => {
@@ -584,11 +618,15 @@ impl ServerCore {
 struct SessionCore {
     server: Arc<ServerCore>,
     token: SessionToken,
+    /// The key of the headset that started the session; only it can resume.
+    client_key: PublicKey,
     hello: Hello,
     capabilities: Capabilities,
     events: SyncSender<ServerEvent>,
     state: Mutex<LinkState>,
-    counter: PacketCounter,
+    /// The current connection's generation and datagram receiver. Only the
+    /// datagram receive thread uses it.
+    opener: Mutex<Option<(u64, DatagramOpener)>>,
     frame_indexes: [AtomicU32; 2],
     clock: Mutex<MinWindow<u64, ClockOffset>>,
     last_datagram_ns: AtomicU64,
@@ -604,11 +642,11 @@ enum LinkState {
     Connected {
         link: ControlLink,
         client_udp: SocketAddr,
+        sealer: Arc<DatagramSealer>,
         generation: u64,
     },
     Lost {
         since: Instant,
-        client_ip: IpAddr,
     },
     Closed,
 }
@@ -632,34 +670,52 @@ impl SessionCore {
         matches!(*self.state(), LinkState::Closed)
     }
 
-    /// Where datagrams go, or `None` while the link is lost.
-    fn client_udp(&self) -> Result<Option<SocketAddr>, Error> {
+    /// Where datagrams go and their sealer, or `None` while the link is
+    /// lost.
+    fn client_udp(&self) -> Result<Option<(SocketAddr, Arc<DatagramSealer>)>, Error> {
         match &*self.state() {
-            LinkState::Connected { client_udp, .. } => Ok(Some(*client_udp)),
+            LinkState::Connected {
+                client_udp, sealer, ..
+            } => Ok(Some((*client_udp, Arc::clone(sealer)))),
             LinkState::Lost { .. } => Ok(None),
             LinkState::Closed => Err(Error::SessionClosed),
         }
     }
 
-    fn client_ip(&self) -> Option<IpAddr> {
+    /// The client's IP and the generation of its connection, while
+    /// connected.
+    fn connected_client(&self) -> Option<(IpAddr, u64)> {
         match &*self.state() {
-            LinkState::Connected { client_udp, .. } => Some(client_udp.ip()),
-            LinkState::Lost { client_ip, .. } => Some(*client_ip),
-            LinkState::Closed => None,
+            LinkState::Connected {
+                client_udp,
+                generation,
+                ..
+            } => Some((client_udp.ip(), *generation)),
+            LinkState::Lost { .. } | LinkState::Closed => None,
         }
     }
 
     /// Makes `link` the session's connection: sends `SessionAccept` and the
-    /// settings and restarts the packet counter and clock sync. Returns the
-    /// connection's generation, or `None` if the session has ended.
-    fn connect(&self, link: ControlLink, client_udp: SocketAddr, resumed: bool) -> Option<u64> {
+    /// settings and starts the packet counters, datagram keys and clock sync
+    /// of the connection. Returns the connection's generation, or `None` if
+    /// the session has ended.
+    fn connect(
+        &self,
+        link: ControlLink,
+        keys: &ConnectionKeys,
+        client_udp: SocketAddr,
+        resumed: bool,
+    ) -> Option<u64> {
         let generation = self.generations.fetch_add(1, Ordering::Relaxed) + 1;
         let mut state = self.state();
         if matches!(*state, LinkState::Closed) {
             link.close(CloseReason::NORMAL, Some("the session has ended"));
             return None;
         }
-        self.counter.reset();
+        *lock(&self.opener) = Some((
+            generation,
+            DatagramOpener::new(Direction::ClientToServer, keys.datagram_c2s.clone()),
+        ));
         self.last_datagram_ns
             .store(monotonic_ns(), Ordering::Relaxed);
         lock(&self.clock).clear();
@@ -672,6 +728,10 @@ impl SessionCore {
         *state = LinkState::Connected {
             link,
             client_udp,
+            sealer: Arc::new(DatagramSealer::new(
+                Direction::ServerToClient,
+                keys.datagram_s2c.clone(),
+            )),
             generation,
         };
         drop(state);
@@ -717,7 +777,7 @@ impl SessionCore {
                     }
                     return;
                 }
-                LinkEvent::Message(message) => {
+                LinkEvent::Message(message) | LinkEvent::Greeting(message, _) => {
                     tracing::warn!("unexpected control message from the client: {message:?}");
                     if let LinkState::Connected { link, .. } = &*self.state() {
                         link.close(
@@ -742,7 +802,6 @@ impl SessionCore {
     fn link_lost(&self, generation: u64) {
         let mut state = self.state();
         let LinkState::Connected {
-            client_udp,
             generation: current,
             ..
         } = &*state
@@ -752,10 +811,8 @@ impl SessionCore {
         if *current != generation {
             return;
         }
-        let client_ip = client_udp.ip();
         *state = LinkState::Lost {
             since: Instant::now(),
-            client_ip,
         };
         drop(state);
         self.send_event(ServerEvent::LinkLost);
@@ -793,13 +850,18 @@ impl SessionCore {
             let (query_to, silent, expired) = match &*self.state() {
                 LinkState::Connected {
                     client_udp,
+                    sealer,
                     generation,
                     ..
                 } => {
                     let silent_since = self.last_datagram_ns.load(Ordering::Relaxed);
                     let silent =
                         Duration::from_nanos(now_ns.saturating_sub(silent_since)) > LINK_TIMEOUT;
-                    (Some(*client_udp), silent.then_some(*generation), false)
+                    (
+                        Some((*client_udp, Arc::clone(sealer))),
+                        silent.then_some(*generation),
+                        false,
+                    )
                 }
                 LinkState::Lost { since, .. } => (
                     None,
@@ -811,14 +873,14 @@ impl SessionCore {
             if let Some(generation) = silent {
                 tracing::info!("no datagrams from the client for {LINK_TIMEOUT:?}");
                 self.link_lost(generation);
-            } else if let Some(to) = query_to {
+            } else if let Some((to, sealer)) = query_to {
                 let query = ClockSync::Query {
                     server_send_ns: monotonic_ns(),
                 };
                 let sent = udp::send_message(
                     &self.server.udp,
                     to,
-                    &self.counter,
+                    &sealer,
                     StreamId::CLOCK_SYNC,
                     |body| {
                         query.encode(body);
@@ -836,12 +898,37 @@ impl SessionCore {
     }
 
     /// Handles one datagram from the client.
-    fn receive(&self, datagram: &[u8], from: SocketAddr, received_ns: u64) {
-        if self.client_ip() != Some(from.ip()) {
+    fn receive(&self, datagram: &mut [u8], from: SocketAddr, received_ns: u64) {
+        let Some((client_ip, generation)) = self.connected_client() else {
+            return;
+        };
+        if client_ip != from.ip() {
             return;
         }
-        let Ok(Datagram::Message { header, payload }) = Datagram::decode(datagram) else {
-            return;
+        let opened = match lock(&self.opener).as_mut() {
+            Some((opener_generation, opener)) if *opener_generation == generation => {
+                opener.open(datagram)
+            }
+            _ => return,
+        };
+        let (header, payload) = match opened {
+            Ok((Header::Message(header), payload)) => (header, payload),
+            Ok((Header::Media(_), _)) => return,
+            Err(Dropped::TooManyFailures) => {
+                tracing::warn!("too many datagrams from the client failed to decrypt");
+                if let LinkState::Connected { link, .. } = &*self.state() {
+                    link.close(
+                        CloseReason::PROTOCOL_ERROR,
+                        Some("too many datagrams failed to decrypt"),
+                    );
+                }
+                self.link_lost(generation);
+                return;
+            }
+            Err(dropped) => {
+                tracing::trace!("dropped a datagram from the client: {dropped:?}");
+                return;
+            }
         };
         self.last_datagram_ns.store(received_ns, Ordering::Relaxed);
         match header.stream {
@@ -949,17 +1036,21 @@ fn handshake(
     incoming: &Sender<Result<Incoming, Error>>,
     slot: HandshakeSlot,
 ) {
-    let (link, link_events) = match ControlLink::open(stream) {
+    let (link, link_events) = match ControlLink::open(stream, Role::Server) {
         Ok(opened) => opened,
         Err(error) => {
             tracing::warn!("cannot start a control connection: {error}");
             return;
         }
     };
-    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-    let hello = match control::next_message(&link_events, deadline) {
-        Ok(ControlMessage::Hello(hello)) if hello.version.major == PROTOCOL_MAJOR => hello,
-        Ok(ControlMessage::Hello(Hello { version, .. }))
+    let mut deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let (hello, hello_frame) = match control::next_event(&link_events, deadline) {
+        Ok((ControlMessage::Hello(hello), Some(frame)))
+            if hello.version.major == PROTOCOL_MAJOR =>
+        {
+            (hello, frame)
+        }
+        Ok((ControlMessage::Hello(Hello { version, .. }), _))
         | Err(Interrupted::Lost(LinkLoss::ForeignVersion(version))) => {
             link.close(CloseReason::VERSION_MISMATCH, None);
             let _ = incoming.send(Err(Error::VersionMismatch {
@@ -968,23 +1059,106 @@ fn handshake(
             }));
             return;
         }
-        other => return reject(&link, other),
+        other => return reject(&link, other.map(|(message, _)| message)),
     };
     let capabilities = hello.capabilities.intersection(core.config.capabilities);
-    link.send(ControlMessage::Welcome(Welcome {
+    let welcome = ControlMessage::Welcome(Welcome {
         version: ProtocolVersion::CURRENT,
         capabilities,
         server_name: core.config.name.clone(),
-    }));
+    });
+    let mut welcome_frame = Vec::new();
+    if let Err(error) = welcome.encode(&mut welcome_frame) {
+        tracing::warn!("cannot encode Welcome: {error}");
+        return;
+    }
+    link.send(welcome);
+    let transcript = noise::transcript(&hello_frame, &welcome_frame);
+    let mut pairing = None;
+    let auth_init = loop {
+        match control::next_message(&link_events, deadline) {
+            Ok(ControlMessage::AuthInit(init)) => break init,
+            Ok(ControlMessage::PairStart(start)) if pairing.is_none() => {
+                let request = PairingContext {
+                    core,
+                    link: &link,
+                    link_events: &link_events,
+                    hello: &hello,
+                    transcript: &transcript,
+                };
+                match request.run(&start) {
+                    Some(paired) => pairing = Some(paired),
+                    None => return,
+                }
+                deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+            }
+            other => return reject(&link, other),
+        }
+    };
+    let Some((keys, client_key)) =
+        authenticate(core, &link, &auth_init, &transcript, pairing.as_ref())
+    else {
+        return;
+    };
     let request = match control::next_message(&link_events, deadline) {
         Ok(ControlMessage::SessionRequest(request)) => request,
-        other => return reject(&link, other),
+        other => {
+            if let Some(paired) = pairing {
+                paired.report(Err(PairingError::Disconnected));
+            }
+            return reject(&link, other);
+        }
     };
+    if let Some(paired) = pairing {
+        paired.store(&core.config.keys, hello.device_name.as_deref());
+    }
+    start_session(
+        core,
+        Authenticated {
+            link,
+            link_events,
+            keys,
+            client_key,
+            hello,
+            capabilities,
+            request,
+        },
+        incoming,
+        slot,
+    );
+}
+
+/// A connection that authenticated and sent `SessionRequest`.
+struct Authenticated {
+    link: ControlLink,
+    link_events: Receiver<LinkEvent>,
+    keys: ConnectionKeys,
+    client_key: PublicKey,
+    hello: Hello,
+    capabilities: Capabilities,
+    request: SessionRequest,
+}
+
+fn start_session(
+    core: &Arc<ServerCore>,
+    connection: Authenticated,
+    incoming: &Sender<Result<Incoming, Error>>,
+    slot: HandshakeSlot,
+) {
+    let Authenticated {
+        link,
+        link_events,
+        keys,
+        client_key,
+        hello,
+        capabilities,
+        request,
+    } = connection;
     let client_udp = SocketAddr::new(link.peer().ip(), request.udp_port);
-    match core.claim(request.resume) {
+    match core.claim(request.resume, client_key) {
         Claim::Resume(session) => {
             drop(slot);
-            if let Some(generation) = session.connect(link, client_udp, true) {
+            if let Some(generation) = session.connect(link, &keys, client_udp, true) {
                 session.dispatch(&link_events, generation);
             }
         }
@@ -993,12 +1167,235 @@ fn handshake(
                 core: Arc::clone(core),
                 peer: link.peer(),
                 link: Some((link, link_events)),
+                keys,
+                client_key,
                 hello,
                 capabilities,
                 client_udp,
             }));
         }
         Claim::Busy => link.close(CloseReason::BUSY, Some("another headset is streaming")),
+    }
+}
+
+/// Reads `AuthInit`, checks the client's key and answers with
+/// `AuthResponse`. On a pairing connection the key must be the one from
+/// `PairFinish`. Returns the connection keys and the client's key, or
+/// `None` after closing with `AUTH_FAILED`.
+fn authenticate(
+    core: &ServerCore,
+    link: &ControlLink,
+    init: &AuthMessage,
+    transcript: &Transcript,
+    pairing: Option<&Paired>,
+) -> Option<(ConnectionKeys, PublicKey)> {
+    let fail = |detail: &str| {
+        tracing::info!("authentication of {} failed: {detail}", link.peer());
+        if let Some(paired) = pairing {
+            paired.report(Err(PairingError::Failed(detail.into())));
+        }
+        link.close(CloseReason::AUTH_FAILED, Some(detail));
+        None
+    };
+    let keys = &core.config.keys;
+    let Ok(responder) = Responder::read(keys.secret(), transcript, &init.noise) else {
+        return fail("the handshake did not decrypt");
+    };
+    let client = responder.client();
+    let known = match pairing {
+        Some(paired) => paired.client_key == client,
+        None => match keys.is_paired(&client) {
+            Ok(known) => known,
+            Err(error) => {
+                tracing::error!("{error}");
+                false
+            }
+        },
+    };
+    if !known {
+        return fail("this headset is not paired with this PC");
+    }
+    let (response, connection_keys) = responder.accept();
+    link.send(ControlMessage::AuthResponse(AuthMessage {
+        noise: response,
+    }));
+    link.seal(&connection_keys);
+    Some((connection_keys, client))
+}
+
+/// The one pairing run the server allows at a time. Dropping it lets the
+/// next one start.
+struct PairingRun {
+    outcome: SyncSender<Result<(), PairingError>>,
+    core: Arc<ServerCore>,
+}
+
+impl PairingRun {
+    fn report(&self, outcome: Result<(), PairingError>) {
+        let _ = self.outcome.try_send(outcome);
+    }
+}
+
+impl Drop for PairingRun {
+    fn drop(&mut self) {
+        self.core.pairing_busy.store(false, Ordering::Release);
+    }
+}
+
+/// A pairing run that exchanged keys and waits for the client to finish
+/// authenticating.
+struct Paired {
+    client_key: PublicKey,
+    run: PairingRun,
+}
+
+impl Paired {
+    fn report(&self, outcome: Result<(), PairingError>) {
+        self.run.report(outcome);
+    }
+
+    /// Stores the client's key once a `SessionRequest` arrived sealed
+    /// (protocol.md section 9.3).
+    fn store(self, keys: &ServerKeys, name: Option<&str>) {
+        let stored = keys.add_headset(self.client_key, name);
+        if let Err(error) = &stored {
+            tracing::error!("{error}");
+        }
+        self.report(stored.map_err(PairingError::Store));
+    }
+}
+
+/// What a pairing run on a handshake thread needs.
+struct PairingContext<'a> {
+    core: &'a Arc<ServerCore>,
+    link: &'a ControlLink,
+    link_events: &'a Receiver<LinkEvent>,
+    hello: &'a Hello,
+    transcript: &'a Transcript,
+}
+
+impl PairingContext<'_> {
+    /// Answers `PairStart`: asks the application for the code, runs CPace
+    /// and exchanges keys. Returns `None` after closing the connection.
+    fn run(&self, start: &PairStart) -> Option<Paired> {
+        let server = self.core;
+        let Some(requests) = lock(&server.pairing).clone() else {
+            return self.refuse(&server.config.pairing_off_detail);
+        };
+        if server
+            .pairing_busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return self.refuse("Another headset is pairing with this PC. Try again in a moment.");
+        }
+        let (code_sender, entered) = mpsc::sync_channel(1);
+        let (outcome, outcome_receiver) = mpsc::sync_channel(1);
+        let run = PairingRun {
+            outcome,
+            core: Arc::clone(server),
+        };
+        let request = PairingRequest {
+            device_name: self.hello.device_name.clone(),
+            peer: self.link.peer(),
+            code: code_sender,
+            outcome: outcome_receiver,
+        };
+        if requests.send(request).is_err() {
+            *lock(&server.pairing) = None;
+            return self.refuse(&server.config.pairing_off_detail);
+        }
+        tracing::info!("{} asked to pair", self.link.peer());
+        let code = match self.wait_for_code(&entered) {
+            Ok(entered) => entered,
+            Err(error) => {
+                let detail = match &error {
+                    PairingError::TimedOut => "No code was entered on the PC within 2 minutes.",
+                    PairingError::Disconnected => "the headset disconnected",
+                    _ => "Pairing was cancelled on the PC.",
+                };
+                run.report(Err(error));
+                return self.refuse(detail);
+            }
+        };
+        self.exchange(start, &code, run)
+    }
+
+    /// Waits for the user's code while watching the connection.
+    fn wait_for_code(&self, code: &Receiver<PairingCode>) -> Result<PairingCode, PairingError> {
+        let deadline = Instant::now() + PAIRING_TIMEOUT;
+        loop {
+            match code.recv_timeout(POLL) {
+                Ok(code) => return Ok(code),
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(PairingError::Failed("cancelled on the PC".into()));
+                }
+                Err(RecvTimeoutError::Timeout) if Instant::now() >= deadline => {
+                    return Err(PairingError::TimedOut);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            match self.link_events.try_recv() {
+                Ok(LinkEvent::Message(ControlMessage::Heartbeat)) | Err(TryRecvError::Empty) => {}
+                Ok(_) | Err(TryRecvError::Disconnected) => return Err(PairingError::Disconnected),
+            }
+        }
+    }
+
+    /// Runs CPace with `code` and exchanges the static keys.
+    fn exchange(&self, start: &PairStart, code: &PairingCode, run: PairingRun) -> Option<Paired> {
+        let failed = |failure: RunFailure| {
+            let error = match failure {
+                RunFailure::WrongCode => PairingError::WrongCode,
+                other => PairingError::Failed(other.to_string()),
+            };
+            tracing::info!("pairing with {} failed: {error}", self.link.peer());
+            run.report(Err(error));
+            self.refuse(&failure.to_string())
+        };
+        let (cpace, response) = match ServerRun::respond(start, code, self.transcript) {
+            Ok(responded) => responded,
+            Err(failure) => return failed(failure),
+        };
+        self.link.send(ControlMessage::PairResponse(response));
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        let finish = match control::next_message(self.link_events, deadline) {
+            Ok(ControlMessage::PairFinish(finish)) => finish,
+            other => {
+                // The client checks the code first, so a wrong code usually
+                // shows up as its `Close`.
+                run.report(Err(match &other {
+                    Ok(ControlMessage::Close(close))
+                        if close.message.as_deref()
+                            == Some(RunFailure::WrongCode.to_string().as_str()) =>
+                    {
+                        PairingError::WrongCode
+                    }
+                    Ok(ControlMessage::Close(close)) => PairingError::Failed(
+                        close
+                            .message
+                            .clone()
+                            .unwrap_or_else(|| "the headset gave up".into()),
+                    ),
+                    _ => PairingError::Disconnected,
+                }));
+                reject(self.link, other);
+                return None;
+            }
+        };
+        let own_key = self.core.config.keys.public_key();
+        match cpace.finish(&finish, &own_key) {
+            Ok((client_key, complete)) => {
+                self.link.send(ControlMessage::PairComplete(complete));
+                Some(Paired { client_key, run })
+            }
+            Err(failure) => failed(failure),
+        }
+    }
+
+    fn refuse(&self, detail: &str) -> Option<Paired> {
+        self.link.close(CloseReason::PAIRING_FAILED, Some(detail));
+        None
     }
 }
 
@@ -1034,7 +1431,7 @@ fn receive_loop(core: &ServerCore) {
         };
         let received_ns = monotonic_ns();
         if let Some(session) = core.active() {
-            session.receive(&buf[..len], from, received_ns);
+            session.receive(&mut buf[..len], from, received_ns);
         }
     }
 }

@@ -15,12 +15,12 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use clap::Parser;
-use kestrel_client::Client;
+use kestrel_client::{Client, State};
 use kestrel_decode::Decoder;
 use kestrel_decode::ffmpeg::FfmpegDecoder;
 use kestrel_proto::ViewSize;
 use kestrel_proto::control::{Capabilities, CodecSet, FecSet, TrackingSet};
-use kestrel_transport::{ClientConfig, XrClock};
+use kestrel_transport::{ClientConfig, ClientKeys, XrClock, keys};
 use tracing_subscriber::EnvFilter;
 
 use crate::poses::DesktopPoses;
@@ -55,6 +55,9 @@ struct Args {
     /// port forwarding or a relay.
     #[arg(long, value_name = "PORT")]
     advertise_udp_port: Option<u16>,
+    /// Pair with the server first: print a code to type on the PC.
+    #[arg(long)]
+    pair: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -65,6 +68,7 @@ fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let server = resolve(&args.server)?;
     let clock = XrClock::monotonic();
+    let keys = ClientKeys::open(&keys::default_dir()?)?;
     let mut config = ClientConfig::new(
         server,
         Capabilities {
@@ -78,7 +82,10 @@ fn main() -> anyhow::Result<()> {
             height: 1920,
         },
         vec![72_000, 90_000, 120_000],
+        keys,
     );
+    config.server_address.clone_from(&args.server);
+    config.pair = args.pair;
     config.device_name = Some("Desktop client".into());
     config.clock = clock.clone();
     // Keep trying until the user stops the client.
@@ -92,19 +99,37 @@ fn main() -> anyhow::Result<()> {
     }
     config.advertised_udp_port = args.advertise_udp_port;
 
-    let client = Client::connect(
+    let client = match Client::connect(
         config,
         Arc::new(|codec| {
             FfmpegDecoder::new(codec).map(|decoder| Box::new(decoder) as Box<dyn Decoder>)
         }),
-    )
-    .context("cannot start the client")?;
+    ) {
+        Ok(client) => client,
+        Err(kestrel_client::Error::Transport(kestrel_transport::Error::NotPaired { address })) => {
+            bail!(
+                "not paired with {address}; run `kestrel-client --pair {address}` and enter the \
+                 code on the PC"
+            )
+        }
+        Err(error) => return Err(error).context("cannot start the client"),
+    };
     let telemetry = Telemetry::new(args.stats_json.as_deref(), args.frames)?;
     if args.headless {
         let poses = DesktopPoses::new(args.motion, Arc::default());
         headless::run(client, clock, poses, telemetry, args.snapshot)
     } else {
         window::run(client, clock, args.motion, telemetry, args.server)
+    }
+}
+
+/// Prints the pairing code once, when pairing starts.
+fn announce_pairing(state: &State, announced: &mut bool) {
+    if let State::Pairing(code) = state
+        && !*announced
+    {
+        println!("Pairing code: {code}. Enter it on the PC.");
+        *announced = true;
     }
 }
 

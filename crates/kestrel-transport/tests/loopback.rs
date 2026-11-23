@@ -107,7 +107,7 @@ fn settings_with_a_codec_the_client_lacks_are_refused() {
 fn frames_from_1_kb_to_500_kb_arrive_intact() {
     // Without the relay: its extra hop can overflow a default 208 KiB
     // socket buffer during a 500 KB burst, which is not transport loss.
-    let (_server, session) = common::direct_session();
+    let (_server, session, _keys) = common::direct_session();
     for eye in Eye::BOTH {
         let keyframe = metadata(1, true);
         let frame = session.round_trip(eye, &keyframe, &bitstream(1000, 0));

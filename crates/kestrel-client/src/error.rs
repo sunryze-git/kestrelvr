@@ -1,7 +1,7 @@
 use std::io;
 
 use kestrel_decode::DecodeError;
-use kestrel_proto::control::Codec;
+use kestrel_proto::control::{CloseReason, Codec};
 use kestrel_transport::CloseCause;
 
 use crate::sink::SinkError;
@@ -30,6 +30,10 @@ pub enum Error {
 /// A one-line explanation of `cause` for logs and the user.
 fn describe(cause: &CloseCause) -> String {
     match cause {
+        CloseCause::Peer { reason, detail } if *reason == CloseReason::AUTH_FAILED => format!(
+            "the PC refused this client's key ({}); pair again",
+            detail.as_deref().unwrap_or("no detail")
+        ),
         CloseCause::Peer { reason, detail } => match detail {
             Some(detail) => format!("the server closed it ({detail})"),
             None => format!("the server closed it with reason {}", reason.0),
@@ -41,5 +45,10 @@ fn describe(cause: &CloseCause) -> String {
         ),
         CloseCause::LinkLost => "the server could not be reached".to_owned(),
         CloseCause::Replaced => "another headset took over the session".to_owned(),
+        CloseCause::PairingFailed(detail) => format!("pairing failed: {detail}"),
+        CloseCause::AuthFailed => {
+            "the PC did not prove it holds the key this client paired with; pair again".to_owned()
+        }
+        CloseCause::KeyStore(error) => format!("cannot store the PC's key: {error}"),
     }
 }

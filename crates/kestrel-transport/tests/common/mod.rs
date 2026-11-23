@@ -1,5 +1,7 @@
 //! A server and a client on loopback, joined through impairing relays.
 
+#![allow(dead_code, reason = "each test binary uses a different part")]
+
 use std::fmt::Debug;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -12,9 +14,10 @@ use kestrel_proto::control::{
 use kestrel_proto::frame::{FrameFlags, FrameMetadata};
 use kestrel_proto::{Fov, Pose, ViewSize};
 use kestrel_transport::{
-    Client, ClientConfig, ClientEvent, ClientReceivers, Eye, ReceivedFrame, Server, ServerConfig,
-    ServerEvent, ServerSession,
+    Client, ClientConfig, ClientEvent, ClientKeys, ClientReceivers, Eye, ReceivedFrame, Server,
+    ServerConfig, ServerEvent, ServerKeys, ServerSession,
 };
+use tempfile::TempDir;
 
 /// Longest wait for anything a test expects.
 pub const TIMEOUT: Duration = Duration::from_secs(15);
@@ -106,13 +109,51 @@ pub fn frames(receivers: &ClientReceivers, eye: Eye) -> &Receiver<ReceivedFrame>
     }
 }
 
-fn server_config() -> ServerConfig {
-    let mut config = ServerConfig::new(loopback(), server_capabilities());
+/// Key stores of a server and a client in temporary directories.
+pub struct Keys {
+    pub server: ServerKeys,
+    pub client: ClientKeys,
+    _dirs: [TempDir; 2],
+}
+
+impl Keys {
+    /// Stores with nothing paired.
+    pub fn unpaired() -> Self {
+        let dirs = [
+            tempfile::tempdir().expect("temporary directory"),
+            tempfile::tempdir().expect("temporary directory"),
+        ];
+        Self {
+            server: ServerKeys::open(dirs[0].path()).expect("server keys"),
+            client: ClientKeys::open(dirs[1].path()).expect("client keys"),
+            _dirs: dirs,
+        }
+    }
+
+    /// The stores with the client paired with the server at `address`.
+    pub fn paired_at(self, address: SocketAddr) -> Self {
+        self.server
+            .add_headset(self.client.public_key(), Some("test headset"))
+            .expect("headset stored");
+        self.trust_server_at(address);
+        self
+    }
+
+    /// Makes the client trust the server under `address`.
+    pub fn trust_server_at(&self, address: SocketAddr) {
+        self.client
+            .add_server(&address.to_string(), None, self.server.public_key())
+            .expect("server stored");
+    }
+}
+
+pub fn server_config(keys: &Keys) -> ServerConfig {
+    let mut config = ServerConfig::new(loopback(), server_capabilities(), keys.server.clone());
     config.name = Some("test server".into());
     config
 }
 
-fn client_config(server: SocketAddr) -> ClientConfig {
+pub fn client_config(server: SocketAddr, keys: &Keys) -> ClientConfig {
     let mut config = ClientConfig::new(
         server,
         Capabilities {
@@ -125,6 +166,7 @@ fn client_config(server: SocketAddr) -> ClientConfig {
             height: 2160,
         },
         vec![72_000, 90_000, 120_000],
+        keys.client.clone(),
     );
     config.udp_bind = loopback();
     config.device_name = Some("test headset".into());
@@ -133,7 +175,7 @@ fn client_config(server: SocketAddr) -> ClientConfig {
 }
 
 /// Accepts the session of a connecting client with [`settings`].
-fn start_session(server: &Server, (client, receivers): (Client, ClientReceivers)) -> Session {
+pub fn start_session(server: &Server, (client, receivers): (Client, ClientReceivers)) -> Session {
     let (session, events) = server
         .accept()
         .expect("client arrives")
@@ -151,11 +193,13 @@ fn start_session(server: &Server, (client, receivers): (Client, ClientReceivers)
 }
 
 /// A session over plain loopback, without relays.
-pub fn direct_session() -> (Server, Session) {
-    let server = Server::bind(server_config()).expect("server binds");
-    let client = Client::connect(client_config(server.local_addr())).expect("client starts");
+pub fn direct_session() -> (Server, Session, Keys) {
+    let keys = Keys::unpaired();
+    let server = Server::bind(server_config(&keys)).expect("server binds");
+    let keys = keys.paired_at(server.local_addr());
+    let client = Client::connect(client_config(server.local_addr(), &keys)).expect("client starts");
     let session = start_session(&server, client);
-    (server, session)
+    (server, session, keys)
 }
 
 /// A server reached through a TCP and a UDP relay, so tests can impair or
@@ -164,22 +208,30 @@ pub struct Link {
     pub server: Server,
     pub tcp: TcpProxy,
     pub udp: UdpProxy,
+    pub keys: Keys,
 }
 
 impl Link {
     pub fn new(seed: u64, configure: impl FnOnce(&mut ServerConfig)) -> Self {
         let udp = UdpProxy::new(seed).expect("UDP relay binds");
-        let mut config = server_config();
+        let keys = Keys::unpaired();
+        let mut config = server_config(&keys);
         config.advertised_udp_port = Some(udp.client_side().port());
         configure(&mut config);
         let server = Server::bind(config).expect("server binds");
         udp.set_server(server.udp_addr());
         let tcp = TcpProxy::new(server.local_addr()).expect("TCP relay binds");
-        Self { server, tcp, udp }
+        let keys = keys.paired_at(tcp.addr());
+        Self {
+            server,
+            tcp,
+            udp,
+            keys,
+        }
     }
 
     pub fn client_config(&self) -> ClientConfig {
-        let mut config = client_config(self.tcp.addr());
+        let mut config = client_config(self.tcp.addr(), &self.keys);
         config.advertised_udp_port = Some(self.udp.server_side().port());
         config
     }

@@ -68,9 +68,14 @@ pub fn run(
     };
     let started = Instant::now();
     let mut last_record = Instant::now();
+    let mut code_announced = false;
     let result = loop {
         if let Err(error) = client.run_frame(&mut sink, &mut poses) {
             break Err(error.into());
+        }
+        crate::announce_pairing(client.state(), &mut code_announced);
+        if matches!(client.state(), State::Pairing(_)) {
+            last_record = Instant::now();
         }
         let records = client.take_records();
         if !records.is_empty() {
@@ -114,6 +119,7 @@ fn summary_line(elapsed: Duration, state: &State, interval: &Interval) -> String
     let [left, right] = interval.reassembly;
     let state = match state {
         State::Connecting => "connecting",
+        State::Pairing(_) => "pairing",
         State::Streaming(_) => "streaming",
         State::Reconnecting => "reconnecting",
         State::Closed(_) => "closed",

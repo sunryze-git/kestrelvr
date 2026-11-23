@@ -9,7 +9,8 @@ use kestrel_proto::control::{Codec, Settings};
 use kestrel_proto::frame::FrameFlags;
 use kestrel_proto::input::InputRecord;
 use kestrel_transport::{
-    ClientConfig, ClientEvent, CloseCause, Eye, ReassemblyStats, ReceivedFrame, SessionInfo,
+    ClientConfig, ClientEvent, CloseCause, Eye, PairingCode, ReassemblyStats, ReceivedFrame,
+    SessionInfo,
 };
 
 use crate::error::Error;
@@ -28,6 +29,8 @@ pub type DecoderFactory =
 pub enum State {
     /// Reaching the server for the first time.
     Connecting,
+    /// Pairing: the user types this code on the PC.
+    Pairing(PairingCode),
     /// A session is running with these settings.
     Streaming(SessionInfo),
     /// The link was lost; the transport is reconnecting and resumes the
@@ -227,6 +230,14 @@ impl Client {
                         self.start_decoders(info.settings.codec)?;
                     }
                     self.state = State::Streaming(info);
+                }
+                ClientEvent::PairingCode(code) => self.state = State::Pairing(code),
+                ClientEvent::Paired { server_name } => {
+                    tracing::info!(
+                        "paired with {}",
+                        server_name.as_deref().unwrap_or("the server")
+                    );
+                    self.state = State::Connecting;
                 }
                 ClientEvent::Settings(settings) => self.apply_settings(settings, sink)?,
                 ClientEvent::Haptics(haptics) => {

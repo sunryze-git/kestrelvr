@@ -1,6 +1,6 @@
 //! Network session layer of KestrelVR: the control connection and datagram
-//! streams of `docs/protocol.md`, with FEC, clock sync, keepalives and
-//! session resume.
+//! streams of `docs/protocol.md`, with pairing, authentication and
+//! encryption, FEC, clock sync, keepalives and session resume.
 //!
 //! The server side is a [`Server`] that hands out one [`ServerSession`] per
 //! headset. The client side is a [`Client`] that connects, and reconnects
@@ -13,16 +13,23 @@
 //! server session. Event channels are bounded and drop events when the
 //! application stops draining them.
 //!
-//! Pairing and authentication (protocol.md sections 4.6 and 4.7) are not
-//! implemented: `SessionRequest` follows `Welcome` directly, and datagrams
-//! are plaintext.
+//! Each side has a long-term key in a key store ([`ServerKeys`],
+//! [`ClientKeys`]). A client pairs with a server once, with a code the
+//! user types on the PC ([`Server::accept_pairing`], [`ClientConfig::pair`]),
+//! and every connection then authenticates with those keys and seals all
+//! control frames and datagrams.
 
 mod client;
 mod clock;
 mod control;
+mod cpace;
 mod error;
+pub mod keys;
 mod loss;
+mod noise;
+mod pairing;
 mod reassembly;
+mod seal;
 mod server;
 mod time;
 mod udp;
@@ -38,6 +45,8 @@ use kestrel_proto::datagram::StreamId;
 pub use client::{Client, ClientConfig, ClientEvent, ClientReceivers, SessionInfo};
 pub use clock::ClockOffset;
 pub use error::{CloseCause, Error};
+pub use keys::{ClientKeys, PublicKey, ServerKeys};
+pub use pairing::{InvalidCode, PairingCode, PairingError, PairingRequest, pair_in_terminal};
 pub use reassembly::{ReassemblyStats, ReceivedFrame};
 pub use server::{Incoming, Server, ServerConfig, ServerEvent, ServerSession};
 pub use time::{XrClock, monotonic_ns};
@@ -45,7 +54,15 @@ pub use time::{XrClock, monotonic_ns};
 /// A control frame is sent at least this often (protocol.md section 4.10).
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(500);
 
-/// Silence on the control connection, or from the client's datagrams, for
+/// How long each step of a handshake may take: `Hello` to the end of
+/// pairing, and from there to `SessionAccept` and the first `Settings`.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the server waits for the user to enter a pairing code
+/// (protocol.md section 9.3).
+const PAIRING_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Silence on the control connection, or from the peer's datagrams, for
 /// this long means the link is lost (protocol.md section 4.10).
 const LINK_TIMEOUT: Duration = Duration::from_secs(2);
 

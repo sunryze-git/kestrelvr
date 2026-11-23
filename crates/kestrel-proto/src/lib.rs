@@ -1,8 +1,10 @@
-//! KestrelVR wire protocol v0, as specified in `docs/protocol.md`: types and
-//! their encoding, without I/O.
+//! KestrelVR wire protocol 1.0, as specified in `docs/protocol.md`: types
+//! and their encoding, without I/O. Encryption is up to the caller:
+//! [`control::Sealed`] carries an encrypted inner message, and datagram
+//! bodies are encrypted after their header.
 //!
 //! Encoders append to a caller-owned `Vec<u8>`, so a reused buffer does not
-//! allocate. Datagram and frame decoders borrow payloads from the input.
+//! allocate. Frame payload decoders borrow from the input.
 
 pub mod clock;
 mod codec;
@@ -18,7 +20,7 @@ pub use error::{DecodeError, EncodeError};
 pub use types::{Fov, Hand, Pose, PoseFlags, Velocity, ViewSize};
 
 /// Peers with different major versions refuse to connect.
-pub const PROTOCOL_MAJOR: u16 = 0;
+pub const PROTOCOL_MAJOR: u16 = 1;
 /// Peers with the same major version use the lower minor version's features.
 pub const PROTOCOL_MINOR: u16 = 0;
 

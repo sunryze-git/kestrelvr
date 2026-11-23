@@ -3,6 +3,8 @@ use std::io;
 use kestrel_proto::control::{CloseReason, ProtocolVersion};
 use thiserror::Error;
 
+use crate::keys::KeyStoreError;
+
 /// Why a transport call failed.
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -19,6 +21,12 @@ pub enum Error {
     FrameTooLarge { len: usize },
     #[error("the session has ended")]
     SessionClosed,
+    #[error("every packet counter of this connection has been used")]
+    CountersExhausted,
+    #[error("cannot use the key store: {0}")]
+    KeyStore(#[from] KeyStoreError),
+    #[error("not paired with {address}; pair with it first")]
+    NotPaired { address: String },
     #[error("the server has stopped accepting connections")]
     ServerStopped,
     #[error(
@@ -51,4 +59,11 @@ pub enum CloseCause {
     /// A headset without this session's token started a new session while
     /// this one was waiting for its client to come back.
     Replaced,
+    /// Pairing failed on the client: the code did not match, or a check of
+    /// the server's messages failed.
+    PairingFailed(String),
+    /// The server did not prove it holds the key this client paired with.
+    AuthFailed,
+    /// The client paired but could not store the server's key.
+    KeyStore(String),
 }

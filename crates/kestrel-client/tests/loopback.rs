@@ -22,8 +22,10 @@ use kestrel_proto::frame::{FrameFlags, FrameMetadata};
 use kestrel_proto::input::{HeadPose, InputRecord};
 use kestrel_proto::{Fov, Pose, PoseFlags, Velocity, ViewSize};
 use kestrel_transport::{
-    ClientConfig, Eye, Server, ServerConfig, ServerEvent, ServerSession, XrClock,
+    ClientConfig, ClientKeys, Eye, Server, ServerConfig, ServerEvent, ServerKeys, ServerSession,
+    XrClock,
 };
+use tempfile::TempDir;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -143,12 +145,30 @@ struct Harness {
     client: Client,
     sink: RecordingSink,
     records: Vec<FrameRecord>,
+    _keys: [TempDir; 2],
 }
 
 impl Harness {
     fn new() -> Self {
-        let server = Server::bind(ServerConfig::new(loopback(), capabilities())).expect("binds");
+        let dirs = [
+            tempfile::tempdir().expect("temporary directory"),
+            tempfile::tempdir().expect("temporary directory"),
+        ];
+        let server_keys = ServerKeys::open(dirs[0].path()).expect("server keys");
+        let client_keys = ClientKeys::open(dirs[1].path()).expect("client keys");
+        server_keys
+            .add_headset(client_keys.public_key(), None)
+            .expect("headset stored");
+        let server = Server::bind(ServerConfig::new(
+            loopback(),
+            capabilities(),
+            server_keys.clone(),
+        ))
+        .expect("binds");
         let tcp = TcpProxy::new(server.local_addr()).expect("relay binds");
+        client_keys
+            .add_server(&tcp.addr().to_string(), None, server_keys.public_key())
+            .expect("server stored");
         let mut config = ClientConfig::new(
             tcp.addr(),
             capabilities(),
@@ -157,6 +177,7 @@ impl Harness {
                 height: 64,
             },
             vec![90_000],
+            client_keys,
         );
         config.udp_bind = loopback();
         let client = Client::connect(
@@ -190,6 +211,7 @@ impl Harness {
             client,
             sink: RecordingSink::default(),
             records: Vec::new(),
+            _keys: dirs,
         };
         harness.run_until("the session", |harness| {
             matches!(harness.client.state(), State::Streaming(_))

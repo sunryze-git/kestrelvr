@@ -15,7 +15,8 @@ use kestrel_proto::control::{
 use kestrel_proto::frame::{FrameFlags, FrameMetadata};
 use kestrel_proto::{Fov, Pose, ViewSize};
 use kestrel_transport::{
-    Client, ClientConfig, ClientEvent, Eye, Server, ServerConfig, monotonic_ns,
+    Client, ClientConfig, ClientEvent, ClientKeys, Eye, Server, ServerConfig, ServerKeys,
+    monotonic_ns,
 };
 
 const FRAMES: u32 = 500;
@@ -28,7 +29,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         fec: FecSet::REED_SOLOMON_GF8,
         tracking: TrackingSet::all(),
     };
-    let server = Server::bind(ServerConfig::new(loopback, capabilities))?;
+    let dir = tempfile::tempdir()?;
+    let server_keys = ServerKeys::open(&dir.path().join("server"))?;
+    let client_keys = ClientKeys::open(&dir.path().join("client"))?;
+    server_keys.add_headset(client_keys.public_key(), None)?;
+    let server = Server::bind(ServerConfig::new(
+        loopback,
+        capabilities,
+        server_keys.clone(),
+    ))?;
+    client_keys.add_server(
+        &server.local_addr().to_string(),
+        None,
+        server_keys.public_key(),
+    )?;
     let mut config = ClientConfig::new(
         server.local_addr(),
         capabilities,
@@ -37,6 +51,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             height: 2160,
         },
         vec![90_000],
+        client_keys,
     );
     config.udp_bind = loopback;
     let (_client, receivers) = Client::connect(config)?;

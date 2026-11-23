@@ -1,5 +1,7 @@
 //! UDP datagram headers: the common header on every datagram and the shard
-//! header on media streams.
+//! header on media streams. The header is sent in the clear and
+//! authenticates the encrypted body that follows it, which ends in a
+//! [`TAG_LEN`]-byte tag.
 
 use std::fmt;
 
@@ -35,15 +37,18 @@ impl fmt::Display for StreamId {
 }
 
 // The version byte carries the protocol major version.
-const VERSION_BYTE: u8 = 0;
+const VERSION_BYTE: u8 = 1;
 const _: () = assert!(VERSION_BYTE as u16 == PROTOCOL_MAJOR);
+
+/// Length of the Poly1305 tag after every datagram body.
+pub const TAG_LEN: usize = 16;
 
 /// Header of a datagram on a non-media stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PacketHeader {
     pub stream: StreamId,
-    /// Counts every datagram sent in one direction of a session, across all
-    /// streams, from 0. Never repeats within a session.
+    /// Counts every datagram sent in one direction of a connection, across
+    /// all streams, from 0. Never repeats within a connection.
     pub counter: u64,
 }
 
@@ -99,32 +104,43 @@ fn write_common(out: &mut Vec<u8>, header_len: u8, stream: StreamId, counter: u6
     out.put_u64(counter);
 }
 
-/// A decoded datagram. Payloads borrow from the received buffer.
+/// The header of a received datagram.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Datagram<'a> {
-    Media {
-        header: ShardHeader,
-        payload: &'a [u8],
-    },
+pub enum Header {
+    Media(ShardHeader),
     /// Clock sync, input, feedback, or a stream this version does not know,
     /// which the caller drops.
-    Message {
-        header: PacketHeader,
-        payload: &'a [u8],
-    },
+    Message(PacketHeader),
 }
 
-impl<'a> Datagram<'a> {
-    /// Parses the header and skips any extension bytes up to its declared
-    /// length.
+impl Header {
+    #[must_use]
+    pub fn stream(&self) -> StreamId {
+        match self {
+            Self::Media(header) => header.stream,
+            Self::Message(header) => header.stream,
+        }
+    }
+
+    #[must_use]
+    pub fn counter(&self) -> u64 {
+        match self {
+            Self::Media(header) => header.counter,
+            Self::Message(header) => header.counter,
+        }
+    }
+
+    /// Parses the header of `datagram`, skipping any extension bytes up to
+    /// its declared length `H`, and returns it with `H`. The encrypted body
+    /// follows at `H` and ends in the tag.
     ///
     /// # Errors
     ///
     /// Fails on a different protocol major version, a header shorter than
-    /// its stream requires, a datagram shorter than its header, or shard
-    /// fields that describe an impossible block.
-    pub fn decode(buf: &'a [u8]) -> Result<Self, DecodeError> {
-        let mut reader = Reader::new(buf);
+    /// its stream requires, a datagram shorter than its header and tag, or
+    /// shard fields that describe an impossible block.
+    pub fn decode(datagram: &[u8]) -> Result<(Self, usize), DecodeError> {
+        let mut reader = Reader::new(datagram);
         let version = reader.u8()?;
         if version != VERSION_BYTE {
             return Err(DecodeError::UnsupportedVersion(version));
@@ -143,15 +159,13 @@ impl<'a> Datagram<'a> {
                 min,
             });
         }
-        let payload = buf
-            .get(usize::from(header_len)..)
-            .ok_or(DecodeError::Truncated)?;
+        let header_len = usize::from(header_len);
+        if datagram.len() < header_len + TAG_LEN {
+            return Err(DecodeError::Truncated);
+        }
         let counter = reader.u64()?;
         if !stream.is_media() {
-            return Ok(Self::Message {
-                header: PacketHeader { stream, counter },
-                payload,
-            });
+            return Ok((Self::Message(PacketHeader { stream, counter }), header_len));
         }
         let header = ShardHeader {
             stream,
@@ -171,7 +185,7 @@ impl<'a> Datagram<'a> {
                 parity_shards: header.parity_shards,
             });
         }
-        Ok(Self::Media { header, payload })
+        Ok((Self::Media(header), header_len))
     }
 }
 
@@ -238,7 +252,7 @@ mod tests {
         assert_eq!(
             out,
             [
-                0, 26, 0x11, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0x10, 0x11, 0x12,
+                1, 26, 0x11, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0x10, 0x11, 0x12,
                 0x13, 0x14, 0x15, 0x16, 0x17
             ]
         );
@@ -252,7 +266,7 @@ mod tests {
             counter: 1,
         }
         .encode(&mut out);
-        assert_eq!(out, [0, 11, 2, 1, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(out, [1, 11, 2, 1, 0, 0, 0, 0, 0, 0, 0]);
     }
 
     #[test]
@@ -263,10 +277,11 @@ mod tests {
             counter: 0,
         }
         .encode(&mut out);
-        out[0] = 1;
+        out.extend_from_slice(&[0; TAG_LEN]);
+        out[0] = 2;
         assert_eq!(
-            Datagram::decode(&out),
-            Err(DecodeError::UnsupportedVersion(1))
+            Header::decode(&out),
+            Err(DecodeError::UnsupportedVersion(2))
         );
     }
 
@@ -278,8 +293,9 @@ mod tests {
             counter: 0,
         }
         .encode(&mut out);
+        out.extend_from_slice(&[0; TAG_LEN]);
         assert_eq!(
-            Datagram::decode(&out),
+            Header::decode(&out),
             Err(DecodeError::HeaderTooShort {
                 stream: 0x10,
                 len: 11,
@@ -302,8 +318,9 @@ mod tests {
         };
         let mut out = Vec::new();
         header.encode(&mut out);
+        out.extend_from_slice(&[0; TAG_LEN]);
         assert!(matches!(
-            Datagram::decode(&out),
+            Header::decode(&out),
             Err(DecodeError::InvalidShard { .. })
         ));
     }
@@ -312,28 +329,28 @@ mod tests {
         #[test]
         fn shard_round_trip(
             header in shard_header(),
-            payload in proptest::collection::vec(any::<u8>(), 0..64),
+            body in proptest::collection::vec(any::<u8>(), TAG_LEN..80),
         ) {
             let mut out = Vec::new();
             header.encode(&mut out);
-            out.extend_from_slice(&payload);
+            out.extend_from_slice(&body);
             prop_assert_eq!(
-                Datagram::decode(&out),
-                Ok(Datagram::Media { header, payload: &payload })
+                Header::decode(&out),
+                Ok((Header::Media(header), usize::from(ShardHeader::LEN)))
             );
         }
 
         #[test]
         fn packet_round_trip(
             header in packet_header(),
-            payload in proptest::collection::vec(any::<u8>(), 0..64),
+            body in proptest::collection::vec(any::<u8>(), TAG_LEN..80),
         ) {
             let mut out = Vec::new();
             header.encode(&mut out);
-            out.extend_from_slice(&payload);
+            out.extend_from_slice(&body);
             prop_assert_eq!(
-                Datagram::decode(&out),
-                Ok(Datagram::Message { header, payload: &payload })
+                Header::decode(&out),
+                Ok((Header::Message(header), usize::from(PacketHeader::LEN)))
             );
         }
 
@@ -341,29 +358,33 @@ mod tests {
         fn extension_bytes_are_skipped(
             header in shard_header(),
             extension in proptest::collection::vec(any::<u8>(), 0..200),
-            payload in proptest::collection::vec(any::<u8>(), 0..64),
+            body in proptest::collection::vec(any::<u8>(), TAG_LEN..80),
         ) {
             let mut out = Vec::new();
             header.encode(&mut out);
             out[1] += u8::try_from(extension.len()).unwrap();
             out.extend_from_slice(&extension);
-            out.extend_from_slice(&payload);
+            out.extend_from_slice(&body);
             prop_assert_eq!(
-                Datagram::decode(&out),
-                Ok(Datagram::Media { header, payload: &payload })
+                Header::decode(&out),
+                Ok((Header::Media(header), usize::from(ShardHeader::LEN) + extension.len()))
             );
         }
 
         #[test]
-        fn truncated_header_is_rejected(header in shard_header(), cut in 0usize..26) {
+        fn datagram_shorter_than_header_and_tag_is_rejected(
+            header in shard_header(),
+            cut in 0usize..26 + TAG_LEN,
+        ) {
             let mut out = Vec::new();
             header.encode(&mut out);
-            prop_assert_eq!(Datagram::decode(&out[..cut]), Err(DecodeError::Truncated));
+            out.extend_from_slice(&[0; TAG_LEN]);
+            prop_assert_eq!(Header::decode(&out[..cut]), Err(DecodeError::Truncated));
         }
 
         #[test]
         fn garbage_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..64)) {
-            let _ = Datagram::decode(&bytes);
+            let _ = Header::decode(&bytes);
         }
     }
 }

@@ -181,6 +181,7 @@ fn render(
     let mut sink = WindowSink::new(Arc::clone(window), surface, clock, server);
     let mut poses = DesktopPoses::new(motion, look);
     let mut running = true;
+    let mut code_announced = false;
     while !closing.load(Ordering::Relaxed) {
         if running {
             match client.run_frame(&mut sink, &mut poses) {
@@ -189,8 +190,10 @@ fn render(
                     if let Some(interval) = telemetry.summary_due(client.reassembly_stats())? {
                         sink.hud.summary = Some(interval.frames);
                     }
+                    crate::announce_pairing(client.state(), &mut code_announced);
                     sink.hud.connection = match client.state() {
                         State::Connecting => Connection::Connecting,
+                        State::Pairing(code) => Connection::Pairing(code.to_string()),
                         State::Streaming(_) => Connection::Streaming,
                         State::Reconnecting => Connection::Reconnecting,
                         State::Closed(cause) => Connection::Stopped(

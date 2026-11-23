@@ -2,7 +2,7 @@
 
 This is the wire format between `kestrel-session` on the PC (server) and the headset client (client). The design behind it is in [architecture.md](architecture.md) section 6, and the threat model in [security.md](security.md).
 
-This document is version 1.0. `kestrel-proto` and `kestrel-transport` implement version 0.0, which is this document without section 9: in 0.0 `SessionRequest` follows `Welcome` directly, the pairing and authentication messages are unused, and control frames and datagrams are plaintext. Audio and the TCP-only wired mode are not part of either version.
+This document is version 1.0, which `kestrel-proto` and `kestrel-transport` implement. Audio and the TCP-only wired mode are not part of it.
 
 ## 1. Conventions
 

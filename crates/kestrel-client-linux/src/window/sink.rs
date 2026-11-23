@@ -31,6 +31,8 @@ const GUTTER: usize = 8;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Connection {
     Connecting,
+    /// The pairing code, as the user types it on the PC.
+    Pairing(String),
     Streaming,
     Reconnecting,
     Stopped(String),
@@ -174,6 +176,7 @@ impl Hud {
     fn idle_message(&self) -> String {
         match &self.connection {
             Connection::Connecting => format!("Connecting to {}", self.server),
+            Connection::Pairing(code) => format!("Enter {code} on the PC to pair"),
             Connection::Streaming => "Waiting for the first keyframe".to_owned(),
             Connection::Reconnecting => format!("Link lost. Reconnecting to {}", self.server),
             Connection::Stopped(reason) => format!("Stopped: {reason}"),
@@ -187,6 +190,7 @@ impl Hud {
 
         let (color, label) = match &self.connection {
             Connection::Connecting => (WAITING, "Connecting"),
+            Connection::Pairing(_) => (WAITING, "Pairing"),
             Connection::Streaming => (STREAMING, "Streaming"),
             Connection::Reconnecting => (WAITING, "Reconnecting"),
             Connection::Stopped(_) => (STOPPED, "Stopped"),

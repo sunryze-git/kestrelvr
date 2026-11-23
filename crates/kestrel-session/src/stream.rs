@@ -1,6 +1,7 @@
 //! The network side: the transport session of the headset being streamed to
 //! and the thread that applies its events.
 
+use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroI64;
 use std::ops::ControlFlow;
@@ -19,8 +20,8 @@ use kestrel_proto::feedback::{FeedbackRecord, FrameTimes};
 use kestrel_proto::input::InputRecord;
 use kestrel_proto::{DEFAULT_PORT, ViewSize};
 use kestrel_transport::{
-    ClockOffset, CloseCause, Error, Eye, Incoming, Server, ServerConfig, ServerEvent,
-    ServerSession, monotonic_ns,
+    ClockOffset, CloseCause, Error, Eye, Incoming, Server, ServerConfig, ServerEvent, ServerKeys,
+    ServerSession, keys, monotonic_ns, pair_in_terminal,
 };
 use tracing::{info, warn};
 
@@ -60,6 +61,10 @@ struct Args {
     /// forwarding or relays.
     #[arg(long, env = "KESTREL_ADVERTISE_UDP_PORT")]
     advertise_udp_port: Option<u16>,
+    /// Accept a pairing request and read its code from standard input.
+    /// Pairing turns off once a headset has paired.
+    #[arg(long)]
+    pair: bool,
 }
 
 /// Binds the server headsets connect to, as the command line or the
@@ -69,11 +74,12 @@ struct Args {
 ///
 /// Fails if the sockets cannot be bound.
 pub fn bind() -> Result<Server> {
-    bind_with(&Args::parse())
+    let keys = ServerKeys::open(&keys::default_dir()?)?;
+    bind_with(&Args::parse(), keys)
 }
 
-fn bind_with(args: &Args) -> Result<Server> {
-    let mut config = server_config(args.listen);
+fn bind_with(args: &Args, keys: ServerKeys) -> Result<Server> {
+    let mut config = server_config(args.listen, keys);
     config.udp_port = args.udp_port;
     config.advertised_udp_port = args.advertise_udp_port;
     let server = Server::bind(config).with_context(|| {
@@ -85,10 +91,22 @@ fn bind_with(args: &Args) -> Result<Server> {
     if let Some(port) = args.advertise_udp_port {
         info!("naming UDP port {port} to headsets");
     }
+    if args.pair {
+        let requests = server.accept_pairing();
+        thread::Builder::new()
+            .name("kestrel-pairing".into())
+            .spawn(move || {
+                if let Err(error) = pair_in_terminal(&requests, io::stdin().lock(), io::stdout()) {
+                    warn!("pairing stopped: {error}");
+                }
+            })
+            .context("cannot start the pairing thread")?;
+        info!("pairing is on; the code is read from standard input");
+    }
     Ok(server)
 }
 
-fn server_config(listen: SocketAddr) -> ServerConfig {
+fn server_config(listen: SocketAddr, keys: ServerKeys) -> ServerConfig {
     let mut config = ServerConfig::new(
         listen,
         Capabilities {
@@ -96,8 +114,11 @@ fn server_config(listen: SocketAddr) -> ServerConfig {
             fec: FecSet::REED_SOLOMON_GF8,
             tracking: TrackingSet::empty(),
         },
+        keys,
     );
     config.name = Some("kestrel-session".into());
+    config.pairing_off_detail =
+        "Pairing is off on this PC. Start kestrel-session with --pair.".into();
     config
 }
 
@@ -402,7 +423,8 @@ mod tests {
     use kestrel_proto::control::ProtocolVersion;
     use kestrel_proto::frame::{FrameFlags, FrameMetadata};
     use kestrel_proto::{Fov, Pose};
-    use kestrel_transport::{Client, ClientConfig, ClientEvent, ClientReceivers};
+    use kestrel_transport::{Client, ClientConfig, ClientEvent, ClientKeys, ClientReceivers};
+    use tempfile::TempDir;
 
     use super::*;
 
@@ -412,7 +434,30 @@ mod tests {
         SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
     }
 
-    fn client_config(server: SocketAddr) -> ClientConfig {
+    /// A PC and a headset that paired, with their stores in temporary
+    /// directories.
+    struct Keys {
+        server: ServerKeys,
+        client: ClientKeys,
+        _dirs: [TempDir; 2],
+    }
+
+    fn paired_keys() -> Keys {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let server = ServerKeys::open(dirs[0].path()).unwrap();
+        let client = ClientKeys::open(dirs[1].path()).unwrap();
+        server.add_headset(client.public_key(), None).unwrap();
+        Keys {
+            server,
+            client,
+            _dirs: dirs,
+        }
+    }
+
+    fn client_config(server: SocketAddr, keys: &Keys) -> ClientConfig {
+        keys.client
+            .add_server(&server.to_string(), None, keys.server.public_key())
+            .unwrap();
         let mut config = ClientConfig::new(
             server,
             hello(0, 0).capabilities,
@@ -421,6 +466,7 @@ mod tests {
                 height: 1920,
             },
             vec![90_000],
+            keys.client.clone(),
         );
         config.udp_bind = loopback();
         config
@@ -453,14 +499,15 @@ mod tests {
         // The first headset goes through relays, so that it can go silent
         // like a killed client process.
         let udp = UdpProxy::new(1).expect("UDP relay binds");
-        let mut config = server_config(loopback());
+        let keys = paired_keys();
+        let mut config = server_config(loopback(), keys.server.clone());
         config.advertised_udp_port = Some(udp.client_side().port());
         let server = Server::bind(config).expect("server binds");
         udp.set_server(server.udp_addr());
         let tcp = TcpProxy::new(server.local_addr()).expect("TCP relay binds");
         let direct = server.local_addr();
 
-        let mut first_config = client_config(tcp.addr());
+        let mut first_config = client_config(tcp.addr(), &keys);
         first_config.advertised_udp_port = Some(udp.server_side().port());
         let (first, _first_receivers) = Client::connect(first_config).expect("client starts");
         udp.set_client(first.local_udp_addr());
@@ -475,7 +522,7 @@ mod tests {
         wait_until("link loss", || !stream.is_link_up());
 
         let (_second, second_receivers) =
-            Client::connect(client_config(direct)).expect("client starts");
+            Client::connect(client_config(direct, &keys)).expect("client starts");
         assert!(!wait_for_connected(&second_receivers));
         wait_until("the new session", || {
             stream.is_link_up() && !Arc::ptr_eq(&stream.session(), &first_session)
@@ -511,10 +558,11 @@ mod tests {
             &relay_port,
         ])
         .expect("arguments parse");
-        let server = bind_with(&args).expect("server binds");
+        let keys = paired_keys();
+        let server = bind_with(&args, keys.server.clone()).expect("server binds");
         udp.set_server(server.udp_addr());
         let (client, _receivers) =
-            Client::connect(client_config(server.local_addr())).expect("client starts");
+            Client::connect(client_config(server.local_addr(), &keys)).expect("client starts");
         udp.set_client(client.local_udp_addr());
         let stream = Stream::start(server, &AtomicBool::new(false), || {}).expect("stream starts");
         // Clock sync answers are the client's first datagrams.
@@ -526,7 +574,9 @@ mod tests {
 
     #[test]
     fn waiting_for_a_headset_ends_when_cancelled() {
-        let server = Server::bind(server_config(loopback())).expect("server binds");
+        let keys = paired_keys();
+        let server =
+            Server::bind(server_config(loopback(), keys.server.clone())).expect("server binds");
         let cancel = AtomicBool::new(false);
         let waited = Instant::now();
         let error = thread::scope(|scope| {
@@ -544,9 +594,11 @@ mod tests {
 
     #[test]
     fn headset_closing_the_session_stops_monado() {
-        let server = Server::bind(server_config(loopback())).expect("server binds");
+        let keys = paired_keys();
+        let server =
+            Server::bind(server_config(loopback(), keys.server.clone())).expect("server binds");
         let (client, receivers) =
-            Client::connect(client_config(server.local_addr())).expect("client starts");
+            Client::connect(client_config(server.local_addr(), &keys)).expect("client starts");
         let _stream = Stream::start(server, &AtomicBool::new(false), || {
             CLOSED_STOPPED.store(true, Ordering::Relaxed);
         })
@@ -560,7 +612,7 @@ mod tests {
 
     fn hello(width: u16, height: u16) -> Hello {
         Hello {
-            version: ProtocolVersion { major: 0, minor: 0 },
+            version: ProtocolVersion::CURRENT,
             capabilities: Capabilities {
                 codecs: CodecSet::H265,
                 fec: FecSet::REED_SOLOMON_GF8,

@@ -26,7 +26,8 @@ use kestrel_proto::frame::{FrameFlags, FrameMetadata};
 use kestrel_proto::input::InputRecord;
 use kestrel_proto::{Fov, Pose, ViewSize};
 use kestrel_transport::{
-    CloseCause, Eye, Server, ServerConfig, ServerEvent, ServerSession, monotonic_ns,
+    CloseCause, Eye, PairingRequest, Server, ServerConfig, ServerEvent, ServerKeys, ServerSession,
+    monotonic_ns,
 };
 
 use crate::scene::{EyeScene, PERIOD};
@@ -76,14 +77,17 @@ pub struct Config {
     /// Index of a left-eye frame that is sent cut short, so the client has
     /// to ask for a keyframe.
     pub corrupt_frame: Option<u32>,
+    /// The server's key and its paired headsets.
+    pub keys: ServerKeys,
 }
 
 impl Config {
     /// Quest 2 eye size at 90 Hz and 30 Mbit/s per eye.
     #[must_use]
-    pub fn new(listen: SocketAddr) -> Self {
+    pub fn new(listen: SocketAddr, keys: ServerKeys) -> Self {
         Self {
             listen,
+            keys,
             advertised_udp_port: None,
             width: 1832,
             height: 1920,
@@ -148,8 +152,11 @@ impl TestServer {
                 fec: FecSet::REED_SOLOMON_GF8,
                 tracking: TrackingSet::empty(),
             },
+            config.keys.clone(),
         );
         server_config.name = Some("kestrel-test-server".into());
+        server_config.pairing_off_detail =
+            "Pairing is off on this PC. Start kestrel-test-server with --pair.".into();
         server_config.advertised_udp_port = config.advertised_udp_port;
         server_config.parity_ratio = config.parity_ratio;
         Ok(Self {
@@ -158,6 +165,13 @@ impl TestServer {
             device,
             scenes,
         })
+    }
+
+    /// Turns pairing on until the returned receiver is dropped; see
+    /// [`Server::accept_pairing`].
+    #[must_use]
+    pub fn accept_pairing(&self) -> Receiver<PairingRequest> {
+        self.server.accept_pairing()
     }
 
     /// The TCP address clients connect to.

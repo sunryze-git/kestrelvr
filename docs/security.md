@@ -1,6 +1,6 @@
 # Security
 
-This is the threat model for pairing and encryption, and the reasons behind the design in [protocol.md](protocol.md) section 9. The code does not implement it yet: `kestrel-session` and `kestrel-client` speak protocol 0.0, which has no authentication or encryption, so they belong on a network where every device is trusted.
+This is the threat model for pairing and encryption, and the reasons behind the design in [protocol.md](protocol.md) section 9. `kestrel-transport` implements it, in the modules `cpace`, `pairing`, `noise`, `seal` and `keys`.
 
 ## What is protected
 
@@ -61,6 +61,10 @@ This is the threat model for pairing and encryption, and the reasons behind the 
 
 **Resume authenticates again.** A resumed session runs a full IK handshake on its new connection, one round trip and four X25519 operations per side. No key outlives its connection, so packet counters can restart at 0 on resume.
 
+## Cost
+
+On a Ryzen 7 7800X3D, release build, sealing the 458 datagrams of a 500 KB frame (1200-byte shards, 10% parity) takes 0.86 ms at p50 and opening them 0.85 ms, about 600 MB/s each way; `openssl speed` reaches 2.5 GB/s for ChaCha20-Poly1305 on 1200-byte messages on the same machine. In `kestrel-transport`'s `loopback_latency` example, a 500 KB frame takes 2.7 to 2.8 ms at p50 from `send_frame` until the client has reassembled it, against 1.9 to 2.0 ms without encryption, and a 100 KB frame 0.47 to 0.58 ms against 0.32 to 0.35 ms. At the session's 50 Mbit/s per eye and 90 Hz a frame averages about 70 KB.
+
 ## Keys on disk
 
 On the PC, in `$XDG_CONFIG_HOME/kestrelvr/` (`~/.config/kestrelvr/` by default), mode 0700:
@@ -68,9 +72,9 @@ On the PC, in `$XDG_CONFIG_HOME/kestrelvr/` (`~/.config/kestrelvr/` by default),
 | File | Contents | Mode |
 |---|---|---|
 | `server.key` | X25519 private key, 32 bytes, created on first start | 0600 |
-| `headsets.json` | Paired headsets: device name from `Hello`, public key as 64 hex digits, time of pairing (RFC 3339) | 0600 |
+| `headsets.json` | Paired headsets, a JSON array of objects with `name` (device name from `Hello`, left out if it had none), `public_key` (64 hex digits) and `paired_at` (RFC 3339, UTC) | 0600 |
 
-The Linux clients, on the Steam Frame and the desktop, use the same directory with `client.key` and `servers.json`: for each server, the address the user entered, the server name from `Welcome` and its public key. The Quest client keeps the same two files in its app storage (`Context.getFilesDir()`). The client looks up the server key by the address it connects to, so a PC whose address changes has to be paired again until mDNS discovery lands (architecture.md section 14, phase 4).
+The Linux clients, on the Steam Frame and the desktop, use the same directory with `client.key` and `servers.json`, a JSON array with one object per server: `address` (as the user entered it), `name` (the server name from `Welcome`, left out if it had none) and `public_key`. The Quest client keeps the same two files in its app storage (`Context.getFilesDir()`). The client looks up the server key by the address it connects to, so a PC whose address changes has to be paired again until mDNS discovery lands (architecture.md section 14, phase 4).
 
 Every file is written to a temporary file in the same directory and renamed into place. A program refuses to use the directory, a key file or a list of paired devices that another user owns or that its group or other users can write, because whoever can write `headsets.json` or `servers.json` can add a key of their own. It also refuses a key file that its group or other users can read. The error names the file and the `chmod` command that fixes it. These checks also apply to a directory that already existed and to one named by `KESTREL_CONFIG_DIR`, which replaces the directory, for tests and for several instances on one machine.
 
@@ -78,13 +82,14 @@ Every file is written to a temporary file in the same directory and renamed into
 
 Until `kestrel-server` and the `kestrel` CLI exist, `kestrel-session` owns the listening socket, so it also handles pairing:
 
-1. On the headset, the user enters the PC's address and chooses to pair. The headset shows a code such as `483 920` and connects.
-2. On the PC, the user runs `kestrel-session --pair`. When the headset's `PairStart` arrives, the session prints `Pairing request from Steam Frame (10.26.0.80). Enter the code shown on the headset:` and reads one line from standard input, ignoring spaces.
-3. On success it prints `Paired with Steam Frame.`, stores the key, and the connection goes on to authenticate and stream. Pairing then turns off until the next start with `--pair`. On failure it prints `The code did not match. Start pairing again on the headset to get a new code.` and pairing stays on.
+1. On the PC, the user runs `kestrel-session --pair`.
+2. On the headset, the user enters the PC's address and chooses to pair. The headset shows a code such as `483 920` and connects.
+3. When the headset's `PairStart` arrives, the session prints `Pairing request from Steam Frame (10.26.0.80). Enter the code shown on the headset:` and reads one line from standard input, ignoring whitespace. A line that is not six digits gets `A pairing code is six digits, such as 483 920.` and the prompt again; it does not use up the code.
+4. Once the headset has authenticated with the new keys and its key is stored, the session prints `Paired with Steam Frame.` and the connection goes on to stream. Pairing then turns off until the next start with `--pair`. If the code did not match, it prints `The code did not match. Start pairing again on the headset to get a new code.` and pairing stays on.
 
-Without `--pair`, a `PairStart` gets `PAIRING_FAILED` with the detail `Pairing is off on this PC. Start kestrel-session with --pair.`, which the headset shows. The code is read from standard input rather than taken as an argument because other users can read a process's command line in `/proc`. Scripts pipe the code in. `kestrel-client --pair` prints its code to standard output.
+Without `--pair`, a `PairStart` gets `PAIRING_FAILED` with the detail `Pairing is off on this PC. Start kestrel-session with --pair.`, which the headset shows. The code is read from standard input rather than taken as an argument because other users can read a process's command line in `/proc`. Scripts pipe the code in. `kestrel-test-server --pair` pairs the same way, and `kestrel-client --pair` prints its code to standard output.
 
-To unpair a headset, delete its entry from `headsets.json`.
+To unpair a headset, delete its entry from `headsets.json`. The server reads the file on every connection, so the change applies at the next one.
 
 When `kestrel-server` lands, it takes over pairing: `kestrel pair` lists pending requests over D-Bus and reads the code, the dashboard offers the same, and `kestrel-session --pair` goes away.
 
@@ -92,11 +97,12 @@ When `kestrel-server` lands, it takes over pairing: `kestrel pair` lists pending
 
 | Crate | Version | License | Use |
 |---|---|---|---|
-| `snow` | 0.10.0 | Apache-2.0 OR MIT | Noise IK handshake; the `risky-raw-split` feature exposes the Split() outputs |
+| `snow` | 0.10.0 | Apache-2.0 OR MIT | Noise IK handshake; the `risky-raw-split` feature exposes the Split() outputs. Built without default features and without `std`, whose feature list would pull in `ring` |
 | `curve25519-dalek` | 5.0 | BSD-3-Clause | ristretto255 for CPace |
 | `chacha20poly1305` | 0.11 | Apache-2.0 OR MIT | Control frames, datagrams, sealed keys, REKEY |
 | `sha2`, `hmac`, `hkdf` | 0.11, 0.13, 0.13 | MIT OR Apache-2.0 | Transcript hashes, CPace, key confirmation, key derivation |
 | `zeroize` | 1.9 | Apache-2.0 OR MIT | Erasing keys |
 | `getrandom` | 0.4 | MIT OR Apache-2.0 | Codes, scalars, static keys |
+| `serde_json` | 1.0 | MIT OR Apache-2.0 | `headsets.json` and `servers.json` |
 
 All licenses are on the `deny.toml` allow list. snow 0.10.0 (July 2025) still depends on `chacha20poly1305` 0.10, `sha2` 0.10, `curve25519-dalek` 4 and `getrandom` 0.3. Its main branch moved to `sha2` 0.11 in March 2026 but has no release yet, so until one ships the tree holds two versions of those crates and `cargo deny` warns about the duplicates.
