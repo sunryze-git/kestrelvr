@@ -664,14 +664,16 @@ impl ControlMessage {
     }
 }
 
-/// Takes one frame off the front of `buf`, returning it and the number of
-/// bytes it occupied, or `None` if `buf` does not hold a whole frame yet.
-///
-/// # Errors
-///
-/// Fails if the length prefix is out of range or a known message is
-/// malformed. The connection cannot continue after either.
-pub fn decode_frame(buf: &[u8]) -> Result<Option<(Received, usize)>, DecodeError> {
+struct RawFrame<'a> {
+    message_type: u16,
+    body: &'a [u8],
+    /// Bytes the frame occupies in the buffer, length prefix included.
+    len: usize,
+}
+
+/// Splits one frame off the front of `buf`, or returns `None` if `buf` does
+/// not hold a whole frame yet.
+fn split_frame(buf: &[u8]) -> Result<Option<RawFrame<'_>>, DecodeError> {
     let Some((len, rest)) = buf.split_first_chunk() else {
         return Ok(None);
     };
@@ -684,8 +686,50 @@ pub fn decode_frame(buf: &[u8]) -> Result<Option<(Received, usize)>, DecodeError
         return Ok(None);
     };
     let (message_type, body) = frame.split_first_chunk().ok_or(DecodeError::Truncated)?;
-    let received = ControlMessage::read_body(u16::from_le_bytes(*message_type), body)?;
-    Ok(Some((received, 4 + len)))
+    Ok(Some(RawFrame {
+        message_type: u16::from_le_bytes(*message_type),
+        body,
+        len: 4 + len,
+    }))
+}
+
+/// Takes one frame off the front of `buf`, returning it and the number of
+/// bytes it occupied, or `None` if `buf` does not hold a whole frame yet.
+///
+/// # Errors
+///
+/// Fails if the length prefix is out of range or a known message is
+/// malformed. The connection cannot continue after either.
+pub fn decode_frame(buf: &[u8]) -> Result<Option<(Received, usize)>, DecodeError> {
+    let Some(frame) = split_frame(buf)? else {
+        return Ok(None);
+    };
+    let received = ControlMessage::read_body(frame.message_type, frame.body)?;
+    Ok(Some((received, frame.len)))
+}
+
+/// Reads only the protocol version from a `Hello` or `Welcome` frame at the
+/// front of `buf`. Those frames keep field 1 across major versions, so this
+/// works when [`decode_frame`] fails on a peer's other fields. Returns
+/// `None` if `buf` does not hold a whole frame yet or the frame is another
+/// message type.
+///
+/// # Errors
+///
+/// Fails if the length prefix is out of range or field 1 is missing or
+/// malformed.
+pub fn peek_version(buf: &[u8]) -> Result<Option<ProtocolVersion>, DecodeError> {
+    match split_frame(buf)? {
+        Some(frame)
+            if matches!(
+                frame.message_type,
+                ControlMessage::HELLO | ControlMessage::WELCOME
+            ) =>
+        {
+            FieldReader::new(frame.body)?.required(1).map(Some)
+        }
+        _ => Ok(None),
+    }
 }
 
 #[cfg(test)]
@@ -878,6 +922,28 @@ mod tests {
             decode_frame(&frame),
             Ok(Some((Received::Message(close), frame.len())))
         );
+    }
+
+    #[test]
+    fn hello_and_welcome_version_is_readable_without_other_fields() {
+        let other_major = ProtocolVersion { major: 7, minor: 3 };
+        for message_type in [ControlMessage::HELLO, ControlMessage::WELCOME] {
+            let mut frame = vec![0; 4];
+            frame.put_u16(message_type);
+            put_record(&mut frame, 1, |out| FieldValue::encode(&other_major, out)).unwrap();
+            put_record(&mut frame, 2, |out| out.extend_from_slice(b"reshaped")).unwrap();
+            let len = u32::try_from(frame.len() - 4).unwrap();
+            frame[..4].copy_from_slice(&len.to_le_bytes());
+            assert!(decode_frame(&frame).is_err());
+            assert_eq!(peek_version(&frame), Ok(Some(other_major)));
+        }
+    }
+
+    #[test]
+    fn peek_version_ignores_other_messages_and_partial_frames() {
+        let heartbeat = encode(&ControlMessage::Heartbeat);
+        assert_eq!(peek_version(&heartbeat), Ok(None));
+        assert_eq!(peek_version(&heartbeat[..3]), Ok(None));
     }
 
     #[test]
