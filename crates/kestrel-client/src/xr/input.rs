@@ -1,0 +1,387 @@
+//! Head and controller tracking from OpenXR.
+
+use kestrel_proto::input::{Buttons, ControllerInput, ControllerPose, HeadPose, InputRecord};
+use kestrel_proto::{Hand, Pose, PoseFlags, Velocity};
+use openxr as xr;
+
+use super::{Call as _, Error};
+use crate::PoseSource;
+
+/// Oculus Touch bindings of each button, on the left and the right hand.
+/// The Steam Frame's controllers emulate this profile by default
+/// (architecture.md section 9).
+const BUTTONS: [(&str, &str, Buttons, [Option<&str>; 2]); 9] = [
+    (
+        "primary_click",
+        "A or X",
+        Buttons::PRIMARY_CLICK,
+        [Some("x/click"), Some("a/click")],
+    ),
+    (
+        "primary_touch",
+        "A or X touch",
+        Buttons::PRIMARY_TOUCH,
+        [Some("x/touch"), Some("a/touch")],
+    ),
+    (
+        "secondary_click",
+        "B or Y",
+        Buttons::SECONDARY_CLICK,
+        [Some("y/click"), Some("b/click")],
+    ),
+    (
+        "secondary_touch",
+        "B or Y touch",
+        Buttons::SECONDARY_TOUCH,
+        [Some("y/touch"), Some("b/touch")],
+    ),
+    (
+        "menu_click",
+        "Menu",
+        Buttons::MENU_CLICK,
+        [Some("menu/click"), None],
+    ),
+    (
+        "thumbstick_click",
+        "Thumbstick click",
+        Buttons::THUMBSTICK_CLICK,
+        [Some("thumbstick/click"); 2],
+    ),
+    (
+        "thumbstick_touch",
+        "Thumbstick touch",
+        Buttons::THUMBSTICK_TOUCH,
+        [Some("thumbstick/touch"); 2],
+    ),
+    (
+        "trigger_touch",
+        "Trigger touch",
+        Buttons::TRIGGER_TOUCH,
+        [Some("trigger/touch"); 2],
+    ),
+    (
+        "thumbrest_touch",
+        "Thumbrest touch",
+        Buttons::THUMBREST_TOUCH,
+        [Some("thumbrest/touch"); 2],
+    ),
+];
+
+const HAND_PATHS: [&str; 2] = ["/user/hand/left", "/user/hand/right"];
+
+/// Locates the head and controllers in the session's reference space.
+pub struct XrPoses {
+    session: xr::Session<xr::Vulkan>,
+    space: xr::Space,
+    view: xr::Space,
+    controllers: Controllers,
+}
+
+struct Controllers {
+    set: xr::ActionSet,
+    grip: xr::Action<xr::Posef>,
+    trigger: xr::Action<f32>,
+    squeeze: xr::Action<f32>,
+    thumbstick: xr::Action<xr::Vector2f>,
+    buttons: Vec<(xr::Action<bool>, Buttons)>,
+    hands: [HandSpaces; 2],
+}
+
+struct HandSpaces {
+    hand: Hand,
+    path: xr::Path,
+    grip: xr::Space,
+    aim: xr::Space,
+}
+
+impl XrPoses {
+    /// Creates the controller actions, suggests bindings for the Oculus
+    /// Touch and Khronos simple controller profiles and attaches them to
+    /// `session`. `space` is the reference space poses are located in.
+    pub(crate) fn new(
+        instance: &xr::Instance,
+        session: &xr::Session<xr::Vulkan>,
+        space: xr::Space,
+    ) -> Result<Self, Error> {
+        let view = session
+            .create_reference_space(xr::ReferenceSpaceType::VIEW, xr::Posef::IDENTITY)
+            .call("xrCreateReferenceSpace")?;
+        Ok(Self {
+            session: session.clone(),
+            space,
+            view,
+            controllers: Controllers::new(instance, session)?,
+        })
+    }
+
+    fn try_sample(&self, time: i64, records: &mut Vec<InputRecord>) -> Result<(), Error> {
+        let at = xr::Time::from_nanos(time);
+        let (location, velocity) = self.view.relate(&self.space, at).call("xrLocateSpace")?;
+        records.push(InputRecord::HeadPose(HeadPose {
+            time,
+            flags: pose_flags(location.location_flags, velocity.velocity_flags),
+            pose: to_pose(location.pose),
+            velocity: to_velocity(&velocity),
+        }));
+
+        let controllers = &self.controllers;
+        self.session
+            .sync_actions(&[xr::ActiveActionSet::new(&controllers.set)])
+            .call("xrSyncActions")?;
+        for hand in &controllers.hands {
+            if !controllers
+                .grip
+                .is_active(&self.session, hand.path)
+                .call("xrGetActionStatePose")?
+            {
+                continue;
+            }
+            let (grip, velocity) = hand.grip.relate(&self.space, at).call("xrLocateSpace")?;
+            let aim = hand.aim.locate(&self.space, at).call("xrLocateSpace")?;
+            records.push(InputRecord::ControllerPose(ControllerPose {
+                time,
+                hand: hand.hand,
+                flags: pose_flags(grip.location_flags, velocity.velocity_flags),
+                grip: to_pose(grip.pose),
+                aim: to_pose(aim.pose),
+                velocity: to_velocity(&velocity),
+            }));
+            records.push(InputRecord::ControllerInput(controllers.input(
+                &self.session,
+                hand,
+                time,
+            )?));
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for XrPoses {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("XrPoses").finish_non_exhaustive()
+    }
+}
+
+impl PoseSource for XrPoses {
+    fn sample(&mut self, time: i64, records: &mut Vec<InputRecord>) {
+        if let Err(error) = self.try_sample(time, records) {
+            tracing::debug!("tracking not sampled: {error}");
+        }
+    }
+}
+
+impl Controllers {
+    fn new(instance: &xr::Instance, session: &xr::Session<xr::Vulkan>) -> Result<Self, Error> {
+        let path = |string: &str| instance.string_to_path(string).call("xrStringToPath");
+        let hand_paths = [path(HAND_PATHS[0])?, path(HAND_PATHS[1])?];
+        let set = instance
+            .create_action_set("kestrel", "KestrelVR", 0)
+            .call("xrCreateActionSet")?;
+        let grip = set
+            .create_action::<xr::Posef>("grip_pose", "Grip pose", &hand_paths)
+            .call("xrCreateAction")?;
+        let aim = set
+            .create_action::<xr::Posef>("aim_pose", "Aim pose", &hand_paths)
+            .call("xrCreateAction")?;
+        let trigger = set
+            .create_action::<f32>("trigger", "Trigger", &hand_paths)
+            .call("xrCreateAction")?;
+        let squeeze = set
+            .create_action::<f32>("squeeze", "Squeeze", &hand_paths)
+            .call("xrCreateAction")?;
+        let thumbstick = set
+            .create_action::<xr::Vector2f>("thumbstick", "Thumbstick", &hand_paths)
+            .call("xrCreateAction")?;
+        let buttons = BUTTONS
+            .iter()
+            .map(|&(name, localized, bit, _)| {
+                set.create_action::<bool>(name, localized, &hand_paths)
+                    .call("xrCreateAction")
+                    .map(|action| (action, bit))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut touch = Vec::new();
+        let mut simple = Vec::new();
+        for hand in HAND_PATHS {
+            let input = |name: &str| path(&format!("{hand}/input/{name}"));
+            touch.push(xr::Binding::new(&grip, input("grip/pose")?));
+            touch.push(xr::Binding::new(&aim, input("aim/pose")?));
+            touch.push(xr::Binding::new(&trigger, input("trigger/value")?));
+            touch.push(xr::Binding::new(&squeeze, input("squeeze/value")?));
+            touch.push(xr::Binding::new(&thumbstick, input("thumbstick")?));
+            simple.push(xr::Binding::new(&grip, input("grip/pose")?));
+            simple.push(xr::Binding::new(&aim, input("aim/pose")?));
+            simple.push(xr::Binding::new(&trigger, input("select/click")?));
+        }
+        for ((action, _), (_, _, _, sources)) in buttons.iter().zip(BUTTONS) {
+            for (hand, source) in HAND_PATHS.iter().zip(sources) {
+                if let Some(source) = source {
+                    touch.push(xr::Binding::new(
+                        action,
+                        path(&format!("{hand}/input/{source}"))?,
+                    ));
+                }
+            }
+        }
+        if let Some((menu, _)) = buttons.iter().find(|(_, bit)| *bit == Buttons::MENU_CLICK) {
+            for hand in HAND_PATHS {
+                simple.push(xr::Binding::new(
+                    menu,
+                    path(&format!("{hand}/input/menu/click"))?,
+                ));
+            }
+        }
+        for (profile, bindings) in [
+            ("/interaction_profiles/oculus/touch_controller", &touch),
+            ("/interaction_profiles/khr/simple_controller", &simple),
+        ] {
+            instance
+                .suggest_interaction_profile_bindings(path(profile)?, bindings)
+                .call("xrSuggestInteractionProfileBindings")?;
+        }
+        session
+            .attach_action_sets(&[&set])
+            .call("xrAttachSessionActionSets")?;
+
+        let hand_spaces = |index: usize| -> Result<HandSpaces, Error> {
+            let path = hand_paths[index];
+            Ok(HandSpaces {
+                hand: if index == 0 { Hand::Left } else { Hand::Right },
+                path,
+                grip: grip
+                    .create_space(session, path, xr::Posef::IDENTITY)
+                    .call("xrCreateActionSpace")?,
+                aim: aim
+                    .create_space(session, path, xr::Posef::IDENTITY)
+                    .call("xrCreateActionSpace")?,
+            })
+        };
+        let hands = [hand_spaces(0)?, hand_spaces(1)?];
+        Ok(Self {
+            set,
+            grip,
+            trigger,
+            squeeze,
+            thumbstick,
+            buttons,
+            hands,
+        })
+    }
+
+    fn input(
+        &self,
+        session: &xr::Session<xr::Vulkan>,
+        hand: &HandSpaces,
+        time: i64,
+    ) -> Result<ControllerInput, Error> {
+        let mut buttons = Buttons::empty();
+        for (action, bit) in &self.buttons {
+            if action
+                .state(session, hand.path)
+                .call("xrGetActionStateBoolean")?
+                .current_state
+            {
+                buttons |= *bit;
+            }
+        }
+        let value = |action: &xr::Action<f32>| {
+            action
+                .state(session, hand.path)
+                .call("xrGetActionStateFloat")
+                .map(|state| state.current_state)
+        };
+        let thumbstick = self
+            .thumbstick
+            .state(session, hand.path)
+            .call("xrGetActionStateVector2f")?
+            .current_state;
+        Ok(ControllerInput {
+            time,
+            hand: hand.hand,
+            buttons,
+            trigger: value(&self.trigger)?,
+            squeeze: value(&self.squeeze)?,
+            thumbstick: [thumbstick.x, thumbstick.y],
+        })
+    }
+}
+
+/// The protocol's pose flags carry `XrSpaceLocationFlags` in bits 0 to 3 and
+/// `XrSpaceVelocityFlags` in bits 4 and 5.
+fn pose_flags(location: xr::SpaceLocationFlags, velocity: xr::SpaceVelocityFlags) -> PoseFlags {
+    let location = location.into_raw() & 0xf;
+    let velocity = (velocity.into_raw() & 0x3) << 4;
+    PoseFlags::from_bits_truncate(u8::try_from(location | velocity).unwrap_or_default())
+}
+
+pub(crate) fn to_pose(pose: xr::Posef) -> Pose {
+    let xr::Quaternionf { x, y, z, w } = pose.orientation;
+    let xr::Vector3f {
+        x: px,
+        y: py,
+        z: pz,
+    } = pose.position;
+    Pose {
+        orientation: [x, y, z, w],
+        position: [px, py, pz],
+    }
+}
+
+pub(crate) fn to_posef(pose: &Pose) -> xr::Posef {
+    let [x, y, z, w] = pose.orientation;
+    let [px, py, pz] = pose.position;
+    xr::Posef {
+        orientation: xr::Quaternionf { x, y, z, w },
+        position: xr::Vector3f {
+            x: px,
+            y: py,
+            z: pz,
+        },
+    }
+}
+
+fn to_velocity(velocity: &xr::SpaceVelocity) -> Velocity {
+    let xr::Vector3f { x, y, z } = velocity.linear_velocity;
+    let angular = velocity.angular_velocity;
+    Velocity {
+        linear: [x, y, z],
+        angular: [angular.x, angular.y, angular.z],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openxr_flags_map_to_pose_flags() {
+        let location = xr::SpaceLocationFlags::ORIENTATION_VALID
+            | xr::SpaceLocationFlags::POSITION_VALID
+            | xr::SpaceLocationFlags::ORIENTATION_TRACKED;
+        let velocity = xr::SpaceVelocityFlags::ANGULAR_VALID;
+        assert_eq!(
+            pose_flags(location, velocity),
+            PoseFlags::ORIENTATION_VALID
+                | PoseFlags::POSITION_VALID
+                | PoseFlags::ORIENTATION_TRACKED
+                | PoseFlags::ANGULAR_VELOCITY_VALID
+        );
+        assert_eq!(
+            pose_flags(
+                xr::SpaceLocationFlags::POSITION_TRACKED,
+                xr::SpaceVelocityFlags::LINEAR_VALID
+            ),
+            PoseFlags::POSITION_TRACKED | PoseFlags::LINEAR_VELOCITY_VALID
+        );
+    }
+
+    #[test]
+    fn poses_round_trip() {
+        let pose = Pose {
+            orientation: [0.1, 0.2, 0.3, 0.9],
+            position: [1.0, 1.6, -2.0],
+        };
+        assert_eq!(to_pose(to_posef(&pose)), pose);
+    }
+}

@@ -16,6 +16,8 @@ mod pose;
 mod sink;
 mod stats;
 mod worker;
+#[cfg(feature = "openxr")]
+pub mod xr;
 
 pub use client::{Client, DecoderFactory, State};
 pub use error::Error;

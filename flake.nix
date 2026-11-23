@@ -49,6 +49,8 @@
             ffmpeg
             # hello_xr, for running an OpenXR app against kestrel-session
             openxr-loader
+            # monado-service with its null compositor, a runtime for `kestrel-client --openxr`
+            monado
           ];
           env = {
             LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
