@@ -1,0 +1,24 @@
+//! Platform-independent core of the headset client (architecture.md
+//! section 7).
+//!
+//! A [`Client`] owns the transport connection and one decoder per eye, each
+//! on its own thread. The platform supplies a [`FrameSink`], where decoded
+//! eye images are shown, and a [`PoseSource`], where tracking comes from.
+//! [`Client::run_frame`] runs one iteration of the render loop in the order
+//! an OpenXR frame loop needs: wait for the next display time, take the
+//! newest decoded frame of each eye, present, then sample the pose and send
+//! it. Every decoded frame's stage times go back to the server as feedback
+//! and to the application as [`FrameRecord`]s.
+
+mod client;
+mod error;
+mod pose;
+mod sink;
+mod stats;
+mod worker;
+
+pub use client::{Client, DecoderFactory, State};
+pub use error::Error;
+pub use pose::PoseSource;
+pub use sink::{EyeFrame, EyeView, FrameSink, FrameTiming, SinkError};
+pub use stats::{FrameOutcome, FrameRecord, Stats, Summary};

@@ -1,0 +1,21 @@
+[package]
+name = "kestrel-client"
+version = "0.1.0"
+description = "Platform-independent headset client: transport, decoding, presentation and pose upload"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kestrel-decode.workspace = true
+kestrel-proto.workspace = true
+kestrel-transport.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+kestrel-netsim.workspace = true
+
+[lints]
+workspace = true
