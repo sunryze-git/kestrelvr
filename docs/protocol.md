@@ -154,7 +154,7 @@ FEC set:
 
 | Bit | Scheme |
 |---|---|
-| 0 | systematic Reed-Solomon over GF(2^8), `k + m <= 255` per block |
+| 0 | systematic Reed-Solomon over GF(2^16) as in Leopard-RS (`reed-solomon-simd`), `k + m <= 255` per block, even shard payload |
 
 Tracking set:
 
