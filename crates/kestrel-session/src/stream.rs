@@ -40,7 +40,8 @@ const REFRESH_MILLIHERTZ: u32 = 90_000;
 const BITRATE_BPS: u64 = 50_000_000;
 
 /// How long the event thread waits for an event before checking whether a
-/// telemetry summary is due.
+/// telemetry summary is due, and how long a wait for a headset goes before
+/// checking whether to give up.
 const IDLE_POLL: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Parser)]
@@ -133,14 +134,16 @@ impl Stream {
     ///
     /// # Errors
     ///
-    /// Fails if the server stops or the session cannot start.
-    pub fn start(server: Server, stop: fn()) -> Result<Self> {
+    /// Fails if `cancel` is set before a headset arrives, the server stops,
+    /// or the session cannot start.
+    pub fn start(server: Server, cancel: &AtomicBool, stop: fn()) -> Result<Self> {
         info!(
             "waiting for a headset on {} (UDP {})",
             server.local_addr(),
             server.udp_addr()
         );
-        let incoming = accept_headset(&server)?;
+        let incoming =
+            accept_headset(&server, cancel)?.context("stopped while waiting for a headset")?;
         let config = stream_config(incoming.hello());
         let (session, events) = start_streaming(incoming, &config)?;
         let state = Arc::new(StreamState {
@@ -218,24 +221,29 @@ impl StreamState {
     }
 
     /// Streams to the headset that replaced the current one and returns the
-    /// new session's events.
-    fn replace_headset(&self) -> Result<Receiver<ServerEvent>> {
-        let incoming = accept_headset(&self.server.lock().unwrap_or_else(PoisonError::into_inner))?;
+    /// new session's events, or `None` if the stream ends first.
+    fn replace_headset(&self) -> Result<Option<Receiver<ServerEvent>>> {
+        let server = self.server.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(incoming) = accept_headset(&server, &self.ending)? else {
+            return Ok(None);
+        };
         let (session, events) = start_streaming(incoming, &self.config)?;
         *self.session.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(session);
         self.link_up.store(true, Ordering::Relaxed);
-        Ok(events)
+        Ok(Some(events))
     }
 }
 
-/// Waits for a headset that decodes H.265.
-fn accept_headset(server: &Server) -> Result<Incoming> {
-    loop {
-        match server.accept() {
-            Ok(incoming) if incoming.capabilities().codecs.contains(CodecSet::H265) => {
-                return Ok(incoming);
+/// Waits for a headset that decodes H.265. Returns `None` once `give_up` is
+/// set.
+fn accept_headset(server: &Server, give_up: &AtomicBool) -> Result<Option<Incoming>> {
+    while !give_up.load(Ordering::Relaxed) {
+        match server.accept_timeout(IDLE_POLL) {
+            Ok(Some(incoming)) if incoming.capabilities().codecs.contains(CodecSet::H265) => {
+                return Ok(Some(incoming));
             }
-            Ok(incoming) => warn!(
+            Ok(None) => {}
+            Ok(Some(incoming)) => warn!(
                 "turned away {}: it cannot decode H.265",
                 incoming.peer_addr()
             ),
@@ -243,6 +251,7 @@ fn accept_headset(server: &Server) -> Result<Incoming> {
             Err(error) => return Err(error).context("cannot accept headsets"),
         }
     }
+    Ok(None)
 }
 
 /// Starts `incoming`'s session with `config`. Monado's HMD keeps the first
@@ -317,7 +326,8 @@ fn handle_events(mut events: Receiver<ServerEvent>, state: &Weak<StreamState>) -
                 }
                 info!("a new headset replaced the one that lost its link");
                 match state.replace_headset() {
-                    Ok(replaced) => events = replaced,
+                    Ok(Some(replaced)) => events = replaced,
+                    Ok(None) => return ControlFlow::Continue(()),
                     Err(error) => {
                         warn!("{error:#}; stopping the session");
                         return ControlFlow::Break(());
@@ -454,8 +464,10 @@ mod tests {
         first_config.advertised_udp_port = Some(udp.server_side().port());
         let (first, _first_receivers) = Client::connect(first_config).expect("client starts");
         udp.set_client(first.local_udp_addr());
-        let stream = Stream::start(server, || REPLACED_STOPPED.store(true, Ordering::Relaxed))
-            .expect("stream starts");
+        let stream = Stream::start(server, &AtomicBool::new(false), || {
+            REPLACED_STOPPED.store(true, Ordering::Relaxed);
+        })
+        .expect("stream starts");
         let first_session = stream.session();
 
         tcp.set_stalled(true);
@@ -504,12 +516,28 @@ mod tests {
         let (client, _receivers) =
             Client::connect(client_config(server.local_addr())).expect("client starts");
         udp.set_client(client.local_udp_addr());
-        let stream = Stream::start(server, || {}).expect("stream starts");
+        let stream = Stream::start(server, &AtomicBool::new(false), || {}).expect("stream starts");
         // Clock sync answers are the client's first datagrams.
         wait_until("a clock sync through the relay", || {
             stream.session().clock_offset().is_some()
         });
         assert!(udp.upstream_stats().forwarded > 0);
+    }
+
+    #[test]
+    fn waiting_for_a_headset_ends_when_cancelled() {
+        let server = Server::bind(server_config(loopback())).expect("server binds");
+        let cancel = AtomicBool::new(false);
+        let waited = Instant::now();
+        let error = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(100));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            Stream::start(server, &cancel, || {}).expect_err("no headset connects")
+        });
+        assert_eq!(error.to_string(), "stopped while waiting for a headset");
+        assert!(waited.elapsed() < Duration::from_secs(2));
     }
 
     static CLOSED_STOPPED: AtomicBool = AtomicBool::new(false);
@@ -519,8 +547,10 @@ mod tests {
         let server = Server::bind(server_config(loopback())).expect("server binds");
         let (client, receivers) =
             Client::connect(client_config(server.local_addr())).expect("client starts");
-        let _stream = Stream::start(server, || CLOSED_STOPPED.store(true, Ordering::Relaxed))
-            .expect("stream starts");
+        let _stream = Stream::start(server, &AtomicBool::new(false), || {
+            CLOSED_STOPPED.store(true, Ordering::Relaxed);
+        })
+        .expect("stream starts");
         wait_for_connected(&receivers);
         client.close();
         wait_until("Monado to be stopped", || {
