@@ -41,7 +41,7 @@ nix develop --command env XR_RUNTIME_JSON=$PWD/build/session/openxr_kestrel-dev.
 
 `hello_xr` quits on any input or EOF on stdin, so a scripted run must keep its stdin open, for example `(sleep 3; echo) | hello_xr ...`. The service stops on SIGINT or SIGTERM. Useful log variables: `RUST_LOG` for the Rust core, `XRT_COMPOSITOR_LOG=trace` for per-frame compositor calls, `XRT_COMPOSITOR_NULL_FPS` for the null compositor's frame rate (default 20).
 
-An `xtask` was not added: the two commands above are the whole build. CI does not build `server/monado` yet, so the C++ formatting and `-Werror` build are not checked there.
+An `xtask` was not added: the two commands above are the whole build. The `monado` CI job checks the C++ formatting and runs the `-Werror` build.
 
 ## Result
 
