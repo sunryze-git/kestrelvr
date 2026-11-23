@@ -1,0 +1,468 @@
+# KestrelVR architecture proposal
+
+Status: draft for maintainer review. The decisions taken so far are listed in section 16. External facts and their sources are in [research.md](research.md). Numbers in this document are targets, not measurements, unless stated otherwise.
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| OpenXR, OpenVR | The open VR API standard, and Valve's older SteamVR API that many games still use |
+| Monado | The open-source OpenXR runtime KestrelVR builds on; `xrt_instance` and `comp_base` are its internal extension points |
+| xrizer, OpenComposite | Translators that run OpenVR games on an OpenXR runtime |
+| Lepton | The Steam Frame's Android compatibility layer |
+| Steam Linux Runtime 4 | Valve's container for building and running native Linux ARM64 apps on the Frame |
+| IDR | A full keyframe the decoder can start from without earlier frames; large, so expensive on a lossy link |
+| FEC | Forward error correction: extra packets that let the receiver rebuild lost ones without asking again |
+| VBV | The encoder's rate buffer; a small one keeps each frame near the target size |
+| P2 power state | A lower NVIDIA clock state that CUDA forces, which can cost GPU performance |
+| `adb reverse` | Android debugging tool feature that tunnels a port over USB |
+| MVP, phase 0 to 6 | The roadmap stages in section 14 |
+
+## 1. Goals and non-goals
+
+### Goals
+
+1. Stream OpenXR applications (and OpenVR applications through xrizer or OpenComposite) from a Linux PC to a standalone headset over Wi-Fi, with stable frame pacing and low motion-to-photon latency.
+2. Degrade gracefully on imperfect Wi-Fi: no multi-frame freezes or smearing from a single lost packet, and bitrate that follows the link.
+3. Make latency observable: every frame carries per-stage timestamps, and the user and developers can see where time goes.
+4. Install and connect without manual firewall, mDNS or sandbox debugging in the common case.
+5. Support a GPU vendor only once real hardware is in the test loop. AMD is first. NVIDIA follows when hardware or a regular tester is available. Intel is best-effort until ANV ships Vulkan Video encode by default (research.md section 5).
+6. Tolerate mismatched client and server versions within a major version.
+
+### Non-goals
+
+- Matching WiVRn's tracking breadth (face, body, Lighthouse, SlimeVR) in early phases. These can come later through the same input path.
+- A SteamVR driver. SteamVR games are reached through OpenVR translation.
+- Implementing an OpenXR runtime from scratch.
+- Local tethered headsets (DRM lease, direct mode). KestrelVR runs headless.
+- Windows or macOS servers.
+- Desktop-in-VR, overlays and app launchers in early phases.
+
+## 2. Differences from WiVRn and ALVR
+
+WiVRn is the more active of the two and uses the same runtime base this document recommends, so copying its feature list would not justify a new project. KestrelVR differs in the areas both existing projects leave open. Each row is tied to a pain point in research.md section 7.
+
+| Area | WiVRn / ALVR today | KestrelVR | Pain point |
+|---|---|---|---|
+| Loss recovery | IDR on any loss, no FEC (source grep) | Per-frame FEC, then reference-frame recovery or intra refresh, IDR as last resort | Bad Wi-Fi behavior (4) |
+| Bitrate | Fixed (WiVRn), latency heuristic (ALVR) | Delay-gradient congestion controller using per-packet timestamps, with a fixed-bitrate mode kept | Bad Wi-Fi (4), stutter (1) |
+| Packet pacing | None found | Shards paced across a fraction of the frame interval | Stutter (1) |
+| Audio | PCM (WiVRn, inference); devices vanish between sessions (ALVR) | Opus; PipeWire devices that persist while the server runs | Audio (8), bandwidth |
+| Protocol | Exact-build lockstep (WiVRn) | Versioned, capability-negotiated, forward-compatible control messages | Version lockstep (6) |
+| Monado coupling | Pinned fork with patches | Out-of-tree plugin against pinned upstream, patch count tracked and upstreamed | Maintenance cost |
+| Observability | Per-frame timestamps (WiVRn), latency graph (ALVR) | Same timestamps, always on, exported as a timeline and used to tune prediction automatically | Stutter (1), "cannot be reliably estimated" |
+| Setup | Avahi and firewall are top troubleshooting items | mDNS plus manual address and pairing-code fallback, `kestrel doctor` checks for firewall, codecs, ICDs, pressure-vessel variables | Setup friction (5) |
+| NVIDIA | Acknowledged gap in WiVRn README | NVIDIA hardware or a regular tester before claiming support; release gate per vendor | NVIDIA (2) |
+| Release cadence | ALVR: no stable release since July 2025 | Small, regular releases; see section 14 | Cadence (10) |
+
+The transport work (FEC, pacing, congestion control) carries the most uncertainty. WiVRn's maintainer reported that bandwidth estimation from frame reception times was too noisy (WiVRn #540). KestrelVR's controller uses per-packet one-way delay variation instead, which is a different signal, but whether it is stable enough on Wi-Fi must be measured before it becomes the default. The fixed-bitrate mode stays as a fallback either way.
+
+## 3. Component overview
+
+```mermaid
+flowchart LR
+  subgraph PC["Linux PC"]
+    App["OpenXR app<br/>(or OpenVR app + xrizer/OpenComposite)"]
+    subgraph Session["kestrel-session process (per connection)"]
+      Monado["Monado IPC server<br/>(upstream, pinned)"]
+      Plugin["kestrel xrt_instance plugin<br/>(devices, compositor target)"]
+      Comp["Compositor stage<br/>layer squash, foveation warp, RGB to YUV"]
+      Enc["Encoder abstraction<br/>Vulkan Video / NVENC"]
+      Core["Streaming core<br/>packetizer, FEC, pacer, congestion control,<br/>clock sync, pose prediction, telemetry"]
+      Audio["Audio<br/>Opus encode/decode"]
+    end
+    Daemon["kestrel-server daemon<br/>discovery, pairing, config, runtime switching,<br/>PipeWire devices, CLI/D-Bus"]
+    PW["PipeWire"]
+  end
+  subgraph HMD["Headset (Quest: Android; Steam Frame: SteamOS ARM64)"]
+    Net["Transport + FEC decode<br/>reassembly, feedback"]
+    Dec["Hardware decode<br/>MediaCodec (Quest) / V4L2 (Frame)"]
+    Render["Vulkan renderer<br/>defoveation, projection layer"]
+    XR["OpenXR runtime<br/>(vendor)"]
+    Input["Tracking and input sampling"]
+    AOut["Audio playback / mic"]
+  end
+  App -- "IPC (monado_comp_ipc)" --> Monado
+  Monado --> Plugin --> Comp --> Enc --> Core
+  Daemon -- "spawns, supervises" --> Session
+  PW <--> Audio --> Core
+  Core <-- "UDP media + control" --> Net
+  Net --> Dec --> Render --> XR
+  Input --> Net
+  AOut <--> Net
+  Plugin <-- "poses, input" --> Core
+```
+
+## 4. Integration with the Linux VR stack
+
+### Decision
+
+KestrelVR is a Monado-based OpenXR runtime. The server-side integration is a Monado `xrt_instance` implementation (the extension point WiVRn uses), built against a pinned upstream Monado revision. OpenVR applications run through xrizer or OpenComposite, configured via `openvrpaths.vrpath`.
+
+### Rationale
+
+- Monado is conformant and widely used as a base by vendors, so KestrelVR does not have to implement OpenXR coverage itself.
+- It has no dependency on SteamVR, whose Linux support Valve itself calls incomplete, and whose third-party driver story is unsupported (research.md section 4).
+- WiVRn proves the `xrt_instance` plus `comp_base` route works for streaming, including compositor and encoder sharing one `VkDevice`.
+- Monado is BSL-1.0, which is compatible with GPL-3.0 (section 12).
+
+### Monado coupling
+
+- Build Monado as a CMake subproject at a pinned commit, with KestrelVR's instance, devices and compositor target in KestrelVR's own tree.
+- Keep all Monado-facing code in one small layer (`server/monado/`). The streaming core has no Monado headers; it talks to the plugin through a narrow interface (submit frame, get predicted pose, push input, report timing).
+- Keep local patches in `patches/monado/`, each listed with an upstream MR link. WiVRn carries 13 patches (research.md section 8), so expect a small patch set rather than none, and shrink it through upstreaming.
+- Never track Monado `main`. Bump the pin deliberately, on a schedule (for example once per KestrelVR minor release) rather than ad hoc.
+
+### Process model
+
+Follow WiVRn's split, because it isolates Monado's process-global state per session:
+
+- `kestrel-server`: long-lived user service. Handles discovery, pairing, config, audio devices and runtime switching, and exposes all of it on a D-Bus API. Holds no Vulkan device.
+- `kestrel` (CLI) and `kestrel-dashboard` (desktop GUI) are both clients of that D-Bus API. They have the same capabilities, so anything the dashboard does can be scripted, and the dashboard can be closed without affecting a session.
+- `kestrel-session`: spawned per headset connection. Runs Monado's IPC server, the compositor stage, encoders and the streaming core in one process, so the compositor to encoder hop shares one `VkDevice`. The app to compositor hop still crosses a process boundary (Monado IPC swapchains and sync primitives). Cross-process semaphore and sync-fd behavior on NVIDIA proprietary is unverified and is checked once NVIDIA hardware is available.
+
+### Runtime selection
+
+On session start, set the active OpenXR runtime and `openvrpaths.vrpath`; restore the previous values on session end, as WiVRn does. `kestrel doctor` and a `kestrel steam-launch-options` helper print the required `PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1` and filesystem exposure, since missing variables are a recurring packaging bug (WiVRn #1175).
+
+### Rejected alternatives
+
+| Option | Why rejected |
+|---|---|
+| SteamVR driver (ALVR model) | Closed `vrserver`; Valve does not support third-party drivers on Linux; ALVR needs a Vulkan layer and stack-walking hacks; Valve's own Steam Link competes on the same path. |
+| Own OpenXR runtime | Conformance, multi-client IPC and swapchain sharing are the bulk of Monado; no precedent; years of work before streaming quality can be addressed. |
+| Monado plus optional SteamVR adapter | Doubles early work for a path with an unreliable future. Can be revisited if Valve publishes a supported driver story. |
+| Fork WiVRn | Differentiation would become a patch set on someone else's moving tree, and WiVRn's `AGENTS.md` rules out contributing back with AI tooling. Both projects are GPL-3.0-or-later, so individual WiVRn files can still be reused where they fit (section 12). |
+
+## 5. Server pipeline
+
+### Capture
+
+- The plugin's compositor receives committed layers from Monado. With a single projection layer, go directly to the foveation pass; otherwise squash layers first (WiVRn's fast path and fallback).
+- Frame submission is synchronized with timeline semaphores (Vulkan 1.2 core).
+
+### Compositor stage (one compute pass)
+
+- Foveation warp: non-uniform resampling toward a configurable center, codec-independent. Fixed in the MVP, eye-tracked later. The warp parameters travel with each frame.
+- Color conversion to YUV 4:2:0. On AMD the result is written directly into the encoder's input planes. On NVIDIA and other drivers it goes to an intermediate image followed by a plane copy, as WiVRn does, and the copy is counted in the compositor budget (section 8). On RADV, evaluate `VK_VALVE_video_encode_rgb_conversion` to skip the compute conversion on GPUs whose encoder has AMD's format converter (EFC).
+- Output: one image array with left and right eye layers, double or triple buffered.
+
+### Encode
+
+- Encoder abstraction with backends ordered by preference:
+  1. Vulkan Video (H.265 default; AV1 and H.264 selectable). Cross-vendor, no ffmpeg or CUDA dependency, same `VkDevice` as the compositor.
+  2. NVENC through CUDA interop, for NVIDIA drivers where Vulkan Video is broken or slower. Document the P2 power-state workaround.
+  3. A software fallback (x264) for development and CI, behind a build feature. x264 is GPL-2.0-or-later and compatible with the project license; it stays off by default because it is too slow for users.
+- VAAPI is deliberately not a target: it is the backend with the most distro-specific breakage in both projects (research.md section 7).
+- One encoder session per eye, as WiVRn does, so the two eyes can use separate encode queues where hardware has them. Side-by-side remains an experiment, since no evidence favors either.
+- Rate control: CBR with a VBV of about one frame where the driver supports it. Probe capabilities at startup and keep a quirk table (for example `maxBitrate == 0`).
+- Recovery tools, in order of preference, chosen per loss event by the streaming core:
+  1. Reference-frame recovery: Vulkan Video has the application manage the decoded picture buffer, so the encoder can reference the last frame the client confirmed. This costs much less than an IDR. Decoder behavior on each headset must be tested.
+  2. Intra refresh (`VK_KHR_video_encode_intra_refresh`, exposed by RADV and ANV): spreads the recovery cost over several frames.
+  3. IDR as the last resort.
+- 10-bit H.265 where both sides support it.
+
+### Packetize
+
+- Each encoded frame is split into shards that fit a 1200-1400 byte payload (WiVRn uses 1400; the lower bound leaves room for the FEC and crypto headers on links with smaller MTU).
+- Systematic Reed-Solomon FEC: k data shards plus m parity shards per FEC block, with m chosen from the recent loss rate (starting point 10%). If any k of a block's k+m shards arrive, the block decodes without a round trip. Common GF(2^8) implementations cap k+m at 255, so large frames (IDR or intra-refresh peaks) are split into several blocks, identified by a block index in the shard header. A GF(2^16) codec is the alternative. If RaptorQ is chosen instead, the guarantee becomes "k plus a small overhead", not exactly k.
+- The pacer spreads a frame's shards over a configurable fraction of the frame interval instead of bursting them, which should reduce Wi-Fi queue buildup. The benefit is a hypothesis to be measured with the telemetry in section 6.
+
+## 6. Transport protocol
+
+### Channels
+
+- One UDP socket for media, input, audio and feedback, multiplexed by stream ID (similar to ALVR's sharded multiplexing, so small input and audio packets are not stuck behind a large video frame).
+- One TCP connection for control: handshake, capability negotiation, settings, and anything that needs reliable ordered delivery.
+- Wired mode over `adb reverse` gets a TCP-only mode where media frames are written whole with no FEC. Native USB without developer mode (as WiVRn v26.9 does on Meta headsets) is a later item; its mechanism was not researched.
+
+QUIC was considered for control and for datagram media. It was not chosen for the MVP because its congestion control and loss recovery would have to be overridden for media, and its fit for VR was not researched. It remains an option for the control channel.
+
+### Discovery and pairing
+
+- Advertise over mDNS (`_kestrelvr._udp`) for convenience, but never require it.
+- Baseline (phase 1): manual host entry on the headset. The headset shows a short pairing code and the user types it into `kestrel pair` on the PC, so no headset camera access is needed.
+- A QR code shown by the server is a later convenience. It needs per-vendor camera or passthrough access on the headset (on Quest this is a vendor permission, not OpenXR), so it is gated per headset.
+- Paired devices store each other's public keys and reconnect without prompts.
+- Proposed crypto: the short code is low entropy, so it must not be used as a Noise pre-shared key (the Noise spec requires 256-bit PSKs). Instead, derive the first-contact key with a PAKE (CPace or SPAKE2) from the code, then exchange long-term static keys; later sessions use a Noise IK handshake with the stored keys. Each UDP packet gets AEAD (ChaCha20-Poly1305 or AES-GCM) with a nonce built from a 64-bit packet counter plus a direction bit, separate keys per direction, and a sliding replay window on the receiver. Rekey before any counter limit. This was not researched against alternatives such as TLS 1.3 or DTLS and needs review before implementation.
+
+### Versioning
+
+- The handshake carries a protocol major and minor version plus a capability set (codecs, FEC schemes, tracking features).
+- Same major version: connect and use the intersection of capabilities. Different major version: refuse with a clear message on both sides naming the versions and where to update.
+- Control messages use a schema with field-level evolution (for example Protocol Buffers), so new optional fields do not break older peers.
+- Media shards use a fixed little-endian binary header with a version byte. Minor versions may only append fields after a header-length byte, which older peers skip. Any other change is a major bump.
+- Input packets carry tagged, length-prefixed records (TLV). Unknown tags are skipped, so new tracking types (hands, eyes, face, body) can be added within a major version.
+
+### Media shard header (draft)
+
+| Field | Size | Purpose |
+|---|---|---|
+| version, header length, stream id | 1 + 1 + 1 B | demultiplexing, forward-compatible extension |
+| packet counter | 8 B | loss detection, AEAD nonce, replay window, congestion feedback |
+| frame index | 4 B | reassembly |
+| FEC block index, shard index, data count k, parity count m | 1 + 2 + 2 + 2 B | FEC |
+| send timestamp | 4 B (µs, wrapping) | one-way delay variation |
+
+Per-frame metadata (render pose, FOV, foveation parameters, predicted display time, encode timestamps) is carried in the first data shard of the frame, which FEC protects like any other.
+
+### Feedback and congestion control
+
+- The client returns, at least once per frame: highest received sequence, a loss bitmap, receive timestamps for a sample of packets, and the per-frame stage timestamps (received, decode start/end, composited, displayed), modelled on WiVRn's ten-timestamp feedback.
+- The server runs a delay-gradient controller (in the style of WebRTC's GCC: increase while queuing delay is flat, decrease when it trends up or loss rises) and sets the encoder bitrate per frame within user-set bounds.
+- Decode time reported by the client is a separate limiter, since the server cannot otherwise see decoder load (the problem WiVRn's maintainer raised in #540).
+- Fixed-bitrate mode is kept and selectable.
+
+### Session lifecycle
+
+Reconnect and session stability problems are among the top complaints for both existing projects (research.md section 7), so this is designed in from phase 1.
+
+- Keepalives on both channels. The control channel uses a heartbeat with a short timeout (target 2 s). Media silence beyond the timeout marks the link as lost without tearing down the session.
+- A lost link keeps `kestrel-session` alive for a grace period (target 30 s) so the OpenXR app keeps running. The client reconnects with a fast handshake using the stored keys and resumes the same session. The server sends an IDR on resume.
+- Headset sleep and wake, Wi-Fi drops and IP address changes all go through the same resume path. After the grace period the session is torn down cleanly and the runtime selection is restored.
+- The loopback harness includes link-drop, sleep and address-change scenarios as regression tests.
+
+### Clock sync
+
+NTP-style query/response over UDP, filtered (minimum-RTT sample over a window), mapping headset `XrTime` to server monotonic time. Used for prediction and for the latency timeline.
+
+## 7. Client design
+
+One Rust client for both target headsets, built for the Steam Frame first. Platform differences sit behind traits; everything else is shared.
+
+| | Steam Frame | Quest 2 |
+|---|---|---|
+| OS and packaging | SteamOS, native Linux ARM64 binary built in the Steam Linux Runtime 4 ARM64 SDK, run as a non-Steam game | Horizon OS (Android), APK with NativeActivity via `android-activity` |
+| OpenXR loader | SteamOS ships a static `libopenxr_loader.a`, so link the loader statically (`openxr` crate `static` feature) | Khronos loader, `XR_KHR_loader_init_android` |
+| Decode | Stateful V4L2 M2M (`qcom-iris-decoder`), `VIDIOC_EXPBUF` to dmabuf, imported into Vulkan as NV12 (WiVRn's path) | `ndk::media::MediaCodec` to `ImageReader` to `AHardwareBuffer`, imported into Vulkan (ALVR's Rust path, no JNI) |
+| Codecs | H.264, H.265 8-bit. 10-bit and AV1 not supported by the current SteamOS kernel (WiVRn #1130) | H.264, H.265. No AV1 hardware decode (Meta). 10-bit unverified |
+| Display | 2160x2160 per eye, 72 to 120 Hz, 144 Hz experimental | 1832x1920 per eye, 60 to 120 Hz |
+| Eye tracking | Yes (`XR_EXT_eye_gaze_interaction`), for foveation later | None |
+| Hands | Controller finger curls only (WiVRn #1130) | Optical hand tracking (later) |
+| Status | New platform, active development | Final OS 2.13 in early 2027, critical fixes until end of 2027 |
+
+Shared design:
+
+- Crate split: `kestrel-client` holds the OpenXR session, renderer, transport, clock sync and telemetry. `kestrel-decode` defines a `Decoder` trait with `mediacodec`, `v4l2` and `ffmpeg` (desktop development) backends behind cargo features. Thin binary crates per platform (`kestrel-client-android`, `kestrel-client-linux`) only wire them together.
+- Vulkan only. Decoded frames are imported as external memory and sampled with `VkSamplerYcbcrConversion`, as WiVRn does on both platforms.
+- Required OpenXR extensions are checked at instance creation, and a missing one fails with a clear message naming it. Optional extensions are enabled only when the runtime reports them.
+- The Frame's Android runtime (Lepton) is not used. It lacks `XR_KHR_convert_timespec_time`, which is why ALVR's client shows a blank screen there, and it exposes only software decoders.
+- Quest decoder setup probes `FEATURE_LowLatency`, `KEY_LOW_LATENCY` and the Qualcomm vendor key, logs which were accepted, and reports measured decode time in feedback. Hold `WIFI_MODE_FULL_LOW_LATENCY` on API 29 and later.
+- Rendering: defoveation pass into the swapchain, submitted as a projection layer carrying the pose the frame was rendered with, so the headset runtime reprojects to the latest pose.
+- Depth submission and `FB_space_warp` / `EXT_frame_synthesis` are later research items: they need depth and motion vectors from the server, which neither existing project sends.
+- The same `kestrel-client-linux` binary runs on an x86_64 desktop with the `ffmpeg` backend (software or VAAPI decode) for development and CI without a headset. The Frame build is that binary cross-compiled for ARM64 with the `v4l2` backend.
+- A `kestrel probe` mode dumps the OpenXR extension list and decoder capabilities on each headset. It is run first, in phase 0, to replace the unverified rows in the table above.
+
+## 8. Latency budget
+
+Targets at 90 Hz (11.1 ms frame). These are planning targets based on rules of thumb from research.md section 5, not measurements. The first job of the MVP telemetry is to replace this column with measured values.
+
+| Stage | Target | Notes |
+|---|---|---|
+| Tracking sample to server | 2-5 ms | UDP uplink, sent as soon as sampled |
+| Wait for frame start and app render | about 11 ms | One frame; app-dependent |
+| Compositor stage (squash, warp, YUV) | under 1 ms | One compute pass, plus a plane copy on non-AMD paths |
+| Encode (per eye, in parallel) | 2-5 ms | Hardware-dependent |
+| Packetize, FEC, pacing | under 1 ms, plus pacing spread | Pacing overlaps network time |
+| Network | 2-6 ms | Wi-Fi 6, good conditions |
+| Reassembly and FEC decode | under 1 ms | |
+| Decode | 3-8 ms | Per-SoC, must be measured |
+| Client composite and scanout | about 1 frame | Runtime reprojection happens here |
+| **Pose used for render to photons** | **about 30-45 ms** | Sum of the rows below the uplink row, before pacing spread and jitter. Rotational error is hidden by headset reprojection; prediction covers the rest |
+
+Pose prediction targets the predicted display time computed from measured stage latencies, not a fixed frame count. This addresses ALVR's admission that the pipeline depth "cannot be reliably estimated automatically".
+
+## 9. Tracking and input
+
+- MVP: head pose, two controllers (Oculus Touch profile, which the Frame controllers also emulate by default), buttons, axes and haptics.
+- Samples are timestamped in headset time, converted with the clock sync, and stored in a pose history on the server. The plugin answers Monado's pose queries by extrapolating to the requested time, with a cap on extrapolation distance.
+- Prediction tuning is automatic from telemetry, with a manual override.
+- Later, in order: hand tracking (`XR_EXT_hand_tracking`, `XR_EXT_hand_interaction`), eye gaze (`XR_EXT_eye_gaze_interaction`, used for foveation and forwarded to apps), then face and body through the same input path.
+
+## 10. Audio
+
+- `kestrel-server` creates a PipeWire sink ("KestrelVR headset") and source ("KestrelVR microphone") when it starts and keeps them while it runs, so they survive reconnects (ALVR #2615). An optional setting makes them default on connect and restores the previous default on disconnect.
+- Opus at 48 kHz stereo, 10 ms frames, low-delay mode, in both directions. This cuts bandwidth compared to PCM and gives loss concealment.
+- The client keeps a small jitter buffer and drifts playback rate slightly to track the server clock rather than dropping or repeating whole frames.
+
+## 11. Language, code standards and contributions
+
+### Language per component
+
+Rust is the default. A part is written in C++ only when C++ is clearly the better fit, usually because it lives inside a C or C++ codebase whose internals it must track. Each such part is listed here with its reason.
+
+- **Monado integration layer: C++.** The `xrt_instance` implementation, devices, the compositor target built on `comp_base`, the IPC server launch and the session `main` are C++. Reasons:
+  - They compile against Monado's internal headers, which have no stable API and change with every pin bump. Inline helpers, macros and embedded structs such as `vk_bundle` (about 160 function pointers) are native to C and C++ and awkward through `bindgen`.
+  - WiVRn's equivalent layer is C++ under the same license as KestrelVR, so its proven code can be reused (section 12).
+  - The layer is kept thin: it translates between Monado and the Rust core and holds no streaming policy.
+- **Everything else on the server: Rust.** Transport, FEC, congestion control, clock sync, pose prediction, telemetry, protocol, audio, encoder control, the daemon and the CLI. Network parsing is the main attack surface, and memory safety there is worth the boundary.
+- **Boundary:** the `cxx` crate generates a typed, checked bridge between the C++ layer and the Rust core. The bridge stays narrow: submit frame, get predicted pose, push input, report timing.
+- **Open point for the phase 0 spike:** the compositor stage and Vulkan Video encoding share Monado's `VkDevice` and queue lock. If driving them from Rust with `ash` on handles from the C++ side proves awkward, they move to C++ too, and Rust keeps rate control and everything after the encoded bitstream.
+- **Client: Rust** on both headsets. ALVR shows that MediaCodec decoding works in pure Rust. The non-Rust pieces are the Android manifest, possibly a minimal Gradle project for packaging, and the vendor OpenXR loader.
+- **Build:** the `kestrel-session` binary has a CMake top level that builds the pinned Monado and the C++ layer and links the Rust core through Corrosion. Every other crate builds with plain Cargo. `cargo xtask` wraps multi-step jobs (the server build, APK packaging, the Frame cross-build in the Steam Runtime container, the loopback harness).
+
+### Crate layout
+
+```
+crates/
+  kestrel-proto        wire types, versioning, (de)serialization; no I/O
+  kestrel-fec          Reed-Solomon blocks; no I/O
+  kestrel-transport    sockets, pacing, congestion control, clock sync, crypto, session lifecycle
+  kestrel-telemetry    per-frame stage timestamps, export and opt-in reports
+  kestrel-encode       Encoder trait; vulkan-video and nvenc backends behind features
+  kestrel-decode       Decoder trait; mediacodec, v4l2 and ffmpeg backends behind features
+  kestrel-audio        Opus and PipeWire
+  kestrel-session      Rust core of the per-connection process; staticlib with the cxx bridge
+  kestrel-server       binary: daemon with the D-Bus API
+  kestrel-cli          binary: `kestrel` command line client
+  kestrel-dashboard    binary: desktop GUI client
+  kestrel-client       headset client core
+  kestrel-client-android, kestrel-client-linux   thin platform binaries
+xtask/
+server/monado/         C++ Monado integration layer and session main (CMake)
+patches/monado/        local Monado patches
+```
+
+Rule: only `server/monado/`, `kestrel-session` and the platform backends need native SDKs. Everything else builds and tests with plain `cargo test` on any Linux machine, so the build and test loop stays fast for both human contributors and AI agents.
+
+### Standards
+
+- Edition 2024, stable toolchain pinned in `rust-toolchain.toml`, MSRV declared in the workspace.
+- `rustfmt` with default settings, checked in CI.
+- Lints in `[workspace.lints]`: `clippy::pedantic` as warnings with a short list of documented allows, `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks` denied, `clippy::unwrap_used` denied outside tests. CI runs `cargo clippy --all-targets -- -D warnings`.
+- `unsafe` only in FFI and platform backends, each block with a `// SAFETY:` comment.
+- C++: C++20, `clang-format` and `clang-tidy` configs in the repo, warnings as errors in CI. No streaming logic in C++ beyond what the Monado layer needs.
+- Errors: `thiserror` in libraries, `anyhow` in binaries. Logging and spans: `tracing`.
+- `cargo-deny` checks licenses (an allow list compatible with the project license), advisories and duplicate dependencies.
+- Tests: unit tests per crate, property tests for `kestrel-proto` and `kestrel-fec` (round trips, any-k-of-n recovery), and the loopback harness for transport.
+- Public items documented; `cargo doc` builds without warnings.
+
+### Known gaps in the Rust ecosystem
+
+Sources are in research.md section 8.
+
+- `ash` 0.38 (April 2024, Vulkan headers 1.3.281) is the latest release and predates `VK_KHR_video_encode_av1` and `VK_KHR_video_encode_intra_refresh`. `ash` master has headers 1.4.352 with both, but is unreleased. Options: pin `ash` to a git revision, or use `vulkanalia` (0.35, February 2026). Decide in phase 0.
+- `ndk` 0.9.0 (April 2024) covers MediaCodec and ImageReader. ALVR pins `android-activity` to `=0.6.0` because 0.6.1 causes freezes with one of its dependencies; test before upgrading.
+- `cargo-apk` is deprecated. Use `cargo-ndk` with a minimal Gradle project, or `xbuild`.
+- V4L2 stateful decode: `v4l2r` (0.0.8, July 2026) is the candidate; its fit for the Frame's Iris decoder is unverified.
+
+### Contributions
+
+- The policy is in `CONTRIBUTING.md`: AI-assisted contributions are welcome, the contributor must understand and stand behind every line, no sign-off is required, and contributors keep their copyright.
+- `AGENTS.md` holds the code, writing and UI rules. It applies to people and AI tools; `CLAUDE.md` points Claude Code to it.
+- PRs must pass format, clippy, tests and `cargo-deny`.
+
+## 12. Licensing
+
+KestrelVR is licensed GPL-3.0-or-later, the same terms as WiVRn and xrizer.
+
+- Credit: copies must keep the copyright notices. Contributors keep their copyright (section 11).
+- No closed forks: anyone who distributes a modified KestrelVR must publish its source under the same license.
+- Commercial use is allowed, as with every open-source license, but a company that ships a modified version must publish its changes.
+- A modified server run as a hosted service without distributing binaries does not have to publish its changes. AGPL-3.0 would close that gap if it becomes a concern.
+- WiVRn files can be reused: keep their copyright headers and note the origin in the commit.
+
+Dependency licenses for reference:
+
+| Component | Use | License |
+|---|---|---|
+| Monado | Linked into the session binary | BSL-1.0 (SPDX header on `xrt_instance.h`; subcomponents not audited) |
+| WiVRn | Code may be reused | GPL-3.0-or-later (file headers) |
+| xrizer | Separate component selected via `openvrpaths.vrpath`, not linked | GPL-3.0-or-later (Cargo.toml) |
+| OpenComposite | Separate component, as above | GPL-3.0 (LICENSE.txt) |
+| OpenXR SDK / loader | Client and server | Apache-2.0 |
+| ash, openxr, ndk and most Rust crates | Linked | MIT OR Apache-2.0 |
+| Opus | Linked | BSD-style (COPYING) |
+| PipeWire (libpipewire) | Linked | MIT-style (COPYING) |
+| nv-codec-headers (NVENC) | Headers only | MIT-style header notice |
+| x264 | Optional dev/CI encoder | GPL-2.0-or-later (source headers) |
+| raptorq crate | Candidate | Apache-2.0; RaptorQ patent status not checked |
+| Reed-Solomon crate | Candidate | Not checked |
+| ALVR | Reference; reusable with its notice | MIT |
+
+Codec patents: Mesa's default `all_free` build excludes H.264 and H.265 encode, so some distro builds lack them. KestrelVR does not ship codecs itself (it uses the GPU driver), but `kestrel doctor` must detect this and AV1 should be a tested alternative.
+
+## 13. Packaging
+
+- **Server:** Nix flake (first, since it is the development environment), AUR, then Flatpak. The Flatpak must document which features it cannot provide (`uinput` forwarding, as WiVRn found). A systemd user unit runs `kestrel-server`.
+- **Quest client:** signed APK on GitHub releases from phase 2, once encryption and authenticated pairing are in. A Meta Horizon Store listing is optional, since Meta stops accepting new Quest 2 app submissions after December 2027.
+- **Steam Frame client:** an ARM64 build from the Steam Linux Runtime 4 SDK container in CI, shipped as an archive the user adds as a non-Steam game. A Steam store listing later; WiVRn's experience shows it needs a store video and release automation.
+- **`kestrel doctor`:** checks Vulkan ICDs and video encode capabilities per GPU, codec availability in Mesa, NVIDIA driver version and power-state profile, firewall ports, mDNS reachability, PipeWire, active runtime JSON, pressure-vessel variables, and xrizer/OpenComposite presence. Most of ALVR's Linux troubleshooting page is detectable this way.
+
+## 14. Roadmap
+
+Each phase ends with a tagged release; phase 1 is a development preview only. Phase exit criteria are measured with the built-in telemetry. Wireless comes first; wired modes are a later item.
+
+### Phase 0: groundwork
+
+- Cargo workspace with the crate layout and standards from section 11, CI (fmt, clippy, test, deny), `AGENTS.md`, `CONTRIBUTING.md`, Nix dev shell.
+- Choose `ash` from git or `vulkanalia`.
+- Spike: build the pinned Monado with the C++ layer exposing a no-op HMD, linked to a stub Rust core through `cxx` and Corrosion, and confirm `hello_xr` starts. Try driving Vulkan Video from Rust with `ash` on Monado's device to settle the open point in section 11. Read `comp_base`, `comp_multi` and `ipc_server` for threading rules.
+- `kestrel probe` on the Steam Frame and the Quest 2: OpenXR extensions, interaction profiles, decoder codecs and formats.
+- Frame build pipeline: ARM64 cross-build in the Steam Linux Runtime 4 SDK container, deploy and run on the headset.
+- Protocol spec v0 (handshake, shard header, input TLV, feedback).
+- Loopback harness: server streams to the desktop client on the same machine, with `tc netem` to inject loss, delay and jitter.
+
+### Phase 1: MVP on the Steam Frame
+
+- Headset: Steam Frame over Wi-Fi. GPU: AMD RDNA4 on RADV.
+- Monado layer with head and controller tracking, single projection layer fast path, fixed foveation.
+- Vulkan Video H.265 encode, one session per eye, fixed bitrate.
+- UDP media plus TCP control, manual address entry and pairing code, no encryption beyond the pairing check.
+- Loss handling: the client requests an IDR when a frame fails to reassemble. This is the baseline phase 3 is measured against.
+- Session lifecycle: keepalives, grace period and resume (section 6).
+- Client: `v4l2` decode to Vulkan, static OpenXR loader, projection layer, per-frame timestamps. Audio output, Opus.
+- `kestrel` CLI for pairing, status and settings.
+- Exit: `hello_xr` and one OpenVR game through xrizer run for 30 minutes without a stall, with a measured latency breakdown published in the release notes and compared against WiVRn on the same Frame and network.
+
+### Phase 2: Quest 2 and first public release
+
+- Quest client: `mediacodec` decode backend, APK packaging.
+- Encryption and authenticated pairing.
+- Exit: the phase 1 test passes on both headsets.
+
+### Phase 3: transport
+
+- FEC, pacing, delay-gradient congestion control, reference-frame recovery and intra refresh.
+- Exit: on a scripted loss profile (for example 1% random loss plus bursts), fewer visibly corrupted frames than the IDR-request baseline, measured on the same harness.
+
+### Phase 4: usability
+
+- `kestrel-dashboard` desktop GUI on the same D-Bus API as the CLI.
+- Opt-in latency reports (section 15).
+- Microphone, `kestrel doctor`, Flatpak and AUR packages, mDNS discovery.
+- Intel Arc as best-effort through ANV's experimental Vulkan Video encode.
+
+### Phase 5: features and headsets
+
+- Eye-tracked foveation on the Frame.
+- Hand tracking on Quest.
+- NVIDIA (Vulkan Video and NVENC) once hardware or a regular tester is available.
+- More headsets as testers appear: Quest 3/3S, Pico 4, Galaxy XR.
+- Steam store listing for the Frame client.
+
+### Phase 6: wired and research
+
+- Wired mode: `adb reverse` TCP for Quest, then native USB without developer mode; the Frame's options are unresearched.
+- Depth and space warp / frame synthesis.
+- QP-map foveation on RADV.
+- 10-bit and AV1 on the Frame once SteamOS supports them.
+
+## 15. Testing
+
+- The loopback harness with `netem` profiles is the regression gate for transport changes.
+- A headset smoke test per supported headset OS version, run before each release, to catch firmware-update breakage (WiVRn #560, #826).
+- Per-vendor GPU runners (self-hosted) for encoder tests, starting with AMD.
+
+### Opt-in latency reports
+
+- Off by default. The user turns them on in the dashboard or CLI, and can turn them off at any time.
+- A report holds per-stage latency statistics, headset model and OS version, GPU and driver, codec, resolution, bitrate and network summary (loss, jitter). No IP addresses, hostnames, usernames, app names or serial numbers.
+- The user can see the exact report before it is sent (`kestrel report show`).
+- Where reports are sent and how they are stored is undecided; the simplest start is a file the user attaches to a GitHub issue, before any server exists.
+
+## 16. Open questions for the maintainer
+
+Decided: Rust by default and C++ where it fits better (section 11); Steam Frame first, then Quest 2 (sections 7 and 14); wireless first (section 14); AMD only until NVIDIA hardware or testers are available; a desktop dashboard plus a CLI over one D-Bus API (section 4); opt-in latency reports (section 15); GPL-3.0-or-later (section 12); AI-assisted contributions allowed, contributor responsible, no sign-off (section 11).
+
+1. **Dashboard toolkit:** decided in phase 4. Candidates: GTK 4 with libadwaita (`gtk4-rs`), Qt through `cxx-qt` (native look on KDE, which SteamOS desktop mode uses), `egui` (used by ALVR, simplest, not native-looking) or Slint.
