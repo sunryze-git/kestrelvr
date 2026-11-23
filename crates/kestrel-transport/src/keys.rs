@@ -13,17 +13,16 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use curve25519_dalek::MontgomeryPoint;
+use nix::fcntl::{Flock, FlockArg};
 use nix::unistd::Uid;
 use serde::de::{self, DeserializeOwned};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 use zeroize::Zeroizing;
-
-use crate::lock;
 
 /// An X25519 public key.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -305,8 +304,8 @@ struct Store {
     dir: PathBuf,
     secret: SecretKey,
     list: PathBuf,
-    /// Serializes read-modify-write of the list within this process.
-    writing: Mutex<()>,
+    /// Held exclusively while the list is read, changed and replaced.
+    lock: PathBuf,
 }
 
 /// What a file may allow other users.
@@ -326,7 +325,10 @@ impl Store {
             path: dir.to_owned(),
             source,
         };
-        match DirBuilder::new().recursive(true).mode(0o700).create(dir) {
+        if let Some(parent) = dir.parent() {
+            fs::create_dir_all(parent).map_err(io_error)?;
+        }
+        match DirBuilder::new().mode(0o700).create(dir) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
             Err(error) => return Err(io_error(error)),
@@ -338,7 +340,7 @@ impl Store {
             dir: dir.to_owned(),
             secret,
             list: dir.join(list_file),
-            writing: Mutex::new(()),
+            lock: dir.join(format!("{list_file}.lock")),
         })
     }
 
@@ -352,11 +354,28 @@ impl Store {
         })
     }
 
+    /// Blocks until no other thread or process is updating the list.
+    fn lock_list(&self) -> Result<Flock<File>, KeyStoreError> {
+        let io_error = |source| KeyStoreError::Io {
+            path: self.lock.clone(),
+            source,
+        };
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(&self.lock)
+            .map_err(io_error)?;
+        Flock::lock(file, FlockArg::LockExclusive)
+            .map_err(|(_, errno)| io_error(io::Error::from(errno)))
+    }
+
     fn update_list<T: Serialize + DeserializeOwned>(
         &self,
         change: impl FnOnce(&mut Vec<T>),
     ) -> Result<(), KeyStoreError> {
-        let _writing = lock(&self.writing);
+        let _lock = self.lock_list()?;
         let mut list = self.read_list()?;
         change(&mut list);
         let mut json =
