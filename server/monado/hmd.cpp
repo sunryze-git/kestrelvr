@@ -4,6 +4,7 @@
 
 #include "util/u_device.h"
 #include "util/u_distortion_mesh.h"
+#include "util/u_time.h"
 #include "xrt/xrt_device.h"
 
 #include <cstdio>
@@ -12,8 +13,6 @@
 namespace kestrel {
 namespace {
 
-constexpr uint32_t eye_width_px = 1832;
-constexpr uint32_t eye_height_px = 1920;
 constexpr float display_width_m = 0.13F;
 constexpr float display_height_m = 0.07F;
 constexpr float fov_rad = 100.0F * std::numbers::pi_v<float> / 180.0F;
@@ -38,7 +37,7 @@ void destroy(xrt_device *xdev) { u_device_free(xdev); }
 
 } // namespace
 
-xrt_device *create_hmd(xrt_tracking_origin *origin) {
+xrt_device *create_hmd(xrt_tracking_origin *origin, const StreamConfig &config) {
     xrt_device *hmd = U_DEVICE_ALLOCATE(xrt_device, U_DEVICE_ALLOC_HMD, 1, 0);
     u_device_populate_function_pointers(hmd, get_tracked_pose, destroy);
     hmd->get_view_poses = u_device_get_view_poses;
@@ -54,8 +53,8 @@ xrt_device *create_hmd(xrt_tracking_origin *origin) {
     std::snprintf(hmd->serial, XRT_DEVICE_NAME_LEN, "KestrelVR HMD");
 
     u_device_simple_info info{};
-    info.display.w_pixels = 2 * eye_width_px;
-    info.display.h_pixels = eye_height_px;
+    info.display.w_pixels = 2 * config.eye_width;
+    info.display.h_pixels = config.eye_height;
     info.display.w_meters = display_width_m;
     info.display.h_meters = display_height_m;
     info.lens_horizontal_separation_meters = display_width_m / 2;
@@ -67,6 +66,8 @@ xrt_device *create_hmd(xrt_tracking_origin *origin) {
         return nullptr;
     }
     u_distortion_mesh_set_none(hmd);
+    hmd->hmd->screens[0].nominal_frame_interval_ns =
+        U_TIME_1S_IN_NS * uint64_t{1000} / config.refresh_millihertz;
 
     return hmd;
 }
