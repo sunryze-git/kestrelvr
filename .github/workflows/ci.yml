@@ -24,3 +24,23 @@ jobs:
         run: nix develop --command cargo nextest run -p kestrel-decode --features ffmpeg --run-ignored all
       - name: Dependencies
         run: nix develop --command cargo deny check
+
+  monado:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - name: C++ format
+        run: nix develop --command bash -c 'find server/monado \( -name "*.cpp" -o -name "*.h" \) -print0 | xargs -0 clang-format --dry-run --Werror'
+      - uses: actions/cache@v4
+        with:
+          path: |
+            build/session/_deps/*-src
+            build/session/_deps/*-subbuild
+            build/session/corrosion/cxxbridge_*
+          key: monado-${{ hashFiles('server/monado/monado-rev', 'server/monado/CMakeLists.txt', 'Cargo.lock') }}
+      - name: Configure
+        run: nix develop --command cmake -S server/monado -B build/session -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+      - name: Build
+        run: nix develop --command cmake --build build/session
