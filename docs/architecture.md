@@ -333,7 +333,7 @@ Rule: only `server/monado/`, `kestrel-session` and the platform backends need na
 - `rustfmt` with default settings, checked in CI.
 - Lints in `[workspace.lints]`: `clippy::pedantic` as warnings with a short list of documented allows, `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks` denied, `clippy::unwrap_used` denied outside tests. CI runs `cargo clippy --all-targets -- -D warnings`.
 - `unsafe` only in FFI and platform backends, each block with a `// SAFETY:` comment.
-- C++: C++20, `clang-format` config in the repo (`clang-tidy` is not set up yet), `-Wall -Wextra -Werror` on every build, and no CI job for it yet. No streaming logic in C++ beyond what the Monado layer needs.
+- C++: C++20, `clang-format` config in the repo (`clang-tidy` is not set up yet), `-Wall -Wextra -Werror` on every build, and the `monado` CI job runs `clang-format --dry-run --Werror` and the `-Werror` build. No streaming logic in C++ beyond what the Monado layer needs.
 - Errors: `thiserror` in libraries, `anyhow` in binaries. Logging and spans: `tracing`.
 - `cargo-deny` checks licenses (an allow list compatible with the project license), advisories and duplicate dependencies.
 - Tests: unit tests per crate, property tests for `kestrel-proto` and `kestrel-fec` (round trips, any-k-of-n recovery), and the loopback harness for transport.

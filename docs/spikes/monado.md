@@ -41,7 +41,7 @@ nix develop --command env XR_RUNTIME_JSON=$PWD/build/session/openxr_kestrel-dev.
 
 `hello_xr` quits on any input or EOF on stdin, so a scripted run must keep its stdin open, for example `(sleep 3; echo) | hello_xr ...`. The service stops on SIGINT or SIGTERM. Useful log variables: `RUST_LOG` for the Rust core, `XRT_COMPOSITOR_LOG=trace` for per-frame compositor calls, `XRT_COMPOSITOR_NULL_FPS` for the null compositor's frame rate (default 20).
 
-An `xtask` was not added: the two commands above are the whole build. CI does not build `server/monado` yet, so the C++ formatting and `-Werror` build are not checked there.
+An `xtask` was not added: the two commands above are the whole build. The `monado` CI job checks the C++ formatting and runs the `-Werror` build.
 
 ## Result
 
@@ -134,4 +134,4 @@ Estimate for KestrelVR's layer at phase 1: instance and session main about 150 l
 - The bridge exposes only the two spike functions. Frame submission, input and timing come with the real compositor and devices.
 - `openxr_kestrel-dev.json` points at `libmonado.so`, which is not built because nothing needs it yet.
 - The IPC server creates its own listening socket and refuses to start while another service holds `kestrel.pid` in the runtime directory (`u_process_create_if_not_running`, `ipc_server_process.c:331`). When `kestrel-server` spawns sessions it will want to own the socket. WiVRn patches Monado to accept a listening socket from its parent (`patches/monado/0002-Use-extern-socket-fd.patch`); Monado's alternative is systemd socket activation, which needs `XRT_HAVE_SYSTEMD` (`get_systemd_socket` in `ipc_server_mainloop_linux.c`).
-- No `clang-tidy` config yet; the C++ is formatted with the repository `.clang-format` and built with `-Wall -Wextra -Werror`. No CI job builds it.
+- No `clang-tidy` config yet; the C++ is formatted with the repository `.clang-format` and built with `-Wall -Wextra -Werror`. The `monado` CI job checks the format and builds it.
