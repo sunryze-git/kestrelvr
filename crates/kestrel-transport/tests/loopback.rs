@@ -107,7 +107,7 @@ fn settings_with_a_codec_the_client_lacks_are_refused() {
 fn frames_from_1_kb_to_500_kb_arrive_intact() {
     // Without the relay: its extra hop can overflow a default 208 KiB
     // socket buffer during a 500 KB burst, which is not transport loss.
-    let (_server, session) = common::direct_session();
+    let (_server, session, _keys) = common::direct_session();
     for eye in Eye::BOTH {
         let keyframe = metadata(1, true);
         let frame = session.round_trip(eye, &keyframe, &bitstream(1000, 0));
@@ -590,8 +590,8 @@ fn clock_sync_converges_through_a_delayed_link() {
     let now = monotonic_ns();
     assert_eq!(offset.to_server_ns(offset.to_xr_time(now)), now);
 
-    // The client's estimate trails by the one-way delay (protocol.md v0
-    // sends it no round trip).
+    // The client's estimate trails by the one-way delay (protocol.md
+    // section 8 sends it no round trip).
     let xr_now = monotonic_ns().cast_signed() + AHEAD_NS;
     let true_server = monotonic_ns();
     let estimate = client.to_server_ns(xr_now).expect("queries arrived");

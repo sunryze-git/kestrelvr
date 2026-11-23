@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use kestrel_netsim::{Impairment, TcpProxy, UdpProxy};
 use kestrel_test_server::{Config, Report, TestServer};
-use kestrel_transport::Eye;
+use kestrel_transport::{ClientKeys, Eye, ServerKeys};
 use serde_json::Value;
 
 const FRAMES: u32 = 450;
@@ -66,10 +66,22 @@ fn run(seed: u64, loss: f64, corrupt_frame: Option<u32>) -> Run {
     udp.set_upstream(impairment);
     udp.set_downstream(impairment);
 
+    // The client runs with its own key store; the server knows its key.
+    let dirs = [
+        tempfile::tempdir().expect("temporary directory"),
+        tempfile::tempdir().expect("temporary directory"),
+    ];
+    let server_keys = ServerKeys::open(dirs[0].path()).expect("server keys");
+    let client_keys = ClientKeys::open(dirs[1].path()).expect("client keys");
+    server_keys
+        .add_headset(client_keys.public_key(), None)
+        .expect("headset stored");
+    let server_public_key = server_keys.public_key();
+
     let (addresses, server_addresses) = mpsc::channel();
     let advertised = udp.client_side().port();
     let server = thread::spawn(move || {
-        let mut config = Config::new(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0));
+        let mut config = Config::new(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0), server_keys);
         config.advertised_udp_port = Some(advertised);
         config.corrupt_frame = corrupt_frame;
         let mut server = TestServer::bind(config).expect("a GPU with H.265 encode");
@@ -83,6 +95,9 @@ fn run(seed: u64, loss: f64, corrupt_frame: Option<u32>) -> Run {
         .expect("the server starts");
     udp.set_server(server_udp);
     let tcp = TcpProxy::new(tcp_target).expect("TCP relay binds");
+    client_keys
+        .add_server(&tcp.addr().to_string(), None, server_public_key)
+        .expect("server stored");
 
     let client_port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .and_then(|socket| socket.local_addr())
@@ -95,6 +110,7 @@ fn run(seed: u64, loss: f64, corrupt_frame: Option<u32>) -> Run {
         std::process::id()
     ));
     let mut child = Command::new(env!("CARGO_BIN_EXE_kestrel-client"))
+        .env("KESTREL_CONFIG_DIR", dirs[1].path())
         .arg(tcp.addr().to_string())
         .args(["--headless", "--motion", "--frames", &FRAMES.to_string()])
         .arg("--stats-json")

@@ -19,6 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use kestrel_test_server::{Config, TestServer};
+use kestrel_transport::{ClientKeys, ServerKeys};
 
 const FRAMES: u32 = 60;
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -127,9 +128,20 @@ fn parse(field: Option<&[u8]>) -> usize {
 #[ignore = "needs a GPU with Vulkan Video H.265 encode and monado-service"]
 fn presents_the_stream_through_openxr() {
     let monado = Monado::start();
+    // The client runs with its own key store; the server knows its key.
+    let dirs = [
+        tempfile::tempdir().expect("temporary directory"),
+        tempfile::tempdir().expect("temporary directory"),
+    ];
+    let server_keys = ServerKeys::open(dirs[0].path()).expect("server keys");
+    let client_keys = ClientKeys::open(dirs[1].path()).expect("client keys");
+    server_keys
+        .add_headset(client_keys.public_key(), None)
+        .expect("headset stored");
+    let server_public_key = server_keys.public_key();
     let (addresses, server_address) = mpsc::channel();
     let server = thread::spawn(move || {
-        let config = Config::new(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0));
+        let config = Config::new(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0), server_keys);
         let mut server = TestServer::bind(config).expect("a GPU with H.265 encode");
         addresses
             .send(server.local_addr())
@@ -139,10 +151,14 @@ fn presents_the_stream_through_openxr() {
     let address = server_address
         .recv_timeout(TIMEOUT)
         .expect("the server starts");
+    client_keys
+        .add_server(&address.to_string(), None, server_public_key)
+        .expect("server stored");
     let snapshots = monado.runtime_dir.join("snapshots");
     fs::create_dir(&snapshots).expect("the snapshot directory can be created");
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_kestrel-client"))
+        .env("KESTREL_CONFIG_DIR", dirs[1].path())
         .arg(address.to_string())
         .args(["--openxr", "--frames", &FRAMES.to_string(), "--snapshot"])
         .arg(&snapshots)

@@ -19,10 +19,10 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use clap::{ArgGroup, Parser};
-use kestrel_client::{Client, DecoderFactory};
+use kestrel_client::{Client, DecoderFactory, State};
 use kestrel_proto::ViewSize;
 use kestrel_proto::control::{Capabilities, CodecSet, FecSet, TrackingSet};
-use kestrel_transport::{ClientConfig, XrClock};
+use kestrel_transport::{ClientConfig, ClientKeys, XrClock, keys};
 use tracing_subscriber::EnvFilter;
 
 use crate::poses::DesktopPoses;
@@ -70,6 +70,9 @@ struct Args {
     /// port forwarding or a relay.
     #[arg(long, value_name = "PORT")]
     advertise_udp_port: Option<u16>,
+    /// Pair with the server first: print a code to type on the PC.
+    #[arg(long)]
+    pair: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -100,10 +103,10 @@ fn main() -> anyhow::Result<()> {
             height: 1920,
         },
         vec![72_000, 90_000, 120_000],
-    );
+    )?;
     config.device_name = Some("Desktop client".into());
     config.clock = clock.clone();
-    let client = Client::connect(config, decoders).context("cannot start the client")?;
+    let client = connect(config, decoders)?;
     if args.headless {
         let poses = DesktopPoses::new(
             args.motion,
@@ -128,8 +131,17 @@ fn client_config(
     capabilities: Capabilities,
     view_size: ViewSize,
     refresh_rates_millihertz: Vec<u32>,
-) -> ClientConfig {
-    let mut config = ClientConfig::new(server, capabilities, view_size, refresh_rates_millihertz);
+) -> anyhow::Result<ClientConfig> {
+    let keys = ClientKeys::open(&keys::default_dir()?)?;
+    let mut config = ClientConfig::new(
+        server,
+        capabilities,
+        view_size,
+        refresh_rates_millihertz,
+        keys,
+    );
+    config.server_address.clone_from(&args.server);
+    config.pair = args.pair;
     // Keep trying until the user stops the client.
     config.reconnect_window = Duration::MAX;
     if let Some(port) = args.udp_port {
@@ -140,7 +152,22 @@ fn client_config(
         config.udp_bind = SocketAddr::new(any, port);
     }
     config.advertised_udp_port = args.advertise_udp_port;
-    config
+    Ok(config)
+}
+
+/// Starts the client, telling the user how to pair if the server does not
+/// know this client.
+fn connect(config: ClientConfig, decoders: DecoderFactory) -> anyhow::Result<Client> {
+    match Client::connect(config, decoders) {
+        Ok(client) => Ok(client),
+        Err(kestrel_client::Error::Transport(kestrel_transport::Error::NotPaired { address })) => {
+            bail!(
+                "not paired with {address}; run `kestrel-client --pair {address}` and enter the \
+                 code on the PC"
+            )
+        }
+        Err(error) => Err(error).context("cannot start the client"),
+    }
 }
 
 /// The codecs this build decodes and the factory that opens their decoders.
@@ -165,6 +192,16 @@ fn decoders() -> anyhow::Result<(CodecSet, DecoderFactory)> {
         "this kestrel-client was built without a video decoder; build kestrel-client-linux with \
          the ffmpeg feature"
     )
+}
+
+/// Prints the pairing code once, when pairing starts.
+fn announce_pairing(state: &State, announced: &mut bool) {
+    if let State::Pairing(code) = state
+        && !*announced
+    {
+        println!("Pairing code: {code}. Enter it on the PC.");
+        *announced = true;
+    }
 }
 
 fn resolve(server: &str) -> anyhow::Result<SocketAddr> {

@@ -85,12 +85,6 @@ pub struct DisplayTiming {
     pub latch_time: i64,
 }
 
-impl DisplayTiming {
-    /// The first minor protocol version with this record. Clients send it
-    /// only to servers of this version or later.
-    pub const SINCE_MINOR: u16 = 1;
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FeedbackRecord {
     Loss(LossReport),

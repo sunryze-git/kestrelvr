@@ -15,6 +15,10 @@ use crate::types::ViewSize;
 /// Largest value of the frame length field.
 pub const MAX_FRAME_LEN: u32 = 65_536;
 
+/// Largest inner message of a [`Sealed`] frame, so that the frame with the
+/// 16-byte tag stays within [`MAX_FRAME_LEN`].
+pub const MAX_INNER_LEN: usize = 65_514;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ProtocolVersion {
     pub major: u16,
@@ -256,6 +260,32 @@ pub struct AuthMessage {
     pub noise: Vec<u8>,
 }
 
+/// The payload of both Noise handshake messages: a field set with no fields
+/// in this version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AuthPayload;
+
+impl AuthPayload {
+    /// Appends the payload, which is empty in this version.
+    pub fn encode(&self, _out: &mut Vec<u8>) {}
+
+    /// Reads a payload, skipping fields from newer minor versions.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the payload is not a well-formed field set.
+    pub fn decode(payload: &[u8]) -> Result<Self, DecodeError> {
+        FieldReader::new(payload).map(|_| Self)
+    }
+}
+
+/// Either direction after `AuthResponse`: an encrypted inner message, as
+/// [`ControlMessage::encode_inner`] writes it, followed by its tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sealed {
+    pub ciphertext: Vec<u8>,
+}
+
 /// Identifies a session for resume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SessionToken(pub [u8; 16]);
@@ -455,6 +485,18 @@ impl Body for AuthMessage {
     }
 }
 
+impl Body for Sealed {
+    fn write(&self, fields: &mut FieldWriter<'_>) -> Result<(), EncodeError> {
+        fields.put(1, &self.ciphertext)
+    }
+
+    fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            ciphertext: fields.required(1)?,
+        })
+    }
+}
+
 impl Body for SessionRequest {
     fn write(&self, fields: &mut FieldWriter<'_>) -> Result<(), EncodeError> {
         fields.put(1, &self.udp_port)?;
@@ -532,6 +574,7 @@ pub enum ControlMessage {
     AuthInit(AuthMessage),
     /// Server to client, Noise IK message 2.
     AuthResponse(AuthMessage),
+    Sealed(Sealed),
     SessionRequest(SessionRequest),
     SessionAccept(SessionAccept),
     /// Server to client: settings now in effect.
@@ -562,6 +605,7 @@ impl ControlMessage {
     const PAIR_COMPLETE: u16 = 0x0013;
     const AUTH_INIT: u16 = 0x0020;
     const AUTH_RESPONSE: u16 = 0x0021;
+    const SEALED: u16 = 0x0022;
     const SESSION_REQUEST: u16 = 0x0030;
     const SESSION_ACCEPT: u16 = 0x0031;
     const SETTINGS: u16 = 0x0040;
@@ -580,6 +624,7 @@ impl ControlMessage {
             Self::PairComplete(_) => Self::PAIR_COMPLETE,
             Self::AuthInit(_) => Self::AUTH_INIT,
             Self::AuthResponse(_) => Self::AUTH_RESPONSE,
+            Self::Sealed(_) => Self::SEALED,
             Self::SessionRequest(_) => Self::SESSION_REQUEST,
             Self::SessionAccept(_) => Self::SESSION_ACCEPT,
             Self::Settings(_) => Self::SETTINGS,
@@ -599,6 +644,7 @@ impl ControlMessage {
             Self::PairFinish(body) => body.write(fields),
             Self::PairComplete(body) => body.write(fields),
             Self::AuthInit(body) | Self::AuthResponse(body) => body.write(fields),
+            Self::Sealed(body) => body.write(fields),
             Self::SessionRequest(body) => body.write(fields),
             Self::SessionAccept(body) => body.write(fields),
             Self::Settings(body) | Self::SettingsRequest(body) => body.write(fields),
@@ -619,6 +665,7 @@ impl ControlMessage {
             Self::PAIR_COMPLETE => Self::PairComplete(PairComplete::read(&fields()?)?),
             Self::AUTH_INIT => Self::AuthInit(AuthMessage::read(&fields()?)?),
             Self::AUTH_RESPONSE => Self::AuthResponse(AuthMessage::read(&fields()?)?),
+            Self::SEALED => Self::Sealed(Sealed::read(&fields()?)?),
             Self::SESSION_REQUEST => Self::SessionRequest(SessionRequest::read(&fields()?)?),
             Self::SESSION_ACCEPT => Self::SessionAccept(SessionAccept::read(&fields()?)?),
             Self::SETTINGS => Self::Settings(Settings::read(&fields()?)?),
@@ -661,6 +708,43 @@ impl ControlMessage {
                 Err(error)
             }
         }
+    }
+}
+
+impl ControlMessage {
+    /// Appends the inner message of a [`Sealed`] frame: the message type
+    /// and body without the length prefix.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a field exceeds 65 535 bytes or the message exceeds
+    /// [`MAX_INNER_LEN`]. Nothing is appended in that case.
+    pub fn encode_inner(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+        let start = out.len();
+        out.put_u16(self.message_type());
+        let written = self.write_body(&mut FieldWriter::new(out)).and_then(|()| {
+            let len = out.len() - start;
+            if len > MAX_INNER_LEN {
+                Err(EncodeError::FrameTooLarge { len })
+            } else {
+                Ok(())
+            }
+        });
+        if written.is_err() {
+            out.truncate(start);
+        }
+        written
+    }
+
+    /// Reads the decrypted inner message of a [`Sealed`] frame.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the message type is missing or a known message is
+    /// malformed.
+    pub fn decode_inner(inner: &[u8]) -> Result<Received, DecodeError> {
+        let (message_type, body) = inner.split_first_chunk().ok_or(DecodeError::Truncated)?;
+        Self::read_body(u16::from_le_bytes(*message_type), body)
     }
 }
 
@@ -850,6 +934,7 @@ mod tests {
                 .prop_map(|sealed_key| ControlMessage::PairComplete(PairComplete { sealed_key })),
             bytes().prop_map(|noise| ControlMessage::AuthInit(AuthMessage { noise })),
             bytes().prop_map(|noise| ControlMessage::AuthResponse(AuthMessage { noise })),
+            bytes().prop_map(|ciphertext| ControlMessage::Sealed(Sealed { ciphertext })),
             (any::<u16>(), proptest::option::of(token())).prop_map(|(udp_port, resume)| {
                 ControlMessage::SessionRequest(SessionRequest { udp_port, resume })
             }),
@@ -978,6 +1063,44 @@ mod tests {
     }
 
     #[test]
+    fn largest_inner_message_fits_a_sealed_frame() {
+        let largest = ControlMessage::Close(Close {
+            reason: CloseReason::NORMAL,
+            version: None,
+            message: Some("x".repeat(MAX_INNER_LEN - 2 - 10)),
+        });
+        let mut inner = Vec::new();
+        largest.encode_inner(&mut inner).unwrap();
+        assert_eq!(inner.len(), MAX_INNER_LEN);
+        let sealed = ControlMessage::Sealed(Sealed {
+            ciphertext: vec![0; MAX_INNER_LEN + 16],
+        });
+        assert_eq!(
+            sealed.encode(&mut Vec::new()),
+            Ok(()),
+            "a sealed frame holds the largest inner message and its tag"
+        );
+        let too_large = ControlMessage::Close(Close {
+            reason: CloseReason::NORMAL,
+            version: None,
+            message: Some("x".repeat(MAX_INNER_LEN - 2 - 9)),
+        });
+        let mut out = vec![7];
+        assert!(too_large.encode_inner(&mut out).is_err());
+        assert_eq!(out, [7]);
+    }
+
+    #[test]
+    fn auth_payload_skips_unknown_fields() {
+        let mut payload = Vec::new();
+        AuthPayload.encode(&mut payload);
+        assert_eq!(payload, []);
+        put_record(&mut payload, 9, |out| out.extend_from_slice(b"later")).unwrap();
+        assert_eq!(AuthPayload::decode(&payload), Ok(AuthPayload));
+        assert_eq!(AuthPayload::decode(&[1, 0, 9]), Err(DecodeError::Truncated));
+    }
+
+    #[test]
     fn codec_flags_match_codec_values() {
         assert_eq!(Codec::H265TenBit.flag(), CodecSet::H265_10BIT);
         assert_eq!(Codec::Av1TenBit.flag(), CodecSet::AV1_10BIT);
@@ -992,6 +1115,19 @@ mod tests {
             prop_assert_eq!(
                 decode_frame(&stream),
                 Ok(Some((Received::Message(message), frame_len)))
+            );
+        }
+
+        #[test]
+        fn inner_round_trip(message in message()) {
+            let mut inner = Vec::new();
+            message.encode_inner(&mut inner).unwrap();
+            let mut frame = encode(&message);
+            frame.drain(..4);
+            prop_assert_eq!(&inner, &frame);
+            prop_assert_eq!(
+                ControlMessage::decode_inner(&inner),
+                Ok(Received::Message(message))
             );
         }
 
@@ -1036,7 +1172,7 @@ mod tests {
 
         #[test]
         fn garbage_body_never_panics(
-            message_type in prop_oneof![1u16..=3, 0x10u16..=0x13, 0x20u16..=0x21, 0x30u16..=0x31, 0x40u16..=0x41, Just(0x50u16), Just(0x60u16)],
+            message_type in prop_oneof![1u16..=3, 0x10u16..=0x13, 0x20u16..=0x22, 0x30u16..=0x31, 0x40u16..=0x41, Just(0x50u16), Just(0x60u16)],
             body in proptest::collection::vec(any::<u8>(), 0..96),
         ) {
             let mut frame = Vec::new();

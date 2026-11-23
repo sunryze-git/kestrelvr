@@ -6,30 +6,34 @@ use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::num::NonZeroI64;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use kestrel_proto::clock::ClockSync;
 use kestrel_proto::control::{
-    Capabilities, Close, CloseReason, ControlMessage, Hello, IdrRequest, ProtocolVersion,
-    SessionAccept, SessionRequest, SessionToken, Settings, Welcome,
+    AuthMessage, Capabilities, Close, CloseReason, ControlMessage, Hello, IdrRequest,
+    ProtocolVersion, SessionAccept, SessionRequest, SessionToken, Settings, Welcome,
 };
-use kestrel_proto::datagram::{Datagram, StreamId};
+use kestrel_proto::datagram::{Header, StreamId};
 use kestrel_proto::feedback::{DisplayTiming, FeedbackRecord, FrameTimes, ReceiveSample};
 use kestrel_proto::input::{self, Haptics, InputRecord};
 use kestrel_proto::{PROTOCOL_MAJOR, ViewSize};
 
 use crate::clock::MinWindow;
-use crate::control::{self, ControlLink, Interrupted, LinkEvent, LinkLoss};
+use crate::control::{self, ControlLink, Interrupted, LinkEvent, LinkLoss, Role};
+use crate::keys::{ClientKeys, PublicKey};
 use crate::loss::LossTracker;
+use crate::noise::{self, ConnectionKeys, Initiator, Transcript};
+use crate::pairing::{ClientRun, PairingCode, RunFailure};
 use crate::reassembly::{Outcome, Reassembler, ReassemblyStats, ReceivedFrame};
+use crate::seal::{DatagramOpener, DatagramSealer, Direction, Dropped, Key};
 use crate::time::{XrClock, monotonic_ns, monotonic_us};
-use crate::udp::{self, PacketCounter};
-use crate::{CloseCause, Error, Eye, LINK_TIMEOUT, MAX_DATAGRAM, is_complete, lock, spawn};
-
-/// How long a connection may take from `Hello` to the first `Settings`.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+use crate::udp;
+use crate::{
+    CloseCause, Error, Eye, HANDSHAKE_TIMEOUT, LINK_TIMEOUT, MAX_DATAGRAM, PAIRING_TIMEOUT,
+    is_complete, lock, spawn,
+};
 
 /// Pause between connection attempts.
 const RETRY_INTERVAL: Duration = Duration::from_millis(250);
@@ -77,6 +81,14 @@ pub struct ClientConfig {
     /// by default.
     pub reconnect_window: Duration,
     pub clock: XrClock,
+    /// This client's key and the servers it paired with.
+    pub keys: ClientKeys,
+    /// The server address as the user entered it. The server's key is
+    /// stored under it. Defaults to `server` as text.
+    pub server_address: String,
+    /// Pair with the server on the first connection. The code arrives as
+    /// [`ClientEvent::PairingCode`] for the user to type on the PC.
+    pub pair: bool,
 }
 
 impl ClientConfig {
@@ -86,6 +98,7 @@ impl ClientConfig {
         capabilities: Capabilities,
         view_size: ViewSize,
         refresh_rates_millihertz: Vec<u32>,
+        keys: ClientKeys,
     ) -> Self {
         let any: IpAddr = match server {
             SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
@@ -102,6 +115,9 @@ impl ClientConfig {
             frame_deadline: Duration::from_millis(100),
             reconnect_window: Duration::from_secs(30),
             clock: XrClock::monotonic(),
+            keys,
+            server_address: server.to_string(),
+            pair: false,
         }
     }
 }
@@ -120,6 +136,13 @@ pub struct SessionInfo {
 /// What the client reports to the app.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientEvent {
+    /// Pairing started. Show the code until pairing ends; the user types
+    /// it on the PC.
+    PairingCode(PairingCode),
+    /// Pairing succeeded and the server's key is stored.
+    Paired {
+        server_name: Option<String>,
+    },
     /// A session started or, with `resumed`, continued after a lost link.
     /// Each eye drops frames until its next keyframe.
     Connected {
@@ -160,9 +183,17 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails if the UDP socket cannot be bound or a thread cannot be
-    /// started.
+    /// Fails if the key store cannot be read, no key is stored for the
+    /// server and [`ClientConfig::pair`] is not set, the UDP socket cannot
+    /// be bound, or a thread cannot be started.
     pub fn connect(config: ClientConfig) -> Result<(Self, ClientReceivers), Error> {
+        let stored_key = config.keys.server_key(&config.server_address)?;
+        if stored_key.is_none() && !config.pair {
+            return Err(Error::NotPaired {
+                address: config.server_address,
+            });
+        }
+        let server_key = stored_key.filter(|_| !config.pair);
         let udp = udp::bind(config.udp_bind)?;
         let local_udp = udp.local_addr()?;
         let (events, event_receiver) = mpsc::sync_channel(EVENT_QUEUE);
@@ -172,8 +203,9 @@ impl Client {
             config,
             udp,
             local_udp_port: local_udp.port(),
-            counter: PacketCounter::default(),
+            server_key: Mutex::new(server_key),
             link: Mutex::new(None),
+            last_datagram_ns: AtomicU64::new(0),
             epochs: AtomicU64::new(0),
             server_clock: Mutex::new(MinWindow::new()),
             reassembly: Mutex::default(),
@@ -237,8 +269,7 @@ impl Client {
     }
 
     /// Reports the display timing of the frame the render loop is
-    /// composing. Only servers of protocol version 0.1 or later take it
-    /// ([`DisplayTiming::SINCE_MINOR`]).
+    /// composing.
     ///
     /// # Errors
     ///
@@ -277,8 +308,8 @@ impl Client {
     /// Converts headset `XrTime` to server monotonic time, or `None` before
     /// the first clock query of this connection.
     ///
-    /// Protocol v0 gives the client only the server's send time of each
-    /// query, so the result trails the server clock by the smallest
+    /// Clock sync (protocol.md section 8) gives the client only the
+    /// server's send time of each query, so the result trails the server clock by the smallest
     /// server-to-client delay, about half the round trip on a symmetric
     /// link. The server's own estimate,
     /// [`ServerSession::clock_offset`](crate::ServerSession::clock_offset),
@@ -319,8 +350,11 @@ struct ClientCore {
     config: ClientConfig,
     udp: UdpSocket,
     local_udp_port: u16,
-    counter: PacketCounter,
+    /// The paired server's key, or `None` until pairing has run.
+    server_key: Mutex<Option<PublicKey>>,
     link: Mutex<Option<ActiveLink>>,
+    /// When the current connection last authenticated a datagram.
+    last_datagram_ns: AtomicU64,
     /// Counts `SessionAccept`s, so the datagram receiver knows when to start
     /// over.
     epochs: AtomicU64,
@@ -338,12 +372,16 @@ struct ActiveLink {
     control: ControlLink,
     server_udp: SocketAddr,
     epoch: u64,
+    sealer: Arc<DatagramSealer>,
+    /// The first datagram key of the server's direction.
+    datagram_s2c: Key,
 }
 
 /// A connection that reached `SessionAccept`.
 struct Established {
     link: ControlLink,
     link_events: Receiver<LinkEvent>,
+    keys: ConnectionKeys,
     welcome: Welcome,
     accept: SessionAccept,
     deadline: Instant,
@@ -394,10 +432,14 @@ impl ClientCore {
         if self.closed.load(Ordering::Relaxed) {
             return Err(Error::SessionClosed);
         }
-        let Some(to) = self.link().as_ref().map(|active| active.server_udp) else {
+        let Some((to, sealer)) = self
+            .link()
+            .as_ref()
+            .map(|active| (active.server_udp, Arc::clone(&active.sealer)))
+        else {
             return Ok(());
         };
-        udp::send_message(&self.udp, to, &self.counter, stream, write_body)
+        udp::send_message(&self.udp, to, &sealer, stream, write_body)
     }
 
     /// Connects, serves the session and reconnects after a lost link until
@@ -442,30 +484,39 @@ impl ClientCore {
         }
     }
 
-    /// Runs one connection from TCP connect to `SessionAccept`.
+    /// Runs one connection from TCP connect to `SessionAccept`, pairing
+    /// first if the client has no key for the server.
     fn establish(&self, token: Option<SessionToken>) -> Result<Established, Attempt> {
         let config = &self.config;
         let stream = TcpStream::connect_timeout(&config.server, LINK_TIMEOUT).map_err(|error| {
             tracing::debug!("cannot reach {}: {error}", config.server);
             Attempt::Retry(None)
         })?;
-        let (link, link_events) = ControlLink::open(stream).map_err(|error| {
+        let (link, link_events) = ControlLink::open(stream, Role::Client).map_err(|error| {
             tracing::warn!("cannot start a control connection: {error}");
             Attempt::Retry(None)
         })?;
-        link.send(ControlMessage::Hello(Hello {
+        let hello = ControlMessage::Hello(Hello {
             version: ProtocolVersion::CURRENT,
             capabilities: config.capabilities,
             device_name: config.device_name.clone(),
             view_size: config.view_size,
             refresh_rates_millihertz: config.refresh_rates_millihertz.clone(),
-        }));
-        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-        let welcome = match self.next_message(&link_events, deadline) {
-            Ok(ControlMessage::Welcome(welcome)) if welcome.version.major == PROTOCOL_MAJOR => {
-                welcome
+        });
+        let mut hello_frame = Vec::new();
+        hello.encode(&mut hello_frame).map_err(|error| {
+            tracing::warn!("cannot encode Hello: {error}");
+            Attempt::Fatal(CloseCause::LinkLost)
+        })?;
+        link.send(hello);
+        let mut deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        let (welcome, welcome_frame) = match self.next_event(&link_events, deadline) {
+            Ok((ControlMessage::Welcome(welcome), Some(frame)))
+                if welcome.version.major == PROTOCOL_MAJOR =>
+            {
+                (welcome, frame)
             }
-            Ok(ControlMessage::Welcome(Welcome { version, .. }))
+            Ok((ControlMessage::Welcome(Welcome { version, .. }), _))
             | Err(Interrupted::Lost(LinkLoss::ForeignVersion(version))) => {
                 link.close(CloseReason::VERSION_MISMATCH, None);
                 return Err(Attempt::Fatal(CloseCause::VersionMismatch {
@@ -473,8 +524,48 @@ impl ClientCore {
                     peer: version,
                 }));
             }
-            other => return Err(refused(&link, other)),
+            other => return Err(refused(&link, other.map(|(message, _)| message))),
         };
+        let transcript = noise::transcript(&hello_frame, &welcome_frame);
+        let known_key = *lock(&self.server_key);
+        let (server_key, paired) = if let Some(key) = known_key {
+            (key, false)
+        } else {
+            let key = self.pair(&link, &link_events, &transcript)?;
+            deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+            (key, true)
+        };
+        let (initiator, init) = Initiator::start(config.keys.secret(), &server_key, &transcript);
+        link.send(ControlMessage::AuthInit(AuthMessage { noise: init }));
+        let keys = match self.next_message(&link_events, deadline) {
+            Ok(ControlMessage::AuthResponse(response)) => {
+                initiator.finish(&response.noise).map_err(|_| {
+                    link.close(
+                        CloseReason::AUTH_FAILED,
+                        Some("the PC did not prove it holds the key this headset paired with"),
+                    );
+                    Attempt::Fatal(CloseCause::AuthFailed)
+                })?
+            }
+            other => {
+                let attempt = refused(&link, other);
+                return Err(if paired {
+                    Attempt::Fatal(pairing_lost(attempt))
+                } else {
+                    attempt
+                });
+            }
+        };
+        link.seal(&keys);
+        if paired {
+            self.store_server_key(server_key, welcome.server_name.as_deref())
+                .inspect_err(|_| {
+                    link.close(
+                        CloseReason::NORMAL,
+                        Some("the headset cannot store the PC's key"),
+                    );
+                })?;
+        }
         link.send(ControlMessage::SessionRequest(SessionRequest {
             udp_port: config.advertised_udp_port.unwrap_or(self.local_udp_port),
             resume: token,
@@ -486,10 +577,70 @@ impl ClientCore {
         Ok(Established {
             link,
             link_events,
+            keys,
             welcome,
             accept,
             deadline,
         })
+    }
+
+    /// Runs pairing with a new code and returns the server's key. Any
+    /// failure is final: a new run needs the user to start pairing again
+    /// (protocol.md section 9.3).
+    fn pair(
+        &self,
+        link: &ControlLink,
+        link_events: &Receiver<LinkEvent>,
+        transcript: &Transcript,
+    ) -> Result<PublicKey, Attempt> {
+        let failed = |failure: RunFailure| {
+            tracing::info!("pairing failed: {failure}");
+            link.close(CloseReason::PAIRING_FAILED, Some(&failure.to_string()));
+            Attempt::Fatal(CloseCause::PairingFailed(failure.to_string()))
+        };
+        let code = PairingCode::random().map_err(|error| {
+            Attempt::Fatal(CloseCause::PairingFailed(format!(
+                "cannot generate a code: {error}"
+            )))
+        })?;
+        let (mut run, start) = ClientRun::start(&code, transcript).map_err(|error| {
+            Attempt::Fatal(CloseCause::PairingFailed(format!(
+                "cannot generate a key share: {error}"
+            )))
+        })?;
+        self.send_event(ClientEvent::PairingCode(code));
+        link.send(ControlMessage::PairStart(start));
+        let deadline = Instant::now() + PAIRING_TIMEOUT + HANDSHAKE_TIMEOUT;
+        let response = match self.next_message(link_events, deadline) {
+            Ok(ControlMessage::PairResponse(response)) => response,
+            other => return Err(Attempt::Fatal(pairing_lost(refused(link, other)))),
+        };
+        let finish = run
+            .finish(&response, &self.config.keys.public_key())
+            .map_err(failed)?;
+        link.send(ControlMessage::PairFinish(finish));
+        let complete = match self.next_message(link_events, Instant::now() + HANDSHAKE_TIMEOUT) {
+            Ok(ControlMessage::PairComplete(complete)) => complete,
+            other => return Err(Attempt::Fatal(pairing_lost(refused(link, other)))),
+        };
+        run.complete(&complete).map_err(failed)
+    }
+
+    /// Stores the key of a server this client just paired with, once
+    /// `AuthResponse` has verified (protocol.md section 9.3).
+    fn store_server_key(&self, key: PublicKey, name: Option<&str>) -> Result<(), Attempt> {
+        self.config
+            .keys
+            .add_server(&self.config.server_address, name, key)
+            .map_err(|error| {
+                tracing::error!("{error}");
+                Attempt::Fatal(CloseCause::KeyStore(error.to_string()))
+            })?;
+        *lock(&self.server_key) = Some(key);
+        self.send_event(ClientEvent::Paired {
+            server_name: name.map(str::to_owned),
+        });
+        Ok(())
     }
 
     /// [`control::next_message`] that gives up early when the client is
@@ -499,9 +650,20 @@ impl ClientCore {
         link_events: &Receiver<LinkEvent>,
         deadline: Instant,
     ) -> Result<ControlMessage, Interrupted> {
+        self.next_event(link_events, deadline)
+            .map(|(message, _)| message)
+    }
+
+    /// [`control::next_event`] that gives up early when the client is
+    /// dropped.
+    fn next_event(
+        &self,
+        link_events: &Receiver<LinkEvent>,
+        deadline: Instant,
+    ) -> Result<(ControlMessage, Option<Vec<u8>>), Interrupted> {
         loop {
             let slice = deadline.min(Instant::now() + POLL);
-            match control::next_message(link_events, slice) {
+            match control::next_event(link_events, slice) {
                 Err(Interrupted::Timeout) if !self.stopping() && Instant::now() < deadline => {}
                 result => return result,
             }
@@ -515,18 +677,25 @@ impl ClientCore {
         let Established {
             link,
             link_events,
+            keys,
             welcome,
             accept,
             deadline,
         } = established;
         let server_udp = SocketAddr::new(link.peer().ip(), accept.udp_port);
-        self.counter.reset();
         lock(&self.server_clock).clear();
+        self.last_datagram_ns
+            .store(monotonic_ns(), Ordering::Relaxed);
         let epoch = self.epochs.fetch_add(1, Ordering::Relaxed) + 1;
         *self.link() = Some(ActiveLink {
             control: link,
             server_udp,
             epoch,
+            sealer: Arc::new(DatagramSealer::new(
+                Direction::ClientToServer,
+                keys.datagram_c2s.clone(),
+            )),
+            datagram_s2c: keys.datagram_s2c.clone(),
         });
         let settings = match self.next_message(&link_events, deadline) {
             Ok(ControlMessage::Settings(settings)) if is_complete(&settings) => settings,
@@ -545,9 +714,20 @@ impl ClientCore {
             resumed: accept.resumed,
         });
         let end = loop {
-            let event = link_events
-                .recv()
-                .unwrap_or(LinkEvent::Lost(LinkLoss::Closed));
+            let event = match link_events.recv_timeout(POLL) {
+                Ok(event) => event,
+                Err(RecvTimeoutError::Timeout) => {
+                    let silent_since = self.last_datagram_ns.load(Ordering::Relaxed);
+                    if Duration::from_nanos(monotonic_ns().saturating_sub(silent_since))
+                        > LINK_TIMEOUT
+                    {
+                        tracing::info!("no datagrams from the server for {LINK_TIMEOUT:?}");
+                        break SessionEnd::Lost;
+                    }
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => LinkEvent::Lost(LinkLoss::Closed),
+            };
             match event {
                 LinkEvent::Message(ControlMessage::Heartbeat) => {}
                 LinkEvent::Message(ControlMessage::Settings(settings)) => {
@@ -556,7 +736,7 @@ impl ClientCore {
                 LinkEvent::Message(ControlMessage::Close(close)) => {
                     break close_end(close);
                 }
-                LinkEvent::Message(message) => {
+                LinkEvent::Message(message) | LinkEvent::Greeting(message, _) => {
                     tracing::warn!("unexpected control message from the server: {message:?}");
                     if let Some(active) = &*self.link() {
                         active.control.close(
@@ -586,6 +766,7 @@ impl ClientCore {
             samples: Vec::new(),
             media_received: 0,
             epoch: 0,
+            opener: None,
             outcomes: Vec::new(),
         };
         let mut buf = vec![0; MAX_DATAGRAM];
@@ -609,7 +790,7 @@ impl ClientCore {
             match self.udp.recv_from(&mut buf) {
                 Ok((len, from)) => {
                     let at = (Instant::now(), self.config.clock.now());
-                    receiver.receive(&buf[..len], from, at);
+                    receiver.receive(&mut buf[..len], from, at);
                 }
                 Err(error)
                     if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
@@ -632,21 +813,22 @@ struct DatagramReceiver<'a> {
     samples: Vec<ReceiveSample>,
     media_received: u64,
     epoch: u64,
+    /// Opens the current connection's datagrams.
+    opener: Option<DatagramOpener>,
     outcomes: Vec<Outcome>,
 }
 
 impl DatagramReceiver<'_> {
-    fn receive(&mut self, datagram: &[u8], from: SocketAddr, at: (Instant, i64)) {
-        let Some((server_udp, epoch)) = self
-            .core
-            .link()
-            .as_ref()
-            .map(|active| (active.server_udp, active.epoch))
-        else {
+    fn receive(&mut self, datagram: &mut [u8], from: SocketAddr, at: (Instant, i64)) {
+        let Some((server_udp, epoch, new_key)) = self.core.link().as_ref().map(|active| {
+            let new_key = (active.epoch != self.epoch).then(|| active.datagram_s2c.clone());
+            (active.server_udp, active.epoch, new_key)
+        }) else {
             return;
         };
-        if epoch != self.epoch {
+        if let Some(key) = new_key {
             self.epoch = epoch;
+            self.opener = Some(DatagramOpener::new(Direction::ServerToClient, key));
             self.reassembler.reset();
             self.loss = LossTracker::new();
             self.samples.clear();
@@ -654,8 +836,31 @@ impl DatagramReceiver<'_> {
         if from.ip() != server_udp.ip() {
             return;
         }
-        match Datagram::decode(datagram) {
-            Ok(Datagram::Media { header, payload }) => {
+        let Some(datagrams) = self.opener.as_mut() else {
+            return;
+        };
+        let (header, payload) = match datagrams.open(datagram) {
+            Ok(authenticated) => authenticated,
+            Err(Dropped::TooManyFailures) => {
+                tracing::warn!("too many datagrams from the server failed to decrypt");
+                if let Some(active) = &*self.core.link() {
+                    active.control.close(
+                        CloseReason::PROTOCOL_ERROR,
+                        Some("too many datagrams failed to decrypt"),
+                    );
+                }
+                return;
+            }
+            Err(dropped) => {
+                tracing::trace!("dropped a datagram from the server: {dropped:?}");
+                return;
+            }
+        };
+        self.core
+            .last_datagram_ns
+            .store(monotonic_ns(), Ordering::Relaxed);
+        match header {
+            Header::Media(header) => {
                 self.loss.record(header.counter);
                 self.media_received += 1;
                 if self.media_received.is_multiple_of(SAMPLE_EVERY)
@@ -669,7 +874,7 @@ impl DatagramReceiver<'_> {
                 self.reassembler
                     .push(&header, payload, at, &mut self.outcomes);
             }
-            Ok(Datagram::Message { header, payload }) => {
+            Header::Message(header) => {
                 self.loss.record(header.counter);
                 match header.stream {
                     StreamId::CLOCK_SYNC => self.answer_clock_query(payload, at.1, server_udp),
@@ -683,7 +888,6 @@ impl DatagramReceiver<'_> {
                     _ => {}
                 }
             }
-            Err(error) => tracing::debug!("dropping a datagram: {error}"),
         }
     }
 
@@ -696,16 +900,18 @@ impl DatagramReceiver<'_> {
             client_receive: received,
             client_send: self.core.config.clock.now(),
         };
-        let sent = udp::send_message(
-            &self.core.udp,
-            to,
-            &self.core.counter,
-            StreamId::CLOCK_SYNC,
-            |body| {
-                response.encode(body);
-                Ok(())
-            },
-        );
+        let Some(sealer) = self
+            .core
+            .link()
+            .as_ref()
+            .map(|active| Arc::clone(&active.sealer))
+        else {
+            return;
+        };
+        let sent = udp::send_message(&self.core.udp, to, &sealer, StreamId::CLOCK_SYNC, |body| {
+            response.encode(body);
+            Ok(())
+        });
         if let Err(error) = sent {
             tracing::debug!("clock sync answer not sent: {error}");
         }
@@ -820,6 +1026,17 @@ fn refused(link: &ControlLink, received: Result<ControlMessage, Interrupted>) ->
         Err(interrupted) => {
             tracing::debug!("handshake ended: {interrupted:?}");
             Attempt::Retry(None)
+        }
+    }
+}
+
+/// What ends a pairing run that did not get the message it waited for.
+/// Pairing never retries on its own, so every outcome is final.
+fn pairing_lost(attempt: Attempt) -> CloseCause {
+    match attempt {
+        Attempt::Fatal(cause) | Attempt::Retry(Some(cause)) => cause,
+        Attempt::Retry(None) => {
+            CloseCause::PairingFailed("the connection was lost during pairing".into())
         }
     }
 }

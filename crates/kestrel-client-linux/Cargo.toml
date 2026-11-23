@@ -37,6 +37,7 @@ winit.workspace = true
 [dev-dependencies]
 kestrel-netsim.workspace = true
 kestrel-test-server.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

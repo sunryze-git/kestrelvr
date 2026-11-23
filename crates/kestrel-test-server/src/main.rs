@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use anyhow::Context;
 use clap::Parser;
 use kestrel_test_server::{Config, TestServer};
+use kestrel_transport::{ServerKeys, keys, spawn_terminal_pairing};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -27,6 +28,9 @@ struct Args {
     /// requests.
     #[arg(long, value_name = "INDEX")]
     corrupt_frame: Option<u32>,
+    /// Accept a pairing request and read its code from standard input.
+    #[arg(long)]
+    pair: bool,
 }
 
 fn parse_size(text: &str) -> Result<(u32, u32), String> {
@@ -45,12 +49,17 @@ fn main() -> anyhow::Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
     let args = Args::parse();
-    let mut config = Config::new(args.listen);
+    let keys = ServerKeys::open(&keys::default_dir()?)?;
+    let mut config = Config::new(args.listen, keys);
     (config.width, config.height) = args.size;
     config.refresh_millihertz = args.refresh * 1000;
     config.bitrate_bps = args.bitrate * 1_000_000;
     config.corrupt_frame = args.corrupt_frame;
     let mut server = TestServer::bind(config).context("cannot start the test server")?;
+    if args.pair {
+        let requests = server.accept_pairing();
+        spawn_terminal_pairing(requests).context("cannot start the pairing thread")?;
+    }
     tracing::info!(
         "listening on {} (UDP {})",
         server.local_addr(),

@@ -5,11 +5,12 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use kestrel_decode::{DecodeError, Decoder};
-use kestrel_proto::control::{Codec, ProtocolVersion, Settings};
+use kestrel_proto::control::{Codec, Settings};
 use kestrel_proto::feedback::DisplayTiming;
 use kestrel_proto::input::InputRecord;
 use kestrel_transport::{
-    ClientConfig, ClientEvent, CloseCause, Eye, ReassemblyStats, ReceivedFrame, SessionInfo,
+    ClientConfig, ClientEvent, CloseCause, Eye, PairingCode, ReassemblyStats, ReceivedFrame,
+    SessionInfo,
 };
 
 use crate::error::Error;
@@ -23,11 +24,6 @@ use crate::worker::{Report, Shared, Slot, Worker};
 /// right, as before the server's first clock sync.
 const MAX_WAIT_NS: i64 = 100_000_000;
 
-/// Whether a server of `version` understands display timing records.
-fn accepts_display_timing(version: ProtocolVersion) -> bool {
-    version.minor >= DisplayTiming::SINCE_MINOR
-}
-
 /// Opens a decoder for a codec. Called on a decoder thread whenever a
 /// session starts or changes codec.
 pub type DecoderFactory =
@@ -38,6 +34,8 @@ pub type DecoderFactory =
 pub enum State {
     /// Reaching the server for the first time.
     Connecting,
+    /// Pairing: the user types this code on the PC.
+    Pairing(PairingCode),
     /// A session is running with these settings.
     Streaming(SessionInfo),
     /// The link was lost; the transport is reconnecting and resumes the
@@ -247,10 +245,7 @@ impl Client {
     /// Tells a server that paces to it when this frame took the decoded
     /// frames and when it will be shown.
     fn send_display_timing(&self, timing: &FrameTiming, latch_time: i64) {
-        let State::Streaming(info) = &self.state else {
-            return;
-        };
-        if !accepts_display_timing(info.server_version) {
+        if !matches!(self.state, State::Streaming(_)) {
             return;
         }
         let sent = self.transport.send_display_timing(DisplayTiming {
@@ -294,6 +289,14 @@ impl Client {
                         self.start_decoders(info.settings.codec)?;
                     }
                     self.state = State::Streaming(info);
+                }
+                ClientEvent::PairingCode(code) => self.state = State::Pairing(code),
+                ClientEvent::Paired { server_name } => {
+                    tracing::info!(
+                        "paired with {}",
+                        server_name.as_deref().unwrap_or("the server")
+                    );
+                    self.state = State::Connecting;
                 }
                 ClientEvent::Settings(settings) => self.apply_settings(settings, sink)?,
                 ClientEvent::Haptics(haptics) => poses.haptics(&haptics),
@@ -405,20 +408,5 @@ impl Client {
 impl Drop for Client {
     fn drop(&mut self) {
         self.stop_decoders();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn display_timing_goes_to_servers_that_understand_it() {
-        let version = |minor| ProtocolVersion { major: 0, minor };
-        assert!(!accepts_display_timing(version(0)));
-        assert!(accepts_display_timing(version(DisplayTiming::SINCE_MINOR)));
-        assert!(accepts_display_timing(version(
-            DisplayTiming::SINCE_MINOR + 1
-        )));
     }
 }
