@@ -211,13 +211,16 @@ fn recovers_from_two_percent_loss() {
             "{eye}: {tail_decoded} of the last 11 decoded"
         );
     }
-    // Every keyframe request was answered with a keyframe of that eye.
-    for &(eye, _) in &run.report.idr_requests {
+    // Every keyframe request was answered with a later keyframe of that eye.
+    assert!(!run.report.idr_requests.is_empty(), "no loss was recovered");
+    for &(eye, requested) in &run.report.idr_requests {
+        let requested = requested.unwrap_or(0);
         assert!(
             run.report
                 .keyframes
                 .iter()
-                .any(|&(keyframe_eye, index)| keyframe_eye == eye && index > 0)
+                .any(|&(keyframe_eye, index)| keyframe_eye == eye && index > requested),
+            "{eye:?} request for {requested} unanswered"
         );
     }
 }
