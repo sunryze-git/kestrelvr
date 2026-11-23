@@ -82,7 +82,7 @@ pub fn probe() -> Result<V4l2Report> {
                 .is_some_and(|name| name.starts_with("video"))
         })
         .collect();
-    paths.sort();
+    paths.sort_by_key(|path| device_number(path));
     let devices = paths
         .into_iter()
         .map(|path| DeviceEntry {
@@ -91,6 +91,17 @@ pub fn probe() -> Result<V4l2Report> {
         })
         .collect();
     Ok(V4l2Report { devices })
+}
+
+/// Orders `/dev/video2` before `/dev/video10`; names without a number sort last.
+fn device_number(path: &Path) -> (u32, PathBuf) {
+    let number = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("video"))
+        .and_then(|digits| digits.parse().ok())
+        .unwrap_or(u32::MAX);
+    (number, path.to_owned())
 }
 
 fn device(path: &Path) -> Result<Device> {
@@ -182,39 +193,51 @@ fn capture_formats(
 }
 
 fn formats(file: &File, buffer_type: u32) -> Result<Vec<sys::FmtDesc>, Errno> {
-    let mut formats = Vec::new();
-    for index in 0.. {
+    collect_until_einval(|index| {
         let mut desc = sys::FmtDesc {
             index,
             type_: buffer_type,
             ..Default::default()
         };
         // SAFETY: `desc` matches `struct v4l2_fmtdesc`.
-        match unsafe { sys::enum_fmt(file.as_raw_fd(), &raw mut desc) } {
-            Ok(_) => formats.push(desc),
-            Err(Errno::EINVAL) => break,
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(formats)
+        unsafe { sys::enum_fmt(file.as_raw_fd(), &raw mut desc) }.map(|_| desc)
+    })
 }
 
 fn frame_sizes(file: &File, pixel_format: u32) -> Result<Vec<FrameSize>> {
-    let mut sizes = Vec::new();
-    for index in 0.. {
+    let raw = collect_until_einval(|index| {
         let mut size = sys::FrmSizeEnum {
             index,
             pixel_format,
             ..Default::default()
         };
         // SAFETY: `size` matches `struct v4l2_frmsizeenum`.
-        match unsafe { sys::enum_framesizes(file.as_raw_fd(), &raw mut size) } {
-            Ok(_) => {}
+        unsafe { sys::enum_framesizes(file.as_raw_fd(), &raw mut size) }.map(|_| size)
+    })
+    .context("VIDIOC_ENUM_FRAMESIZES failed")?;
+    Ok(frame_sizes_from(&raw))
+}
+
+/// Calls `query` with index 0, 1, ... until it fails with `EINVAL`, the V4L2 end-of-list signal.
+fn collect_until_einval<T>(
+    mut query: impl FnMut(u32) -> Result<T, Errno>,
+) -> Result<Vec<T>, Errno> {
+    let mut items = Vec::new();
+    for index in 0.. {
+        match query(index) {
+            Ok(item) => items.push(item),
             Err(Errno::EINVAL) => break,
-            Err(err) => return Err(err).context("VIDIOC_ENUM_FRAMESIZES failed"),
+            Err(err) => return Err(err),
         }
-        if size.type_ == sys::FRMSIZE_TYPE_DISCRETE {
-            let [width, height, ..] = size.size;
+    }
+    Ok(items)
+}
+
+fn frame_sizes_from(entries: &[sys::FrmSizeEnum]) -> Vec<FrameSize> {
+    let mut sizes = Vec::new();
+    for entry in entries {
+        if entry.type_ == sys::FRMSIZE_TYPE_DISCRETE {
+            let [width, height, ..] = entry.size;
             sizes.push(FrameSize::Discrete { width, height });
         } else {
             let [
@@ -224,7 +247,7 @@ fn frame_sizes(file: &File, pixel_format: u32) -> Result<Vec<FrameSize>> {
                 min_height,
                 max_height,
                 step_height,
-            ] = size.size;
+            ] = entry.size;
             sizes.push(FrameSize::Range {
                 min_width,
                 max_width,
@@ -237,7 +260,7 @@ fn frame_sizes(file: &File, pixel_format: u32) -> Result<Vec<FrameSize>> {
             break;
         }
     }
-    Ok(sizes)
+    sizes
 }
 
 fn fourcc(code: u32) -> String {
@@ -371,5 +394,84 @@ mod tests {
     fn c_string_stops_at_nul() {
         assert_eq!(c_string(b"iris\0\0junk"), "iris");
         assert_eq!(c_string(b"full"), "full");
+    }
+
+    #[test]
+    fn device_paths_sort_by_number() {
+        let mut paths: Vec<PathBuf> = ["/dev/video10", "/dev/video2", "/dev/video0"]
+            .map(PathBuf::from)
+            .into();
+        paths.sort_by_key(|path| device_number(path));
+        assert_eq!(
+            paths,
+            ["/dev/video0", "/dev/video2", "/dev/video10"].map(PathBuf::from)
+        );
+    }
+
+    #[test]
+    fn enumeration_stops_at_einval() {
+        let items = collect_until_einval(|index| {
+            if index < 3 {
+                Ok(index)
+            } else {
+                Err(Errno::EINVAL)
+            }
+        });
+        assert_eq!(items, Ok(vec![0, 1, 2]));
+    }
+
+    #[test]
+    fn enumeration_propagates_other_errors() {
+        let items = collect_until_einval(|index| {
+            if index < 1 {
+                Ok(index)
+            } else {
+                Err(Errno::ENOTTY)
+            }
+        });
+        assert_eq!(items, Err(Errno::ENOTTY));
+    }
+
+    #[test]
+    fn frame_sizes_list_discrete_entries() {
+        let entry = |width, height| sys::FrmSizeEnum {
+            type_: sys::FRMSIZE_TYPE_DISCRETE,
+            size: [width, height, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert_eq!(
+            frame_sizes_from(&[entry(640, 480), entry(1920, 1080)]),
+            [
+                FrameSize::Discrete {
+                    width: 640,
+                    height: 480
+                },
+                FrameSize::Discrete {
+                    width: 1920,
+                    height: 1080
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn frame_sizes_stop_after_a_range() {
+        let range = sys::FrmSizeEnum {
+            type_: 3,
+            size: [16, 4096, 16, 16, 2304, 16],
+            ..Default::default()
+        };
+        let sizes = frame_sizes_from(&[range, sys::FrmSizeEnum::default()]);
+        assert_eq!(
+            sizes,
+            [FrameSize::Range {
+                min_width: 16,
+                max_width: 4096,
+                step_width: 16,
+                min_height: 16,
+                max_height: 2304,
+                step_height: 16,
+            }]
+        );
     }
 }
