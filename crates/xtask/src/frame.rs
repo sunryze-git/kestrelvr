@@ -1,0 +1,137 @@
+//! Cross-builds the headset binaries for the Steam Frame on an `x86_64` host.
+//!
+//! The binaries link against the Steam Linux Runtime 4 arm64 SDK sysroot, the tree that the
+//! `steamrt4/sdk/arm64` container image is made from, so they run inside SLR4 on the Frame. Rust
+//! cross-compiles and `clang` with `lld` links against the sysroot, so the host needs neither
+//! the container nor arm64 emulation.
+
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use anyhow::{Context, Result, bail};
+
+use crate::run;
+
+const SDK_VERSION: &str = "4.0.20261110.268882";
+const SYSROOT_ARCHIVE: &str = "com.valvesoftware.SteamRuntime.Sdk-arm64-steamrt4-sysroot.tar.gz";
+const SYSROOT_SHA256: &str = "3062a5a92c920e37bdcba9817a2b23a25d7da3f711a3e05ecbb51da091912657";
+const TARGET: &str = "aarch64-unknown-linux-gnu";
+const LINKER_VAR: &str = "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER";
+const PACKAGES: [&str; 1] = ["kestrel-probe"];
+
+pub fn build() -> Result<()> {
+    let target_dir = target_dir();
+    let sysroot = sysroot(&target_dir)?;
+    let sysroot = sysroot
+        .to_str()
+        .context("the sysroot path is not valid UTF-8")?;
+
+    let link_args = [
+        "--target=aarch64-linux-gnu".to_owned(),
+        format!("--sysroot={sysroot}"),
+        "-fuse-ld=lld".to_owned(),
+        // Nixpkgs patches clang to leave out the default dynamic linker.
+        "-Wl,--dynamic-linker=/lib/ld-linux-aarch64.so.1".to_owned(),
+    ];
+    let rustflags = link_args
+        .map(|arg| format!("-Clink-arg={arg}"))
+        .join("\x1f");
+
+    let mut cargo = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    cargo
+        .args(["build", "--release", "--target", TARGET])
+        .env("CARGO_ENCODED_RUSTFLAGS", rustflags);
+    if env::var_os(LINKER_VAR).is_none() {
+        cargo.env(LINKER_VAR, "clang");
+    }
+    for package in PACKAGES {
+        cargo.args(["--package", package]);
+    }
+    run(&mut cargo)?;
+
+    for package in PACKAGES {
+        println!(
+            "{}",
+            target_dir
+                .join(TARGET)
+                .join("release")
+                .join(package)
+                .display()
+        );
+    }
+    Ok(())
+}
+
+fn target_dir() -> PathBuf {
+    env::var_os("CARGO_TARGET_DIR").map_or_else(
+        || {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .ancestors()
+                .nth(2)
+                .expect("xtask lives in crates/xtask under the workspace root")
+                .join("target")
+        },
+        PathBuf::from,
+    )
+}
+
+/// Downloads and unpacks the pinned SDK sysroot once per target directory.
+fn sysroot(target_dir: &Path) -> Result<PathBuf> {
+    let parent = target_dir.join("steamrt4-sdk-arm64");
+    let sysroot = parent.join(SDK_VERSION);
+    if sysroot.is_dir() {
+        return Ok(sysroot);
+    }
+    fs::create_dir_all(&parent).with_context(|| format!("cannot create {}", parent.display()))?;
+
+    let url =
+        format!("https://repo.steampowered.com/steamrt4/images/{SDK_VERSION}/{SYSROOT_ARCHIVE}");
+    let archive = parent.join(format!("{SDK_VERSION}.tar.gz"));
+    eprintln!("downloading the Steam Linux Runtime 4 arm64 SDK ({SDK_VERSION})");
+    run(Command::new("curl")
+        .args(["--fail", "--location", "--output"])
+        .arg(&archive)
+        .arg(&url))?;
+    let checksum = sha256(&archive)?;
+    if checksum != SYSROOT_SHA256 {
+        fs::remove_file(&archive)?;
+        bail!("{url} has SHA-256 {checksum}, expected {SYSROOT_SHA256}");
+    }
+
+    let partial = parent.join(format!("{SDK_VERSION}.partial"));
+    if partial.exists() {
+        fs::remove_dir_all(&partial)?;
+    }
+    fs::create_dir(&partial)?;
+    run(Command::new("tar")
+        .arg("-xzf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&partial))?;
+    fs::rename(&partial, &sysroot)?;
+    fs::remove_file(&archive)?;
+    Ok(sysroot)
+}
+
+fn sha256(path: &Path) -> Result<String> {
+    let output = Command::new("sha256sum")
+        .arg(path)
+        .output()
+        .context("cannot run `sha256sum`")?;
+    if !output.status.success() {
+        bail!(
+            "`sha256sum {}` failed with {}",
+            path.display(),
+            output.status
+        );
+    }
+    let stdout = String::from_utf8(output.stdout)?;
+    stdout
+        .split_whitespace()
+        .next()
+        .map(str::to_owned)
+        .context("`sha256sum` printed nothing")
+}
