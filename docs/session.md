@@ -5,7 +5,7 @@
 ## Startup
 
 1. Monado's `ipc_server_main` calls `xrt_instance_create`, which calls `start_session`. The Rust core listens on `--listen` or `KESTREL_LISTEN` (default `0.0.0.0:9770`, `kestrel_proto::DEFAULT_PORT`) and blocks until a headset starts a session. The stream is H.265 at the eye size from the headset's `Hello` rounded down to even numbers (1832x1920 if it reports none), 90 Hz and a fixed 50 Mbit/s per eye.
-2. `create_system` builds the HMD with that eye size and refresh rate, and the system compositor: Monado's `comp_multi` on top of `kestrel::create_system_compositor` (`compositor.cpp`), a `comp_base` target.
+2. `create_system` builds the HMD with that eye size and refresh rate, a left and a right controller (`controller.cpp`), and the system compositor: Monado's `comp_multi` on top of `kestrel::create_system_compositor` (`compositor.cpp`), a `comp_base` target.
 3. The compositor calls `create_vulkan_device`. Rust creates a Vulkan 1.3 instance and device with `ash` (`vulkan.rs`) on a GPU with a graphics and compute family and an H.265 encode family, with the extensions Monado's compositor helpers load by their KHR names. C++ passes the handles to `vk_init_from_given` and calls `start_encoders` with the main queue's mutex, which becomes the encoders' `QueueLock`.
 4. Monado creates its IPC socket, `$XDG_RUNTIME_DIR/kestrel_comp_ipc`, and apps can connect. The socket path must stay under 108 bytes.
 
@@ -17,7 +17,7 @@ The compositor offers apps only the colour formats the encoder reads (8-bit RGBA
 |---|---|---|
 | Main | Monado | IPC accept loop |
 | Signals | `main.cpp` | Takes SIGTERM and SIGINT with `sigwait` and stops the session |
-| One per app | Monado IPC | App requests, swapchain creation, head pose queries through `predicted_head_pose` |
+| One per app | Monado IPC | App requests, swapchain creation, head and controller pose queries, controller input updates and haptics |
 | Multi Client Module | `comp_multi` | `predict_frame` and `layer_commit` of the target, which calls `submit_frame` |
 | Waiter, one per app | `comp_multi` | Waits for the app's GPU work before its layers reach `layer_commit` |
 | `kestrel-encode-left`, `kestrel-encode-right` | Rust core | Encode one eye, report that the GPU is done with the image, send the frame |
@@ -43,6 +43,7 @@ A `hello_xr` run with the Khronos validation layer and synchronization validatio
 ## Events
 
 - Head poses are converted to server time with the clock sync offset and go into the pose history; samples before the first clock sync are dropped. `predicted_head_pose` interpolates within the history and extrapolates past it for at most 50 ms. Before any sample the head stands still at 1.6 m.
+- Controller poses and buttons are converted to server time the same way and kept per hand ([Controllers](#controllers)).
 - `IdrRequested` makes that eye's next frame an IDR picture; `Resumed` does so for both eyes.
 - `LinkLost` pauses encoding: `submit_frame` returns at once until `Resumed`.
 - `FrameTimes` feedback goes into the telemetry.
@@ -50,6 +51,16 @@ A `hello_xr` run with the Khronos validation layer and synchronization validatio
 - Any other `Closed` sends SIGTERM to the process. Monado's main loop exits and destroys the compositor, which calls `end_session`: the encoder threads stop, the Vulkan device is destroyed, and the stream closes. When Monado stops first, on SIGTERM or SIGINT, `end_session` closes the stream and the headset receives `Close`.
 
 Every bridge function catches panics and returns them as errors. The C++ layer catches `rust::Error` and logs it; `submit_frame` errors are logged once.
+
+## Controllers
+
+Monado sees two Oculus Touch controllers (`XRT_DEVICE_TOUCH_CONTROLLER`), one per hand, with the inputs of `/interaction_profiles/oculus/touch_controller`: X, Y and menu on the left, A and B on the right, and squeeze, trigger, thumbstick, thumbrest, grip and aim on both. The profile has no menu button on the right, and its right `system` button may be reserved for the runtime, so the protocol's menu bit on the right hand is ignored. Apps that suggest bindings only for `/interaction_profiles/khr/simple_controller` get the trigger as select, the left menu button, grip, aim and haptics. The session advertises controller poses, buttons and axes, and haptics in `Welcome`.
+
+- Grip and aim each have a pose history like the head's, so `predicted_controller_poses` interpolates and extrapolates them in the same way, for at most 50 ms. The pose flags come from the newest sample. Before the first sample nothing is valid, so apps see untracked controllers.
+- `update_inputs`, which Monado calls when an app syncs its actions, copies the newest buttons and axes into the device's inputs with their sample time. Until the headset has sent any, the button inputs are inactive.
+- `set_output` passes an app's vibration to `send_haptics`, which sends a haptics record unless the link is down or the headset did not agree to haptics. A vibration with amplitude 0, which is how Monado stops one, becomes a record with duration 0. Any other vibration with a duration of 0 or less gets duration -1 (`XR_MIN_HAPTIC_DURATION`), because Monado's state tracker treats such durations as the shortest vibration. `send_haptics` does not take the session lock, which `submit_frame` holds during an encode, so the app's `xrApplyHapticFeedback` does not wait for one.
+
+With `RUST_LOG=kestrel_session::stream=debug` the session logs each change of a controller's buttons and axes and each vibration from an app.
 
 ## Stopping
 
@@ -122,11 +133,16 @@ One run on an RX 9070 XT (RADV, Mesa 26.3.1): `hello_xr` against the session, an
 
 RADV exposes one encode queue, so the eyes share it and encode one after the other: whichever eye reaches the queue second waits for the first. The left and right rows swap from window to window.
 
+### Controller run
+
+One 30 s run: `hello_xr` against the session, and `kestrel-client --headless --motion --press-buttons --frames 2700` on the same machine. `hello_xr` reported its grab action bound to both Touch squeezes, its pose action to both grips and its vibrate action to both haptics, and the snapshots show its hand cubes at the client's grip poses. `hello_xr` vibrates a hand while its squeeze reads above 0.9. Each of the 8 squeezes after `hello_xr` reached the focused state made it vibrate that hand: the session received the app's first vibration 0.71 to 0.95 ms after the squeeze, and the client logged it one 11.1 ms tick after sampling the squeeze. All 332 vibrations fell within a squeeze of the same hand. 7 vibrations ended before the run did; Monado stopped each one 100 to 111 ms after the app's last call, and the client logged each stop. Both eyes decoded all 2700 frames, and in the 5 s windows at 90 fps `submit_frame` to client decode end took 4.9 to 5.7 ms at p50, with 7.8 to 9.1 Mbit/s for both eyes.
+
 ## Not done
 
 - A second encode queue where the hardware has one is used, but on RADV both eyes share one, which costs about 1.5 ms per frame.
 - Only the first projection layer is streamed. Other layers, views that do not fill their swapchain image, and swapchains of another size are dropped with a warning logged once. There is no layer squashing, foveation or compute pass of KestrelVR's own.
 - Pacing uses Monado's fake pacer (`u_pc_fake`) at the stream's refresh rate. Predicted display times do not account for encode, network and decode time, and the headset's display timing is not fed back, so nothing keeps frame arrival clear of the headset's refresh ([client.md](client.md#desktop-window)).
-- Controllers and input, haptics, `SettingsRequested`, and bitrate changes while streaming.
+- `SettingsRequested` and bitrate changes while streaming.
+- Controller velocities from the headset are not passed to Monado, and the controllers have no `XR_EXT_palm_pose` or grip surface pose.
 - After `Error::Timeout` the encoder's GPU work may still read the image, but `layer_commit` releases it anyway.
 - A session serves one headset at a time and stops when the headset sends `Close` or the grace period runs out. `kestrel-server` spawning sessions and owning the listening sockets is not done.

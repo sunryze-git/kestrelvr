@@ -21,6 +21,7 @@ ffmpeg = ["kestrel-decode/ffmpeg"]
 anyhow.workspace = true
 clap.workspace = true
 font8x8.workspace = true
+glam.workspace = true
 kestrel-client = { workspace = true, features = ["openxr"] }
 kestrel-decode.workspace = true
 kestrel-proto.workspace = true

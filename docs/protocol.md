@@ -167,7 +167,7 @@ Tracking set:
 | 1 | controller buttons and axes |
 | 2 | haptics |
 
-Head pose is always supported and has no bit.
+Head pose is always supported and has no bit. Controller pose, controller buttons and axes, and haptics records (section 6) are sent only when their bit is in `Welcome`'s tracking set.
 
 ### 4.6 Pairing
 
@@ -416,7 +416,7 @@ Haptics, after `XrHapticVibration`:
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 1 | hand |
-| 1 | 8 | duration in ns, `i64`; 0 stops any running vibration |
+| 1 | 8 | duration in ns, `i64`; 0 stops any running vibration, and a negative value asks for the shortest vibration the headset supports, as `XR_MIN_HAPTIC_DURATION` (-1) does |
 | 9 | 4 | frequency in Hz, `f32`; 0 lets the headset runtime choose |
 | 13 | 4 | amplitude, 0 to 1, `f32` |
 

@@ -130,7 +130,7 @@ Estimate for KestrelVR's layer at phase 1: instance and session main about 150 l
 
 ## Open items
 
-- Input and controllers. The compositor and frame submission that replaced the spike's null compositor are described in [session.md](../session.md).
+- The controllers, and the compositor and frame submission that replaced the spike's null compositor, are described in [session.md](../session.md).
 - `openxr_kestrel-dev.json` points at `libmonado.so`, which is not built because nothing needs it yet.
 - The IPC server creates its own listening socket and refuses to start while another service holds `kestrel.pid` in the runtime directory (`u_process_create_if_not_running`, `ipc_server_process.c:331`). When `kestrel-server` spawns sessions it will want to own the socket. WiVRn patches Monado to accept a listening socket from its parent (`patches/monado/0002-Use-extern-socket-fd.patch`); Monado's alternative is systemd socket activation, which needs `XRT_HAVE_SYSTEMD` (`get_systemd_socket` in `ipc_server_mainloop_linux.c`).
 - No `clang-tidy` config yet; the C++ is formatted with the repository `.clang-format` and built with `-Wall -Wextra -Werror`. The `monado` CI job checks the format and builds it.

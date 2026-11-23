@@ -46,14 +46,15 @@ impl PoseHistory {
     }
 
     /// Adds a pose sampled at `time_ns`. Samples older than the newest one,
-    /// which UDP reordering produces, are dropped.
-    pub fn push(&mut self, time_ns: i64, pose: &Pose) {
+    /// which UDP reordering produces, are dropped. Returns whether the
+    /// sample was added.
+    pub fn push(&mut self, time_ns: i64, pose: &Pose) -> bool {
         if self
             .samples
             .back()
             .is_some_and(|newest| newest.time_ns >= time_ns)
         {
-            return;
+            return false;
         }
         if self.samples.len() == HISTORY {
             self.samples.pop_front();
@@ -63,6 +64,7 @@ impl PoseHistory {
             orientation: Quat::from_array(pose.orientation).normalize(),
             position: Vec3::from_array(pose.position),
         });
+        true
     }
 
     /// The pose at `at_ns`: interpolated between samples within the history,
@@ -226,9 +228,9 @@ mod tests {
     #[test]
     fn late_samples_are_dropped_and_old_ones_expire() {
         let mut history = PoseHistory::new();
-        history.push(10 * MS, &pose(0.0, [1.0, 0.0, 0.0]));
-        history.push(5 * MS, &pose(0.0, [9.0, 0.0, 0.0]));
-        history.push(10 * MS, &pose(0.0, [9.0, 0.0, 0.0]));
+        assert!(history.push(10 * MS, &pose(0.0, [1.0, 0.0, 0.0])));
+        assert!(!history.push(5 * MS, &pose(0.0, [9.0, 0.0, 0.0])));
+        assert!(!history.push(10 * MS, &pose(0.0, [9.0, 0.0, 0.0])));
         assert_close(&history.predict(10 * MS), &pose(0.0, [1.0, 0.0, 0.0]));
 
         for n in 0..=HISTORY {

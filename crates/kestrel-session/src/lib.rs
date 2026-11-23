@@ -8,21 +8,25 @@ use std::any::Any;
 use std::io::{self, IsTerminal};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use anyhow::{Context, Result, anyhow};
+use kestrel_proto::input::{Buttons, Haptics};
+use kestrel_proto::{Hand, PoseFlags};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use tracing::level_filters::LevelFilter;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
+pub mod controller;
 mod encode;
 pub mod pose;
 mod stream;
 pub mod telemetry;
 pub mod vulkan;
 
+use controller::Controllers;
 use encode::EyeEncoders;
 use pose::PoseHistory;
 use stream::Stream;
@@ -46,6 +50,55 @@ mod ffi {
         angle_right: f32,
         angle_up: f32,
         angle_down: f32,
+    }
+
+    /// Which hand a controller is held in.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ControllerHand {
+        Left,
+        Right,
+    }
+
+    /// Grip and aim of a controller, with which parts are known. Before the
+    /// headset reports the controller, nothing is.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    #[allow(clippy::struct_excessive_bools)]
+    struct ControllerPoses {
+        grip: Pose,
+        aim: Pose,
+        orientation_valid: bool,
+        position_valid: bool,
+        orientation_tracked: bool,
+        position_tracked: bool,
+    }
+
+    /// The buttons of the Oculus Touch profile. Primary is A or X, secondary
+    /// is B or Y.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[allow(clippy::struct_excessive_bools)]
+    struct ControllerButtons {
+        primary_click: bool,
+        primary_touch: bool,
+        secondary_click: bool,
+        secondary_touch: bool,
+        menu_click: bool,
+        thumbstick_click: bool,
+        thumbstick_touch: bool,
+        trigger_touch: bool,
+        thumbrest_touch: bool,
+    }
+
+    /// Buttons and axes of a controller. `active` is false until the
+    /// headset has reported them.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct ControllerInput {
+        active: bool,
+        /// When they were sampled, on Monado's monotonic clock.
+        timestamp_ns: i64,
+        buttons: ControllerButtons,
+        trigger: f32,
+        squeeze: f32,
+        thumbstick: [f32; 2],
     }
 
     /// What the headset streams. Monado's HMD and compositor are set up
@@ -136,6 +189,24 @@ mod ffi {
         /// and the compositor thread.
         fn predicted_head_pose(at_timestamp_ns: i64) -> Pose;
 
+        /// Grip and aim of `hand`'s controller predicted for
+        /// `at_timestamp_ns`, like [`predicted_head_pose`]. Safe to call
+        /// from any thread.
+        fn predicted_controller_poses(
+            hand: ControllerHand,
+            at_timestamp_ns: i64,
+        ) -> ControllerPoses;
+
+        /// The newest buttons and axes of `hand`'s controller. Safe to call
+        /// from any thread.
+        fn controller_input(hand: ControllerHand) -> ControllerInput;
+
+        /// Sends a vibration an app started on `hand`'s controller to the
+        /// headset, after `XrHapticVibration`. Monado stops one with every
+        /// value 0. Safe to call from any thread; does not wait for an
+        /// encode.
+        fn send_haptics(hand: ControllerHand, duration_ns: i64, frequency_hz: f32, amplitude: f32);
+
         /// Stops the encoders, destroys the Vulkan device and closes the
         /// stream. Monado must no longer use the device.
         fn end_session();
@@ -144,6 +215,13 @@ mod ffi {
 
 /// Head poses the headset reported, behind the lock Monado's threads share.
 static HEAD_POSES: Mutex<PoseHistory> = Mutex::new(PoseHistory::new());
+
+/// Controller poses and buttons the headset reported.
+static CONTROLLERS: Mutex<Controllers> = Mutex::new(Controllers::new());
+
+/// The session's stream, for haptics from Monado's IPC threads, which must
+/// not wait behind an encode holding the session lock.
+static STREAM: Mutex<Weak<Stream>> = Mutex::new(Weak::new());
 
 /// Set when the process is asked to stop before a headset has connected.
 static START_CANCELLED: AtomicBool = AtomicBool::new(false);
@@ -165,10 +243,12 @@ fn start_session() -> Result<ffi::StreamConfig> {
     guarded(|| {
         let stream = Stream::start(stream::bind()?, &START_CANCELLED, stop_monado)?;
         let config = stream.config();
+        let stream = Arc::new(stream);
+        *STREAM.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&stream);
         *session() = Some(Session {
             encoders: None,
             vulkan: None,
-            stream: Arc::new(stream),
+            stream,
         });
         Ok(config)
     })
@@ -225,14 +305,136 @@ fn predicted_head_pose(at_timestamp_ns: i64) -> ffi::Pose {
             .unwrap_or_else(PoisonError::into_inner)
             .predict(at_timestamp_ns))
     });
-    let pose = predicted.unwrap_or_else(|error| {
+    bridge_pose(predicted.unwrap_or_else(|error| {
         error!("{error:#}");
         pose::STATIONARY
+    }))
+}
+
+fn predicted_controller_poses(
+    hand: ffi::ControllerHand,
+    at_timestamp_ns: i64,
+) -> ffi::ControllerPoses {
+    let predicted = guarded(|| {
+        let hand = controller_hand(hand)?;
+        Ok(controllers().predict(hand, at_timestamp_ns))
     });
+    let poses = predicted.unwrap_or_else(|error| {
+        error!("{error:#}");
+        controller::PredictedPoses {
+            grip: pose::STATIONARY,
+            aim: pose::STATIONARY,
+            flags: PoseFlags::empty(),
+        }
+    });
+    ffi::ControllerPoses {
+        grip: bridge_pose(poses.grip),
+        aim: bridge_pose(poses.aim),
+        orientation_valid: poses.flags.contains(PoseFlags::ORIENTATION_VALID),
+        position_valid: poses.flags.contains(PoseFlags::POSITION_VALID),
+        orientation_tracked: poses.flags.contains(PoseFlags::ORIENTATION_TRACKED),
+        position_tracked: poses.flags.contains(PoseFlags::POSITION_TRACKED),
+    }
+}
+
+fn controller_input(hand: ffi::ControllerHand) -> ffi::ControllerInput {
+    let input = guarded(|| Ok(controllers().input(controller_hand(hand)?)));
+    let input = input.unwrap_or_else(|error| {
+        error!("{error:#}");
+        None
+    });
+    let Some(input) = input else {
+        return ffi::ControllerInput {
+            active: false,
+            timestamp_ns: 0,
+            buttons: controller_buttons(Buttons::empty()),
+            trigger: 0.0,
+            squeeze: 0.0,
+            thumbstick: [0.0; 2],
+        };
+    };
+    ffi::ControllerInput {
+        active: true,
+        timestamp_ns: input.time_ns,
+        buttons: controller_buttons(input.buttons),
+        trigger: input.trigger,
+        squeeze: input.squeeze,
+        thumbstick: input.thumbstick,
+    }
+}
+
+fn send_haptics(hand: ffi::ControllerHand, duration_ns: i64, frequency_hz: f32, amplitude: f32) {
+    let sent = guarded(|| {
+        let stream = STREAM
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade();
+        if let Some(stream) = stream {
+            stream.send_haptics(&haptics(
+                controller_hand(hand)?,
+                duration_ns,
+                frequency_hz,
+                amplitude,
+            ));
+        }
+        Ok(())
+    });
+    if let Err(error) = sent {
+        error!("{error:#}");
+    }
+}
+
+/// A haptics record for a vibration Monado passes on. A vibration without
+/// amplitude stops the running one, which is how Monado stops vibrations,
+/// and a duration of 0 or less asks for the shortest one, as Monado's state
+/// tracker reads it.
+fn haptics(hand: Hand, duration_ns: i64, frequency_hz: f32, amplitude: f32) -> Haptics {
+    let duration_ns = if amplitude <= 0.0 {
+        0
+    } else if duration_ns <= 0 {
+        -1
+    } else {
+        duration_ns
+    };
+    Haptics {
+        hand,
+        duration_ns,
+        frequency_hz,
+        amplitude: amplitude.clamp(0.0, 1.0),
+    }
+}
+
+fn controller_hand(hand: ffi::ControllerHand) -> Result<Hand> {
+    match hand {
+        ffi::ControllerHand::Left => Ok(Hand::Left),
+        ffi::ControllerHand::Right => Ok(Hand::Right),
+        _ => Err(anyhow!("Monado named controller hand {}", hand.repr)),
+    }
+}
+
+fn controller_buttons(buttons: Buttons) -> ffi::ControllerButtons {
+    ffi::ControllerButtons {
+        primary_click: buttons.contains(Buttons::PRIMARY_CLICK),
+        primary_touch: buttons.contains(Buttons::PRIMARY_TOUCH),
+        secondary_click: buttons.contains(Buttons::SECONDARY_CLICK),
+        secondary_touch: buttons.contains(Buttons::SECONDARY_TOUCH),
+        menu_click: buttons.contains(Buttons::MENU_CLICK),
+        thumbstick_click: buttons.contains(Buttons::THUMBSTICK_CLICK),
+        thumbstick_touch: buttons.contains(Buttons::THUMBSTICK_TOUCH),
+        trigger_touch: buttons.contains(Buttons::TRIGGER_TOUCH),
+        thumbrest_touch: buttons.contains(Buttons::THUMBREST_TOUCH),
+    }
+}
+
+fn bridge_pose(pose: kestrel_proto::Pose) -> ffi::Pose {
     ffi::Pose {
         orientation: pose.orientation,
         position: pose.position,
     }
+}
+
+pub(crate) fn controllers() -> MutexGuard<'static, Controllers> {
+    CONTROLLERS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn end_session() {
@@ -296,6 +498,22 @@ fn init_logging() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn haptics_follow_openxr_and_monado_stops() {
+        let record = |duration_ns, amplitude| {
+            let haptics = haptics(Hand::Right, duration_ns, 160.0, amplitude);
+            (haptics.duration_ns, haptics.amplitude)
+        };
+        assert_eq!(record(20_000_000, 0.5), (20_000_000, 0.5));
+        // XR_MIN_HAPTIC_DURATION.
+        assert_eq!(record(-1, 0.5), (-1, 0.5));
+        assert_eq!(record(0, 0.5), (-1, 0.5));
+        // Monado stops a vibration with every value 0.
+        assert_eq!(record(0, 0.0), (0, 0.0));
+        assert_eq!(record(20_000_000, 0.0), (0, 0.0));
+        assert_eq!(record(20_000_000, 1.5), (20_000_000, 1.0));
+    }
 
     #[test]
     fn panics_become_errors() {

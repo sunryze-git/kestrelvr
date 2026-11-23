@@ -1,4 +1,5 @@
 #include "hmd.h"
+#include "pose.h"
 
 #include "kestrel-session-bridge/lib.h"
 
@@ -23,10 +24,7 @@ xrt_result_t get_tracked_pose(xrt_device * /*xdev*/, xrt_input_name name, int64_
         return XRT_ERROR_INPUT_UNSUPPORTED;
     }
 
-    const Pose pose = predicted_head_pose(at_timestamp_ns);
-    const auto &[qx, qy, qz, qw] = pose.orientation;
-    const auto &[px, py, pz] = pose.position;
-    out_relation->pose = {.orientation = {qx, qy, qz, qw}, .position = {px, py, pz}};
+    out_relation->pose = to_xrt_pose(predicted_head_pose(at_timestamp_ns));
     out_relation->relation_flags = static_cast<xrt_space_relation_flags>(
         XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_POSITION_VALID_BIT |
         XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT | XRT_SPACE_RELATION_POSITION_TRACKED_BIT);

@@ -16,17 +16,17 @@ use kestrel_proto::control::{
     BitrateMode, Capabilities, Codec, CodecSet, FecSet, Hello, Settings, TrackingSet,
 };
 use kestrel_proto::feedback::{FeedbackRecord, FrameTimes};
-use kestrel_proto::input::InputRecord;
+use kestrel_proto::input::{Haptics, InputRecord};
 use kestrel_proto::{DEFAULT_PORT, ViewSize};
 use kestrel_transport::{
     ClockOffset, CloseCause, Error, Eye, Incoming, Server, ServerConfig, ServerEvent,
     ServerSession, monotonic_ns,
 };
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
-use crate::HEAD_POSES;
 use crate::ffi::StreamConfig;
 use crate::telemetry::{ClientTimes, Telemetry};
+use crate::{HEAD_POSES, controllers};
 
 /// Eye size when the headset reports none: the Quest 2's.
 const DEFAULT_EYE_SIZE: ViewSize = ViewSize {
@@ -94,7 +94,7 @@ fn server_config(listen: SocketAddr) -> ServerConfig {
         Capabilities {
             codecs: CodecSet::H265,
             fec: FecSet::REED_SOLOMON_GF8,
-            tracking: TrackingSet::empty(),
+            tracking: TrackingSet::all(),
         },
     );
     config.name = Some("kestrel-session".into());
@@ -201,6 +201,26 @@ impl Stream {
 
     pub fn telemetry(&self) -> MutexGuard<'_, Telemetry> {
         self.state.telemetry()
+    }
+
+    /// Sends a vibration to the headset, if it is reachable and takes
+    /// haptics.
+    pub fn send_haptics(&self, haptics: &Haptics) {
+        if !self.is_link_up() {
+            return;
+        }
+        let session = self.session();
+        if !session
+            .capabilities()
+            .tracking
+            .contains(TrackingSet::HAPTICS)
+        {
+            return;
+        }
+        debug!("haptics from the app: {haptics:?}");
+        if let Err(error) = session.send_haptics(&[*haptics]) {
+            debug!("haptics not sent: {error}");
+        }
     }
 
     /// Marks the end as Monado's, before the stream is dropped.
@@ -345,15 +365,30 @@ fn handle_events(mut events: Receiver<ServerEvent>, state: &Weak<StreamState>) -
 /// Applies one event other than `Closed`.
 fn handle_event(event: &ServerEvent, state: &StreamState) {
     let clock = || state.session().clock_offset();
+    // Samples before the first clock sync cannot be placed in time.
+    let server_ns = |xr_time| clock().map(|clock| clock.to_server_ns(xr_time).cast_signed());
     match event {
         ServerEvent::Input(InputRecord::HeadPose(head)) => {
-            // Samples before the first clock sync cannot be placed in time.
-            if let Some(clock) = clock() {
-                let at_ns = clock.to_server_ns(head.time).cast_signed();
+            if let Some(at_ns) = server_ns(head.time) {
                 HEAD_POSES
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push(at_ns, &head.pose);
+            }
+        }
+        ServerEvent::Input(InputRecord::ControllerPose(pose)) => {
+            if let Some(at_ns) = server_ns(pose.time) {
+                controllers().push_pose(at_ns, pose);
+            }
+        }
+        ServerEvent::Input(InputRecord::ControllerInput(input)) => {
+            if let Some(at_ns) = server_ns(input.time)
+                && controllers().push_input(at_ns, input)
+            {
+                debug!(
+                    "{:?} controller: buttons {:?}, trigger {}, squeeze {}, thumbstick {:?}",
+                    input.hand, input.buttons, input.trigger, input.squeeze, input.thumbstick
+                );
             }
         }
         ServerEvent::Feedback(FeedbackRecord::FrameTimes(times)) => {
@@ -401,8 +436,9 @@ mod tests {
     use kestrel_netsim::{TcpProxy, UdpProxy};
     use kestrel_proto::control::ProtocolVersion;
     use kestrel_proto::frame::{FrameFlags, FrameMetadata};
-    use kestrel_proto::{Fov, Pose};
-    use kestrel_transport::{Client, ClientConfig, ClientEvent, ClientReceivers};
+    use kestrel_proto::input::{Buttons, ControllerInput, ControllerPose};
+    use kestrel_proto::{Fov, Hand, Pose, PoseFlags, Velocity};
+    use kestrel_transport::{Client, ClientConfig, ClientEvent, ClientReceivers, XrClock};
 
     use super::*;
 
@@ -556,6 +592,70 @@ mod tests {
         wait_until("Monado to be stopped", || {
             CLOSED_STOPPED.load(Ordering::Relaxed)
         });
+    }
+
+    #[test]
+    fn controllers_reach_monado_and_haptics_reach_the_headset() {
+        let server = Server::bind(server_config(loopback())).expect("server binds");
+        let mut config = client_config(server.local_addr());
+        config.capabilities.tracking = TrackingSet::all();
+        let (client, receivers) = Client::connect(config).expect("client starts");
+        let stream = Stream::start(server, &AtomicBool::new(false), || {}).expect("stream starts");
+        wait_for_connected(&receivers);
+        wait_until("a clock sync", || stream.session().clock_offset().is_some());
+
+        let pose = Pose {
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            position: [0.3, 1.0, -0.2],
+        };
+        let input = ControllerInput {
+            time: 0,
+            hand: Hand::Right,
+            buttons: Buttons::PRIMARY_CLICK,
+            trigger: 0.0,
+            squeeze: 1.0,
+            thumbstick: [0.0, -1.0],
+        };
+        wait_until("the controller in Monado's state", || {
+            let time = XrClock::monotonic().now();
+            let records = [
+                InputRecord::ControllerPose(ControllerPose {
+                    time,
+                    hand: Hand::Right,
+                    flags: PoseFlags::POSITION_VALID,
+                    grip: pose,
+                    aim: pose,
+                    velocity: Velocity::default(),
+                }),
+                InputRecord::ControllerInput(ControllerInput { time, ..input }),
+            ];
+            client.send_input(&records).expect("input sent");
+            let controllers = controllers();
+            controllers.input(Hand::Right).is_some()
+                && controllers.predict(Hand::Right, 0).flags == PoseFlags::POSITION_VALID
+        });
+        let state = controllers().input(Hand::Right).expect("buttons arrived");
+        assert_eq!(
+            (state.buttons, state.squeeze, state.thumbstick),
+            (input.buttons, input.squeeze, input.thumbstick)
+        );
+
+        let vibration = Haptics {
+            hand: Hand::Right,
+            duration_ns: -1,
+            frequency_hz: 0.0,
+            amplitude: 0.5,
+        };
+        stream.send_haptics(&vibration);
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match receivers.events.recv_timeout(left) {
+                Ok(ClientEvent::Haptics(haptics)) => break assert_eq!(haptics, vibration),
+                Ok(_) => {}
+                Err(error) => panic!("no haptics: {error}"),
+            }
+        }
     }
 
     fn hello(width: u16, height: u16) -> Hello {

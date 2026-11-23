@@ -3,6 +3,7 @@
 //! desktop window, or runs headless and prints statistics.
 
 mod console;
+mod controls;
 mod headless;
 mod openxr;
 mod pacer;
@@ -28,6 +29,10 @@ use crate::poses::DesktopPoses;
 use crate::telemetry::Telemetry;
 
 #[derive(Debug, Parser)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is an independent command-line flag"
+)]
 #[command(version, about, group(ArgGroup::new("console").args(["headless", "openxr"])))]
 struct Args {
     /// Server address as HOST:PORT.
@@ -54,6 +59,10 @@ struct Args {
     /// Turn the head slowly from side to side instead of holding it still.
     #[arg(long, conflicts_with = "openxr")]
     motion: bool,
+    /// Press the grips, the triggers and the A, B, X and Y buttons in turn,
+    /// one each second for half a second.
+    #[arg(long, conflicts_with = "openxr")]
+    press_buttons: bool,
     /// Local UDP port; any free port by default.
     #[arg(long, value_name = "PORT")]
     udp_port: Option<u16>,
@@ -83,7 +92,7 @@ fn main() -> anyhow::Result<()> {
         Capabilities {
             codecs,
             fec: FecSet::REED_SOLOMON_GF8,
-            tracking: TrackingSet::empty(),
+            tracking: TrackingSet::all(),
         },
         // Quest 2 eye size, so servers stream what a headset would get.
         ViewSize {
@@ -96,10 +105,19 @@ fn main() -> anyhow::Result<()> {
     config.clock = clock.clone();
     let client = Client::connect(config, decoders).context("cannot start the client")?;
     if args.headless {
-        let poses = DesktopPoses::new(args.motion, Arc::default());
+        let poses = DesktopPoses::new(
+            args.motion,
+            Arc::default(),
+            Arc::default(),
+            args.press_buttons,
+        );
         headless::run(client, clock, poses, telemetry, args.snapshot)
     } else {
-        window::run(client, clock, args.motion, telemetry, args.server)
+        let scripts = window::Scripts {
+            motion: args.motion,
+            press_buttons: args.press_buttons,
+        };
+        window::run(client, clock, scripts, telemetry, args.server)
     }
 }
 

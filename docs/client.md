@@ -21,10 +21,25 @@ cargo run --release -p kestrel-client-linux -- 127.0.0.1:9870 --motion
 | `--snapshot DIR` | With `--frames`: save the last decoded image of each eye as `left.ppm` and `right.ppm` in `DIR`. With `--openxr`, the images are read back from the swapchains. |
 | `--stats-json FILE` | One JSON object per frame and eye (JSON Lines): outcome, keyframe flag, the server's display time and the client stage times, all as `XrTime` nanoseconds. Readers must skip lines without an `"eye"` key. Every second and at exit, one such line holds the reassembly counts so far: `{"reassembly":{"left":{"complete":…,"lost":…,"recovered":…},"right":{…}}}`. |
 | `--motion` | Turn the head 0.35 rad to each side over 8 s instead of holding it still. |
+| `--press-buttons` | Press, for the first half of each second in turn: left grip, right grip, left trigger, right trigger, X, Y, A, B. Conflicts with `--openxr`. |
 | `--udp-port PORT` | Bind this local UDP port instead of a free one. |
 | `--advertise-udp-port PORT` | Name this UDP port to the server, for port forwarding or relays. |
 
 In the window, dragging with the left mouse button turns the head, on top of `--motion`. The client keeps reconnecting until it is stopped.
+
+The client sends a left and a right controller with the buttons of the Oculus Touch profile. Each follows the head: the grip sits 0.2 m to the side, 0.45 m below and 0.35 m in front of the eyes, the aim 5 cm in front of the grip, and both face where the head faces. In the window, these keys hold controls, in addition to `--press-buttons`:
+
+| Keys | Control |
+|---|---|
+| Q, E | left trigger, left grip |
+| U, O | right trigger, right grip |
+| X, Y | X and Y on the left controller |
+| A, B | A and B on the right controller |
+| M | left menu button |
+| T, F, G, H | left thumbstick up, left, down, right |
+| Arrow keys | right thumbstick |
+
+A held trigger or grip reads 1.0. Holding a button or the trigger also sets its touch bit, and moving a thumbstick sets the thumbstick touch bit. The log says which controls are held whenever that changes, and names each vibration the server starts or stops.
 
 `kestrel-test-server` takes `--listen` (default `0.0.0.0:9870`), `--size` (default `1832x1920`), `--refresh` in Hz (90), `--bitrate` in Mbit/s per eye (30) and `--corrupt-frame INDEX`, which sends that left-eye frame cut to 8 bytes. The content scrolls on its own and moves with the head pose the client sends. The left eye is tinted warm and the right eye cool.
 
@@ -33,15 +48,15 @@ In the window, dragging with the left mouse button turns the head, on top of `--
 `kestrel_client::Client` owns a `kestrel_transport::Client` and one decoder thread per eye. The platform supplies two traits:
 
 - `FrameSink`: `wait_frame` blocks until the next frame and returns its predicted display time, like `xrWaitFrame`. `present` composes and submits both eyes and returns when composition finished. `set_refresh_rate` passes on the session's refresh rate.
-- `PoseSource`: `sample(time)` appends head pose, and controller records where the source has them, located at `time`.
+- `PoseSource`: `sample(time)` appends head pose, and controller records where the source has them, located at `time`. `haptics` receives each haptics record from the server.
 
 `Client::run_frame` is one iteration of the render loop, in the order an OpenXR loop needs:
 
-1. Apply transport events. `Connected` restarts both decoders with the session's codec, since each eye restarts at a keyframe. After a resume with the same codec and working decoders they keep running instead: the transport passes on the resumed stream's keyframe as soon as it arrives, often before the render loop sees the event, and restarted decoders would not get it. `LinkLost` sets the state to `Reconnecting`; the transport reconnects and resumes in the background. `Closed` stops the decoders and makes this and every later call return `Error::Closed`.
+1. Apply transport events. `Connected` restarts both decoders with the session's codec, since each eye restarts at a keyframe. After a resume with the same codec and working decoders they keep running instead: the transport passes on the resumed stream's keyframe as soon as it arrives, often before the render loop sees the event, and restarted decoders would not get it. `LinkLost` sets the state to `Reconnecting`; the transport reconnects and resumes in the background. `Closed` stops the decoders and makes this and every later call return `Error::Closed`. A `Haptics` event goes to `PoseSource::haptics`.
 2. `wait_frame`.
 3. Take the newest decoded frame of each eye. An eye with nothing new shows its previous frame, which stays alive until a newer frame of that eye has been presented, so a GPU sink can keep sampling it.
 4. `present`, then send each new frame's stage times with `send_frame_times`: first shard received, reassembled, decode start and end, composited, and the predicted display time.
-5. Sample the pose at the predicted display time and send it.
+5. Sample the pose at the predicted display time and send it. Controller pose and controller input records go only to a session whose tracking set has their bit ([protocol.md](protocol.md) section 4.5).
 
 Each decoder thread reads reassembled frames from the transport, decodes them and leaves the newest in a slot for the render loop. On `DecodeError::NeedKeyframe` it sends `IdrRequest` for that frame. The decoder then drops frames until a keyframe arrives. A new decoder whose first frame is not a keyframe sends `IdrRequest` as well, because the keyframe went to the decoder it replaced, as after a codec change. A decoded frame that is replaced in the slot before a present counts as superseded, and its times are sent with composition left empty.
 
@@ -92,7 +107,7 @@ Headless against the test server on loopback, release build: 90 presented frames
 
 ## Tests
 
-- `crates/kestrel-client/tests/loopback.rs` runs the core against a `kestrel-transport` server with a stand-in decoder: frame times and poses reach the server, a decoder error sends an `IdrRequest` and decoding resumes at the next keyframe, and the session resumes after the TCP connection is cut, also when the decoders take the resumed stream's keyframe before the render loop handles the resume. Decoders restarted for a codec change after the new keyframe has passed ask for another. These run with plain `cargo test`.
+- `crates/kestrel-client/tests/loopback.rs` runs the core against a `kestrel-transport` server with a stand-in decoder: frame times and poses reach the server, controller records reach it only when its tracking set has their bit, haptics reach the pose source, a decoder error sends an `IdrRequest` and decoding resumes at the next keyframe, and the session resumes after the TCP connection is cut, also when the decoders take the resumed stream's keyframe before the render loop handles the resume. Decoders restarted for a codec change after the new keyframe has passed ask for another. These run with plain `cargo test`.
 - `crates/kestrel-client-linux/tests/loopback.rs` runs the `kestrel-client` binary headless against `kestrel-test-server` through `kestrel-netsim` relays. They need a GPU with Vulkan Video H.265 encode, so they are ignored by default:
 
   ```sh
@@ -106,7 +121,7 @@ Headless against the test server on loopback, release build: 90 presented frames
 ## Not done
 
 - The Android binary, and a run of the Frame binary on a Frame.
-- Controller poses and input on the desktop; haptics are received and ignored.
+- The desktop shows no vibration; it only logs it.
 - `SettingsRequest` from the client.
 - Zero-copy GPU presentation of dmabuf and `AHardwareBuffer` frames; the window shows only CPU frames.
 - libavcodec does not flag every corrupt frame. Slice data overwritten with garbage decoded without an error in RADV streams, so the test server cuts the frame short instead. A corrupt frame that decodes is shown as is.

@@ -1,4 +1,5 @@
 #include "compositor.h"
+#include "controller.h"
 #include "hmd.h"
 
 #include "kestrel-session-bridge/lib.h"
@@ -56,7 +57,11 @@ xrt_result_t create_system(xrt_instance *xinst, xrt_system **out_xsys,
     }
     xsysd->static_xdevs[xsysd->static_xdev_count++] = head;
     xsysd->static_roles.head = head;
-    xrt_result_t xret = b_system_devices_static_finalize(bsysds, nullptr, nullptr, nullptr);
+    xrt_device *left = kestrel::create_controller(&origin, kestrel::ControllerHand::Left);
+    xrt_device *right = kestrel::create_controller(&origin, kestrel::ControllerHand::Right);
+    xsysd->static_xdevs[xsysd->static_xdev_count++] = left;
+    xsysd->static_xdevs[xsysd->static_xdev_count++] = right;
+    xrt_result_t xret = b_system_devices_static_finalize(bsysds, left, right, nullptr);
     if (xret != XRT_SUCCESS) {
         return fail(xret);
     }
@@ -65,9 +70,9 @@ xrt_result_t create_system(xrt_instance *xinst, xrt_system **out_xsys,
     // root. The offset must equal the Rust core's STANDING_EYE_HEIGHT_M so that LOCAL sits at
     // the head and the heights do not add up.
     const xrt_pose stage_to_local = {.orientation = XRT_QUAT_IDENTITY, .position = {0, 1.6F, 0}};
-    t_builder_create_space_overseer_legacy(&bsys->broadcast, head, nullptr, nullptr, nullptr,
-                                           nullptr, xsysd->static_xdevs, xsysd->static_xdev_count,
-                                           false, &stage_to_local, true, &xso);
+    t_builder_create_space_overseer_legacy(&bsys->broadcast, head, nullptr, left, right, nullptr,
+                                           xsysd->static_xdevs, xsysd->static_xdev_count, false,
+                                           &stage_to_local, true, &xso);
 
     // Callers that only want devices pass no compositor out-parameter.
     if (out_xsysc != nullptr) {
