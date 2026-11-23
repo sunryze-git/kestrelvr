@@ -114,6 +114,47 @@ proptest! {
         }
         let _ = decoder.unrecoverable();
     }
+
+    #[test]
+    fn arbitrary_shards_never_panic_or_break_the_decoder(
+        max_data in prop::sample::select(vec![4u16, 256, 32767]),
+        pushes in prop::collection::vec(
+            (any::<u8>(), any::<u16>(), any::<u16>(), any::<u16>(), any::<[u8; 16]>()),
+            1..24,
+        ),
+    ) {
+        let mut decoder = Decoder::new(config(16, max_data));
+        for (block, index, data_count, parity_count, payload) in pushes {
+            let before = decoder.unrecoverable();
+            let shard = Shard { block, index, data_count, parity_count, payload: payload.to_vec() };
+            match decoder.push(shard) {
+                Err(DecodeError::Inconsistent(_)) => break,
+                Err(_) => prop_assert_eq!(decoder.unrecoverable(), before),
+                Ok(_) => {}
+            }
+        }
+    }
+
+    #[test]
+    fn corrupted_payloads_of_recovered_blocks_never_panic(
+        len in 0usize..=600,
+        noise in prop::collection::vec(any::<[u8; 16]>(), 64),
+        drop_data in 0usize..4,
+    ) {
+        let config = config(16, 4);
+        let mut shards = Encoder::new(config).encode(&frame(len), 0.5).expect("encodes");
+        for (shard, bytes) in shards.iter_mut().zip(&noise) {
+            if shard.index >= shard.data_count || shard.index % 2 == 0 {
+                shard.payload.copy_from_slice(bytes);
+            }
+        }
+        let mut decoder = Decoder::new(config);
+        for shard in shards.into_iter().skip(drop_data) {
+            if matches!(decoder.push(shard), Err(DecodeError::Inconsistent(_))) {
+                break;
+            }
+        }
+    }
 }
 
 #[test]
