@@ -165,7 +165,7 @@ On session start, set the active OpenXR runtime and `openvrpaths.vrpath`; restor
 ### Packetize
 
 - Each encoded frame is split into shards that fit a 1200-1400 byte payload (WiVRn uses 1400; the lower bound leaves room for the FEC and crypto headers on links with smaller MTU).
-- Systematic Reed-Solomon FEC: k data shards plus m parity shards per FEC block, with m chosen from the recent loss rate (starting point 10%). If any k of a block's k+m shards arrive, the block decodes without a round trip. Common GF(2^8) implementations cap k+m at 255, so large frames (IDR or intra-refresh peaks) are split into several blocks, identified by a block index in the shard header. A GF(2^16) codec is the alternative. If RaptorQ is chosen instead, the guarantee becomes "k plus a small overhead", not exactly k.
+- Systematic Reed-Solomon FEC: k data shards plus m parity shards per FEC block, with m chosen from the recent loss rate (starting point 10%). If any k of a block's k+m shards arrive, the block decodes without a round trip. The codec is `reed-solomon-simd` (GF(2^16)), which allows up to 65535 shards per block, so most frames fit in one or two blocks; a block index in the shard header covers the rest. The codec needs an even shard payload, which 1200 and 1400 are. If RaptorQ is chosen instead, the guarantee becomes "k plus a small overhead", not exactly k.
 - The pacer spreads a frame's shards over a configurable fraction of the frame interval instead of bursting them, which should reduce Wi-Fi queue buildup. The benefit is a hypothesis to be measured with the telemetry in section 6.
 
 ## 6. Transport protocol
@@ -377,7 +377,7 @@ Dependency licenses for reference:
 | nv-codec-headers (NVENC) | Headers only | MIT-style header notice |
 | x264 | Optional dev/CI encoder | GPL-2.0-or-later (source headers) |
 | raptorq crate | Candidate | Apache-2.0; RaptorQ patent status not checked |
-| Reed-Solomon crate | Candidate | Not checked |
+| reed-solomon-simd | Linked | MIT AND BSD-3-Clause |
 | ALVR | Reference; reusable with its notice | MIT |
 
 Codec patents: Mesa's default `all_free` build excludes H.264 and H.265 encode, so some distro builds lack them. KestrelVR does not ship codecs itself (it uses the GPU driver), but `kestrel doctor` must detect this and AV1 should be a tested alternative.
