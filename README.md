@@ -8,7 +8,7 @@ KestrelVR is early in development and does not stream yet. The first target is t
 
 - [Architecture](docs/architecture.md): design, roadmap and open questions
 - [Research](docs/research.md): WiVRn, ALVR, the Linux VR stack and headset platforms, with sources
-- [Protocol](docs/protocol.md): wire protocol v0
+- [Protocol](docs/protocol.md): wire protocol 1.0
 - [Steam Frame builds](docs/frame.md): cross-building and running on the headset
 - [Contributing](CONTRIBUTING.md)
 
