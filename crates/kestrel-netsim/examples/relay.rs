@@ -1,0 +1,89 @@
+//! Puts relays with a chosen impairment between a client and a running
+//! server, for runs of `kestrel-client` against `kestrel-session`.
+//!
+//! The relays listen on loopback. Start `kestrel-client` with the printed
+//! arguments. Only datagrams the server sends pass through the UDP relay,
+//! because the client sends to the UDP port the server names.
+
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::thread;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use clap::Parser;
+use kestrel_netsim::{BurstLoss, Impairment, TcpProxy, UdpProxy};
+
+#[derive(Parser)]
+struct Args {
+    /// TCP address of the server.
+    #[arg(long)]
+    server_tcp: SocketAddr,
+    /// UDP address of the server.
+    #[arg(long)]
+    server_udp: SocketAddr,
+    /// Probability that a datagram is dropped on its own.
+    #[arg(long, default_value_t = 0.0)]
+    loss: f64,
+    /// Share of datagrams lost in bursts.
+    #[arg(long, default_value_t = 0.0, requires = "burst_length")]
+    burst_loss: f64,
+    /// Mean burst length in datagrams.
+    #[arg(long, requires = "burst_loss")]
+    burst_length: Option<f64>,
+    /// Delay added to every datagram, in milliseconds.
+    #[arg(long, default_value_t = 0)]
+    delay_ms: u64,
+    /// Largest extra random delay, in milliseconds.
+    #[arg(long, default_value_t = 0)]
+    jitter_ms: u64,
+    /// Seconds to run before printing the datagram counts.
+    #[arg(long)]
+    seconds: u64,
+    #[arg(long, default_value_t = 1)]
+    seed: u64,
+}
+
+impl Args {
+    fn impairment(&self) -> Impairment {
+        // A burst ends with probability 1 / length, and the starting
+        // probability makes `burst_loss` the long-run share of datagrams lost.
+        let burst = self.burst_length.map(|length| {
+            let exit = 1.0 / length;
+            BurstLoss {
+                enter: self.burst_loss * exit / (1.0 - self.burst_loss),
+                exit,
+                loss: 1.0,
+            }
+        });
+        Impairment {
+            loss: self.loss,
+            burst,
+            delay: Duration::from_millis(self.delay_ms),
+            jitter: Duration::from_millis(self.jitter_ms),
+        }
+    }
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+    let udp = UdpProxy::new(args.seed).context("cannot bind the UDP relay")?;
+    udp.set_downstream(args.impairment());
+    udp.set_server(args.server_udp);
+    let tcp = TcpProxy::new(args.server_tcp).context("cannot bind the TCP relay")?;
+
+    let client_port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .and_then(|socket| socket.local_addr())
+        .context("cannot find a free UDP port")?
+        .port();
+    udp.set_client(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), client_port));
+
+    println!(
+        "kestrel-client {} --udp-port {client_port} --advertise-udp-port {}",
+        tcp.addr(),
+        udp.server_side().port()
+    );
+    thread::sleep(Duration::from_secs(args.seconds));
+    println!("server to client: {:?}", udp.downstream_stats());
+    println!("client to server: {:?}", udp.upstream_stats());
+    Ok(())
+}

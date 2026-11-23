@@ -1,5 +1,6 @@
 //! Runs the client without a window, for CI and loopback tests.
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail};
@@ -8,6 +9,7 @@ use kestrel_transport::XrClock;
 
 use crate::pacer::Pacer;
 use crate::poses::DesktopPoses;
+use crate::snapshot;
 use crate::telemetry::Telemetry;
 
 /// With `--frames`, give up after this long without a finished frame.
@@ -18,6 +20,8 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(10);
 struct HeadlessSink {
     pacer: Pacer,
     clock: XrClock,
+    /// Where the next present saves the eye images.
+    snapshot: Option<PathBuf>,
 }
 
 impl FrameSink for HeadlessSink {
@@ -35,23 +39,32 @@ impl FrameSink for HeadlessSink {
     fn present(
         &mut self,
         _timing: &FrameTiming,
-        _eyes: [Option<EyeView<'_>>; 2],
+        eyes: [Option<EyeView<'_>>; 2],
     ) -> Result<i64, SinkError> {
+        if let Some(dir) = self.snapshot.take() {
+            for view in eyes.iter().flatten() {
+                let path = snapshot::save(&dir, view.frame)?;
+                println!("saved {}", path.display());
+            }
+        }
         Ok(self.clock.now())
     }
 }
 
 /// Streams until the session ends or, with a frame check, until it is done.
-/// Prints a summary every second.
+/// Prints a summary every second. With `snapshot`, saves the eye images
+/// shown when the check is done.
 pub fn run(
     mut client: Client,
     clock: XrClock,
     mut poses: DesktopPoses,
     mut telemetry: Telemetry,
+    mut snapshot: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     let mut sink = HeadlessSink {
         pacer: Pacer::new(90_000),
         clock,
+        snapshot: None,
     };
     let started = Instant::now();
     let mut last_record = Instant::now();
@@ -74,7 +87,14 @@ pub fn run(
             continue;
         };
         if check.is_done() {
-            break Ok(check.missing());
+            let missing = check.missing();
+            sink.snapshot = snapshot.take();
+            if sink.snapshot.is_some()
+                && let Err(error) = client.run_frame(&mut sink, &mut poses)
+            {
+                break Err(error.into());
+            }
+            break Ok(missing);
         }
         if last_record.elapsed() > STALL_TIMEOUT {
             break Err(anyhow!("no frames for {} s", STALL_TIMEOUT.as_secs()));

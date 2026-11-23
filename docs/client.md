@@ -1,6 +1,6 @@
 # Client
 
-The client is split as [architecture.md](architecture.md) section 7 describes. `kestrel-client` is the platform-independent core. `kestrel-client-linux` builds the `kestrel-client` binary, which shows the stream in a desktop window or runs headless for CI. `kestrel-test-server` stands in for `kestrel-session` until the session streams video: it encodes moving test content with `kestrel-encode` and sends it with `kestrel-transport`.
+The client is split as [architecture.md](architecture.md) section 7 describes. `kestrel-client` is the platform-independent core. `kestrel-client-linux` builds the `kestrel-client` binary, which shows the stream in a desktop window or runs headless for CI. `kestrel-test-server` streams without Monado or an OpenXR app: it encodes moving test content with `kestrel-encode` and sends it with `kestrel-transport`. The client works the same against `kestrel-session` ([session.md](session.md)).
 
 ## Usage
 
@@ -17,6 +17,7 @@ cargo run --release -p kestrel-client-linux -- 127.0.0.1:9870 --motion
 |---|---|
 | `--headless` | No window. Prints a summary line every second. |
 | `--frames N` | With `--headless`: exit after the first N frames of each eye. The exit status is nonzero if any of them was not decoded. Gives up after 10 s without frames. |
+| `--snapshot DIR` | With `--frames`: save the last decoded image of each eye as `left.ppm` and `right.ppm` in `DIR`. |
 | `--stats-json FILE` | One JSON object per frame and eye (JSON Lines): outcome, keyframe flag, the server's display time and the client stage times, all as `XrTime` nanoseconds. |
 | `--motion` | Turn the head 0.35 rad to each side over 8 s instead of holding it still. |
 | `--udp-port PORT` | Bind this local UDP port instead of a free one. |

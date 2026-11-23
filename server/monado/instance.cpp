@@ -1,29 +1,36 @@
+#include "compositor.h"
 #include "hmd.h"
 
 #include "kestrel-session-bridge/lib.h"
+#include "rust/cxx.h"
 
 #include "b_app_policy.h"
 #include "b_system.h"
 #include "b_system_devices.h"
-#include "null/null_interfaces.h"
 #include "os/os_time.h"
 #include "target_builder_helpers.h"
-#include "util/u_misc.h"
+#include "util/u_logging.h"
 #include "xrt/xrt_instance.h"
 #include "xrt/xrt_space.h"
 #include "xrt/xrt_system.h"
 
 #include <cstdio>
-#include <cstdlib>
 
 namespace {
+
+struct Instance {
+    xrt_instance base;
+    kestrel::StreamConfig config;
+};
+
+Instance &instance(xrt_instance *xinst) { return *reinterpret_cast<Instance *>(xinst); }
 
 xrt_result_t is_system_available(xrt_instance * /*xinst*/, bool *out_available) {
     *out_available = true;
     return XRT_SUCCESS;
 }
 
-xrt_result_t create_system(xrt_instance * /*xinst*/, xrt_system **out_xsys,
+xrt_result_t create_system(xrt_instance *xinst, xrt_system **out_xsys,
                            xrt_system_devices **out_xsysd, xrt_space_overseer **out_xso,
                            xrt_system_compositor **out_xsysc) {
     struct b_system *bsys = b_system_create();
@@ -42,7 +49,8 @@ xrt_result_t create_system(xrt_instance * /*xinst*/, xrt_system **out_xsys,
     origin.type = XRT_TRACKING_TYPE_OTHER;
     origin.initial_offset = XRT_POSE_IDENTITY;
     std::snprintf(origin.name, XRT_TRACKING_NAME_LEN, "KestrelVR");
-    xrt_device *head = kestrel::create_hmd(&origin);
+    const kestrel::StreamConfig &config = instance(xinst).config;
+    xrt_device *head = kestrel::create_hmd(&origin, config);
     if (head == nullptr) {
         return fail(XRT_ERROR_DEVICE_CREATION_FAILED);
     }
@@ -65,7 +73,7 @@ xrt_result_t create_system(xrt_instance * /*xinst*/, xrt_system **out_xsys,
     if (out_xsysc != nullptr) {
         b_system_fill_properties(bsys, head->str);
         xrt_system_compositor *xsysc = nullptr;
-        xret = null_compositor_create_system(head, &xsysc);
+        xret = kestrel::create_system_compositor(head, config, &xsysc);
         if (xret != XRT_SUCCESS) {
             return fail(xret);
         }
@@ -93,19 +101,28 @@ xrt_result_t create_app_instance(xrt_instance * /*xinst*/, xrt_app_instance **ou
     return XRT_SUCCESS;
 }
 
-void destroy(xrt_instance *xinst) { std::free(xinst); }
+void destroy(xrt_instance *xinst) {
+    // The system compositor ends the session when it is destroyed; this
+    // covers a session without one.
+    kestrel::end_session();
+    delete &instance(xinst);
+}
 
 } // namespace
 
 // Monado's IPC server calls this once at startup; it is the extension point
 // for out-of-tree runtimes.
 extern "C" xrt_result_t xrt_instance_create(xrt_instance_info * /*ii*/, xrt_instance **out_xinst) {
-    kestrel::start_session();
-
-    auto *xinst = U_TYPED_CALLOC(xrt_instance);
-    if (xinst == nullptr) {
-        return XRT_ERROR_ALLOCATION;
+    auto *inst = new Instance{};
+    try {
+        inst->config = kestrel::start_session();
+    } catch (const rust::Error &error) {
+        U_LOG_E("Cannot start the session: %s", error.what());
+        delete inst;
+        return XRT_ERROR_STREAMING_START_FAILED;
     }
+
+    xrt_instance *xinst = &inst->base;
     xinst->is_system_available = is_system_available;
     xinst->create_system = create_system;
     xinst->get_prober = get_prober;

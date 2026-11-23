@@ -41,6 +41,8 @@ monado_set_options(
         XRT_MODULE_COMPOSITOR
         XRT_MODULE_COMPOSITOR_CLIENT
         XRT_MODULE_COMPOSITOR_MULTI
+        # Unused, but XRT_FEATURE_OPENXR requires the main or the null
+        # compositor module.
         XRT_MODULE_COMPOSITOR_NULL
         XRT_MODULE_COMPOSITOR_UTIL
         XRT_MODULE_IPC
@@ -64,7 +66,7 @@ corrosion_import_crate(
 )
 corrosion_add_cxxbridge(kestrel-session-bridge CRATE kestrel_session FILES lib.rs)
 
-add_executable(kestrel-session main.cpp instance.cpp hmd.cpp)
+add_executable(kestrel-session main.cpp instance.cpp hmd.cpp compositor.cpp)
 target_compile_options(kestrel-session PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(
     kestrel-session
@@ -72,8 +74,10 @@ target_link_libraries(
         kestrel-session-bridge
         aux_os
         aux_util
+        aux_vk
         base
-        comp_null
+        comp_multi
+        comp_util
         ipc_server
         target_helpers
 )
