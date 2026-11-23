@@ -280,7 +280,7 @@ impl PushConstants {
 
 #[cfg(test)]
 mod tests {
-    use std::process::Command;
+    use std::{io::ErrorKind, process::Command};
 
     use super::SHADER;
 
@@ -291,12 +291,23 @@ mod tests {
             "kestrel-encode-rgb_to_nv12-{}.spv",
             std::process::id()
         ));
-        let status = Command::new("glslangValidator")
+        let status = match Command::new("glslangValidator")
             .args(["--target-env", "vulkan1.3", "-o"])
             .arg(&output)
             .arg(source)
             .status()
-            .expect("glslangValidator runs; it is in the Nix dev shell");
+        {
+            Ok(status) => status,
+            Err(error)
+                if error.kind() == ErrorKind::NotFound && std::env::var_os("CI").is_none() =>
+            {
+                eprintln!(
+                    "skipping: glslangValidator is not installed; it is in the Nix dev shell"
+                );
+                return;
+            }
+            Err(error) => panic!("glslangValidator did not run: {error}"),
+        };
         assert!(status.success(), "glslangValidator failed with {status}");
         let compiled = std::fs::read(&output).expect("glslangValidator wrote its output");
         std::fs::remove_file(&output).expect("the output file can be removed");
