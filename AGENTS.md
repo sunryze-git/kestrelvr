@@ -17,7 +17,7 @@ Run everything inside the dev shell, `nix develop --command <cmd>`:
 | Steam Frame build | `cargo xtask frame-build` |
 | Session server (C++ and Monado) | `cmake -S server/monado -B build/session -G Ninja` then `cmake --build build/session`; format C++ with `clang-format` |
 
-CI runs format, lint, test and dependency checks. It does not build the C++ server yet.
+CI runs format, lint, test and dependency checks. It also checks C++ formatting and builds the session server.
 
 ## Skills
 

@@ -71,7 +71,7 @@ pub trait Decoder {
 }
 
 /// A decoding failure.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum DecodeError {
     /// The decoder lost its reference frames or met corrupt data. Request an
     /// IDR from the server; the decoder discards input until one arrives.

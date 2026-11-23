@@ -1,0 +1,323 @@
+use std::mem;
+use std::net::SocketAddr;
+use std::num::NonZeroI64;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use kestrel_decode::{DecodeError, Decoder};
+use kestrel_proto::control::{Codec, Settings};
+use kestrel_proto::frame::FrameFlags;
+use kestrel_proto::input::InputRecord;
+use kestrel_transport::{ClientConfig, ClientEvent, CloseCause, Eye, ReceivedFrame, SessionInfo};
+
+use crate::error::Error;
+use crate::pose::PoseSource;
+use crate::sink::{EyeFrame, EyeView, FrameSink};
+use crate::stats::{FrameOutcome, FrameRecord};
+use crate::worker::{Report, Shared, Slot, Worker};
+
+/// Opens a decoder for a codec. Called on a decoder thread whenever a
+/// session starts or changes codec.
+pub type DecoderFactory =
+    Arc<dyn Fn(kestrel_decode::Codec) -> Result<Box<dyn Decoder>, DecodeError> + Send + Sync>;
+
+/// Where the connection stands.
+#[derive(Debug, Clone, PartialEq)]
+pub enum State {
+    /// Reaching the server for the first time.
+    Connecting,
+    /// A session is running with these settings.
+    Streaming(SessionInfo),
+    /// The link was lost; the transport is reconnecting and resumes the
+    /// session if the server still holds it.
+    Reconnecting,
+    /// The session ended for good.
+    Closed(CloseCause),
+}
+
+/// The headset client: transport, a decoder thread per eye, and the render
+/// loop step that presents decoded frames and sends poses.
+#[derive(Debug)]
+pub struct Client {
+    transport: Arc<kestrel_transport::Client>,
+    events: Receiver<ClientEvent>,
+    shared: Shared,
+    reports: Receiver<Report>,
+    eyes: [EyeState; 2],
+    state: State,
+    generation: u64,
+    /// The failure of the current decoders, returned by every `run_frame`
+    /// until they restart.
+    decoder_failure: Option<(Eye, DecodeError)>,
+    records: Vec<FrameRecord>,
+    input: Vec<InputRecord>,
+}
+
+#[derive(Debug)]
+struct EyeState {
+    frames: Arc<Mutex<Receiver<ReceivedFrame>>>,
+    worker: Option<Worker>,
+    slot: Slot,
+    /// The frame presented last, kept alive for the sink.
+    shown: Option<EyeFrame>,
+}
+
+impl Client {
+    /// Starts connecting to `config.server` in the background. The
+    /// capabilities in `config` must name only codecs `decoders` can open.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the transport cannot bind its socket or start its threads.
+    pub fn connect(config: ClientConfig, decoders: DecoderFactory) -> Result<Self, Error> {
+        let clock = config.clock.clone();
+        let (transport, receivers) = kestrel_transport::Client::connect(config)?;
+        let transport = Arc::new(transport);
+        let (reports_sender, reports) = mpsc::channel();
+        let eye = |frames| EyeState {
+            frames: Arc::new(Mutex::new(frames)),
+            worker: None,
+            slot: Slot::default(),
+            shown: None,
+        };
+        Ok(Self {
+            transport: Arc::clone(&transport),
+            events: receivers.events,
+            shared: Shared {
+                transport,
+                clock,
+                decoders,
+                reports: reports_sender,
+            },
+            reports,
+            eyes: [eye(receivers.left), eye(receivers.right)],
+            state: State::Connecting,
+            generation: 0,
+            decoder_failure: None,
+            records: Vec::new(),
+            input: Vec::new(),
+        })
+    }
+
+    /// The bound UDP address.
+    #[must_use]
+    pub fn local_udp_addr(&self) -> SocketAddr {
+        self.transport.local_udp_addr()
+    }
+
+    #[must_use]
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+
+    /// Records of the frames finished since the last call.
+    pub fn take_records(&mut self) -> Vec<FrameRecord> {
+        mem::take(&mut self.records)
+    }
+
+    /// Runs one iteration of the render loop: handles connection events,
+    /// waits for the sink's next frame, presents the newest decoded frame of
+    /// each eye, reports their stage times, then samples `poses` at the
+    /// predicted display time and sends them.
+    ///
+    /// The loop keeps presenting while no session runs, so the sink can show
+    /// the connection state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Closed`] once the session has ended for good, on
+    /// this call and every later one. Also fails if a decoder fails in a way
+    /// a keyframe does not fix, on this call and every later one until the
+    /// decoders restart, the session uses a codec no decoder handles,
+    /// or the sink fails.
+    pub fn run_frame(
+        &mut self,
+        sink: &mut dyn FrameSink,
+        poses: &mut dyn PoseSource,
+    ) -> Result<(), Error> {
+        self.handle_events(sink)?;
+        self.handle_reports()?;
+
+        let timing = sink.wait_frame().map_err(Error::Sink)?;
+        let new = self.eyes.each_ref().map(|eye| {
+            eye.slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+        });
+        let views = [0, 1].map(|index| match &new[index] {
+            Some(frame) => Some(EyeView {
+                frame,
+                is_new: true,
+            }),
+            None => self.eyes[index].shown.as_ref().map(|frame| EyeView {
+                frame,
+                is_new: false,
+            }),
+        });
+        let composited = sink.present(&timing, views).map_err(Error::Sink)?;
+
+        for (eye, frame) in self.eyes.iter_mut().zip(new) {
+            let Some(mut frame) = frame else { continue };
+            frame.times.composited = NonZeroI64::new(composited);
+            frame.times.displayed = NonZeroI64::new(timing.predicted_display_time);
+            if let Err(error) = self.transport.send_frame_times(frame.times) {
+                tracing::debug!("frame times not sent: {error}");
+            }
+            self.records.push(FrameRecord {
+                eye: frame.eye,
+                frame_index: frame.frame_index,
+                outcome: FrameOutcome::Presented,
+                keyframe: frame.metadata.flags.contains(FrameFlags::KEYFRAME),
+                display_time: Some(frame.metadata.display_time),
+                times: frame.times,
+            });
+            if let (Some(previous), Some(worker)) = (eye.shown.replace(frame), &eye.worker) {
+                worker.recycle(previous);
+            }
+        }
+
+        self.input.clear();
+        poses.sample(timing.predicted_display_time, &mut self.input);
+        if !self.input.is_empty()
+            && matches!(self.state, State::Streaming(_))
+            && let Err(error) = self.transport.send_input(&self.input)
+        {
+            tracing::debug!("poses not sent: {error}");
+        }
+        Ok(())
+    }
+
+    fn handle_events(&mut self, sink: &mut dyn FrameSink) -> Result<(), Error> {
+        if let State::Closed(cause) = &self.state {
+            return Err(Error::Closed(cause.clone()));
+        }
+        while let Ok(event) = self.events.try_recv() {
+            match event {
+                ClientEvent::Connected { info, resumed } => {
+                    tracing::info!(
+                        "{} session with {}: {:?}",
+                        if resumed { "resumed" } else { "started" },
+                        info.server_name.as_deref().unwrap_or("the server"),
+                        info.settings
+                    );
+                    if let Some(refresh) = info.settings.refresh_millihertz {
+                        sink.set_refresh_rate(refresh);
+                    }
+                    // Each eye restarts at a keyframe, so the decoders start
+                    // fresh too.
+                    self.start_decoders(info.settings.codec)?;
+                    self.state = State::Streaming(info);
+                }
+                ClientEvent::Settings(settings) => self.apply_settings(settings, sink)?,
+                ClientEvent::Haptics(haptics) => {
+                    tracing::trace!("haptics are not rendered yet: {haptics:?}");
+                }
+                ClientEvent::LinkLost => {
+                    tracing::info!("link lost; reconnecting");
+                    self.state = State::Reconnecting;
+                }
+                ClientEvent::Closed(cause) => {
+                    self.stop_decoders();
+                    self.state = State::Closed(cause.clone());
+                    return Err(Error::Closed(cause));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_settings(
+        &mut self,
+        settings: Settings,
+        sink: &mut dyn FrameSink,
+    ) -> Result<(), Error> {
+        let State::Streaming(info) = &mut self.state else {
+            return Ok(());
+        };
+        let current = &mut info.settings;
+        if let Some(refresh) = settings.refresh_millihertz
+            && current.refresh_millihertz != Some(refresh)
+        {
+            sink.set_refresh_rate(refresh);
+        }
+        let codec_changed = settings.codec.is_some() && settings.codec != current.codec;
+        *current = Settings {
+            codec: settings.codec.or(current.codec),
+            view_size: settings.view_size.or(current.view_size),
+            refresh_millihertz: settings.refresh_millihertz.or(current.refresh_millihertz),
+            bitrate_bps: settings.bitrate_bps.or(current.bitrate_bps),
+            bitrate_mode: settings.bitrate_mode.or(current.bitrate_mode),
+        };
+        if codec_changed {
+            for eye in &mut self.eyes {
+                eye.shown = None;
+            }
+            self.start_decoders(settings.codec)?;
+        }
+        Ok(())
+    }
+
+    fn start_decoders(&mut self, codec: Option<Codec>) -> Result<(), Error> {
+        let codec = match codec {
+            Some(Codec::H264) => kestrel_decode::Codec::H264,
+            Some(Codec::H265) => kestrel_decode::Codec::H265,
+            Some(other) => return Err(Error::UnsupportedCodec(other)),
+            // A complete Settings always names the codec.
+            None => return Ok(()),
+        };
+        self.stop_decoders();
+        self.decoder_failure = None;
+        self.generation += 1;
+        for (eye, state) in Eye::BOTH.into_iter().zip(&mut self.eyes) {
+            // A frame decoded by the previous workers must not be presented.
+            state
+                .slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            state.worker = Some(Worker::spawn(
+                eye,
+                codec,
+                Arc::clone(&state.frames),
+                Arc::clone(&state.slot),
+                self.shared.clone(),
+                self.generation,
+            )?);
+        }
+        Ok(())
+    }
+
+    fn stop_decoders(&mut self) {
+        for eye in &mut self.eyes {
+            if let Some(worker) = eye.worker.take() {
+                worker.stop();
+            }
+        }
+    }
+
+    fn handle_reports(&mut self) -> Result<(), Error> {
+        if let Some((eye, source)) = &self.decoder_failure {
+            return Err(Error::Decoder {
+                eye: *eye,
+                source: source.clone(),
+            });
+        }
+        while let Ok(report) = self.reports.try_recv() {
+            match report {
+                Report::Record(record) => self.records.push(record),
+                Report::Failed(eye, source) => {
+                    self.decoder_failure = Some((eye, source.clone()));
+                    return Err(Error::Decoder { eye, source });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.stop_decoders();
+    }
+}

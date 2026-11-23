@@ -1,0 +1,403 @@
+//! A stand-in for `kestrel-session` that streams moving test content, for
+//! testing clients without Monado or an OpenXR app.
+//!
+//! [`TestServer`] accepts one headset at a time, encodes both eyes with
+//! `kestrel-encode` on the GPU at the configured refresh rate and sends them
+//! with `kestrel-transport`. The content scrolls on its own and follows the
+//! head pose the client sends, so pose upload is visible. Keyframe requests
+//! and resumes are answered with an IDR frame, and one frame can be corrupted
+//! on purpose to test recovery.
+
+mod scene;
+
+use std::f32::consts::PI;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ash::vk;
+use kestrel_encode::{Device, Encoder, FrameType};
+use kestrel_proto::control::{
+    BitrateMode, Capabilities, Codec, CodecSet, FecSet, Settings, TrackingSet,
+};
+use kestrel_proto::frame::{FrameFlags, FrameMetadata};
+use kestrel_proto::input::InputRecord;
+use kestrel_proto::{Fov, Pose, ViewSize};
+use kestrel_transport::{
+    CloseCause, Eye, Server, ServerConfig, ServerEvent, ServerSession, monotonic_ns,
+};
+
+use crate::scene::{EyeScene, PERIOD};
+
+/// Content scroll speed in pixels per second, horizontally and vertically.
+const SCROLL: (f64, f64) = (90.0, 30.0);
+
+/// How far the content moves per radian of head rotation, in pixels.
+const PIXELS_PER_RADIAN: f32 = 600.0;
+
+/// The corrupted frame is cut to its start code, NAL header and the first
+/// bytes of the slice header. libavcodec rejects that; garbage slice data
+/// of the right length is not reliably detected: it decoded without an
+/// error flag in RADV streams.
+const CORRUPTION_KEEPS: usize = 8;
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    #[error(transparent)]
+    Transport(#[from] kestrel_transport::Error),
+    #[error(transparent)]
+    Encode(#[from] kestrel_encode::Error),
+    #[error("{call} failed: {result}")]
+    Vulkan {
+        call: &'static str,
+        result: vk::Result,
+    },
+    #[error("the GPU has no memory type with {0:?}")]
+    NoMemoryType(vk::MemoryPropertyFlags),
+}
+
+/// Test server settings. [`Config::new`] fills in defaults.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Config {
+    pub listen: SocketAddr,
+    /// UDP port named to clients that reach the server through a relay.
+    pub advertised_udp_port: Option<u16>,
+    /// Per-eye picture size. Even.
+    pub width: u32,
+    pub height: u32,
+    pub refresh_millihertz: u32,
+    pub bitrate_bps: u64,
+    /// Parity shards per data shard.
+    pub parity_ratio: f32,
+    /// Index of a left-eye frame that is sent cut short, so the client has
+    /// to ask for a keyframe.
+    pub corrupt_frame: Option<u32>,
+}
+
+impl Config {
+    /// Quest 2 eye size at 90 Hz and 30 Mbit/s per eye.
+    #[must_use]
+    pub fn new(listen: SocketAddr) -> Self {
+        Self {
+            listen,
+            advertised_udp_port: None,
+            width: 1832,
+            height: 1920,
+            refresh_millihertz: 90_000,
+            bitrate_bps: 30_000_000,
+            parity_ratio: 0.1,
+            corrupt_frame: None,
+        }
+    }
+}
+
+/// What happened during one session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Report {
+    /// Frames sent per eye, left first.
+    pub frames_sent: [u32; 2],
+    /// Eye and frame index of every IDR frame sent.
+    pub keyframes: Vec<(Eye, u32)>,
+    /// Keyframe requests from the client.
+    pub idr_requests: Vec<(Eye, Option<u32>)>,
+    /// Frame index of the corrupted left-eye frame, if one was sent.
+    pub corrupted: Option<u32>,
+    /// Head poses received.
+    pub head_poses: u32,
+    pub end: CloseCause,
+}
+
+/// A listening test server with its GPU resources.
+pub struct TestServer {
+    server: Server,
+    config: Config,
+    device: Arc<Device>,
+    scenes: [EyeScene; 2],
+}
+
+impl std::fmt::Debug for TestServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TestServer")
+            .field("server", &self.server)
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TestServer {
+    /// Opens the GPU, draws the content and starts listening.
+    ///
+    /// # Errors
+    ///
+    /// Fails without a GPU that encodes H.265 through Vulkan Video, or if
+    /// the sockets cannot be bound.
+    pub fn bind(config: Config) -> Result<Self, Error> {
+        let device = Device::new()?;
+        let scenes = [
+            EyeScene::new(&device, Eye::Left, config.width, config.height)?,
+            EyeScene::new(&device, Eye::Right, config.width, config.height)?,
+        ];
+        let mut server_config = ServerConfig::new(
+            config.listen,
+            Capabilities {
+                codecs: CodecSet::H265,
+                fec: FecSet::REED_SOLOMON_GF8,
+                tracking: TrackingSet::empty(),
+            },
+        );
+        server_config.name = Some("kestrel-test-server".into());
+        server_config.advertised_udp_port = config.advertised_udp_port;
+        server_config.parity_ratio = config.parity_ratio;
+        Ok(Self {
+            server: Server::bind(server_config)?,
+            config,
+            device,
+            scenes,
+        })
+    }
+
+    /// The TCP address clients connect to.
+    #[must_use]
+    pub fn local_addr(&self) -> SocketAddr {
+        self.server.local_addr()
+    }
+
+    #[must_use]
+    pub fn udp_addr(&self) -> SocketAddr {
+        self.server.udp_addr()
+    }
+
+    /// Waits for a headset and streams to it until the session ends.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the session cannot start, the headset cannot decode H.265,
+    /// or encoding fails.
+    pub fn serve(&mut self) -> Result<Report, Error> {
+        let incoming = self.server.accept()?;
+        tracing::info!(
+            "{} connected from {}",
+            incoming
+                .hello()
+                .device_name
+                .as_deref()
+                .unwrap_or("a headset"),
+            incoming.peer_addr()
+        );
+        let config = &self.config;
+        let (session, events) = incoming.accept(Settings {
+            codec: Some(Codec::H265),
+            view_size: Some(ViewSize {
+                width: u16::try_from(config.width).unwrap_or(u16::MAX),
+                height: u16::try_from(config.height).unwrap_or(u16::MAX),
+            }),
+            refresh_millihertz: Some(config.refresh_millihertz),
+            bitrate_bps: Some(config.bitrate_bps),
+            bitrate_mode: Some(BitrateMode::Fixed),
+        })?;
+        let encoder_config = kestrel_encode::Config {
+            width: config.width,
+            height: config.height,
+            frame_rate: config.refresh_millihertz.div_ceil(1000),
+            bitrate: config.bitrate_bps,
+        };
+        let queues = self.device.encode_queues().len();
+        let encoders = [
+            Encoder::new(Arc::clone(&self.device), 0, encoder_config)?,
+            Encoder::new(Arc::clone(&self.device), 1 % queues, encoder_config)?,
+        ];
+        let mut stream = Stream {
+            session: &session,
+            scenes: &mut self.scenes,
+            encoders,
+            corrupt_frame: config.corrupt_frame,
+            head: Pose {
+                orientation: [0.0, 0.0, 0.0, 1.0],
+                position: [0.0, 1.6, 0.0],
+            },
+            report: Report {
+                frames_sent: [0; 2],
+                keyframes: Vec::new(),
+                idr_requests: Vec::new(),
+                corrupted: None,
+                head_poses: 0,
+                end: CloseCause::LinkLost,
+            },
+        };
+        let interval =
+            Duration::from_nanos(1_000_000_000_000 / u64::from(config.refresh_millihertz));
+        let started = Instant::now();
+        let mut next = started;
+        loop {
+            if let Some(end) = stream.handle_events(&events) {
+                stream.report.end = end;
+                return Ok(stream.report);
+            }
+            match stream.send_frame(started.elapsed()) {
+                Ok(()) => {}
+                // The session ended between the event check and the send;
+                // its Closed event says why.
+                Err(Error::Transport(kestrel_transport::Error::SessionClosed)) => {
+                    stream.report.end = events
+                        .iter()
+                        .find_map(|event| match event {
+                            ServerEvent::Closed(cause) => Some(cause),
+                            _ => None,
+                        })
+                        .unwrap_or(CloseCause::LinkLost);
+                    return Ok(stream.report);
+                }
+                Err(error) => return Err(error),
+            }
+            next += interval;
+            let now = Instant::now();
+            if next > now {
+                thread::sleep(next - now);
+            } else {
+                // Fell behind; start counting from now rather than bursting.
+                next = now;
+            }
+        }
+    }
+}
+
+struct Stream<'a> {
+    session: &'a ServerSession,
+    scenes: &'a mut [EyeScene; 2],
+    encoders: [Encoder; 2],
+    corrupt_frame: Option<u32>,
+    head: Pose,
+    report: Report,
+}
+
+impl Stream<'_> {
+    /// Applies queued events and returns why the session ended, if it did.
+    fn handle_events(&mut self, events: &Receiver<ServerEvent>) -> Option<CloseCause> {
+        for event in events.try_iter() {
+            match event {
+                ServerEvent::Input(InputRecord::HeadPose(head)) => {
+                    self.head = head.pose;
+                    self.report.head_poses += 1;
+                }
+                ServerEvent::IdrRequested { eye, frame_index } => {
+                    tracing::info!("{eye:?} eye asked for a keyframe after frame {frame_index:?}");
+                    self.encoders[eye as usize].request_idr();
+                    self.report.idr_requests.push((eye, frame_index));
+                }
+                ServerEvent::Resumed => {
+                    tracing::info!("session resumed");
+                    for encoder in &mut self.encoders {
+                        encoder.request_idr();
+                    }
+                }
+                ServerEvent::LinkLost => tracing::info!("link lost; waiting for the headset"),
+                ServerEvent::Closed(cause) => {
+                    tracing::info!("session ended: {cause:?}");
+                    return Some(cause);
+                }
+                ServerEvent::Input(_)
+                | ServerEvent::Feedback(_)
+                | ServerEvent::SettingsRequested(_) => {}
+            }
+        }
+        None
+    }
+
+    fn send_frame(&mut self, elapsed: Duration) -> Result<(), Error> {
+        let (yaw, pitch) = yaw_pitch(self.head.orientation);
+        let seconds = elapsed.as_secs_f64();
+        let offset = (
+            wrap(SCROLL.0 * seconds - f64::from(yaw * PIXELS_PER_RADIAN)),
+            wrap(SCROLL.1 * seconds - f64::from(pitch * PIXELS_PER_RADIAN)),
+        );
+        let now = monotonic_ns();
+        let display_time = self
+            .session
+            .clock_offset()
+            .map_or(now.cast_signed(), |clock| clock.to_xr_time(now));
+        for eye in Eye::BOTH {
+            let input = self.scenes[eye as usize].render(offset)?;
+            // SAFETY: `render` returned an image that is live, in
+            // SHADER_READ_ONLY_OPTIMAL, owned by the compute family and
+            // written by a copy that has completed. It is not written again
+            // before the next `encode` call on this eye.
+            let frame = unsafe { self.encoders[eye as usize].encode(&input) }?;
+            let mut bitstream = frame.data;
+            let corrupt = eye == Eye::Left
+                && self.corrupt_frame == Some(self.report.frames_sent[eye as usize]);
+            if corrupt {
+                bitstream.truncate(CORRUPTION_KEEPS);
+            }
+            self.report.frames_sent[eye as usize] += 1;
+            let keyframe = frame.frame_type == FrameType::Idr;
+            let metadata = FrameMetadata {
+                display_time,
+                view_pose: self.head,
+                fov: Fov {
+                    angle_left: -0.8,
+                    angle_right: 0.8,
+                    angle_up: 0.85,
+                    angle_down: -0.85,
+                },
+                flags: if keyframe {
+                    FrameFlags::KEYFRAME
+                } else {
+                    FrameFlags::empty()
+                },
+            };
+            let index = self.session.send_frame(eye, &metadata, &bitstream)?;
+            if keyframe {
+                self.report.keyframes.push((eye, index));
+            }
+            if corrupt {
+                tracing::info!("sent corrupted frame {index}");
+                self.report.corrupted = Some(index);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Yaw about +Y and pitch about +X of an orientation built as yaw then
+/// pitch, which is how the desktop client builds it.
+fn yaw_pitch([x, y, z, w]: [f32; 4]) -> (f32, f32) {
+    let yaw = (2.0 * (w * y + x * z)).atan2(1.0 - 2.0 * (x * x + y * y));
+    let pitch = (2.0 * (w * x - y * z)).clamp(-1.0, 1.0).asin();
+    (yaw, pitch.clamp(-PI / 2.0, PI / 2.0))
+}
+
+/// `value` reduced into `0..PERIOD`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "rem_euclid keeps the value within 0..PERIOD"
+)]
+fn wrap(value: f64) -> u32 {
+    value.rem_euclid(f64::from(PERIOD)) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn yaw_and_pitch_round_trip() {
+        let (yaw, pitch) = (0.4_f32, -0.25_f32);
+        let (sy, cy) = (yaw / 2.0).sin_cos();
+        let (sp, cp) = (pitch / 2.0).sin_cos();
+        let orientation = [cy * sp, sy * cp, -sy * sp, cy * cp];
+        let (got_yaw, got_pitch) = yaw_pitch(orientation);
+        assert!((got_yaw - yaw).abs() < 1e-5, "{got_yaw}");
+        assert!((got_pitch - pitch).abs() < 1e-5, "{got_pitch}");
+    }
+
+    #[test]
+    fn wrap_stays_within_the_period() {
+        assert_eq!(wrap(-1.0), PERIOD - 1);
+        assert_eq!(wrap(f64::from(PERIOD) + 3.5), 3);
+    }
+}

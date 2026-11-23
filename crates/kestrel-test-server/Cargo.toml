@@ -1,0 +1,22 @@
+[package]
+name = "kestrel-test-server"
+version = "0.0.0"
+description = "Stand-in streaming server for client tests: moving test content through kestrel-encode and kestrel-transport"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ash.workspace = true
+clap.workspace = true
+kestrel-encode.workspace = true
+kestrel-proto.workspace = true
+kestrel-transport.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
