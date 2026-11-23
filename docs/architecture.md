@@ -190,11 +190,11 @@ QUIC was considered for control and for datagram media. It was not chosen for th
 
 - The handshake carries a protocol major and minor version plus a capability set (codecs, FEC schemes, tracking features).
 - Same major version: connect and use the intersection of capabilities. Different major version: refuse with a clear message on both sides naming the versions and where to update.
-- Control messages use a schema with field-level evolution (for example Protocol Buffers), so new optional fields do not break older peers.
+- Control messages are sets of tagged, length-prefixed fields with field-level evolution: unknown fields are skipped, fields added within a major version are optional, and tags are never reused. This is the same record format as input packets, so the protocol has one record decoder. Protocol Buffers was not used because `prost` needs `protoc` at build time, which would break plain `cargo test`.
 - Media shards use a fixed little-endian binary header with a version byte. Minor versions may only append fields after a header-length byte, which older peers skip. Any other change is a major bump.
 - Input packets carry tagged, length-prefixed records (TLV). Unknown tags are skipped, so new tracking types (hands, eyes, face, body) can be added within a major version.
 
-### Media shard header (draft)
+### Media shard header
 
 | Field | Size | Purpose |
 |---|---|---|
@@ -204,7 +204,7 @@ QUIC was considered for control and for datagram media. It was not chosen for th
 | FEC block index, shard index, data count k, parity count m | 1 + 2 + 2 + 2 B | FEC |
 | send timestamp | 4 B (µs, wrapping) | one-way delay variation |
 
-Per-frame metadata (render pose, FOV, foveation parameters, predicted display time, encode timestamps) is carried in the first data shard of the frame, which FEC protects like any other.
+Every frame payload starts with a 7-byte prefix (frame length, FEC block count, metadata length) and per-frame metadata (predicted display time, render pose, FOV, keyframe flag), all in the first data shard of block 0, which FEC protects like any other. The block count tells the receiver when a frame is complete. Byte layouts for every message are in [protocol.md](protocol.md).
 
 ### Feedback and congestion control
 
@@ -251,7 +251,7 @@ Shared design:
 - Rendering: defoveation pass into the swapchain, submitted as a projection layer carrying the pose the frame was rendered with, so the headset runtime reprojects to the latest pose.
 - Depth submission and `FB_space_warp` / `EXT_frame_synthesis` are later research items: they need depth and motion vectors from the server, which neither existing project sends.
 - The same `kestrel-client-linux` binary runs on an x86_64 desktop with the `ffmpeg` backend (software or VAAPI decode) for development and CI without a headset. The Frame build is that binary cross-compiled for ARM64 with the `v4l2` backend.
-- A `kestrel probe` mode dumps the OpenXR extension list and decoder capabilities on each headset. It is run first, in phase 0, to replace the unverified rows in the table above.
+- `kestrel-probe` reports the OpenXR runtime, extensions, views, blend modes and refresh rates, Vulkan external-memory and video-decode support, and V4L2 decoder formats. Running it on each headset replaces the unverified rows in the table above; see [frame.md](frame.md) for the Frame.
 
 ## 8. Latency budget
 
@@ -297,7 +297,7 @@ Rust is the default. A part is written in C++ only when C++ is clearly the bette
   - The layer is kept thin: it translates between Monado and the Rust core and holds no streaming policy.
 - **Everything else on the server: Rust.** Transport, FEC, congestion control, clock sync, pose prediction, telemetry, protocol, audio, encoder control, the daemon and the CLI. Network parsing is the main attack surface, and memory safety there is worth the boundary.
 - **Boundary:** the `cxx` crate generates a typed, checked bridge between the C++ layer and the Rust core. The bridge stays narrow: submit frame, get predicted pose, push input, report timing.
-- **Open point for the phase 0 spike:** the compositor stage and Vulkan Video encoding share Monado's `VkDevice` and queue lock. If driving them from Rust with `ash` on handles from the C++ side proves awkward, they move to C++ too, and Rust keeps rate control and everything after the encoded bitstream.
+- **Compositor stage and encoding:** planned in Rust with `ash` on Monado's `VkDevice`, taking Monado's queue mutex for every submission. In the phase 0 spike an uncommitted experiment loaded Monado's handles with `ash`, submitted under the mutex and created an H.265 encode session ([spikes/monado.md](spikes/monado.md)); phase 1 confirms this with committed code. If it proves awkward, these parts move to C++ and Rust keeps rate control and everything after the encoded bitstream. One encode queue per eye requires creating the Vulkan device ourselves and passing it to Monado with `vk_init_from_given`, as WiVRn does.
 - **Client: Rust** on both headsets. ALVR shows that MediaCodec decoding works in pure Rust. The non-Rust pieces are the Android manifest, possibly a minimal Gradle project for packaging, and the vendor OpenXR loader.
 - **Build:** the `kestrel-session` binary has a CMake top level that builds the pinned Monado and the C++ layer and links the Rust core through Corrosion. Every other crate builds with plain Cargo. `cargo xtask` wraps multi-step jobs (APK packaging, the Frame cross-build in the Steam Runtime container, the loopback harness).
 
@@ -306,7 +306,7 @@ Rust is the default. A part is written in C++ only when C++ is clearly the bette
 ```
 crates/
   kestrel-proto        wire types, versioning, (de)serialization; no I/O
-  kestrel-fec          Reed-Solomon blocks; no I/O
+  kestrel-fec          Reed-Solomon blocks (reed-solomon-simd); no I/O
   kestrel-transport    sockets, pacing, congestion control, clock sync, crypto, session lifecycle
   kestrel-telemetry    per-frame stage timestamps, export and opt-in reports
   kestrel-encode       Encoder trait; vulkan-video and nvenc backends behind features
@@ -318,8 +318,9 @@ crates/
   kestrel-dashboard    binary: desktop GUI client
   kestrel-client       headset client core
   kestrel-client-android, kestrel-client-linux   thin platform binaries
-xtask/
-server/monado/         C++ Monado integration layer and session main (CMake)
+  kestrel-probe        binary: headset and desktop capability report
+  xtask                build tasks (`cargo xtask frame-build`)
+server/monado/         C++ Monado integration layer, session main and CMake top level; `monado-rev` holds the Monado pin
 patches/monado/        local Monado patches
 ```
 
@@ -344,7 +345,7 @@ Sources are in research.md section 8.
 - Vulkan bindings: `ash` pinned to a git revision of master (headers 1.4.352), because the latest release, 0.38 (April 2024, headers 1.3.281), predates `VK_KHR_video_encode_av1` and `VK_KHR_video_encode_intra_refresh`. Switch to the crates.io release once one includes them. `vulkanalia` 0.35 has both extensions and was the alternative; `ash` won on ecosystem size.
 - `ndk` 0.9.0 (April 2024) covers MediaCodec and ImageReader. ALVR pins `android-activity` to `=0.6.0` because 0.6.1 causes freezes with one of its dependencies; test before upgrading.
 - `cargo-apk` is deprecated. Use `cargo-ndk` with a minimal Gradle project, or `xbuild`.
-- V4L2 stateful decode: `v4l2r` (0.0.8, July 2026) is the candidate; its fit for the Frame's Iris decoder is unverified.
+- V4L2 stateful decode: `v4l2r` (0.0.8, July 2026) is the candidate; its fit for the Frame's Iris decoder is unverified. It runs bindgen against the system `videodev2.h` at build time and declares its license only as a file, so it needs a header path on NixOS and in cross builds and a `cargo-deny` clarification. `kestrel-probe` uses raw ioctls instead.
 
 ### Contributions
 
@@ -386,7 +387,7 @@ Codec patents: Mesa's default `all_free` build excludes H.264 and H.265 encode, 
 
 - **Server:** Nix flake (first, since it is the development environment), AUR, then Flatpak. The Flatpak must document which features it cannot provide (`uinput` forwarding, as WiVRn found). A systemd user unit runs `kestrel-server`.
 - **Quest client:** signed APK on GitHub releases from phase 2, once encryption and authenticated pairing are in. A Meta Horizon Store listing is optional, since Meta stops accepting new Quest 2 app submissions after December 2027.
-- **Steam Frame client:** an ARM64 build from the Steam Linux Runtime 4 SDK container in CI, shipped as an archive the user adds as a non-Steam game. A Steam store listing later; WiVRn's experience shows it needs a store video and release automation.
+- **Steam Frame client:** an ARM64 build cross-compiled against the pinned Steam Linux Runtime 4 SDK sysroot (`cargo xtask frame-build`, see [frame.md](frame.md)), shipped as an archive the user adds as a non-Steam game. A Steam store listing later; WiVRn's experience shows it needs a store video and release automation.
 - **`kestrel doctor`:** checks Vulkan ICDs and video encode capabilities per GPU, codec availability in Mesa, NVIDIA driver version and power-state profile, firewall ports, mDNS reachability, PipeWire, active runtime JSON, pressure-vessel variables, and xrizer/OpenComposite presence. Most of ALVR's Linux troubleshooting page is detectable this way.
 
 ## 14. Roadmap
@@ -395,12 +396,17 @@ Each phase ends with a tagged release; phase 1 is a development preview only. Ph
 
 ### Phase 0: groundwork
 
-- Cargo workspace with the crate layout and standards from section 11, CI (fmt, clippy, test, deny), `AGENTS.md`, `CONTRIBUTING.md`, Nix dev shell.
-- Spike: build the pinned Monado with the C++ layer exposing a no-op HMD, linked to a stub Rust core through `cxx` and Corrosion, and confirm `hello_xr` starts. Try driving Vulkan Video from Rust with `ash` on Monado's device to settle the open point in section 11. Read `comp_base`, `comp_multi` and `ipc_server` for threading rules.
-- `kestrel probe` on the Steam Frame and the Quest 2: OpenXR extensions, interaction profiles, decoder codecs and formats.
-- Frame build pipeline: ARM64 cross-build in the Steam Linux Runtime 4 SDK container, deploy and run on the headset.
-- Protocol spec v0 (handshake, shard header, input TLV, feedback).
-- Loopback harness: server streams to the desktop client on the same machine, with `tc netem` to inject loss, delay and jitter.
+Done:
+
+- Cargo workspace with the standards from section 11, CI (fmt, clippy, test, deny), `AGENTS.md`, `CONTRIBUTING.md`, Nix dev shell.
+- Monado spike: `kestrel-session` builds the pinned Monado with a C++ layer and a Rust core over `cxx`, and `hello_xr` runs against it ([spikes/monado.md](spikes/monado.md)).
+- Protocol spec v0 ([protocol.md](protocol.md)) and `kestrel-proto`; `kestrel-fec`.
+- `kestrel-probe` and the Frame build pipeline ([frame.md](frame.md)).
+
+Remaining:
+
+- Run `kestrel-probe` on the Steam Frame and record the results.
+- Loopback harness: server streams to the desktop client on the same machine, with `tc netem` to inject loss, delay and jitter. It needs the phase 1 transport, so it is built alongside it.
 
 ### Phase 1: MVP on the Steam Frame
 
@@ -410,7 +416,7 @@ Each phase ends with a tagged release; phase 1 is a development preview only. Ph
 - UDP media plus TCP control, manual address entry and pairing code, no encryption beyond the pairing check.
 - Loss handling: the client requests an IDR when a frame fails to reassemble. This is the baseline phase 3 is measured against.
 - Session lifecycle: keepalives, grace period and resume (section 6).
-- Client: `v4l2` decode to Vulkan, static OpenXR loader, projection layer, per-frame timestamps. Audio output, Opus.
+- Client: `v4l2` decode to Vulkan, OpenXR loader from the Steam Linux Runtime, projection layer, per-frame timestamps. Audio output, Opus.
 - `kestrel` CLI for pairing, status and settings.
 - Exit: `hello_xr` and one OpenVR game through xrizer run for 30 minutes without a stall, with a measured latency breakdown published in the release notes and compared against WiVRn on the same Frame and network.
 

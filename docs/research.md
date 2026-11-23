@@ -268,13 +268,14 @@ Community comparisons (unverified, secondary): WiVRn is described as easier and 
 - Monado builds with CMake. A derived runtime adds Monado as a subdirectory and supplies a target with an `xrt_instance_create` implementation ([understanding targets](https://monado.pages.freedesktop.org/monado/understanding-targets.html)). There is no installed SDK or stable ABI.
 - `xrt_instance` is a C struct with five function pointers and is effectively a per-process singleton ([xrt_instance.h](https://monado.pages.freedesktop.org/monado/xrt__instance_8h_source.html)). `static inline` wrappers can be bypassed by calling the function pointers, or wrapped with bindgen's `--wrap-static-fns` (use a recent bindgen).
 - WiVRn fetches Monado at a pinned revision with `FetchContent`, applies 13 local patches ([patches/monado](https://github.com/WiVRn/WiVRn/tree/master/patches/monado)), and links `aux_*`, `base`, `comp_multi`, `comp_util`, `ipc_server` and `target_helpers`. It forks the Monado IPC server process after a headset connects (`start_server()` in [main.cpp](https://github.com/WiVRn/WiVRn/blob/master/server/main.cpp)).
-- `comp_base` embeds Monado's `vk_bundle` (about 160 function pointers). WiVRn shares the queue lock between its own Vulkan code and the bundle ([wivrn_vk_bundle.h](https://github.com/WiVRn/WiVRn/blob/master/server/utils/wivrn_vk_bundle.h)). Doing the same from `ash` is untested.
+- `comp_base` embeds Monado's `vk_bundle` (about 160 function pointers). WiVRn shares the queue lock between its own Vulkan code and the bundle ([wivrn_vk_bundle.h](https://github.com/WiVRn/WiVRn/blob/master/server/utils/wivrn_vk_bundle.h)). An uncommitted phase 0 experiment did the same from `ash` and created an H.265 encode session on Monado's device ([spikes/monado.md](spikes/monado.md)); it is not yet reproduced in committed code.
 - No existing Rust project implements Monado's `xrt_*` interfaces. `libmonado-rs` only wraps the control API through `dlopen`.
-- Corrosion 0.6 (CMake 3.22+) can link Rust static libraries into CMake targets; linking against Monado's static libraries specifically is unshown.
+- Corrosion 0.6.1 links a `cxx` static library into an executable that also links Monado's static libraries (`ipc_server`, `comp_null`, `base`, `target_helpers`); see [spikes/monado.md](spikes/monado.md).
+- FEC: `reed-solomon-simd` 3.1 (GF(2^16), up to 65535 shards per block, MIT AND BSD-3-Clause) was chosen over `reed-solomon-erasure`, which is GF(2^8) with a 256-shard cap. Measured on a Ryzen 7 7800X3D at 1200-byte shards and 10% parity: encode 16 µs for 100 KB and 102 µs for 500 KB; decode with one lost data shard per block 169 µs and 494 µs.
 
 ## 9. Open research items
 
-- Monado internals that could not be read (GitLab blocks automated fetches): `comp_base` stability, swapchain native-buffer and sync-fd code.
+- `comp_base` stability across Monado pin bumps. Threading, swapchain fds and sync at the pinned revision are answered in [spikes/monado.md](spikes/monado.md).
 - Cross-process timeline semaphore sharing on NVIDIA proprietary.
 - WiVRn's crypto mode and key exchange.
 - FEC benefit on Wi-Fi 6/6E/7; RaptorQ vs Reed-Solomon; QUIC/WebRTC fit.

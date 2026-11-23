@@ -4,11 +4,24 @@
 
 Wireless PC VR streaming for Linux. KestrelVR runs OpenXR games, and OpenVR games through xrizer, on a Linux PC and streams them to a standalone headset over Wi-Fi.
 
-KestrelVR is in the design stage and does not run yet. The first target is the Steam Frame with an AMD GPU, followed by the Quest 2.
+KestrelVR is early in development and does not stream yet. The first target is the Steam Frame with an AMD GPU, followed by the Quest 2.
 
 - [Architecture](docs/architecture.md): design, roadmap and open questions
 - [Research](docs/research.md): WiVRn, ALVR, the Linux VR stack and headset platforms, with sources
+- [Protocol](docs/protocol.md): wire protocol v0
+- [Steam Frame builds](docs/frame.md): cross-building and running on the headset
 - [Contributing](CONTRIBUTING.md)
+
+## Development
+
+Everything runs inside the Nix dev shell:
+
+```sh
+nix develop --command cargo test --workspace         # Rust crates
+nix develop --command cargo xtask frame-build        # Steam Frame binaries
+nix develop --command cmake -S server/monado -B build/session -G Ninja
+nix develop --command cmake --build build/session    # kestrel-session with Monado
+```
 
 ## License
 

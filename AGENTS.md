@@ -4,6 +4,21 @@ KestrelVR streams OpenXR and OpenVR games from a Linux PC to a standalone VR hea
 
 Code, docs, UI text and commit messages should read as if one careful engineer wrote them.
 
+## Commands
+
+Run everything inside the dev shell, `nix develop --command <cmd>`:
+
+| Task | Command |
+|---|---|
+| Format | `cargo fmt --all` |
+| Lint | `cargo clippy --workspace --all-targets -- -D warnings` |
+| Test | `cargo nextest run --workspace` |
+| Dependency policy | `cargo deny check` |
+| Steam Frame build | `cargo xtask frame-build` |
+| Session server (C++ and Monado) | `cmake -S server/monado -B build/session -G Ninja` then `cmake --build build/session`; format C++ with `clang-format` |
+
+CI runs format, lint, test and dependency checks. It does not build the C++ server yet.
+
 ## Skills
 
 The names below are Claude Code skills. Use the one that matches the task when your tool provides it:
