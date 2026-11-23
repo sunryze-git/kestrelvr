@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use common::{Link, bitstream, metadata, settings, wait_for, wait_for_frame};
 use kestrel_netsim::Impairment;
 use kestrel_proto::control::{Capabilities, CloseReason, Codec, CodecSet, FecSet, TrackingSet};
-use kestrel_proto::feedback::{FeedbackRecord, FrameTimes};
+use kestrel_proto::feedback::{DisplayTiming, FeedbackRecord, FrameTimes};
 use kestrel_proto::input::{Buttons, ControllerInput, Haptics, HeadPose, InputRecord};
 use kestrel_proto::{Hand, Pose, PoseFlags, Velocity};
 use kestrel_transport::{
@@ -510,6 +510,21 @@ fn input_feedback_and_haptics_cross_the_link() {
         _ => None,
     });
     assert_eq!(received, decoded);
+
+    let timing = DisplayTiming {
+        predicted_display_time: frame.reassembled + 11_000_000,
+        predicted_display_period_ns: 11_111_111,
+        latch_time: frame.reassembled + 9_000_000,
+    };
+    session
+        .client
+        .send_display_timing(timing)
+        .expect("display timing sent");
+    let received = wait_for(&session.events, "display timing", |event| match event {
+        ServerEvent::Feedback(FeedbackRecord::DisplayTiming(timing)) => Some(timing),
+        _ => None,
+    });
+    assert_eq!(received, timing);
 
     let haptics = Haptics {
         hand: Hand::Left,

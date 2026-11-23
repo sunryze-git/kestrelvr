@@ -74,17 +74,36 @@ impl FrameTimes {
     }
 }
 
+/// One frame of the client's render loop, after `XrFrameState`. Times are
+/// headset `XrTime`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DisplayTiming {
+    pub predicted_display_time: i64,
+    pub predicted_display_period_ns: i64,
+    /// When the client took the newest decoded frame of each eye for this
+    /// display time. Frames decoded later miss it.
+    pub latch_time: i64,
+}
+
+impl DisplayTiming {
+    /// The first minor protocol version with this record. Clients send it
+    /// only to servers of this version or later.
+    pub const SINCE_MINOR: u16 = 1;
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FeedbackRecord {
     Loss(LossReport),
     ReceiveTimes(Vec<ReceiveSample>),
     FrameTimes(FrameTimes),
+    DisplayTiming(DisplayTiming),
 }
 
 impl FeedbackRecord {
     const LOSS: u16 = 1;
     const RECEIVE_TIMES: u16 = 2;
     const FRAME_TIMES: u16 = 3;
+    const DISPLAY_TIMING: u16 = 4;
 
     /// Appends the record.
     ///
@@ -110,6 +129,11 @@ impl FeedbackRecord {
                 for stage in times.stages() {
                     out.put_i64(stage.map_or(0, NonZeroI64::get));
                 }
+            }),
+            Self::DisplayTiming(timing) => put_record(out, Self::DISPLAY_TIMING, |out| {
+                out.put_i64(timing.predicted_display_time);
+                out.put_i64(timing.predicted_display_period_ns);
+                out.put_i64(timing.latch_time);
             }),
         }
     }
@@ -160,6 +184,11 @@ impl FeedbackRecord {
                     displayed: stage()?,
                 })
             }
+            Self::DISPLAY_TIMING => Self::DisplayTiming(DisplayTiming {
+                predicted_display_time: reader.i64()?,
+                predicted_display_period_ns: reader.i64()?,
+                latch_time: reader.i64()?,
+            }),
             _ => return Ok(None),
         }))
     }
@@ -209,6 +238,15 @@ mod tests {
                         displayed: f,
                     })
                 }),
+            (any::<i64>(), any::<i64>(), any::<i64>()).prop_map(
+                |(predicted_display_time, predicted_display_period_ns, latch_time)| {
+                    FeedbackRecord::DisplayTiming(DisplayTiming {
+                        predicted_display_time,
+                        predicted_display_period_ns,
+                        latch_time,
+                    })
+                }
+            ),
         ]
     }
 
@@ -253,6 +291,31 @@ mod tests {
     }
 
     #[test]
+    fn display_timing_layout() {
+        let mut out = encode_all(&[FeedbackRecord::DisplayTiming(DisplayTiming {
+            predicted_display_time: 0x0102,
+            predicted_display_period_ns: 11_111_111,
+            latch_time: -1,
+        })]);
+        assert_eq!(out.len(), 4 + 24);
+        assert_eq!(out[..6], [4, 0, 24, 0, 0x02, 0x01]);
+        assert_eq!(out[12..16], 11_111_111_u32.to_le_bytes());
+        assert_eq!(out[20..], [0xff; 8]);
+
+        // Fields a later minor version appends are skipped.
+        out[2] = 32;
+        out.extend_from_slice(&[0xaa; 8]);
+        assert_eq!(
+            decode(&out).collect::<Vec<_>>(),
+            [Ok(FeedbackRecord::DisplayTiming(DisplayTiming {
+                predicted_display_time: 0x0102,
+                predicted_display_period_ns: 11_111_111,
+                latch_time: -1,
+            }))]
+        );
+    }
+
+    #[test]
     fn partial_receive_sample_is_rejected() {
         let mut out = Vec::new();
         put_record(&mut out, FeedbackRecord::RECEIVE_TIMES, |out| {
@@ -278,7 +341,7 @@ mod tests {
         #[test]
         fn unknown_tags_are_skipped(
             records in proptest::collection::vec(record(), 1..4),
-            tag in 4u16..,
+            tag in 5u16..,
             value in proptest::collection::vec(any::<u8>(), 0..32),
         ) {
             let mut out = Vec::new();
