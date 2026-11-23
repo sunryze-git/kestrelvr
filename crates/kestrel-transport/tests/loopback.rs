@@ -23,7 +23,7 @@ fn handshake_negotiates_capabilities_and_delivers_settings() {
     let incoming = link.server.accept().expect("client arrives");
     let both = Capabilities {
         codecs: CodecSet::H265,
-        fec: FecSet::REED_SOLOMON_GF8,
+        fec: FecSet::REED_SOLOMON_GF16,
         tracking: TrackingSet::CONTROLLER_POSE | TrackingSet::CONTROLLER_INPUT,
     };
     assert_eq!(incoming.capabilities(), both);

@@ -94,7 +94,7 @@ fn main() -> anyhow::Result<()> {
         server,
         Capabilities {
             codecs,
-            fec: FecSet::REED_SOLOMON_GF8,
+            fec: FecSet::REED_SOLOMON_GF16,
             tracking: TrackingSet::all(),
         },
         // Quest 2 eye size, so servers stream what a headset would get.

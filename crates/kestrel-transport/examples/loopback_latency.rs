@@ -26,7 +26,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let loopback = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0);
     let capabilities = Capabilities {
         codecs: CodecSet::H265,
-        fec: FecSet::REED_SOLOMON_GF8,
+        fec: FecSet::REED_SOLOMON_GF16,
         tracking: TrackingSet::all(),
     };
     let dir = tempfile::tempdir()?;

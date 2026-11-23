@@ -162,7 +162,7 @@ fn loopback() -> SocketAddr {
 fn capabilities(tracking: TrackingSet) -> Capabilities {
     Capabilities {
         codecs: CodecSet::H264 | CodecSet::H265,
-        fec: FecSet::REED_SOLOMON_GF8,
+        fec: FecSet::REED_SOLOMON_GF16,
         tracking,
     }
 }

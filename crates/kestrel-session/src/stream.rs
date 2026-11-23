@@ -104,7 +104,7 @@ fn server_config(listen: SocketAddr, keys: ServerKeys) -> ServerConfig {
         listen,
         Capabilities {
             codecs: CodecSet::H265,
-            fec: FecSet::REED_SOLOMON_GF8,
+            fec: FecSet::REED_SOLOMON_GF16,
             tracking: TrackingSet::all(),
         },
         keys,
@@ -736,7 +736,7 @@ mod tests {
             version: ProtocolVersion::CURRENT,
             capabilities: Capabilities {
                 codecs: CodecSet::H265,
-                fec: FecSet::REED_SOLOMON_GF8,
+                fec: FecSet::REED_SOLOMON_GF16,
                 tracking: TrackingSet::empty(),
             },
             device_name: None,

@@ -43,7 +43,7 @@ fn the_client_prints_its_code_and_stores_the_server_key() {
         SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0),
         Capabilities {
             codecs: CodecSet::H265,
-            fec: FecSet::REED_SOLOMON_GF8,
+            fec: FecSet::REED_SOLOMON_GF16,
             tracking: TrackingSet::empty(),
         },
         server_keys.clone(),

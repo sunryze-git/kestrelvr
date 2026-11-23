@@ -24,7 +24,7 @@ const NEXT_MAJOR: ProtocolVersion = ProtocolVersion {
 fn capabilities() -> Capabilities {
     Capabilities {
         codecs: CodecSet::H265,
-        fec: FecSet::REED_SOLOMON_GF8,
+        fec: FecSet::REED_SOLOMON_GF16,
         tracking: TrackingSet::empty(),
     }
 }

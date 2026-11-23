@@ -29,7 +29,7 @@ pub fn loopback() -> SocketAddr {
 pub fn server_capabilities() -> Capabilities {
     Capabilities {
         codecs: CodecSet::H264 | CodecSet::H265,
-        fec: FecSet::REED_SOLOMON_GF8,
+        fec: FecSet::REED_SOLOMON_GF16,
         tracking: TrackingSet::all(),
     }
 }
@@ -158,7 +158,7 @@ pub fn client_config(server: SocketAddr, keys: &Keys) -> ClientConfig {
         server,
         Capabilities {
             codecs: CodecSet::H265 | CodecSet::AV1,
-            fec: FecSet::REED_SOLOMON_GF8,
+            fec: FecSet::REED_SOLOMON_GF16,
             tracking: TrackingSet::CONTROLLER_POSE | TrackingSet::CONTROLLER_INPUT,
         },
         ViewSize {

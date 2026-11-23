@@ -76,7 +76,7 @@ pub fn run(
         server,
         Capabilities {
             codecs,
-            fec: FecSet::REED_SOLOMON_GF8,
+            fec: FecSet::REED_SOLOMON_GF16,
             tracking: headset.tracking(),
         },
         headset.view_size(),

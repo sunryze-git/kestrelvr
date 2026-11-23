@@ -62,8 +62,8 @@ bitflags! {
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct FecSet: u32 {
-        /// Systematic Reed-Solomon over GF(2^8), so `k + m <= 255` per block.
-        const REED_SOLOMON_GF8 = 1 << 0;
+        /// Systematic Reed-Solomon over GF(2^16) (Leopard-RS).
+        const REED_SOLOMON_GF16 = 1 << 0;
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

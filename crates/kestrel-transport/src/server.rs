@@ -430,7 +430,7 @@ impl ServerSession {
             u8::try_from(server.fec.block_count(len)).map_err(|_| Error::FrameTooLarge { len })?;
         let mut bytes = Vec::with_capacity(len);
         payload.encode(&mut bytes)?;
-        let ratio = if session.capabilities.fec.contains(FecSet::REED_SOLOMON_GF8) {
+        let ratio = if session.capabilities.fec.contains(FecSet::REED_SOLOMON_GF16) {
             server.config.parity_ratio
         } else {
             0.0
