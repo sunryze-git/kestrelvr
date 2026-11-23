@@ -115,7 +115,7 @@ client                               server
   streaming: Heartbeat, Settings, SettingsRequest, IdrRequest, Close
 ```
 
-Before `AuthResponse`, only `Hello`, `Welcome`, `Close`, the pairing messages, `AuthInit` and `Heartbeat` are valid, in plaintext frames. Any other message in that state is a protocol error. After `AuthResponse`, every frame in both directions is `Sealed` and carries `SessionRequest`, `SessionAccept`, `Settings`, `SettingsRequest`, `Heartbeat`, `IdrRequest` or `Close` inside (section 9.5). The server seals every frame after `AuthResponse`, and the client every frame it sends once `AuthResponse` has arrived. Until the first `Sealed` frame from the client, the server also accepts plaintext `Heartbeat` frames, which the client may have sent before `AuthResponse` reached it.
+Before `AuthResponse`, only `Hello`, `Welcome`, `Close`, the pairing messages, `AuthInit` and `Heartbeat` are valid, in plaintext frames. Any other message in that state is a protocol error. After `AuthResponse`, every frame in both directions is `Sealed` and carries `SessionRequest`, `SessionAccept`, `Settings`, `SettingsRequest`, `Heartbeat`, `IdrRequest` or `Close` inside (section 9.5). The server seals every frame it sends after `AuthResponse`. The client seals every frame from its first `Sealed` frame on, which it sends once `AuthResponse` has arrived. Until that frame arrives, the server also accepts plaintext `Heartbeat` frames.
 
 `SessionRequest` and `SessionAccept` are each sent once per connection. A second `SessionRequest`, or a second `SessionAccept` on the client, is a protocol error.
 
@@ -537,7 +537,7 @@ seal_s  = HKDF-SHA256(salt = "", IKM = ISK, info = "KestrelVR 1 pair server", L 
 
 An abort sends `Close` with `PAIRING_FAILED` and ends the run like a mismatch: the code is used up. Both sides compare tags in constant time. A sealed key is the ChaCha20-Poly1305 encryption of the 32-byte X25519 public key with an all-zero nonce and empty associated data: 32 bytes of ciphertext followed by the tag. Each sealing key encrypts one message, so the nonce is never reused.
 
-The connection continues with section 9.4, using the keys just exchanged. The client stores the server's key once `AuthResponse` has been verified on that connection, replacing any key it holds for the server address it connected to. The server stores the client's key once the first `Sealed` frame from the client has decrypted, which shows that the client finished the handshake. It adds an entry for that public key, or updates the entry that already has it; it never replaces an entry because a device name matches, since `Hello` names are chosen by the sender.
+The connection continues with section 9.4, using the keys just exchanged. The client stores the server's key once `AuthResponse` has been verified on that connection, replacing any key it holds for the server address it connected to. The server stores the client's key once a `SessionRequest` from the client has arrived in a `Sealed` frame, which shows that the client finished the handshake. It adds an entry for that public key, or updates the entry that already has it; it never replaces an entry because a device name matches, since `Hello` names are chosen by the sender.
 
 Guessing is limited to one online guess per code, a 10^-6 chance:
 
