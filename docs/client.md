@@ -31,15 +31,15 @@ In the window, dragging with the left mouse button turns the head, on top of `--
 
 `kestrel_client::Client` owns a `kestrel_transport::Client` and one decoder thread per eye. The platform supplies two traits:
 
-- `FrameSink`: `wait_frame` blocks until the next frame and returns its predicted display time, like `xrWaitFrame`. `present` composes and submits both eyes and returns when composition finished. `set_refresh_rate` passes on the session's refresh rate.
+- `FrameSink`: `wait_frame` blocks until the next frame and returns its predicted display time and display period, like `xrWaitFrame`. `present` composes and submits both eyes and returns when composition finished. `set_refresh_rate` passes on the session's refresh rate.
 - `PoseSource`: `sample(time)` appends head pose, and controller records where the source has them, located at `time`.
 
 `Client::run_frame` is one iteration of the render loop, in the order an OpenXR loop needs:
 
 1. Apply transport events. `Connected` restarts both decoders with the session's codec, since each eye restarts at a keyframe. After a resume with the same codec and working decoders they keep running instead: the transport passes on the resumed stream's keyframe as soon as it arrives, often before the render loop sees the event, and restarted decoders would not get it. `LinkLost` sets the state to `Reconnecting`; the transport reconnects and resumes in the background. `Closed` stops the decoders and makes this and every later call return `Error::Closed`.
-2. `wait_frame`.
+2. `wait_frame`, then note the latch time: frames decoded after it wait for the next iteration.
 3. Take the newest decoded frame of each eye. An eye with nothing new shows its previous frame, which stays alive until a newer frame of that eye has been presented, so a GPU sink can keep sampling it.
-4. `present`, then send each new frame's stage times with `send_frame_times`: first shard received, reassembled, decode start and end, composited, and the predicted display time.
+4. `present`, then send the display timing (predicted display time, display period and latch time) with `send_display_timing` if the server speaks protocol 0.1 or later, and each new frame's stage times with `send_frame_times`: first shard received, reassembled, decode start and end, composited, and the predicted display time.
 5. Sample the pose at the predicted display time and send it.
 
 Each decoder thread reads reassembled frames from the transport, decodes them and leaves the newest in a slot for the render loop. On `DecodeError::NeedKeyframe` it sends `IdrRequest` for that frame. The decoder then drops frames until a keyframe arrives. A new decoder whose first frame is not a keyframe sends `IdrRequest` as well, because the keyframe went to the decoder it replaced, as after a codec change. A decoded frame that is replaced in the slot before a present counts as superseded, and its times are sent with composition left empty.
@@ -64,7 +64,7 @@ NV12 to RGB conversion runs on the CPU (BT.709 full range, the colour space `kes
 
 Both eyes at full size take about 3 ms of the 11.1 ms frame at 90 Hz, so a GPU path is not needed for a development tool. In an 8 s run of the window against the test server at 1832x1920 and 90 Hz, it presented 90 frames per second per eye. Converting, drawing and presenting took 0.97 ms median and 2.4 ms at most.
 
-The desktop sinks have no display timing. They pace at the session's refresh rate with a timer, and the predicted display time is the tick time.
+The desktop sinks have no display. A timer ticking at the session's refresh rate stands in for its refresh: the predicted display time is the tick time and the display period is the tick interval. A render loop that falls behind skips the ticks it missed, and later ticks keep their phase.
 
 Server and client keep their 90 Hz schedules on the same monotonic clock, so the phase between frame arrival and the client's tick stays fixed for a whole run. In six 30 s headless runs against `kestrel-session` through the netsim relay, every client tick was within 0.3 ms of one 11.111 ms grid. A frame is superseded when its decode ends just after a tick and the next frame's decode ends before the following one. On RADV both eyes share one encode queue, so in each frame the eye encoded second arrives 1.4 to 1.8 ms after the other. When the phase puts decode end close to the tick, the later eye's frames miss it. Superseded frames were 4 to 12% of decoded frames in three runs without loss and 5 to 21% in three runs with 1% loss. The share followed the phase: the 21% run had the latest arrivals, and one run with loss had fewer superseded frames than one without. Keeping frames clear of the headset's refresh needs the display timing feedback that session.md lists as not done, not a change to the client's pacing.
 

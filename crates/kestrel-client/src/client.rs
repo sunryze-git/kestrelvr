@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use kestrel_decode::{DecodeError, Decoder};
 use kestrel_proto::control::{Codec, Settings};
+use kestrel_proto::feedback::DisplayTiming;
 use kestrel_proto::frame::FrameFlags;
 use kestrel_proto::input::InputRecord;
 use kestrel_transport::{
@@ -14,7 +15,7 @@ use kestrel_transport::{
 
 use crate::error::Error;
 use crate::pose::PoseSource;
-use crate::sink::{EyeFrame, EyeView, FrameSink};
+use crate::sink::{EyeFrame, EyeView, FrameSink, FrameTiming};
 use crate::stats::{FrameOutcome, FrameRecord};
 use crate::worker::{Report, Shared, Slot, Worker};
 
@@ -151,6 +152,7 @@ impl Client {
         self.handle_reports()?;
 
         let timing = sink.wait_frame().map_err(Error::Sink)?;
+        let latch_time = self.shared.clock.now();
         let new = self.eyes.each_ref().map(|eye| {
             eye.slot
                 .lock()
@@ -168,6 +170,7 @@ impl Client {
             }),
         });
         let composited = sink.present(&timing, views).map_err(Error::Sink)?;
+        self.send_display_timing(&timing, latch_time);
 
         for (eye, frame) in self.eyes.iter_mut().zip(new) {
             let Some(mut frame) = frame else { continue };
@@ -198,6 +201,25 @@ impl Client {
             tracing::debug!("poses not sent: {error}");
         }
         Ok(())
+    }
+
+    /// Tells a server that paces to it when this frame took the decoded
+    /// frames and when it will be shown.
+    fn send_display_timing(&self, timing: &FrameTiming, latch_time: i64) {
+        let State::Streaming(info) = &self.state else {
+            return;
+        };
+        if info.server_version.minor < DisplayTiming::SINCE_MINOR {
+            return;
+        }
+        let sent = self.transport.send_display_timing(DisplayTiming {
+            predicted_display_time: timing.predicted_display_time,
+            predicted_display_period_ns: timing.predicted_display_period_ns,
+            latch_time,
+        });
+        if let Err(error) = sent {
+            tracing::debug!("display timing not sent: {error}");
+        }
     }
 
     fn handle_events(&mut self, sink: &mut dyn FrameSink) -> Result<(), Error> {

@@ -89,6 +89,7 @@ impl FrameSink for RecordingSink {
         thread::sleep(Duration::from_millis(2));
         Ok(FrameTiming {
             predicted_display_time: XrClock::monotonic().now() + 1_000_000,
+            predicted_display_period_ns: 11_111_111,
         })
     }
 
@@ -335,6 +336,13 @@ fn presents_frames_and_reports_their_stages() {
     harness.wait_for_server("a head pose", |event| {
         matches!(event, ServerEvent::Input(InputRecord::HeadPose(_))).then_some(())
     });
+    let timing = harness.wait_for_server("display timing", |event| match event {
+        ServerEvent::Feedback(FeedbackRecord::DisplayTiming(timing)) => Some(timing),
+        _ => None,
+    });
+    assert_eq!(timing.predicted_display_period_ns, 11_111_111);
+    // The sink predicts display 1 ms after it returns.
+    assert!(timing.latch_time < timing.predicted_display_time);
 }
 
 #[test]

@@ -30,9 +30,9 @@ impl FrameSink for HeadlessSink {
     }
 
     fn wait_frame(&mut self) -> Result<FrameTiming, SinkError> {
-        self.pacer.wait();
         Ok(FrameTiming {
-            predicted_display_time: self.clock.now(),
+            predicted_display_time: self.pacer.wait(),
+            predicted_display_period_ns: self.pacer.interval_ns(),
         })
     }
 
@@ -62,7 +62,7 @@ pub fn run(
     mut snapshot: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     let mut sink = HeadlessSink {
-        pacer: Pacer::new(90_000),
+        pacer: Pacer::new(clock.clone(), 90_000),
         clock,
         snapshot: None,
     };
