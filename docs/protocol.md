@@ -330,6 +330,8 @@ Metadata:
 | 3 | field of view | fov | yes |
 | 4 | flags: bit 0 set for a keyframe | `u8` | yes |
 
+A server that paces to the client (section 7) sets the display time to a headset display time, and a client may hold the frame until then.
+
 Pose, 28 bytes, after `XrPosef`:
 
 | Offset | Size | Field |
@@ -421,7 +423,7 @@ Haptics, after `XrHapticVibration`:
 
 ## 7. Feedback
 
-The client sends at least one feedback datagram per received frame, and one display timing record per frame it composes. The body is a record list.
+The client sends at least one feedback datagram per received frame, and, to servers of version 0.1 or later, one display timing record per frame it composes. The body is a record list.
 
 | Tag | Record | Length |
 |---|---|---|
@@ -464,7 +466,7 @@ Display timing describes one frame of the client's render loop, after `XrFrameSt
 | 8 | 8 | predicted display period in ns, `i64` |
 | 16 | 8 | latch time: when the client took the newest decoded frame of each eye for this display time, `XrTime` |
 
-A decoded frame can be shown at a display time only if its decode ended before that display time's latch. Later frames of the render loop follow at multiples of the period. The server paces the app so that both eyes of a frame are decoded before a latch, and sets the frame's predicted display time (section 5.3) to that latch's display time.
+A decoded frame can be shown at a display time only if its decode ended before that display time's latch. Later frames of the render loop follow at multiples of the period. The server paces the app so that both eyes of a frame are decoded before a latch, and sets the frame's predicted display time (section 5.3) to that latch's display time. The server ignores a record whose period is outside 1 ms to 100 ms, or whose display time or latch time is more than one second from the server's clock after clock sync.
 
 ## 8. Clock sync
 
