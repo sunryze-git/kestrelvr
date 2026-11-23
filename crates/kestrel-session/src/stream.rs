@@ -49,20 +49,42 @@ const IDLE_POLL: Duration = Duration::from_millis(500);
     about = "KestrelVR session: Monado's OpenXR service streaming to one headset"
 )]
 struct Args {
-    /// TCP address headsets connect to; UDP binds a free port on the same IP.
+    /// TCP address headsets connect to. UDP binds the same IP.
     #[arg(long, env = "KESTREL_LISTEN", default_value_t = SocketAddr::from((Ipv4Addr::UNSPECIFIED, DEFAULT_PORT)))]
     listen: SocketAddr,
+    /// UDP port to bind; 0 picks a free one.
+    #[arg(long, env = "KESTREL_UDP_PORT", default_value_t = 0)]
+    udp_port: u16,
+    /// UDP port named to headsets instead of the bound one, for port
+    /// forwarding or relays.
+    #[arg(long, env = "KESTREL_ADVERTISE_UDP_PORT")]
+    advertise_udp_port: Option<u16>,
 }
 
-/// Binds the server headsets connect to, on `--listen` or `KESTREL_LISTEN`.
+/// Binds the server headsets connect to, as the command line or the
+/// environment says.
 ///
 /// # Errors
 ///
 /// Fails if the sockets cannot be bound.
 pub fn bind() -> Result<Server> {
-    let args = Args::parse();
-    Server::bind(server_config(args.listen))
-        .with_context(|| format!("cannot listen on {}", args.listen))
+    bind_with(&Args::parse())
+}
+
+fn bind_with(args: &Args) -> Result<Server> {
+    let mut config = server_config(args.listen);
+    config.udp_port = args.udp_port;
+    config.advertised_udp_port = args.advertise_udp_port;
+    let server = Server::bind(config).with_context(|| {
+        format!(
+            "cannot listen on {} and UDP port {}",
+            args.listen, args.udp_port
+        )
+    })?;
+    if let Some(port) = args.advertise_udp_port {
+        info!("naming UDP port {port} to headsets");
+    }
+    Ok(server)
 }
 
 fn server_config(listen: SocketAddr) -> ServerConfig {
@@ -463,6 +485,31 @@ mod tests {
             .expect("frame arrives");
         assert_eq!(frame.frame_index, 0);
         assert!(!REPLACED_STOPPED.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn headsets_send_to_the_advertised_udp_port() {
+        let udp = UdpProxy::new(2).expect("UDP relay binds");
+        let relay_port = udp.client_side().port().to_string();
+        let args = Args::try_parse_from([
+            "kestrel-session",
+            "--listen",
+            "127.0.0.1:0",
+            "--advertise-udp-port",
+            &relay_port,
+        ])
+        .expect("arguments parse");
+        let server = bind_with(&args).expect("server binds");
+        udp.set_server(server.udp_addr());
+        let (client, _receivers) =
+            Client::connect(client_config(server.local_addr())).expect("client starts");
+        udp.set_client(client.local_udp_addr());
+        let stream = Stream::start(server, || {}).expect("stream starts");
+        // Clock sync answers are the client's first datagrams.
+        wait_until("a clock sync through the relay", || {
+            stream.session().clock_offset().is_some()
+        });
+        assert!(udp.upstream_stats().forwarded > 0);
     }
 
     static CLOSED_STOPPED: AtomicBool = AtomicBool::new(false);

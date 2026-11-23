@@ -62,6 +62,25 @@ nix develop --command env XR_RUNTIME_JSON=$PWD/build/session/openxr_kestrel-dev.
 
 The session refuses to start while another one holds `$XDG_RUNTIME_DIR/kestrel.pid`. `--snapshot` saves the last decoded image of each eye as `left.ppm` and `right.ppm`. `hello_xr` quits on any input or EOF on stdin, so a scripted run keeps its stdin open, as in [spikes/monado.md](spikes/monado.md). Without `--frames`, the client streams until it is stopped.
 
+| Flag | Environment | Effect |
+|---|---|---|
+| `--listen ADDR` | `KESTREL_LISTEN` | TCP address headsets connect to (default `0.0.0.0:9770`). UDP binds the same IP. |
+| `--udp-port PORT` | `KESTREL_UDP_PORT` | UDP port to bind instead of a free one. |
+| `--advertise-udp-port PORT` | `KESTREL_ADVERTISE_UDP_PORT` | Name this UDP port to headsets instead of the bound one, for port forwarding or relays. |
+
+### Impaired links
+
+`crates/kestrel-netsim/examples/relay.rs` puts a TCP and a UDP relay between the client and the session. The session binds a fixed UDP port so that the relay can be started first:
+
+```sh
+nix develop --command cargo run --release -p kestrel-netsim --example relay -- \
+  --server-tcp 127.0.0.1:9770 --server-udp 127.0.0.1:9771 --seconds 60 --loss 0.01 --both-directions
+nix develop --command build/session/kestrel-session --listen 127.0.0.1:9770 --udp-port 9771 --advertise-udp-port <port the relay printed>
+nix develop --command target/release/kestrel-client <arguments the relay printed> --headless
+```
+
+The session names the relay's UDP port to the client, and the client names the relay's other UDP port to the session, so datagrams in both directions pass through the relay. `--both-directions` impairs both; without it, only datagrams from the session are impaired. The relay prints how many datagrams it forwarded and dropped in each direction.
+
 ## Telemetry
 
 Every 5 s the session logs p50 and p99 in milliseconds of each stage, frames per second and the bitrate of both eyes:
