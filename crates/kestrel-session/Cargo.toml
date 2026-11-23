@@ -13,6 +13,7 @@ crate-type = ["staticlib"]
 [dependencies]
 anyhow.workspace = true
 ash.workspace = true
+clap = { workspace = true, features = ["env"] }
 cxx.workspace = true
 glam.workspace = true
 kestrel-encode.workspace = true

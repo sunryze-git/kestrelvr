@@ -33,6 +33,16 @@ pub struct EyeFrame {
     pub bytes: usize,
 }
 
+/// When the client passed its stages for one frame, converted to the
+/// server's monotonic clock.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ClientTimes {
+    /// Every shard needed was received and the frame reassembled.
+    pub received_ns: Option<u64>,
+    pub decode_start_ns: Option<u64>,
+    pub decode_end_ns: Option<u64>,
+}
+
 /// Collects stage times and logs their percentiles every five seconds.
 #[derive(Debug)]
 pub struct Telemetry {
@@ -45,6 +55,7 @@ pub struct Telemetry {
     send: Vec<u64>,
     commit_to_sent: Vec<u64>,
     commit_to_received: Vec<u64>,
+    decode: Vec<u64>,
     commit_to_decoded: Vec<u64>,
     /// Frame index and commit time of recently sent frames, a ring per eye.
     sent: [[Option<(u32, u64)>; SENT_FRAMES]; 2],
@@ -64,6 +75,7 @@ impl Telemetry {
             send: samples(),
             commit_to_sent: samples(),
             commit_to_received: samples(),
+            decode: samples(),
             commit_to_decoded: samples(),
             sent: [[None; SENT_FRAMES]; 2],
         }
@@ -91,19 +103,21 @@ impl Telemetry {
             Some((frame.frame_index, frame.commit_ns));
     }
 
-    /// Records when the client reassembled a frame, from its feedback,
-    /// converted to server time.
-    pub fn record_received(&mut self, eye: Eye, frame_index: u32, at_ns: u64) {
-        if let Some(commit_ns) = self.commit_ns(eye, frame_index) {
-            self.commit_to_received
-                .push(at_ns.saturating_sub(commit_ns));
+    /// Records the client's stage times for a frame, from its feedback.
+    pub fn record_client(&mut self, eye: Eye, frame_index: u32, times: ClientTimes) {
+        if let (Some(start), Some(end)) = (times.decode_start_ns, times.decode_end_ns) {
+            self.decode.push(end.saturating_sub(start));
         }
-    }
-
-    /// Records when the client finished decoding a frame, in server time.
-    pub fn record_decoded(&mut self, eye: Eye, frame_index: u32, at_ns: u64) {
-        if let Some(commit_ns) = self.commit_ns(eye, frame_index) {
-            self.commit_to_decoded.push(at_ns.saturating_sub(commit_ns));
+        let Some(commit_ns) = self.commit_ns(eye, frame_index) else {
+            return;
+        };
+        if let Some(received_ns) = times.received_ns {
+            self.commit_to_received
+                .push(received_ns.saturating_sub(commit_ns));
+        }
+        if let Some(decoded_ns) = times.decode_end_ns {
+            self.commit_to_decoded
+                .push(decoded_ns.saturating_sub(commit_ns));
         }
     }
 
@@ -141,6 +155,7 @@ impl Telemetry {
             send = %Percentiles::of(&mut self.send),
             commit_to_sent = %Percentiles::of(&mut self.commit_to_sent),
             commit_to_received = %Percentiles::of(&mut self.commit_to_received),
+            decode = %Percentiles::of(&mut self.decode),
             commit_to_decoded = %Percentiles::of(&mut self.commit_to_decoded),
             "stream timing, p50/p99 in ms"
         );
@@ -156,6 +171,7 @@ impl Telemetry {
             &mut self.send,
             &mut self.commit_to_sent,
             &mut self.commit_to_received,
+            &mut self.decode,
             &mut self.commit_to_decoded,
         ] {
             series.clear();
@@ -205,6 +221,14 @@ mod tests {
         }
     }
 
+    fn decoded(start_ns: u64, end_ns: u64) -> ClientTimes {
+        ClientTimes {
+            received_ns: None,
+            decode_start_ns: Some(start_ns),
+            decode_end_ns: Some(end_ns),
+        }
+    }
+
     #[test]
     fn percentiles_pick_the_nearest_rank_below() {
         let mut samples: Vec<u64> = (1..=100).rev().collect();
@@ -222,16 +246,24 @@ mod tests {
         let mut telemetry = Telemetry::new(0);
         telemetry.record(&frame(Eye::Left, 7, 1_000_000));
         telemetry.record(&frame(Eye::Right, 7, 1_200_000));
-        telemetry.record_decoded(Eye::Right, 7, 9_200_000);
-        telemetry.record_received(Eye::Left, 7, 4_000_000);
-        // Unknown and overwritten frame indexes are ignored.
-        telemetry.record_decoded(Eye::Left, 8, 9_000_000);
+        telemetry.record_client(Eye::Right, 7, decoded(8_000_000, 9_200_000));
+        telemetry.record_client(
+            Eye::Left,
+            7,
+            ClientTimes {
+                received_ns: Some(4_000_000),
+                ..ClientTimes::default()
+            },
+        );
+        // Unknown and overwritten frame indexes count only for decode time.
+        telemetry.record_client(Eye::Left, 8, decoded(8_500_000, 9_000_000));
         let wrapped = 7 + u32::try_from(SENT_FRAMES).unwrap();
         telemetry.record(&frame(Eye::Left, wrapped, 2_000_000));
-        telemetry.record_decoded(Eye::Left, 7, 9_000_000);
+        telemetry.record_client(Eye::Left, 7, decoded(8_000_000, 9_000_000));
 
         assert_eq!(telemetry.commit_to_decoded, [8_000_000]);
         assert_eq!(telemetry.commit_to_received, [3_000_000]);
+        assert_eq!(telemetry.decode, [1_200_000, 500_000, 1_000_000]);
         assert_eq!(telemetry.frames, 2);
     }
 
@@ -244,7 +276,7 @@ mod tests {
         telemetry.report_if_due(REPORT_INTERVAL_NS);
         assert_eq!(telemetry.frames, 0);
         assert_eq!(telemetry.commit_to_sent, Vec::<u64>::new());
-        telemetry.record_decoded(Eye::Left, 1, 5_000_000);
+        telemetry.record_client(Eye::Left, 1, decoded(4_000_000, 5_000_000));
         assert_eq!(telemetry.commit_to_decoded, [4_000_000]);
     }
 }

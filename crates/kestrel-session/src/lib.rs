@@ -1,28 +1,59 @@
 //! Rust core of the per-connection `kestrel-session` process.
 //!
 //! The C++ Monado layer in `server/monado/` links this crate as a static
-//! library and calls it through the `cxx` bridge below.
+//! library and calls it through the `cxx` bridge below. The process serves
+//! one headset, so the session lives in process-wide state that the bridge
+//! functions share.
 
+use std::any::Any;
 use std::io::{self, IsTerminal};
-use std::sync::{Mutex, PoisonError};
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use anyhow::{Context, Result, anyhow};
 use tracing::level_filters::LevelFilter;
+use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
+mod encode;
 pub mod pose;
+mod stream;
 pub mod telemetry;
 pub mod vulkan;
 
+use encode::EyeEncoders;
+use kestrel_transport::Server;
 use pose::PoseHistory;
+use stream::Stream;
+use vulkan::{MonadoQueueLock, Vulkan};
 
 #[cxx::bridge(namespace = "kestrel")]
-pub(crate) mod ffi {
+mod ffi {
     /// A pose in Monado's tracking space: Y up, -Z forward, meters.
-    #[derive(Debug, PartialEq)]
+    #[derive(Debug, Clone, Copy, PartialEq)]
     struct Pose {
         /// Unit quaternion as `[x, y, z, w]`.
         orientation: [f32; 4],
         position: [f32; 3],
+    }
+
+    /// Angles of a view's edges in radians, as `XrFovf`.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    #[allow(clippy::struct_field_names)]
+    struct Fov {
+        angle_left: f32,
+        angle_right: f32,
+        angle_up: f32,
+        angle_down: f32,
+    }
+
+    /// What the headset streams. Monado's HMD and compositor are set up
+    /// from it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct StreamConfig {
+        eye_width: u32,
+        eye_height: u32,
+        refresh_millihertz: u32,
     }
 
     /// The Vulkan handles Monado's `vk_init_from_given` takes. Handles are
@@ -40,33 +71,140 @@ pub(crate) mod ffi {
         device_uuid: [u8; 16],
     }
 
+    /// One eye of a committed projection layer: a layer of a swapchain image
+    /// on the session's device.
+    #[derive(Debug, Clone, Copy)]
+    struct EyeImage {
+        image: u64,
+        /// `VkFormat`.
+        format: i32,
+        width: u32,
+        height: u32,
+        array_layer: u32,
+        /// `VkImageLayout` the image is in.
+        layout: i32,
+        /// The view pose the app rendered with.
+        pose: Pose,
+        fov: Fov,
+    }
+
+    /// A frame Monado's compositor hands over, left eye first.
+    #[derive(Debug, Clone, Copy)]
+    struct Frame {
+        eyes: [EyeImage; 2],
+        /// Predicted display time on Monado's monotonic clock.
+        display_time_ns: i64,
+    }
+
+    unsafe extern "C++" {
+        include!(<pthread.h>);
+
+        #[namespace = ""]
+        type pthread_mutex_t;
+    }
+
     extern "Rust" {
-        /// Sets up logging and starts the Rust core. Monado calls this once,
-        /// when it creates the instance.
-        fn start_session();
+        /// Sets up logging, listens for a headset and waits until one starts
+        /// a session. Monado calls this once, when it creates the instance.
+        fn start_session() -> Result<StreamConfig>;
+
+        /// Creates the Vulkan instance and device that Monado's compositor
+        /// and the encoders share.
+        fn create_vulkan_device() -> Result<VulkanDevice>;
+
+        /// Creates one encoder per eye on the shared device, with the mutex
+        /// Monado guards its main queue with.
+        ///
+        /// # Safety
+        ///
+        /// `main_queue_mutex` must be initialized and outlive the session.
+        unsafe fn start_encoders(main_queue_mutex: *mut pthread_mutex_t) -> Result<()>;
+
+        /// Encodes both eyes of `frame` and returns once the GPU has read
+        /// the images; sending happens afterwards. The images must stay
+        /// unmodified until this returns. Does nothing while the headset is
+        /// away.
+        fn submit_frame(frame: &Frame) -> Result<()>;
 
         /// Head pose predicted for `at_timestamp_ns` on Monado's monotonic
         /// clock. Monado calls this concurrently from its IPC client threads
         /// and the compositor thread.
         fn predicted_head_pose(at_timestamp_ns: i64) -> Pose;
+
+        /// Stops the encoders, destroys the Vulkan device and closes the
+        /// stream. Monado must no longer use the device.
+        fn end_session();
     }
 }
 
 /// Head poses the headset reported, behind the lock Monado's threads share.
 static HEAD_POSES: Mutex<PoseHistory> = Mutex::new(PoseHistory::new());
 
-fn start_session() {
-    let filter = EnvFilter::builder()
-        .with_default_directive(LevelFilter::INFO.into())
-        .from_env_lossy();
-    // Fails only if a subscriber is already installed, which is fine.
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(io::stderr)
-        .with_ansi(io::stderr().is_terminal())
-        .try_init()
-        .ok();
-    tracing::info!(version = env!("CARGO_PKG_VERSION"), "Rust core started");
+static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+
+/// Everything the session owns. Fields drop in order: the encoders before
+/// the device they run on, and the stream before its server.
+#[derive(Debug)]
+struct Session {
+    encoders: Option<EyeEncoders>,
+    vulkan: Option<Vulkan>,
+    stream: Arc<Stream>,
+    _server: Server,
+}
+
+fn start_session() -> Result<ffi::StreamConfig> {
+    init_logging();
+    guarded(|| {
+        let (stream, server) = Stream::start()?;
+        let config = stream.config();
+        *session() = Some(Session {
+            encoders: None,
+            vulkan: None,
+            stream: Arc::new(stream),
+            _server: server,
+        });
+        Ok(config)
+    })
+}
+
+fn create_vulkan_device() -> Result<ffi::VulkanDevice> {
+    guarded(|| {
+        let mut session = session();
+        let session = session.as_mut().context("the session has not started")?;
+        let vulkan = Vulkan::new()?;
+        let handles = vulkan.handles();
+        session.vulkan = Some(vulkan);
+        Ok(handles)
+    })
+}
+
+unsafe fn start_encoders(main_queue_mutex: *mut ffi::pthread_mutex_t) -> Result<()> {
+    guarded(|| {
+        let mut session = session();
+        let session = session.as_mut().context("the session has not started")?;
+        let vulkan = session
+            .vulkan
+            .as_ref()
+            .context("the Vulkan device has not been created")?;
+        // SAFETY: the caller guarantees the mutex is initialized and outlives
+        // the session, which owns the encoders and the device.
+        let lock = unsafe { MonadoQueueLock::new(main_queue_mutex.cast()) }?;
+        let device = vulkan.encode_device(Arc::new(lock))?;
+        session.encoders = Some(EyeEncoders::start(&device, &session.stream)?);
+        Ok(())
+    })
+}
+
+fn submit_frame(frame: &ffi::Frame) -> Result<()> {
+    guarded(|| {
+        let session = session();
+        let session = session.as_ref().context("the session has ended")?;
+        let encoders = session
+            .encoders
+            .as_ref()
+            .context("the encoders have not started")?;
+        encoders.encode(frame)
+    })
 }
 
 fn predicted_head_pose(at_timestamp_ns: i64) -> ffi::Pose {
@@ -77,5 +215,75 @@ fn predicted_head_pose(at_timestamp_ns: i64) -> ffi::Pose {
     ffi::Pose {
         orientation: pose.orientation,
         position: pose.position,
+    }
+}
+
+fn end_session() {
+    let ended = guarded(|| {
+        let taken = session().take();
+        if let Some(session) = taken {
+            session.stream.end();
+            drop(session);
+            info!("session ended");
+        }
+        Ok(())
+    });
+    if let Err(error) = ended {
+        error!("{error:#}");
+    }
+}
+
+fn session() -> MutexGuard<'static, Option<Session>> {
+    SESSION.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Runs `body`, turning a panic into an error, so that no panic unwinds into
+/// Monado.
+fn guarded<T>(body: impl FnOnce() -> Result<T>) -> Result<T> {
+    panic::catch_unwind(AssertUnwindSafe(body)).unwrap_or_else(|payload| {
+        Err(anyhow!(
+            "the Rust core panicked: {}",
+            panic_message(&*payload)
+        ))
+    })
+}
+
+fn panic_message(payload: &(dyn Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("unknown cause")
+}
+
+fn init_logging() {
+    let filter = EnvFilter::builder()
+        .with_default_directive(LevelFilter::INFO.into())
+        .from_env_lossy();
+    // Fails only if a subscriber is already installed, which is fine.
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(io::stderr)
+        .with_ansi(io::stderr().is_terminal())
+        .try_init()
+        .ok();
+    info!(version = env!("CARGO_PKG_VERSION"), "Rust core started");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panics_become_errors() {
+        let error = guarded::<()>(|| panic!("boom")).expect_err("a panic is an error");
+        assert_eq!(error.to_string(), "the Rust core panicked: boom");
+        let index = 3;
+        let error = guarded::<()>(|| panic!("index {index} out of range"))
+            .expect_err("a panic is an error");
+        assert_eq!(
+            error.to_string(),
+            "the Rust core panicked: index 3 out of range"
+        );
     }
 }

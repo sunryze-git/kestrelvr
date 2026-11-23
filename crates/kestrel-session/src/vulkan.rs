@@ -18,8 +18,27 @@ const API_VERSION: u32 = vk::API_VERSION_1_3;
 /// Encode queues to create: one per eye, each with its own lock.
 const MAX_ENCODE_QUEUES: u32 = 2;
 
-/// Monado shares swapchain images with apps as opaque fds.
-const MONADO_DEVICE_EXTENSIONS: [&CStr; 1] = [khr::external_memory_fd::NAME];
+/// What Monado's compositor helpers require. Monado loads the functions of
+/// promoted extensions by their KHR names, which the loader only resolves
+/// when the extension is enabled.
+const MONADO_INSTANCE_EXTENSIONS: [&CStr; 4] = [
+    khr::external_fence_capabilities::NAME,
+    khr::external_memory_capabilities::NAME,
+    khr::external_semaphore_capabilities::NAME,
+    khr::get_physical_device_properties2::NAME,
+];
+
+/// As above. Monado shares swapchain images with apps as opaque fds.
+const MONADO_DEVICE_EXTENSIONS: [&CStr; 8] = [
+    khr::dedicated_allocation::NAME,
+    khr::external_fence::NAME,
+    khr::external_memory::NAME,
+    khr::external_memory_fd::NAME,
+    khr::external_semaphore::NAME,
+    khr::get_memory_requirements2::NAME,
+    khr::image_format_list::NAME,
+    khr::timeline_semaphore::NAME,
+];
 
 /// Monado uses these for app fences and semaphores when present.
 const OPTIONAL_DEVICE_EXTENSIONS: [&CStr; 2] = [
@@ -80,14 +99,13 @@ impl Vulkan {
         let app_info = vk::ApplicationInfo::default()
             .application_name(c"kestrel-session")
             .api_version(API_VERSION);
+        let extensions = MONADO_INSTANCE_EXTENSIONS.map(CStr::as_ptr);
+        let instance_info = vk::InstanceCreateInfo::default()
+            .application_info(&app_info)
+            .enabled_extension_names(&extensions);
         // SAFETY: the create info and what it points to live until the call returns.
-        let instance = unsafe {
-            entry.create_instance(
-                &vk::InstanceCreateInfo::default().application_info(&app_info),
-                None,
-            )
-        }
-        .context("vkCreateInstance failed")?;
+        let instance = unsafe { entry.create_instance(&instance_info, None) }
+            .context("vkCreateInstance failed")?;
         match create_device(&instance) {
             Ok((chosen, device)) => {
                 // SAFETY: the physical device belongs to the instance.
