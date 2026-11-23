@@ -7,9 +7,11 @@ The client is split as [architecture.md](architecture.md) section 7 describes. `
 Run inside the dev shell, in release builds for timing work:
 
 ```sh
-cargo run --release -p kestrel-test-server -- --listen 127.0.0.1:9870
-cargo run --release -p kestrel-client-linux -- 127.0.0.1:9870 --motion
+cargo run --release -p kestrel-test-server -- --listen 127.0.0.1:9870 --pair
+cargo run --release -p kestrel-client-linux -- 127.0.0.1:9870 --motion --pair
 ```
+
+The first run pairs: the client prints `Pairing code: 483 920. Enter it on the PC.`, the window shows the code, and the test server asks for it on standard input. Both keep the other's key in their key store ([security.md](security.md), "Keys on disk"), and later runs leave out `--pair`. A client that has not paired with the address it was given exits with an error that names the `--pair` command. `KESTREL_CONFIG_DIR` points either program at another key directory.
 
 `kestrel-client <HOST:PORT> [flags]`:
 
@@ -22,10 +24,11 @@ cargo run --release -p kestrel-client-linux -- 127.0.0.1:9870 --motion
 | `--motion` | Turn the head 0.35 rad to each side over 8 s instead of holding it still. |
 | `--udp-port PORT` | Bind this local UDP port instead of a free one. |
 | `--advertise-udp-port PORT` | Name this UDP port to the server, for port forwarding or relays. |
+| `--pair` | Pair with the server first. The server's key is stored under `HOST:PORT` as given. |
 
 In the window, dragging with the left mouse button turns the head, on top of `--motion`. The client keeps reconnecting until it is stopped.
 
-`kestrel-test-server` takes `--listen` (default `0.0.0.0:9870`), `--size` (default `1832x1920`), `--refresh` in Hz (90), `--bitrate` in Mbit/s per eye (30) and `--corrupt-frame INDEX`, which sends that left-eye frame cut to 8 bytes. The content scrolls on its own and moves with the head pose the client sends. The left eye is tinted warm and the right eye cool.
+`kestrel-test-server` takes `--pair`, `--listen` (default `0.0.0.0:9870`), `--size` (default `1832x1920`), `--refresh` in Hz (90), `--bitrate` in Mbit/s per eye (30) and `--corrupt-frame INDEX`, which sends that left-eye frame cut to 8 bytes. The content scrolls on its own and moves with the head pose the client sends. The left eye is tinted warm and the right eye cool.
 
 ## Core loop
 
@@ -36,7 +39,7 @@ In the window, dragging with the left mouse button turns the head, on top of `--
 
 `Client::run_frame` is one iteration of the render loop, in the order an OpenXR loop needs:
 
-1. Apply transport events. `Connected` restarts both decoders with the session's codec, since each eye restarts at a keyframe. After a resume with the same codec and working decoders they keep running instead: the transport passes on the resumed stream's keyframe as soon as it arrives, often before the render loop sees the event, and restarted decoders would not get it. `LinkLost` sets the state to `Reconnecting`; the transport reconnects and resumes in the background. `Closed` stops the decoders and makes this and every later call return `Error::Closed`.
+1. Apply transport events. `Connected` restarts both decoders with the session's codec, since each eye restarts at a keyframe. After a resume with the same codec and working decoders they keep running instead: the transport passes on the resumed stream's keyframe as soon as it arrives, often before the render loop sees the event, and restarted decoders would not get it. `PairingCode` sets the state to `Pairing` with the code to show, and `Paired` back to `Connecting`. `LinkLost` sets the state to `Reconnecting`; the transport reconnects and resumes in the background. `Closed` stops the decoders and makes this and every later call return `Error::Closed`.
 2. `wait_frame`.
 3. Take the newest decoded frame of each eye. An eye with nothing new shows its previous frame, which stays alive until a newer frame of that eye has been presented, so a GPU sink can keep sampling it.
 4. `present`, then send each new frame's stage times with `send_frame_times`: first shard received, reassembled, decode start and end, composited, and the predicted display time.
@@ -52,7 +55,7 @@ Latency is the display time of the presentation minus the display time the serve
 
 ## Desktop window
 
-winit runs the event loop on the main thread. The render loop runs on its own thread and draws with softbuffer. The window shows the two eyes side by side, scaled to fit, above a status bar with the connection state, the server address, frames per second, mean decode time, latency and missing frames over the last second. Without frames, the middle of the window says what the client is doing: connecting, waiting for the first keyframe, reconnecting after a lost link, or why it stopped.
+winit runs the event loop on the main thread. The render loop runs on its own thread and draws with softbuffer. The window shows the two eyes side by side, scaled to fit, above a status bar with the connection state, the server address, frames per second, mean decode time, latency and missing frames over the last second. Without frames, the middle of the window says what the client is doing: connecting, showing the pairing code to enter on the PC, waiting for the first keyframe, reconnecting after a lost link, or why it stopped.
 
 NV12 to RGB conversion runs on the CPU (BT.709 full range, the colour space `kestrel-encode` signals). Each window pixel averages a 2x2 luma block at its source position, so the cost follows the window size, and the work is split over up to 8 threads. Release build, Ryzen 7 7800X3D, one 1832x1920 eye:
 
@@ -73,6 +76,7 @@ Headless against the test server on loopback, release build: 90 presented frames
 ## Tests
 
 - `crates/kestrel-client/tests/loopback.rs` runs the core against a `kestrel-transport` server with a stand-in decoder: frame times and poses reach the server, a decoder error sends an `IdrRequest` and decoding resumes at the next keyframe, and the session resumes after the TCP connection is cut, also when the decoders take the resumed stream's keyframe before the render loop handles the resume. Decoders restarted for a codec change after the new keyframe has passed ask for another. These run with plain `cargo test`.
+- `crates/kestrel-client-linux/tests/pairing.rs` runs the `kestrel-client` binary against a `kestrel-transport` server: without a stored key it exits and names `--pair`, and with `--pair` it prints a code that, entered on the server side, leaves each side's key in the other's store. It needs no GPU.
 - `crates/kestrel-client-linux/tests/loopback.rs` runs the `kestrel-client` binary headless against `kestrel-test-server` through `kestrel-netsim` relays. They need a GPU with Vulkan Video H.265 encode, so they are ignored by default:
 
   ```sh

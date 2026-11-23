@@ -4,7 +4,7 @@
 
 ## Startup
 
-1. Monado's `ipc_server_main` calls `xrt_instance_create`, which calls `start_session`. The Rust core listens on `--listen` or `KESTREL_LISTEN` (default `0.0.0.0:9770`, `kestrel_proto::DEFAULT_PORT`) and blocks until a headset starts a session. The stream is H.265 at the eye size from the headset's `Hello` rounded down to even numbers (1832x1920 if it reports none), 90 Hz and a fixed 50 Mbit/s per eye.
+1. Monado's `ipc_server_main` calls `xrt_instance_create`, which calls `start_session`. The Rust core opens the key store ([security.md](security.md), "Keys on disk"), listens on `--listen` or `KESTREL_LISTEN` (default `0.0.0.0:9770`, `kestrel_proto::DEFAULT_PORT`) and blocks until a headset starts a session. The stream is H.265 at the eye size from the headset's `Hello` rounded down to even numbers (1832x1920 if it reports none), 90 Hz and a fixed 50 Mbit/s per eye.
 2. `create_system` builds the HMD with that eye size and refresh rate, and the system compositor: Monado's `comp_multi` on top of `kestrel::create_system_compositor` (`compositor.cpp`), a `comp_base` target.
 3. The compositor calls `create_vulkan_device`. Rust creates a Vulkan 1.3 instance and device with `ash` (`vulkan.rs`) on a GPU with a graphics and compute family and an H.265 encode family, with the extensions Monado's compositor helpers load by their KHR names. C++ passes the handles to `vk_init_from_given` and calls `start_encoders` with the main queue's mutex, which becomes the encoders' `QueueLock`.
 4. Monado creates its IPC socket, `$XDG_RUNTIME_DIR/kestrel_comp_ipc`, and apps can connect. The socket path must stay under 108 bytes.
@@ -57,11 +57,11 @@ Every bridge function catches panics and returns them as errors. The C++ layer c
 
 ## Running
 
-Build as in [spikes/monado.md](spikes/monado.md), then start the session, a client and an app, in that order:
+Build as in [spikes/monado.md](spikes/monado.md), then start the session, a client and an app, in that order. The first time, pair the client: start the session with `--pair` and the client with `--pair`, and type the code the client prints at the session's prompt ([security.md](security.md), "Pairing on the PC"). Later runs leave out `--pair`:
 
 ```sh
-nix develop --command build/session/kestrel-session
-nix develop --command cargo run --release -p kestrel-client-linux -- 127.0.0.1:9770 --headless --frames 900 --snapshot /tmp
+nix develop --command build/session/kestrel-session --pair
+nix develop --command cargo run --release -p kestrel-client-linux -- 127.0.0.1:9770 --pair --headless --frames 900 --snapshot /tmp
 nix develop --command env XR_RUNTIME_JSON=$PWD/build/session/openxr_kestrel-dev.json hello_xr -g Vulkan2 -ff Hmd -vc Stereo
 ```
 
@@ -72,6 +72,8 @@ Monado is built without libbsd, so it writes no pid file. A second session in th
 | `--listen ADDR` | `KESTREL_LISTEN` | TCP address headsets connect to (default `0.0.0.0:9770`). UDP binds the same IP. |
 | `--udp-port PORT` | `KESTREL_UDP_PORT` | UDP port to bind instead of a free one. |
 | `--advertise-udp-port PORT` | `KESTREL_ADVERTISE_UDP_PORT` | Name this UDP port to headsets instead of the bound one, for port forwarding or relays. |
+| `--pair` | | Accept one pairing request and read its code from standard input. |
+| | `KESTREL_CONFIG_DIR` | Key store directory instead of `$XDG_CONFIG_HOME/kestrelvr`. Session and client may share one, since their files differ. |
 
 ### Impaired links
 
@@ -105,20 +107,20 @@ Client times are converted with the clock sync offset. Windows without frames ar
 
 ## Measurements
 
-One run on an RX 9070 XT (RADV, Mesa 26.3.1): `hello_xr` against the session, and `kestrel-client --headless --motion --frames 900` on the same machine, which turns the head so that every frame changes. Both eyes decoded all 900 frames; 1798 of 1802 were presented and 4 superseded at startup. The snapshots show `hello_xr`'s cubes on its grey-blue background in both eyes. The session's second 5 s window:
+One run on an RX 9070 XT (RADV, Mesa 26.3.1): `hello_xr` against the session, and `kestrel-client --headless --motion --frames 2700` on the same machine, paired beforehand, which turns the head so that every frame changes. Both eyes decoded all 2700 frames; 2697 per eye were presented and 4 superseded at startup. The session's second 5 s window:
 
 | Stage | p50 | p99 |
 |---|---|---|
-| `submit_frame` to encode start | 0.01 ms | 0.01 ms |
-| Encode, first eye on the queue | 1.59 ms | 3.09 ms |
-| Encode, second eye on the queue | 3.05 ms | 3.09 ms |
+| `submit_frame` to encode start | 0.01 ms | 0.02 ms |
+| Encode, first eye on the queue | 1.60 ms | 3.09 ms |
+| Encode, second eye on the queue | 3.04 ms | 3.10 ms |
 | GPU encode | 1.45 ms | 1.45 ms |
-| Send | 0.03 ms | 0.06 ms |
-| `submit_frame` to client reassembled | 1.69 ms | 3.14 ms |
-| Client decode (libavcodec, software) | 2.11 ms | 3.00 ms |
-| `submit_frame` to client decode end | 4.91 ms | 6.07 ms |
+| Send, including encryption | 0.04 ms | 0.08 ms |
+| `submit_frame` to client reassembled | 1.72 ms | 3.16 ms |
+| Client decode (libavcodec, software) | 2.05 ms | 2.76 ms |
+| `submit_frame` to client decode end | 4.72 ms | 5.81 ms |
 
-90.2 frames per second per eye, 8 Mbit/s for both eyes. From the client's records of all 900 frames, decode end to present took 2.96 ms at p50 and 4.51 ms at p99; the headless client presents at its own 90 Hz tick.
+90.0 frames per second per eye, 7.9 Mbit/s for both eyes. From the client's records of all presented frames, decode end to present took 2.25 ms at p50 and 3.75 ms at p99; the headless client presents at its own 90 Hz tick.
 
 RADV exposes one encode queue, so the eyes share it and encode one after the other: whichever eye reaches the queue second waits for the first. The left and right rows swap from window to window.
 
