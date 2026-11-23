@@ -8,7 +8,9 @@ use kestrel_decode::{DecodeError, Decoder};
 use kestrel_proto::control::{Codec, Settings};
 use kestrel_proto::frame::FrameFlags;
 use kestrel_proto::input::InputRecord;
-use kestrel_transport::{ClientConfig, ClientEvent, CloseCause, Eye, ReceivedFrame, SessionInfo};
+use kestrel_transport::{
+    ClientConfig, ClientEvent, CloseCause, Eye, ReassemblyStats, ReceivedFrame, SessionInfo,
+};
 
 use crate::error::Error;
 use crate::pose::PoseSource;
@@ -111,6 +113,13 @@ impl Client {
     #[must_use]
     pub fn state(&self) -> &State {
         &self.state
+    }
+
+    /// What became of each eye's frames in the transport's reassembly, left
+    /// first.
+    #[must_use]
+    pub fn reassembly_stats(&self) -> [ReassemblyStats; 2] {
+        self.transport.reassembly_stats()
     }
 
     /// Records of the frames finished since the last call.
