@@ -105,6 +105,82 @@ The windowed `kestrel-client --motion` ran for 10 s against the session with `he
 
 Defect 2 was fixed on `phase1/transport-fixes`: the client restarted its decoders on resume and dropped the resumed stream's keyframe, so an eye stayed dark. The original report that the left eye presented at half rate was a misreading: the fps figure averages both eyes ([client.md](../client.md)), so one dark eye halves it.
 
+## Second results, 2026-11-23
+
+Run on `phase1/verify`, the merge of `phase1/session-fixes` and `phase1/transport-fixes` onto `main` (`223a5da`). The only merge conflict was in `docs/session.md`: the two branches each removed different bullets under "Not done", and the merge keeps neither. `Cargo.toml` and `Cargo.lock` merged without conflict. Hardware, toolchain and stream settings are as in the first section. The session was built with `cmake --build build/session` and the workspace with `cargo build --release --workspace`, both inside `nix develop`.
+
+### Changes under test
+
+- The session takes `--udp-port` and `--advertise-udp-port`, so the relay now sits on both UDP directions (`--both-directions`). The first section impaired only server to client.
+- A client process that replaces one that lost its link is accepted instead of stopping the session.
+- The client keeps its decoders across a resume and asks for a keyframe when a stream starts mid-stream.
+- The client counts frames complete, recovered from parity and lost in reassembly, per eye.
+- SIGTERM and SIGINT are handled in a signal thread.
+
+### Runs 1 and 2: 2700 frames per eye, relays in both directions
+
+Same scenarios, windows and median method as before. Every run used seed 1. `/run/user/1000/kestrel.pid` did not exist, because Monado is built without libbsd, so the check was for `kestrel_comp_ipc` and running sessions instead.
+
+| | Clean | 1% loss | 2% loss, 5-datagram bursts | 5 ms delay, 2 ms jitter |
+|---|---|---|---|---|
+| Session fps per eye | 90.0 | 90.0 | 90.1 | 90.0 |
+| Session Mbit/s, both eyes | 8.4 | 8.3 | 8.4 | 8.4 |
+| Frames presented, left/right | 2698/2698 | 2693/2689 | 2459/2449 | 2698/2698 |
+| Frames superseded, left/right | 2/2 | 3/3 | 81/84 | 2/2 |
+| Frames lost (gap), left/right | 0/0 | 4/8 | 160/167 | 0/0 |
+| Missing frames reported by the client | 0 | 12 | 327 | 0 |
+| Keyframes in the stream, left/right | 1/1 | 3/5 | 53/66 | 1/1 |
+| Reassembly complete, left/right | 2701/2701 | 2560/2547 | 2614/2609 | 456/502 |
+| Reassembly recovered from parity, left/right | 0/0 | 139/150 | 23/18 | 2244/2198 |
+| Reassembly lost, left/right | 0/0 | 2/4 | 66/76 | 0/0 |
+| Datagrams dropped, server to client | 0 of 35472 | 353 of 35297 | 636 of 35886 | 0 of 35501 |
+| Datagrams dropped, client to server | 0 of 14019 | 156 of 14000 | 197 of 13665 | 0 of 14013 |
+| Client exit status | 0 | 1 | 1 | 0 |
+
+| Stage, p50 / p99 ms | Clean | 1% loss | Bursts | Delay and jitter |
+|---|---|---|---|---|
+| `submit_frame` to encode start | 0.01 / 0.01 | 0.01 / 0.01 | 0.01 / 0.01 | 0.01 / 0.01 |
+| Encode, left eye | 3.04 / 3.08 | 3.05 / 3.09 | 3.04 / 3.09 | 1.61 / 3.07 |
+| Encode, right eye | 1.60 / 3.08 | 1.59 / 3.08 | 1.61 / 3.08 | 3.04 / 3.07 |
+| GPU encode | 1.45 / 1.46 | 1.45 / 1.45 | 1.45 / 1.46 | 1.45 / 1.45 |
+| Send | 0.03 / 0.06 | 0.03 / 0.06 | 0.03 / 0.06 | 0.03 / 0.06 |
+| `submit_frame` to last datagram sent | 1.69 / 3.13 | 1.68 / 3.14 | 1.68 / 3.14 | 1.68 / 3.12 |
+| `submit_frame` to client reassembled | 1.71 / 3.15 | 3.05 / 3.15 | 1.71 / 3.15 | 8.73 / 10.20 |
+| Client decode | 2.13 / 3.01 | 2.12 / 2.89 | 2.11 / 3.14 | 2.12 / 2.98 |
+| `submit_frame` to client decode end | 4.84 / 6.04 | 4.95 / 5.85 | 4.94 / 6.03 | 11.14 / 12.89 |
+
+The largest single-window p99 for app commit to decode was 6.26, 5.92, 6.13 and 13.00 ms. The client's first shard to reassembled took 0.01 ms at p50 and 0.04 ms at p99 in the clean run, and 1.17 ms and 1.85 ms (9.3 ms maximum) in the delay run.
+
+Compared with the first section:
+
+- The superseded count under loss fell from 398/356 and 488/481 to 3/3 and 81/84. This run did not isolate why.
+- With the same seed, the downstream relay again dropped 353 datagrams at 1% loss. At bursts it dropped 636 instead of 805, which is not explained here.
+- At 1% loss, 289 frames were completed from parity and 6 were lost in reassembly, so parity completed 289 of the 295 frames that needed it. At bursts, parity recovered 41 frames and 142 were lost, as expected when a burst of 5 exceeds the 10% parity.
+- Delay and jitter: the counter reports 4442 frames recovered from parity with no datagram dropped. Most likely parity completed frames whose data shards were late or reordered, but this run did not check that.
+
+### Run 3: link drop
+
+Direct connection with no relay, `hello_xr` running, client started with `--frames 2700` (restarted client: `--frames 1350`).
+
+| Case | Result |
+|---|---|
+| `kill -9` the client at 15 s, start a new client process 3 s later | The session logs `link lost`, then `a new headset replaced the one that lost its link`. The new client streamed 1350 frames per eye with 0 missing, exit status 0. The session and `hello_xr` kept running. No socket was left behind after the session was stopped with SIGTERM. |
+| `SIGSTOP` the client for 4 s, then `SIGCONT` | The session logs `link lost` (`Silent`), then `headset resumed` 2.4 s later. The client logs `resumed session`. Frames 1341 to 1480 were lost in both eyes (140 each, about 1.5 s), and the 1219 frames after that were presented in both eyes (1219 of 1220 per eye). The client exits 1 because `--frames` requires every frame. The session and `hello_xr` kept running. |
+
+### Defects fixed since the first section
+
+- Defect 1 (a restarted client process could not rejoin): not reproduced.
+- Defect 2 (one eye never presents after a resume): not reproduced.
+- Defect 3 (no UDP port to advertise): the session has the option and both directions were impaired.
+- Defect 4 (no FEC counters): the client reports them.
+
+### Remaining defects
+
+1. The session log at default level shows no keyframe request events, so the `IdrRequested` row of the first table is missing from this one.
+2. The recovered counter in the delay run does not say whether a frame was rebuilt from parity because a datagram was dropped or only because it arrived late. The row cannot be read as a loss measure under jitter.
+3. Defect 5 (leftover `kestrel_comp_ipc` when SIGTERM arrives during shutdown) was not retested. The sessions here exited on their own or on the first SIGTERM, and no socket remained.
+4. The stage tables and counters come from one run per scenario with one seed. The difference between the two sections' bursts is unexplained.
+
 ## Not covered
 
 - The client's NV12 conversion and window drawing were not timed separately.
