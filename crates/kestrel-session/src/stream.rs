@@ -391,6 +391,7 @@ fn client_times(times: &FrameTimes, clock: ClockOffset) -> ClientTimes {
         received_ns: server_ns(times.reassembled),
         decode_start_ns: server_ns(times.decode_start),
         decode_end_ns: server_ns(times.decode_end),
+        composited_ns: server_ns(times.composited),
     }
 }
 

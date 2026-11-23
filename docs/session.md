@@ -100,6 +100,7 @@ Every 5 s the session logs p50 and p99 in milliseconds of each stage, frames per
 | `commit_to_received` | `submit_frame` called | Client reassembled the frame |
 | `decode` | Client decode start | Client decode end |
 | `commit_to_decoded` | `submit_frame` called | Client decode end |
+| `commit_to_presented` | `submit_frame` called | Client composited the frame |
 
 Client times are converted with the clock sync offset. Windows without frames are not logged.
 

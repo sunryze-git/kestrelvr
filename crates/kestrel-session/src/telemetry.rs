@@ -41,6 +41,8 @@ pub struct ClientTimes {
     pub received_ns: Option<u64>,
     pub decode_start_ns: Option<u64>,
     pub decode_end_ns: Option<u64>,
+    /// Rendered into the headset's swapchain image.
+    pub composited_ns: Option<u64>,
 }
 
 /// Collects stage times and logs their percentiles every five seconds.
@@ -57,6 +59,7 @@ pub struct Telemetry {
     commit_to_received: Vec<u64>,
     decode: Vec<u64>,
     commit_to_decoded: Vec<u64>,
+    commit_to_presented: Vec<u64>,
     /// Frame index and commit time of recently sent frames, a ring per eye.
     sent: [[Option<(u32, u64)>; SENT_FRAMES]; 2],
 }
@@ -77,6 +80,7 @@ impl Telemetry {
             commit_to_received: samples(),
             decode: samples(),
             commit_to_decoded: samples(),
+            commit_to_presented: samples(),
             sent: [[None; SENT_FRAMES]; 2],
         }
     }
@@ -119,6 +123,10 @@ impl Telemetry {
             self.commit_to_decoded
                 .push(decoded_ns.saturating_sub(commit_ns));
         }
+        if let Some(composited_ns) = times.composited_ns {
+            self.commit_to_presented
+                .push(composited_ns.saturating_sub(commit_ns));
+        }
     }
 
     fn commit_ns(&self, eye: Eye, frame_index: u32) -> Option<u64> {
@@ -151,6 +159,7 @@ impl Telemetry {
             &mut self.commit_to_received,
             &mut self.decode,
             &mut self.commit_to_decoded,
+            &mut self.commit_to_presented,
         ] {
             series.clear();
         }
@@ -180,6 +189,7 @@ impl Telemetry {
             commit_to_received = %Percentiles::of(&mut self.commit_to_received),
             decode = %Percentiles::of(&mut self.decode),
             commit_to_decoded = %Percentiles::of(&mut self.commit_to_decoded),
+            commit_to_presented = %Percentiles::of(&mut self.commit_to_presented),
             "stream timing, p50/p99 in ms"
         );
     }
@@ -232,6 +242,7 @@ mod tests {
             received_ns: None,
             decode_start_ns: Some(start_ns),
             decode_end_ns: Some(end_ns),
+            composited_ns: None,
         }
     }
 
@@ -258,6 +269,7 @@ mod tests {
             7,
             ClientTimes {
                 received_ns: Some(4_000_000),
+                composited_ns: Some(10_000_000),
                 ..ClientTimes::default()
             },
         );
@@ -269,6 +281,7 @@ mod tests {
 
         assert_eq!(telemetry.commit_to_decoded, [8_000_000]);
         assert_eq!(telemetry.commit_to_received, [3_000_000]);
+        assert_eq!(telemetry.commit_to_presented, [9_000_000]);
         assert_eq!(telemetry.decode, [1_200_000, 500_000, 1_000_000]);
         assert_eq!(telemetry.frames, 2);
     }
