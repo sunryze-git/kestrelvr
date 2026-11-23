@@ -40,6 +40,8 @@ impl FrameMetadata {
     const VIEW_POSE: u16 = 2;
     const FOV: u16 = 3;
     const FLAGS: u16 = 4;
+    /// Four records with 4-byte headers and 8, 28, 16 and 1 value bytes.
+    const ENCODED_LEN: usize = 4 * 4 + 8 + Pose::LEN + 16 + 1;
 
     fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         let mut fields = FieldWriter::new(out);
@@ -108,6 +110,12 @@ pub struct FramePayload<'a> {
 }
 
 impl<'a> FramePayload<'a> {
+    /// Bytes [`encode`](Self::encode) appends: the frame length `F`.
+    #[must_use]
+    pub fn encoded_len(&self) -> usize {
+        FramePrefix::LEN + FrameMetadata::ENCODED_LEN + self.bitstream.len()
+    }
+
     /// Appends the payload. The caller splits it into shards afterwards.
     ///
     /// # Errors
@@ -226,6 +234,7 @@ mod tests {
             let payload = FramePayload { block_count, metadata, bitstream: &bitstream };
             let mut out = Vec::new();
             payload.encode(&mut out).unwrap();
+            prop_assert_eq!(out.len(), payload.encoded_len());
             out.resize(out.len() + padding, 0);
             prop_assert_eq!(FramePayload::decode(&out), Ok(payload));
         }
