@@ -36,6 +36,16 @@
             ninja
             pkg-config
             clang
+            clang-tools
+            # Monado build dependencies for server/monado
+            eigen
+            glslang
+            python3
+            systemdLibs
+            vulkan-headers
+            vulkan-loader
+            # hello_xr, for running an OpenXR app against kestrel-session
+            openxr-loader
           ];
           env.LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
         };
