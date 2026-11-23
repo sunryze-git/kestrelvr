@@ -10,12 +10,19 @@ use std::{
     path::Path,
     process::{Command, Stdio},
     slice,
-    sync::Arc,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
     time::Duration,
 };
 
 use ash::vk;
-use kestrel_encode::{Config, Device, EncodedFrame, Encoder, FrameType, InputImage};
+use kestrel_encode::{
+    Config, Device, EncodedFrame, Encoder, Error, FrameType, InputImage, Queue, QueueLock,
+    RawDevice,
+};
 
 const FRAME_RATE: u32 = 90;
 /// A per-eye bitrate for streaming. The test content needs far less, so the encoder runs
@@ -75,6 +82,136 @@ fn holds_a_constrained_bitrate() {
     });
 }
 
+#[test]
+#[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
+fn encodes_on_a_device_from_raw_handles() {
+    let owner = Device::new().expect("a Vulkan device with H.265 encode");
+    let lock = Arc::new(CountingLock::default());
+    let (_entry, device) = wrap_in_raw_device(&owner, &lock);
+    let case = Case {
+        width: 1832,
+        height: 1920,
+        format: vk::Format::R8G8B8A8_UNORM,
+        frames: FRAME_RATE as usize / 3,
+        ..Case::STREAMING
+    };
+    run_on(&device, case);
+    // Each frame submits an upload, a conversion and an encode.
+    assert_eq!(lock.count.load(Ordering::Relaxed), 3 * case.frames);
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
+fn encodes_both_eyes_at_once() {
+    let owner = Device::new().expect("a Vulkan device with H.265 encode");
+    let lock = Arc::new(CountingLock::default());
+    let (_entry, device) = wrap_in_raw_device(&owner, &lock);
+    let case = Case {
+        width: 1832,
+        height: 1920,
+        format: vk::Format::R8G8B8A8_UNORM,
+        frames: FRAME_RATE as usize / 3,
+        ..Case::STREAMING
+    };
+    let queues = device.encode_queues().len();
+    let eyes: Vec<_> = thread::scope(|scope| {
+        let threads: Vec<_> = (0..2)
+            .map(|eye| {
+                let device = &device;
+                scope.spawn(move || encode_stream(device, eye % queues, case, &Canvas::new(case)))
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(|thread| thread.join().expect("the eye's thread finishes"))
+            .collect()
+    });
+    for frames in &eyes {
+        check_frames(frames, case.frames / 2);
+    }
+    assert_eq!(lock.count.load(Ordering::Relaxed), 2 * 3 * case.frames);
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
+fn rejects_what_the_device_cannot_use() {
+    let owner = Device::new().expect("a Vulkan device with H.265 encode");
+    let lock = Arc::new(CountingLock::default());
+    let (_entry, old_instance) = wrap_in_raw_device_with(&owner, &lock, vk::API_VERSION_1_0);
+    assert!(matches!(old_instance, Err(Error::Unsupported(_))));
+
+    let config = Config {
+        width: u32::MAX - 1,
+        height: 1920,
+        frame_rate: FRAME_RATE,
+        bitrate: STREAMING_BITRATE.into(),
+    };
+    assert!(matches!(
+        Encoder::new(Arc::clone(&owner), 0, config),
+        Err(Error::Unsupported(_))
+    ));
+    let queues = owner.encode_queues().len();
+    assert!(matches!(
+        Encoder::new(
+            Arc::clone(&owner),
+            queues,
+            Config {
+                width: 1832,
+                ..config
+            }
+        ),
+        Err(Error::InvalidInput(_))
+    ));
+}
+
+/// Counts queue submissions.
+#[derive(Default)]
+struct CountingLock {
+    lock: Mutex<()>,
+    count: AtomicUsize,
+}
+
+impl QueueLock for CountingLock {
+    fn with_queue(&self, access: &mut dyn FnMut()) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        access();
+    }
+}
+
+/// Wraps the handles of `owner` in a device that submits under `lock`. The loader entry must
+/// outlive the device.
+fn wrap_in_raw_device(owner: &Device, lock: &Arc<CountingLock>) -> (ash::Entry, Arc<Device>) {
+    let (entry, device) = wrap_in_raw_device_with(owner, lock, vk::API_VERSION_1_3);
+    (entry, device.expect("the handles form a usable device"))
+}
+
+fn wrap_in_raw_device_with(
+    owner: &Device,
+    lock: &Arc<CountingLock>,
+    instance_api_version: u32,
+) -> (ash::Entry, Result<Arc<Device>, Error>) {
+    // SAFETY: loads the system Vulkan loader.
+    let entry = unsafe { ash::Entry::load() }.expect("the Vulkan loader loads");
+    let with_lock = |queue: &Queue| Queue {
+        lock: Arc::clone(lock) as Arc<dyn QueueLock>,
+        ..queue.clone()
+    };
+    let raw = RawDevice {
+        get_instance_proc_addr: entry.static_fn().get_instance_proc_addr,
+        instance: owner.instance().handle(),
+        instance_api_version,
+        physical_device: owner.physical_device(),
+        device: owner.device().handle(),
+        compute_queue: with_lock(owner.compute_queue()),
+        encode_queues: owner.encode_queues().iter().map(with_lock).collect(),
+    };
+    // SAFETY: the handles belong to `owner`, which outlives the returned device in the tests,
+    // and every submission to them goes through `lock`.
+    let device = unsafe { Device::from_raw(raw) };
+    (entry, device)
+}
+
 #[derive(Clone, Copy)]
 struct Case {
     width: u32,
@@ -115,9 +252,23 @@ impl Case {
 }
 
 fn run(case: Case) {
-    let device = Device::new().expect("a Vulkan device with H.265 encode");
+    run_on(
+        &Device::new().expect("a Vulkan device with H.265 encode"),
+        case,
+    );
+}
+
+/// Encodes `case.frames` frames of `canvas` on queue `encode_queue`, requesting an IDR frame
+/// halfway.
+fn encode_stream(
+    device: &Arc<Device>,
+    encode_queue: usize,
+    case: Case,
+    canvas: &Canvas,
+) -> Vec<EncodedFrame> {
     let mut encoder = Encoder::new(
-        Arc::clone(&device),
+        Arc::clone(device),
+        encode_queue,
         Config {
             width: case.width,
             height: case.height,
@@ -126,32 +277,29 @@ fn run(case: Case) {
         },
     )
     .expect("the encoder supports this configuration");
-    let canvas = Canvas::new(case);
-    let mut upload = Upload::new(&device, case);
+    let mut upload = Upload::new(device, case);
 
-    let idr_frame = case.frames / 2;
     let mut frames = Vec::with_capacity(case.frames);
     for index in 0..case.frames {
-        upload.frame(&canvas, index);
-        if index == idr_frame {
+        upload.frame(canvas, index);
+        if index == case.frames / 2 {
             encoder.request_idr();
         }
-        let frame = encoder
-            .encode(&upload.input(case))
-            .expect("encoding a frame succeeds");
+        // SAFETY: the upload image is live, in SHADER_READ_ONLY_OPTIMAL with the case's format
+        // and size, owned by the compute family, and written by a copy that has completed.
+        let frame =
+            unsafe { encoder.encode(&upload.input(case)) }.expect("encoding a frame succeeds");
         frames.push(frame);
     }
-    drop(upload);
+    frames
+}
 
-    for (index, frame) in frames.iter().enumerate() {
-        let expected = if index == 0 || index == idr_frame {
-            FrameType::Idr
-        } else {
-            FrameType::P
-        };
-        assert_eq!(frame.frame_type, expected, "frame {index}");
-        check_nal_units(&frame.data, expected, index);
-    }
+fn run_on(device: &Arc<Device>, case: Case) {
+    let canvas = Canvas::new(case);
+    let idr_frame = case.frames / 2;
+    let frames = encode_stream(device, 0, case, &canvas);
+
+    check_frames(&frames, idr_frame);
 
     let path = std::env::temp_dir().join(format!(
         "kestrel-encode-{}x{}-{:?}-{}.h265",
@@ -194,6 +342,19 @@ fn run(case: Case) {
         as_f64(largest_p) <= 2.0 * case.frame_budget(),
         "a P frame of {largest_p} B exceeds twice the per-frame budget"
     );
+}
+
+/// Checks that frames are IDR at the start and at `idr_frame` and P otherwise.
+fn check_frames(frames: &[EncodedFrame], idr_frame: usize) {
+    for (index, frame) in frames.iter().enumerate() {
+        let expected = if index == 0 || index == idr_frame {
+            FrameType::Idr
+        } else {
+            FrameType::P
+        };
+        assert_eq!(frame.frame_type, expected, "frame {index}");
+        check_nal_units(&frame.data, expected, index);
+    }
 }
 
 /// Checks Annex B framing and the first NAL unit type: VPS (32) on IDR frames, a slice

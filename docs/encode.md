@@ -1,6 +1,6 @@
 # H.265 encoder
 
-`kestrel-encode` turns the compositor's RGB eye images into H.265 with Vulkan Video ([architecture.md](architecture.md) sections 5 and 11). The session is to create one `Encoder` per eye on a shared `Device`, which wraps Monado's instance, device and queues (`Device::from_raw`) and takes the caller's lock around every queue submission. `Device::new` creates a device of its own for tests and tools.
+`kestrel-encode` turns the compositor's RGB eye images into H.265 with Vulkan Video ([architecture.md](architecture.md) sections 5 and 11). The session is to create one `Encoder` per eye on a shared `Device`, which wraps Monado's instance, device and queues (`Device::from_raw`) and takes the caller's lock around every queue submission. `RawDevice` lists the encode queues, and `Encoder::new` takes the index of the queue to run on, so each eye can have its own where the hardware has several. `from_raw` also takes the `apiVersion` the instance was created with and rejects anything below 1.3. `Device::new` creates a device of its own for tests and tools.
 
 ## Pipeline
 
@@ -9,6 +9,8 @@
 3. `Encoder::encode` waits for the frame, reads the bitstream from host-visible memory and returns it with the frame type and timing (wall time of the call, GPU time of the conversion and of the encode).
 
 Each call waits for its own frame, so one encoder holds one frame in flight. `Encoder` is `Send`, so each eye's encoder can run on its own thread.
+
+`Encoder::encode` is `unsafe`: Vulkan cannot check the image and semaphore handles in `InputImage`, and its documentation lists what the caller guarantees. After `Error::Timeout` the GPU may still read the input image, so it must stay untouched until a later call succeeds or the encoder is dropped.
 
 ## Colour
 
@@ -20,7 +22,7 @@ sRGB input is decoded to linear by the sampler and re-encoded by the shader, so 
 
 ## Shader
 
-The GLSL source is `crates/kestrel-encode/src/shaders/rgb_to_nv12.comp`, and its SPIR-V is checked in next to it. The crate then builds with plain Cargo, without a shader compiler, outside the Nix shell too. The `spirv_matches_source` test compiles the source with `glslangValidator` from the dev shell and fails if the checked-in SPIR-V differs. Regenerate it from the repository root with:
+The GLSL source is `crates/kestrel-encode/src/shaders/rgb_to_nv12.comp`, and its SPIR-V is checked in next to it. The crate then builds with plain Cargo, without a shader compiler, outside the Nix shell too. The `spirv_matches_source` test compiles the source with `glslangValidator` from the dev shell and fails if the checked-in SPIR-V differs. Without `glslangValidator` it skips itself, unless the `CI` environment variable is set, where it fails. Regenerate it from the repository root with:
 
 ```sh
 nix develop --command glslangValidator --target-env vulkan1.3 \
@@ -69,10 +71,13 @@ The GPU tests in `crates/kestrel-encode/tests/encode.rs` are ignored by default,
 nix develop --command cargo nextest run -p kestrel-encode --run-ignored only --no-capture --test-threads 1
 ```
 
-Each test encodes moving content, checks the frame types and Annex B framing, decodes the stream with `ffmpeg` and `ffprobe` (frame count, size, profile, colour range), and compares every decoded frame with a CPU BT.709 conversion of the source using ffmpeg's `psnr` filter. Replacing the shader's BT.709 luma weights with BT.601 ones drops the mean PSNR to 29.5 dB, and limited range luma drops it to 34.0 dB; both fail the 40 dB threshold. The Vulkan validation layers report no errors on these tests.
+`encodes_on_a_device_from_raw_handles` runs one through `Device::from_raw` with a counting `QueueLock` and checks that every submission took it. `encodes_both_eyes_at_once` encodes two streams on separate threads on one device. `rejects_what_the_device_cannot_use` covers a 1.0 instance version, an oversized picture and a missing encode queue. CI has no GPU, so these run by hand.
+
+Each encoding test encodes moving content, checks the frame types and Annex B framing, decodes the stream with `ffmpeg` and `ffprobe` (frame count, size, profile, colour range), and compares every decoded frame with a CPU BT.709 conversion of the source using ffmpeg's `psnr` filter. Replacing the shader's BT.709 luma weights with BT.601 ones drops the mean PSNR to 29.5 dB, and limited range luma drops it to 34.0 dB; both fail the 40 dB threshold. The Vulkan validation layers report no errors on these tests.
 
 ## Not implemented
 
 - GPUs whose drivers do not allow storage writes to the encode input picture need an intermediate image and a plane copy. WiVRn's code takes that path on NVIDIA. `Encoder::new` returns `Error::Unsupported` when the image format query rejects storage use; this is untested on other drivers.
+- Clamping the bitrate to the driver maximum is not tested: on RADV the maximum (1 Gbit/s) is above what any H.265 level allows, so `Encoder::new` fails with `Unsupported` before encoding.
 - Changing the bitrate while streaming, for congestion control (architecture.md section 6).
 - Reference-frame recovery and intra refresh (phase 3).

@@ -80,6 +80,8 @@ pub struct RawDevice {
     pub get_instance_proc_addr: vk::PFN_vkGetInstanceProcAddr,
     /// Instance created with `apiVersion` 1.3 or newer.
     pub instance: vk::Instance,
+    /// The `apiVersion` that `instance` was created with.
+    pub instance_api_version: u32,
     /// Physical device behind `device`.
     pub physical_device: vk::PhysicalDevice,
     /// Device with [`REQUIRED_DEVICE_EXTENSIONS`] and the `synchronization2` and
@@ -88,8 +90,9 @@ pub struct RawDevice {
     /// Queue that runs the colour conversion. Its family must support compute and own the
     /// input images.
     pub compute_queue: Queue,
-    /// Queue that runs the encoder. Its family must support H.265 encode.
-    pub encode_queue: Queue,
+    /// Queues that run the encoders, at least one. Each family must support H.265 encode. Give
+    /// each eye its own queue where the hardware has several.
+    pub encode_queues: Vec<Queue>,
 }
 
 /// A Vulkan device the encoder runs on, with the function tables it needs.
@@ -110,7 +113,7 @@ pub struct Device {
     pub(crate) video_encode_queue: khr::video_encode_queue::Device,
     memory_properties: vk::PhysicalDeviceMemoryProperties,
     compute_queue: Queue,
-    encode_queue: Queue,
+    encode_queues: Vec<Queue>,
     owned: bool,
 }
 
@@ -120,7 +123,7 @@ impl fmt::Debug for Device {
             .field("physical_device", &self.physical_device)
             .field("device", &self.device.handle())
             .field("compute_queue", &self.compute_queue)
-            .field("encode_queue", &self.encode_queue)
+            .field("encode_queues", &self.encode_queues)
             .field("owned", &self.owned)
             .finish_non_exhaustive()
     }
@@ -131,8 +134,8 @@ impl Device {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Unsupported`] if the physical device is older than Vulkan 1.3 or a
-    /// queue's family cannot do its job.
+    /// Returns [`Error::Unsupported`] if the instance or physical device is older than Vulkan
+    /// 1.3, `raw` has no encode queue, or a queue's family cannot do its job.
     ///
     /// # Safety
     ///
@@ -157,7 +160,7 @@ impl Device {
             raw.physical_device,
             device,
             raw.compute_queue,
-            raw.encode_queue,
+            raw.encode_queues,
             false,
         )))
     }
@@ -181,22 +184,28 @@ impl Device {
             unsafe { entry.create_instance(&instance_info, None) }.call("vkCreateInstance")?;
 
         match create_device(&instance) {
-            Ok((physical_device, device, compute_family, encode_family)) => {
-                let queue = |family_index| Queue {
-                    // SAFETY: the device was created with one queue in this family.
-                    handle: unsafe { device.get_device_queue(family_index, 0) },
+            Ok((created, device)) => {
+                let queue = |family_index, index| Queue {
+                    // SAFETY: the device was created with these queues.
+                    handle: unsafe { device.get_device_queue(family_index, index) },
                     family_index,
                     lock: Arc::new(Mutex::new(())),
                 };
-                let compute_queue = queue(compute_family);
-                let encode_queue = queue(encode_family);
+                let compute_queue = queue(created.compute_family, 0);
+                let encode_queues = if created.encode_queue_count == 0 {
+                    vec![compute_queue.clone()]
+                } else {
+                    (0..created.encode_queue_count)
+                        .map(|index| queue(created.encode_family, index))
+                        .collect()
+                };
                 Ok(Arc::new(Self::load(
                     entry,
                     instance,
-                    physical_device,
+                    created.physical_device,
                     device,
                     compute_queue,
-                    encode_queue,
+                    encode_queues,
                     true,
                 )))
             }
@@ -214,7 +223,7 @@ impl Device {
         physical_device: vk::PhysicalDevice,
         device: ash::Device,
         compute_queue: Queue,
-        encode_queue: Queue,
+        encode_queues: Vec<Queue>,
         owned: bool,
     ) -> Self {
         // SAFETY: `physical_device` belongs to `instance`.
@@ -230,7 +239,7 @@ impl Device {
             device,
             memory_properties,
             compute_queue,
-            encode_queue,
+            encode_queues,
             owned,
         }
     }
@@ -259,10 +268,12 @@ impl Device {
         &self.compute_queue
     }
 
-    /// The queue that runs the encoder.
+    /// The queues that run encoders. Pass an index into this list to [`Encoder::new`].
+    ///
+    /// [`Encoder::new`]: crate::Encoder::new
     #[must_use]
-    pub fn encode_queue(&self) -> &Queue {
-        &self.encode_queue
+    pub fn encode_queues(&self) -> &[Queue] {
+        &self.encode_queues
     }
 
     /// Index of a memory type allowed by `type_bits` with all of `required` and, if one exists,
@@ -300,17 +311,28 @@ impl Drop for Device {
     }
 }
 
+/// Encode queues `Device::new` asks for: one per eye.
+const MAX_ENCODE_QUEUES: u32 = 2;
+
 struct Candidate {
     physical_device: vk::PhysicalDevice,
     discrete: bool,
     name: String,
     compute_family: u32,
     encode_family: u32,
+    encode_queue_count: u32,
 }
 
-fn create_device(
-    instance: &ash::Instance,
-) -> Result<(vk::PhysicalDevice, ash::Device, u32, u32), Error> {
+/// A device made by `Device::new` and the queues it was created with.
+struct Created {
+    physical_device: vk::PhysicalDevice,
+    compute_family: u32,
+    encode_family: u32,
+    /// Zero when the encode family is the compute family and the encoders share its queue.
+    encode_queue_count: u32,
+}
+
+fn create_device(instance: &ash::Instance) -> Result<(Created, ash::Device), Error> {
     // SAFETY: `instance` is live.
     let physical_devices =
         unsafe { instance.enumerate_physical_devices() }.call("vkEnumeratePhysicalDevices")?;
@@ -332,12 +354,25 @@ fn create_device(
         "creating Vulkan device"
     );
 
-    let priorities = [1.0];
-    let queue_infos = [chosen.compute_family, chosen.encode_family].map(|family| {
+    let shared_family = chosen.compute_family == chosen.encode_family;
+    let encode_queue_count = if shared_family {
+        0
+    } else {
+        chosen.encode_queue_count.min(MAX_ENCODE_QUEUES)
+    };
+    let priorities = [1.0; MAX_ENCODE_QUEUES as usize];
+    let mut queue_infos = vec![
         vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(family)
-            .queue_priorities(&priorities)
-    });
+            .queue_family_index(chosen.compute_family)
+            .queue_priorities(&priorities[..1]),
+    ];
+    if !shared_family {
+        queue_infos.push(
+            vk::DeviceQueueCreateInfo::default()
+                .queue_family_index(chosen.encode_family)
+                .queue_priorities(&priorities[..encode_queue_count as usize]),
+        );
+    }
     let extensions = REQUIRED_DEVICE_EXTENSIONS.map(CStr::as_ptr);
     let mut vulkan12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
     let mut vulkan13 = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
@@ -350,10 +385,13 @@ fn create_device(
     let device = unsafe { instance.create_device(chosen.physical_device, &device_info, None) }
         .call("vkCreateDevice")?;
     Ok((
-        chosen.physical_device,
+        Created {
+            physical_device: chosen.physical_device,
+            compute_family: chosen.compute_family,
+            encode_family: chosen.encode_family,
+            encode_queue_count,
+        },
         device,
-        chosen.compute_family,
-        chosen.encode_family,
     ))
 }
 
@@ -386,8 +424,10 @@ fn candidate(
     let encode_family = (0..)
         .zip(&families)
         .find(|(_, family)| family.can_encode_h265())
-        .map(|(index, _)| index);
-    let (Some(compute_family), Some(encode_family)) = (compute_family, encode_family) else {
+        .map(|(index, family)| (index, family.queue_count));
+    let (Some(compute_family), Some((encode_family, encode_queue_count))) =
+        (compute_family, encode_family)
+    else {
         return Ok(None);
     };
     Ok(Some(Candidate {
@@ -399,12 +439,14 @@ fn candidate(
         ),
         compute_family,
         encode_family,
+        encode_queue_count,
     }))
 }
 
 /// What a queue family can do, as far as the encoder cares.
 pub(crate) struct QueueFamily {
     flags: vk::QueueFlags,
+    queue_count: u32,
     video_codecs: vk::VideoCodecOperationFlagsKHR,
     pub timestamp_valid_bits: u32,
     /// Queries can report whether a video operation failed.
@@ -457,6 +499,7 @@ pub(crate) fn queue_families(
         .zip(video.iter().zip(&status))
         .map(|(properties, (video, status))| QueueFamily {
             flags: properties.queue_flags,
+            queue_count: properties.queue_count,
             video_codecs: video.video_codec_operations,
             timestamp_valid_bits: properties.timestamp_valid_bits,
             // RADV 26.3 writes the queue flag bit (64) instead of VK_TRUE.
@@ -467,6 +510,13 @@ pub(crate) fn queue_families(
 
 /// Checks the parts of a caller's device that can be queried.
 fn check_raw(instance: &ash::Instance, raw: &RawDevice) -> Result<(), Error> {
+    if raw.instance_api_version < vk::API_VERSION_1_3 {
+        return Err(Error::Unsupported(format!(
+            "the encoder needs an instance created with Vulkan 1.3; it was created with {}.{}",
+            vk::api_version_major(raw.instance_api_version),
+            vk::api_version_minor(raw.instance_api_version)
+        )));
+    }
     // SAFETY: the caller of `Device::from_raw` guarantees the handles are valid.
     let properties = unsafe { instance.get_physical_device_properties(raw.physical_device) };
     if properties.api_version < vk::API_VERSION_1_3 {
@@ -484,11 +534,16 @@ fn check_raw(instance: &ash::Instance, raw: &RawDevice) -> Result<(), Error> {
             raw.compute_queue.family_index
         )));
     }
-    if !family(raw.encode_queue.family_index).is_some_and(QueueFamily::can_encode_h265) {
-        return Err(Error::Unsupported(format!(
-            "queue family {} cannot encode H.265",
-            raw.encode_queue.family_index
-        )));
+    if raw.encode_queues.is_empty() {
+        return Err(Error::Unsupported("no encode queue was given".into()));
+    }
+    for queue in &raw.encode_queues {
+        if !family(queue.family_index).is_some_and(QueueFamily::can_encode_h265) {
+            return Err(Error::Unsupported(format!(
+                "queue family {} cannot encode H.265",
+                queue.family_index
+            )));
+        }
     }
     Ok(())
 }

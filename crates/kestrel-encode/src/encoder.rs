@@ -13,7 +13,7 @@ use tracing::{debug, info, warn};
 use crate::{
     caps::{self, Capabilities, PICTURE_FORMAT, Profile},
     convert::{self, Converter},
-    device::Device,
+    device::{Device, Queue},
     error::{Error, VkResultExt as _},
     h265::{self, BlockSizes, FrameType, Picture, Sequence},
 };
@@ -124,34 +124,50 @@ impl std::fmt::Debug for Encoder {
 }
 
 impl Encoder {
-    /// Creates an encode session on `device`.
+    /// Creates an encode session on `device`, running on the queue `encode_queue` of
+    /// [`Device::encode_queues`]. Encoders on different queues run in parallel.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Unsupported`] if the device cannot encode H.265 Main 8-bit 4:2:0 with
-    /// CBR rate control at this size, and [`Error::InvalidInput`] for an invalid `config`.
-    pub fn new(device: Arc<Device>, config: Config) -> Result<Self, Error> {
+    /// CBR rate control at this size, and [`Error::InvalidInput`] for an invalid `config` or an
+    /// `encode_queue` the device does not have.
+    pub fn new(device: Arc<Device>, encode_queue: usize, config: Config) -> Result<Self, Error> {
         check_config(&config)?;
+        let queue = device
+            .encode_queues()
+            .get(encode_queue)
+            .cloned()
+            .ok_or_else(|| {
+                Error::InvalidInput(format!(
+                    "encode queue {encode_queue} does not exist; the device has {}",
+                    device.encode_queues().len()
+                ))
+            })?;
         let profile = Profile::new();
-        let caps = Capabilities::probe(&device, &profile)?;
+        let caps = Capabilities::probe(&device, queue.family_index, &profile)?;
         caps.check()?;
 
         let picture = vk::Extent2D {
             width: config.width,
             height: config.height,
         };
-        let coded = caps.coded_extent(picture, 1 << h265::MIN_CB_LOG2);
         let (min, max) = (caps.video.min_coded_extent, caps.video.max_coded_extent);
-        if coded.width < min.width
-            || coded.height < min.height
-            || coded.width > max.width
-            || coded.height > max.height
-        {
-            return Err(Error::Unsupported(format!(
-                "the encoder supports pictures from {}x{} to {}x{}; {}x{} is outside that range",
-                min.width, min.height, max.width, max.height, config.width, config.height
-            )));
-        }
+        let coded = caps
+            .coded_extent(picture, 1 << h265::MIN_CB_LOG2)
+            .filter(|coded| {
+                coded.width >= min.width
+                    && coded.height >= min.height
+                    && coded.width <= max.width
+                    && coded.height <= max.height
+            })
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "the encoder supports pictures from {}x{} to {}x{}; {}x{} is outside that \
+                     range",
+                    min.width, min.height, max.width, max.height, config.width, config.height
+                ))
+            })?;
 
         let mut config = config;
         if config.bitrate > caps.encode.max_bitrate {
@@ -180,7 +196,7 @@ impl Encoder {
         })?;
         let sequence = Sequence::new(picture, coded, level, blocks);
 
-        let mut resources = Resources::new(device);
+        let mut resources = Resources::new(device, queue);
         resources.create(&profile, &caps, coded, &sequence)?;
         let parameter_sets = resources.encoded_parameter_sets()?;
         let device = &resources.device;
@@ -233,15 +249,28 @@ impl Encoder {
 
     /// Converts `input` to NV12 and encodes it, waiting for the result.
     ///
-    /// The input image can be reused once this returns.
+    /// The input image can be reused once this returns, except after [`Error::Timeout`]: the GPU
+    /// may still read it until a later call succeeds or the encoder is dropped.
     ///
     /// # Errors
     ///
     /// Returns [`Error::InvalidInput`] if `input` does not match the configuration,
     /// [`Error::Timeout`] if the GPU does not finish within a second, and
-    /// [`Error::EncodeFailed`] or [`Error::Vulkan`] if the driver fails. After an error the next
-    /// frame is an IDR picture.
-    pub fn encode(&mut self, input: &InputImage) -> Result<EncodedFrame, Error> {
+    /// [`Error::EncodeFailed`] or [`Error::Vulkan`] if the driver fails. After an error from
+    /// the GPU work the next frame is an IDR picture.
+    ///
+    /// # Safety
+    ///
+    /// Vulkan cannot check the handles in `input`, so the caller must guarantee that:
+    ///
+    /// - `input.image` is a live 2D image of `input.format` and `input.extent`, created with
+    ///   `SAMPLED` usage, with a layer `input.array_layer`, and in layout `input.layout`;
+    /// - the compute queue's family owns the image, and the writes that produced its contents
+    ///   have been submitted to the compute queue or are covered by `input.wait`;
+    /// - `input.wait` names a live timeline semaphore of this device whose value will be
+    ///   reached;
+    /// - the image and semaphore stay alive and unmodified until this call returns.
+    pub unsafe fn encode(&mut self, input: &InputImage) -> Result<EncodedFrame, Error> {
         let start = Instant::now();
         self.resources.wait_idle(FRAME_TIMEOUT)?;
         let srgb = self.check_input(input)?;
@@ -329,7 +358,8 @@ impl Encoder {
             .view_type(vk::ImageViewType::TYPE_2D)
             .format(input.format)
             .subresource_range(color_range(input.array_layer, 1));
-        // SAFETY: the caller guarantees `input.image` is a valid image of `input.format`.
+        // SAFETY: the caller of `encode` guarantees `input.image` is a valid image of
+        // `input.format` with layer `input.array_layer`.
         self.resources.input_view =
             unsafe { vk_device.create_image_view(&view_info, None) }.call("vkCreateImageView")?;
 
@@ -785,6 +815,8 @@ struct Bitstream {
 /// a partly created set can be dropped.
 struct Resources {
     device: Arc<Device>,
+    /// The queue that runs the encode.
+    encode_queue: Queue,
     session: vk::VideoSessionKHR,
     session_memory: Vec<vk::DeviceMemory>,
     parameters: vk::VideoSessionParametersKHR,
@@ -815,9 +847,10 @@ struct Resources {
 unsafe impl Send for Resources {}
 
 impl Resources {
-    fn new(device: Arc<Device>) -> Self {
+    fn new(device: Arc<Device>, encode_queue: Queue) -> Self {
         Self {
             device,
+            encode_queue,
             session: vk::VideoSessionKHR::null(),
             session_memory: Vec::new(),
             parameters: vk::VideoSessionParametersKHR::null(),
@@ -869,7 +902,7 @@ impl Resources {
     ) -> Result<(), Error> {
         let device = Arc::clone(&self.device);
         let session_info = vk::VideoSessionCreateInfoKHR::default()
-            .queue_family_index(device.encode_queue().family_index)
+            .queue_family_index(self.encode_queue.family_index)
             .video_profile(profile.info())
             .picture_format(PICTURE_FORMAT)
             .max_coded_extent(coded)
@@ -997,7 +1030,7 @@ impl Resources {
         };
         let families = [
             device.compute_queue().family_index,
-            device.encode_queue().family_index,
+            self.encode_queue.family_index,
         ];
         let plane_formats = [PICTURE_FORMAT, vk::Format::R8_UNORM, vk::Format::R8G8_UNORM];
         let mut format_list = vk::ImageFormatListCreateInfo::default().view_formats(&plane_formats);
@@ -1238,8 +1271,7 @@ impl Resources {
         };
         (self.compute_pool, self.compute_command_buffer) =
             create(device.compute_queue().family_index)?;
-        (self.encode_pool, self.encode_command_buffer) =
-            create(device.encode_queue().family_index)?;
+        (self.encode_pool, self.encode_command_buffer) = create(self.encode_queue.family_index)?;
 
         let mut timeline = vk::SemaphoreTypeCreateInfo::default()
             .semaphore_type(vk::SemaphoreType::TIMELINE)
@@ -1316,8 +1348,7 @@ impl Resources {
             .wait_semaphore_infos(&encode_wait)
             .command_buffer_infos(&encode_commands)
             .signal_semaphore_infos(&encode_signal);
-        device
-            .encode_queue()
+        self.encode_queue
             .submit(device.device(), &encode, vk::Fence::null())?;
         self.submitted = encode_done;
         Ok(())

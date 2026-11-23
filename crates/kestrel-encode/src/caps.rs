@@ -65,7 +65,11 @@ pub(crate) struct Capabilities {
 }
 
 impl Capabilities {
-    pub(crate) fn probe(device: &Device, profile: &Profile) -> Result<Self, Error> {
+    pub(crate) fn probe(
+        device: &Device,
+        encode_family_index: u32,
+        profile: &Profile,
+    ) -> Result<Self, Error> {
         // The chain is linked through raw pointers so the results keep no borrow and can be
         // stored; the links are cleared once the call returns.
         let mut h265 = vk::VideoEncodeH265CapabilitiesKHR::default();
@@ -113,7 +117,7 @@ impl Capabilities {
 
         let families = device::queue_families(device.instance(), device.physical_device());
         let compute_family = &families[device.compute_queue().family_index as usize];
-        let encode_family = &families[device.encode_queue().family_index as usize];
+        let encode_family = &families[encode_family_index as usize];
 
         Ok(Self {
             video,
@@ -168,18 +172,22 @@ impl Capabilities {
     }
 
     /// Coded size for a picture: the picture rounded up to the access granularities and to the
-    /// minimum coding block.
-    pub(crate) fn coded_extent(&self, extent: vk::Extent2D, min_cb_size: u32) -> vk::Extent2D {
+    /// minimum coding block. `None` if rounding up overflows.
+    pub(crate) fn coded_extent(
+        &self,
+        extent: vk::Extent2D,
+        min_cb_size: u32,
+    ) -> Option<vk::Extent2D> {
         let width_alignment = min_cb_size
             .max(self.video.picture_access_granularity.width)
             .max(self.encode.encode_input_picture_granularity.width);
         let height_alignment = min_cb_size
             .max(self.video.picture_access_granularity.height)
             .max(self.encode.encode_input_picture_granularity.height);
-        vk::Extent2D {
-            width: extent.width.next_multiple_of(width_alignment),
-            height: extent.height.next_multiple_of(height_alignment),
-        }
+        Some(vk::Extent2D {
+            width: extent.width.checked_next_multiple_of(width_alignment)?,
+            height: extent.height.checked_next_multiple_of(height_alignment)?,
+        })
     }
 }
 
