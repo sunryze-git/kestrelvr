@@ -1,0 +1,100 @@
+//! Measures transport latency per frame on loopback, from the call to
+//! `send_frame` until the client has reassembled the frame and until the app
+//! has it, at 90 frames per second.
+//!
+//! `cargo run --release -p kestrel-transport --example loopback_latency`
+
+use std::error::Error;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use kestrel_proto::control::{
+    BitrateMode, Capabilities, Codec, CodecSet, FecSet, Settings, TrackingSet,
+};
+use kestrel_proto::frame::{FrameFlags, FrameMetadata};
+use kestrel_proto::{Fov, Pose, ViewSize};
+use kestrel_transport::{
+    Client, ClientConfig, ClientEvent, Eye, Server, ServerConfig, monotonic_ns,
+};
+
+const FRAMES: u32 = 500;
+const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 90);
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let loopback = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0);
+    let capabilities = Capabilities {
+        codecs: CodecSet::H265,
+        fec: FecSet::REED_SOLOMON_GF8,
+        tracking: TrackingSet::all(),
+    };
+    let server = Server::bind(ServerConfig::new(loopback, capabilities))?;
+    let mut config = ClientConfig::new(
+        server.local_addr(),
+        capabilities,
+        ViewSize {
+            width: 2160,
+            height: 2160,
+        },
+        vec![90_000],
+    );
+    config.udp_bind = loopback;
+    let (_client, receivers) = Client::connect(config)?;
+    let (session, _events) = server.accept()?.accept(Settings {
+        codec: Some(Codec::H265),
+        view_size: Some(ViewSize {
+            width: 2160,
+            height: 2160,
+        }),
+        refresh_millihertz: Some(90_000),
+        bitrate_bps: Some(100_000_000),
+        bitrate_mode: Some(BitrateMode::Fixed),
+    })?;
+    while !matches!(receivers.events.recv()?, ClientEvent::Connected { .. }) {}
+
+    println!("frame size | stage | p50 | p90 | p99 | max (microseconds, {FRAMES} frames)");
+    for size in [100_000, 500_000] {
+        let bitstream = vec![0x5a; size];
+        let (mut reassembled, mut delivered) = (Vec::new(), Vec::new());
+        let mut next = Instant::now();
+        for n in 0..=FRAMES {
+            let metadata = FrameMetadata {
+                display_time: 0,
+                view_pose: Pose::default(),
+                fov: Fov::default(),
+                flags: if n == 0 {
+                    FrameFlags::KEYFRAME
+                } else {
+                    FrameFlags::empty()
+                },
+            };
+            let sent = monotonic_ns();
+            session.send_frame(Eye::Left, &metadata, &bitstream)?;
+            let frame = receivers.left.recv_timeout(Duration::from_secs(1))?;
+            let taken = monotonic_ns();
+            // The first frame warms up caches and allocations.
+            if n > 0 {
+                reassembled.push(frame.reassembled.cast_unsigned() - sent);
+                delivered.push(taken - sent);
+            }
+            next += FRAME_INTERVAL;
+            thread::sleep(next.saturating_duration_since(Instant::now()));
+        }
+        for (stage, samples) in [
+            ("reassembled", &mut reassembled),
+            ("delivered", &mut delivered),
+        ] {
+            samples.sort_unstable();
+            let at = |permille: usize| samples[(samples.len() - 1) * permille / 1000] / 1000;
+            println!(
+                "{} KB | {stage} | {} | {} | {} | {}",
+                size / 1000,
+                at(500),
+                at(900),
+                at(990),
+                at(1000)
+            );
+        }
+    }
+    Ok(())
+}
