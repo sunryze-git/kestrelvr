@@ -15,10 +15,10 @@ cargo run --release -p kestrel-client-linux -- 127.0.0.1:9870 --motion
 
 | Flag | Effect |
 |---|---|
-| `--headless` | No window. Prints a summary line every second. |
+| `--headless` | No window. Prints a summary line every second, with the reassembly counts of that second as left/right pairs. |
 | `--frames N` | With `--headless`: exit after the first N frames of each eye. The exit status is nonzero if any of them was not decoded. Gives up after 10 s without frames. |
 | `--snapshot DIR` | With `--frames`: save the last decoded image of each eye as `left.ppm` and `right.ppm` in `DIR`. |
-| `--stats-json FILE` | One JSON object per frame and eye (JSON Lines): outcome, keyframe flag, the server's display time and the client stage times, all as `XrTime` nanoseconds. |
+| `--stats-json FILE` | One JSON object per frame and eye (JSON Lines): outcome, keyframe flag, the server's display time and the client stage times, all as `XrTime` nanoseconds. Every second and at exit, one more line holds the reassembly counts so far: `{"reassembly":{"left":{"complete":…,"lost":…,"recovered":…},"right":{…}}}`. |
 | `--motion` | Turn the head 0.35 rad to each side over 8 s instead of holding it still. |
 | `--udp-port PORT` | Bind this local UDP port instead of a free one. |
 | `--advertise-udp-port PORT` | Name this UDP port to the server, for port forwarding or relays. |
@@ -45,6 +45,8 @@ In the window, dragging with the left mouse button turns the head, on top of `--
 Each decoder thread reads reassembled frames from the transport, decodes them and leaves the newest in a slot for the render loop. On `DecodeError::NeedKeyframe` it sends `IdrRequest` for that frame. The decoder then drops frames until a keyframe arrives. A new decoder whose first frame is not a keyframe sends `IdrRequest` as well, because the keyframe went to the decoder it replaced, as after a codec change. A decoded frame that is replaced in the slot before a present counts as superseded, and its times are sent with composition left empty.
 
 Every frame index of each eye gets one `FrameRecord`, which the application takes with `take_records`. The outcome is `presented`, `superseded`, `undecodable`, `skipped` (dropped by the decoder while waiting for a keyframe) or `lost` (a gap in frame indexes: the transport could not reassemble the frame, or the server dropped it while the link was down). `Stats` sums records into a `Summary`: presented frames per eye per second, mean decode time, mean latency and the number of missing frames.
+
+`Client::reassembly_stats` returns the transport's counts per eye since the client started: frames rebuilt from data shards alone (`complete`), frames rebuilt with at least one block recovered from parity (`recovered`), and frames never rebuilt (`lost`: still incomplete at the 100 ms frame deadline, overtaken by a newer frame that completed first, or not a single shard received). A frame counts when it is rebuilt, even if the transport then drops it while the eye waits for a keyframe.
 
 Latency is the display time of the presentation minus the display time the server put in the frame metadata. The test server stamps frames with the time it captured them, so with it this is capture to display. A server that predicts the display time ahead of capture lowers the number, to the prediction error in the ideal case.
 
@@ -75,7 +77,7 @@ Headless against the test server on loopback, release build: 90 presented frames
   nix develop --command cargo nextest run -p kestrel-client-linux --run-ignored only --test-threads 1
   ```
 
-  At 0% loss every one of 450 frames per eye is decoded, at least 75% are presented (server and client tick on separate 90 Hz timers, so when their phases nearly match about one frame in ten is superseded), and every presented frame has all stage times. At 2% loss in both directions at least 95% are decoded, keyframe requests are answered, and the stream is decoding at the end. With `--corrupt-frame 100` the left eye reports frame 100 as undecodable, the server receives `IdrRequest` for frame 100, and the next frame is a keyframe the client decodes; the client exits nonzero and names the missing frame.
+  At 0% loss every one of 450 frames per eye is decoded, at least 75% are presented (server and client tick on separate 90 Hz timers, so when their phases nearly match about one frame in ten is superseded), every presented frame has all stage times, and no frame is counted as recovered or lost in reassembly. At 2% loss in both directions at least 95% are decoded, parity rebuilds at least 10 frames per eye, keyframe requests are answered, and the stream is decoding at the end. With `--corrupt-frame 100` the left eye reports frame 100 as undecodable, the server receives `IdrRequest` for frame 100, and the next frame is a keyframe the client decodes; the client exits nonzero and names the missing frame.
 
 `kestrel-decode` is built with `opt-level = 3` in dev builds. Unoptimized, its NV12 copy made decoding take 26 ms per frame at 1832x1920, so a debug client fell behind and the transport dropped frames it did not take in time.
 

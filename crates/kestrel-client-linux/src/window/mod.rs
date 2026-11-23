@@ -186,8 +186,8 @@ fn render(
             match client.run_frame(&mut sink, &mut poses) {
                 Ok(()) => {
                     telemetry.add(&client.take_records())?;
-                    if let Some(summary) = telemetry.summary_due() {
-                        sink.hud.summary = Some(summary);
+                    if let Some(interval) = telemetry.summary_due(client.reassembly_stats())? {
+                        sink.hud.summary = Some(interval.frames);
                     }
                     sink.hud.connection = match client.state() {
                         State::Connecting => Connection::Connecting,
@@ -212,5 +212,5 @@ fn render(
                 .map_err(|error| anyhow!("cannot draw to the window: {error}"))?;
         }
     }
-    telemetry.flush()
+    telemetry.flush(client.reassembly_stats())
 }

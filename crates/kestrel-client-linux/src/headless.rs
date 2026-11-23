@@ -4,13 +4,13 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail};
-use kestrel_client::{Client, EyeView, FrameSink, FrameTiming, SinkError, State, Summary};
+use kestrel_client::{Client, EyeView, FrameSink, FrameTiming, SinkError, State};
 use kestrel_transport::XrClock;
 
 use crate::pacer::Pacer;
 use crate::poses::DesktopPoses;
 use crate::snapshot;
-use crate::telemetry::Telemetry;
+use crate::telemetry::{Interval, Telemetry};
 
 /// With `--frames`, give up after this long without a finished frame.
 const STALL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -77,10 +77,10 @@ pub fn run(
             last_record = Instant::now();
         }
         telemetry.add(&records)?;
-        if let Some(summary) = telemetry.summary_due() {
+        if let Some(interval) = telemetry.summary_due(client.reassembly_stats())? {
             println!(
                 "{}",
-                summary_line(started.elapsed(), client.state(), &summary)
+                summary_line(started.elapsed(), client.state(), &interval)
             );
         }
         let Some(check) = &telemetry.check else {
@@ -100,7 +100,7 @@ pub fn run(
             break Err(anyhow!("no frames for {} s", STALL_TIMEOUT.as_secs()));
         }
     };
-    telemetry.flush()?;
+    telemetry.flush(client.reassembly_stats())?;
     let [left, right] = result?;
     println!("missing frames: {left} left, {right} right");
     if left + right > 0 {
@@ -109,7 +109,9 @@ pub fn run(
     Ok(())
 }
 
-fn summary_line(elapsed: Duration, state: &State, summary: &Summary) -> String {
+fn summary_line(elapsed: Duration, state: &State, interval: &Interval) -> String {
+    let summary = &interval.frames;
+    let [left, right] = interval.reassembly;
     let state = match state {
         State::Connecting => "connecting",
         State::Streaming(_) => "streaming",
@@ -124,7 +126,7 @@ fn summary_line(elapsed: Duration, state: &State, summary: &Summary) -> String {
     };
     format!(
         "{:>4} s  {state:<12} {:>5.1} fps  decode {:>8}  latency {:>8}  client {:>8}  \
-         presented {}  superseded {}  missing {}",
+         presented {}  superseded {}  missing {}  complete {}/{}  recovered {}/{}  lost {}/{}",
         elapsed.as_secs(),
         summary.fps,
         millis(summary.decode),
@@ -132,6 +134,12 @@ fn summary_line(elapsed: Duration, state: &State, summary: &Summary) -> String {
         millis(summary.client),
         summary.presented,
         summary.superseded,
-        summary.missing
+        summary.missing,
+        left.complete,
+        right.complete,
+        left.recovered,
+        right.recovered,
+        left.lost,
+        right.lost
     )
 }
