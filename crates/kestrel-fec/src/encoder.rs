@@ -1,0 +1,85 @@
+use crate::{Config, EncodeError, LENGTH_PREFIX, MAX_BLOCKS, Shard};
+
+/// Splits frames into FEC-protected shards.
+#[derive(Clone, Copy, Debug)]
+pub struct Encoder {
+    config: Config,
+}
+
+impl Encoder {
+    /// Creates an encoder for `config`.
+    #[must_use]
+    pub fn new(config: Config) -> Self {
+        Self { config }
+    }
+
+    /// Encodes one frame.
+    ///
+    /// Each block gets `ceil(k * parity_ratio)` parity shards, at least one.
+    /// Data shards are spread evenly over the fewest blocks that respect
+    /// [`Config::max_data_shards`]. Shards come out block by block, data
+    /// before parity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError`] if `parity_ratio` is outside `0.0..=1.0` or the
+    /// frame needs more than [`MAX_BLOCKS`] blocks.
+    pub fn encode(&self, frame: &[u8], parity_ratio: f32) -> Result<Vec<Shard>, EncodeError> {
+        if !(0.0..=1.0).contains(&parity_ratio) {
+            return Err(EncodeError::ParityRatio(parity_ratio));
+        }
+        let too_large = || EncodeError::FrameTooLarge(frame.len());
+        let length = u32::try_from(frame.len()).map_err(|_| too_large())?;
+        let payload = self.config.shard_payload();
+        let data_shards = (LENGTH_PREFIX + frame.len()).div_ceil(payload);
+        let blocks = data_shards.div_ceil(usize::from(self.config.max_data_shards()));
+        if blocks > MAX_BLOCKS {
+            return Err(too_large());
+        }
+
+        let mut padded = vec![0; data_shards * payload];
+        padded[..LENGTH_PREFIX].copy_from_slice(&length.to_le_bytes());
+        padded[LENGTH_PREFIX..LENGTH_PREFIX + frame.len()].copy_from_slice(frame);
+
+        let (base, longer) = (data_shards / blocks, data_shards % blocks);
+        let mut remaining = padded.as_slice();
+        let mut shards = Vec::new();
+        for block in 0..blocks {
+            let data_count = base + usize::from(block < longer);
+            let (data, rest) = remaining.split_at(data_count * payload);
+            remaining = rest;
+            self.encode_block(&mut shards, block, data, parity_ratio);
+        }
+        Ok(shards)
+    }
+
+    fn encode_block(&self, shards: &mut Vec<Shard>, block: usize, data: &[u8], ratio: f32) {
+        let payload = self.config.shard_payload();
+        let data_count = u16::try_from(data.len() / payload).expect("block fits max_data_shards");
+        let parity_count = parity_count(data_count, ratio);
+        // `Config::new` checked that the codec supports the largest block
+        // with as many parity shards as data shards.
+        let parity = reed_solomon_simd::encode(
+            usize::from(data_count),
+            usize::from(parity_count),
+            data.chunks_exact(payload),
+        )
+        .expect("block shape is supported by the codec");
+        let block = u8::try_from(block).expect("block index is below MAX_BLOCKS");
+        let all = data.chunks_exact(payload).map(<[u8]>::to_vec).chain(parity);
+        shards.extend(all.zip(0..).map(|(payload, index)| Shard {
+            block,
+            index,
+            data_count,
+            parity_count,
+            payload,
+        }));
+    }
+}
+
+fn parity_count(data_count: u16, ratio: f32) -> u16 {
+    let wanted = (ratio * f32::from(data_count)).ceil();
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let wanted = wanted as u16;
+    wanted.clamp(1, data_count)
+}

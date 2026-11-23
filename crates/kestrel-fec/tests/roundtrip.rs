@@ -1,0 +1,389 @@
+use std::collections::BTreeMap;
+
+use kestrel_fec::{
+    Config, ConfigError, DecodeError, Decoder, EncodeError, Encoder, MAX_BLOCKS, Shard,
+    Unrecoverable,
+};
+use proptest::prelude::*;
+
+fn config(payload: usize, max_data: u16) -> Config {
+    Config::new(payload, max_data).expect("valid config")
+}
+
+fn frame(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| u8::try_from((i * 7 + i / 251) % 256).expect("below 256"))
+        .collect()
+}
+
+fn decode_all(config: Config, shards: impl IntoIterator<Item = Shard>) -> Option<Vec<u8>> {
+    let mut decoder = Decoder::new(config);
+    shards
+        .into_iter()
+        .find_map(|shard| decoder.push(shard).expect("valid shard"))
+}
+
+fn blocks_of(shards: &[Shard]) -> BTreeMap<u8, Vec<&Shard>> {
+    let mut blocks: BTreeMap<u8, Vec<&Shard>> = BTreeMap::new();
+    for shard in shards {
+        blocks.entry(shard.block).or_default().push(shard);
+    }
+    blocks
+}
+
+/// Per-shard dice for loss rank, arrival order and duplication.
+type Dice = Vec<(u32, u32, bool)>;
+
+/// Random frame, configuration and parity ratio, with dice for every shard.
+fn scenario() -> impl Strategy<Value = (Config, f32, Vec<u8>, Dice)> {
+    (
+        (2usize..=64).prop_map(|half| half * 2),
+        1u16..=12,
+        0.0f32..=1.0,
+        0usize..=2500,
+    )
+        .prop_flat_map(|(payload, max_data, ratio, len)| {
+            let config = config(payload, max_data);
+            let capacity = MAX_BLOCKS * usize::from(max_data) * payload - 4;
+            let frame = frame(len.min(capacity));
+            let shards = Encoder::new(config)
+                .encode(&frame, ratio)
+                .expect("frame fits")
+                .len();
+            let dice = prop::collection::vec(any::<(u32, u32, bool)>(), shards);
+            (Just((config, ratio, frame)), dice)
+        })
+        .prop_map(|((config, ratio, frame), dice)| (config, ratio, frame, dice))
+}
+
+proptest! {
+    #[test]
+    fn any_k_shards_per_block_recover_the_frame(
+        (config, ratio, frame, dice) in scenario(),
+    ) {
+        let shards = Encoder::new(config).encode(&frame, ratio).expect("encodes");
+        let tagged: Vec<_> = shards.iter().zip(&dice).collect();
+
+        // Keep k random shards of each block.
+        let mut kept = Vec::new();
+        for block in blocks_of(&shards).keys() {
+            let mut members: Vec<_> = tagged
+                .iter()
+                .filter(|(shard, _)| shard.block == *block)
+                .collect();
+            members.sort_by_key(|(_, (rank, _, _))| *rank);
+            let k = usize::from(members[0].0.data_count);
+            kept.extend(members.into_iter().take(k).copied());
+        }
+        kept.sort_by_key(|(_, (_, order, _))| *order);
+
+        let arrivals = kept.into_iter().flat_map(|(shard, (_, _, twice))| {
+            std::iter::repeat_n(shard.clone(), 1 + usize::from(*twice))
+        });
+        prop_assert_eq!(decode_all(config, arrivals), Some(frame));
+    }
+
+    #[test]
+    fn corrupted_shards_never_panic(
+        len in 0usize..=600,
+        edits in prop::collection::vec(
+            (any::<prop::sample::Index>(), 0u8..6, any::<u16>(), any::<u8>()),
+            0..8,
+        ),
+    ) {
+        let config = config(16, 4);
+        let mut shards = Encoder::new(config).encode(&frame(len), 0.5).expect("encodes");
+        for (target, field, value, byte) in edits {
+            let shard = target.get_mut(&mut shards);
+            match field {
+                0 => shard.block = byte,
+                1 => shard.index = value,
+                2 => shard.data_count = value,
+                3 => shard.parity_count = value,
+                4 => shard.payload.truncate(usize::from(byte % 20)),
+                _ => {
+                    if let Some(first) = shard.payload.first_mut() {
+                        *first = byte;
+                    }
+                }
+            }
+        }
+        let mut decoder = Decoder::new(config);
+        for shard in shards {
+            let _ = decoder.push(shard);
+        }
+        let _ = decoder.unrecoverable();
+    }
+}
+
+#[test]
+fn empty_frame_is_one_data_shard() {
+    let config = config(1200, 256);
+    let shards = Encoder::new(config).encode(&[], 0.1).expect("encodes");
+    assert_eq!(shards.iter().filter(|s| s.index < s.data_count).count(), 1);
+    assert_eq!(decode_all(config, shards), Some(Vec::new()));
+}
+
+#[test]
+fn frame_filling_exactly_one_shard() {
+    let config = config(1200, 256);
+    let encoder = Encoder::new(config);
+    let exact = frame(1200 - 4);
+    let shards = encoder.encode(&exact, 0.1).expect("encodes");
+    assert_eq!(shards[0].data_count, 1);
+    assert_eq!(decode_all(config, shards), Some(exact));
+
+    let one_more = frame(1200 - 3);
+    let shards = encoder.encode(&one_more, 0.1).expect("encodes");
+    assert_eq!(shards[0].data_count, 2);
+    assert_eq!(decode_all(config, shards), Some(one_more));
+}
+
+#[test]
+fn block_capacity_edges() {
+    let config = config(8, 3);
+    let encoder = Encoder::new(config);
+    let capacity = 3 * 8 - 4;
+    for (len, blocks) in [
+        (capacity, 1),
+        (capacity + 1, 2),
+        (2 * capacity + 4, 2),
+        (2 * capacity + 5, 3),
+    ] {
+        let original = frame(len);
+        let shards = encoder.encode(&original, 0.34).expect("encodes");
+        assert_eq!(blocks_of(&shards).len(), blocks, "frame of {len} bytes");
+        assert!(
+            shards
+                .iter()
+                .all(|s| s.data_count <= 3 && s.data_count >= 1)
+        );
+        assert_eq!(decode_all(config, shards), Some(original));
+    }
+}
+
+#[test]
+fn largest_frame_uses_all_blocks() {
+    let config = config(4, 2);
+    let encoder = Encoder::new(config);
+    let largest = MAX_BLOCKS * 2 * 4 - 4;
+    let original = frame(largest);
+    let shards = encoder.encode(&original, 0.5).expect("encodes");
+    assert_eq!(blocks_of(&shards).len(), MAX_BLOCKS);
+    assert_eq!(decode_all(config, shards), Some(original));
+    assert_eq!(
+        encoder.encode(&frame(largest + 1), 0.5),
+        Err(EncodeError::FrameTooLarge(largest + 1)),
+    );
+}
+
+#[test]
+fn parity_count_follows_ratio_with_minimum_of_one() {
+    let encoder = Encoder::new(config(12, 256));
+    let parity = |len, ratio| encoder.encode(&frame(len), ratio).expect("encodes")[0].parity_count;
+    assert_eq!(parity(0, 0.0), 1);
+    assert_eq!(parity(12 * 100 - 4, 0.1), 10);
+    assert_eq!(parity(12 * 100 - 4 + 1, 0.1), 11);
+    assert_eq!(parity(12 * 100 - 4, 1.0), 100);
+}
+
+#[test]
+fn codec_supports_the_largest_configured_block() {
+    let config = Config::new(2 * 1200, u16::MAX / 2).expect("valid config");
+    let shards = Encoder::new(config)
+        .encode(&frame(300_000), 1.0)
+        .expect("encodes");
+    assert_eq!(
+        decode_all(config, shards.into_iter().rev()),
+        Some(frame(300_000))
+    );
+}
+
+#[test]
+fn rejects_invalid_encoder_input() {
+    let encoder = Encoder::new(config(1200, 256));
+    for ratio in [-0.1, 1.1, f32::NAN, f32::INFINITY] {
+        assert!(matches!(
+            encoder.encode(&[], ratio),
+            Err(EncodeError::ParityRatio(_))
+        ));
+    }
+}
+
+#[test]
+fn rejects_invalid_config() {
+    assert_eq!(Config::new(0, 8), Err(ConfigError::ShardPayload(0)));
+    assert_eq!(Config::new(2, 8), Err(ConfigError::ShardPayload(2)));
+    assert_eq!(Config::new(1201, 8), Err(ConfigError::ShardPayload(1201)));
+    assert_eq!(Config::new(1200, 0), Err(ConfigError::MaxDataShards(0)));
+    assert_eq!(
+        Config::new(1200, u16::MAX),
+        Err(ConfigError::MaxDataShards(u16::MAX))
+    );
+}
+
+#[test]
+fn ignores_shards_after_delivery() {
+    let config = config(16, 4);
+    let original = frame(100);
+    let shards = Encoder::new(config)
+        .encode(&original, 0.5)
+        .expect("encodes");
+    let mut decoder = Decoder::new(config);
+    let delivered: Vec<_> = shards
+        .iter()
+        .filter_map(|shard| decoder.push(shard.clone()).expect("valid shard"))
+        .collect();
+    assert_eq!(delivered, [original]);
+    assert_eq!(decoder.unrecoverable(), None);
+}
+
+#[test]
+fn reports_missing_shards() {
+    let config = config(16, 4);
+    let shards = Encoder::new(config)
+        .encode(&frame(100), 0.5)
+        .expect("encodes");
+    let block_zero = shards.iter().filter(|s| s.block == 0).count();
+    assert!(block_zero > 4, "test needs parity shards to drop");
+
+    let mut decoder = Decoder::new(config);
+    assert_eq!(
+        decoder.unrecoverable(),
+        Some(Unrecoverable { shards_short: 0 })
+    );
+    // Block 0 gets one shard fewer than it needs, and block 1 arrives nowhere.
+    let k = usize::from(shards[0].data_count);
+    for shard in shards.iter().filter(|s| s.block == 0).take(k - 1) {
+        assert_eq!(decoder.push(shard.clone()), Ok(None));
+    }
+    assert_eq!(
+        decoder.unrecoverable(),
+        Some(Unrecoverable { shards_short: 1 })
+    );
+}
+
+#[test]
+fn reports_shards_of_unseen_blocks_once_the_length_is_known() {
+    let config = config(16, 4);
+    let shards = Encoder::new(config)
+        .encode(&frame(100), 0.5)
+        .expect("encodes");
+    let mut decoder = Decoder::new(config);
+    let k = usize::from(shards[0].data_count);
+    for shard in shards.iter().filter(|s| s.block == 0).take(k) {
+        assert_eq!(decoder.push(shard.clone()), Ok(None));
+    }
+    let total = (4 + 100usize).div_ceil(16);
+    assert_eq!(
+        decoder.unrecoverable(),
+        Some(Unrecoverable {
+            shards_short: total - k
+        })
+    );
+}
+
+#[test]
+fn rejects_malformed_shards() {
+    let config = config(16, 4);
+    let good = Encoder::new(config)
+        .encode(&frame(100), 0.5)
+        .expect("encodes");
+    let template = good[0].clone();
+    let push = |edit: &dyn Fn(&mut Shard)| {
+        let mut shard = template.clone();
+        edit(&mut shard);
+        Decoder::new(config).push(shard)
+    };
+
+    assert_eq!(
+        push(&|s| _ = s.payload.pop()),
+        Err(DecodeError::PayloadSize {
+            expected: 16,
+            got: 15
+        })
+    );
+    assert_eq!(
+        push(&|s| s.payload.push(0)),
+        Err(DecodeError::PayloadSize {
+            expected: 16,
+            got: 17
+        })
+    );
+    for (data, parity) in [(0, 2), (2, 0), (5, 2), (2, 5)] {
+        assert_eq!(
+            push(&|s| (s.data_count, s.parity_count) = (data, parity)),
+            Err(DecodeError::BlockShape { data, parity }),
+        );
+    }
+    assert_eq!(
+        push(&|s| s.index = 4 + 2),
+        Err(DecodeError::ShardIndex { index: 6, total: 6 }),
+    );
+    assert_eq!(
+        push(&|s| s.index = u16::MAX),
+        Err(DecodeError::ShardIndex {
+            index: u16::MAX,
+            total: 6
+        }),
+    );
+}
+
+#[test]
+fn rejects_shards_that_change_a_blocks_shape() {
+    let config = config(16, 4);
+    let shards = Encoder::new(config)
+        .encode(&frame(40), 0.5)
+        .expect("encodes");
+    let mut decoder = Decoder::new(config);
+    assert_eq!(decoder.push(shards[0].clone()), Ok(None));
+    let mut other = shards[1].clone();
+    other.parity_count += 1;
+    assert_eq!(decoder.push(other), Err(DecodeError::BlockMismatch(0)));
+    // The decoder still works.
+    let rest = shards[1..].iter().cloned();
+    assert_eq!(
+        rest.into_iter()
+            .find_map(|s| decoder.push(s).expect("valid")),
+        Some(frame(40))
+    );
+}
+
+#[test]
+fn inconsistent_length_prefix_fails_the_frame() {
+    let config = config(16, 4);
+    let mut shards = Encoder::new(config)
+        .encode(&frame(40), 0.5)
+        .expect("encodes");
+    // Claim a frame far larger than the blocks that exist.
+    shards[0].payload[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+    let mut decoder = Decoder::new(config);
+    let result = shards
+        .into_iter()
+        .map(|s| decoder.push(s))
+        .find(Result::is_err);
+    let Some(Err(error @ DecodeError::Inconsistent(_))) = result else {
+        panic!("expected an inconsistent frame, got {result:?}");
+    };
+    let valid = Encoder::new(config)
+        .encode(&frame(8), 0.5)
+        .expect("encodes");
+    assert_eq!(decoder.push(valid[0].clone()), Err(error));
+}
+
+#[test]
+fn blocks_beyond_the_length_prefix_are_inconsistent() {
+    let config = config(16, 4);
+    let shards = Encoder::new(config)
+        .encode(&frame(40), 0.5)
+        .expect("encodes");
+    let mut stray = shards[0].clone();
+    (stray.block, stray.data_count, stray.parity_count) = (1, 2, 1);
+    let mut decoder = Decoder::new(config);
+    assert_eq!(decoder.push(stray), Ok(None));
+    let result = shards
+        .into_iter()
+        .map(|s| decoder.push(s))
+        .find(Result::is_err);
+    assert!(matches!(result, Some(Err(DecodeError::Inconsistent(_)))));
+}
