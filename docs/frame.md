@@ -40,4 +40,26 @@ PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1 \
 
 Run outside SLR4, the probe still reports Vulkan and V4L2, and reports OpenXR as unavailable because the loader is missing.
 
-Not yet tested on a Frame: the compatibility tool's name in the Steam UI, where Steam installs the runtime, whether `PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES` is needed with the `run` script on SteamOS, whether a relative `--output` path lands in the shortcut's start-in directory, and whether the OpenXR session reports all supported refresh rates (the Frame may report one).
+## Test the hardware decoder
+
+`--decode` adds a decode test to the report. The probe decodes a bundled clip with the `v4l2` backend of `kestrel-decode` ([decode.md](decode.md)): 60 frames of H.265 Main at 2160x2160 with a keyframe every 30. It reads each picture back through a CPU mapping of its dmabuf and compares it with a hash of libavcodec's decode of the same clip. Use it as a launch option (`%command% --decode --output kestrel-probe.txt`) or from a terminal:
+
+```sh
+./kestrel-probe --decode --output kestrel-probe.txt
+```
+
+The decode test does not need SLR4. Its section of the report holds:
+
+| Line | Expected on a working decoder |
+|---|---|
+| device | the Iris decoder node, driver `iris_driver` |
+| pictures | 60 of 60 access units |
+| decode time | time from receiving an access unit to its picture; well under the 11.1 ms frame time at 90 Hz |
+| layout | `NV12 2160x2160`, modifier `0x0`, chroma offset at least stride times 2160 |
+| pictures match | 60, none differ |
+| resume after flush | 0 drained (1 or more if the decoder holds pictures back), first picture frame 30, 30 pictures |
+| corrupt frame 1 | a keyframe request at frame 1, 0 pictures before the keyframe, recovered at frame 30. No request means the decoder does not report damaged input. |
+
+A different first picture after the flush, pictures that differ, or a missing keyframe request each point at a part of [decode.md](decode.md) that the Frame does not behave as assumed.
+
+Not yet tested on a Frame: the compatibility tool's name in the Steam UI, where Steam installs the runtime, whether `PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES` is needed with the `run` script on SteamOS, whether a relative `--output` path lands in the shortcut's start-in directory, whether the OpenXR session reports all supported refresh rates (the Frame may report one), and everything the decode test checks.
