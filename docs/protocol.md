@@ -115,7 +115,9 @@ client                               server
   streaming: Heartbeat, Settings, SettingsRequest, IdrRequest, Close
 ```
 
-Before `AuthResponse`, only `Hello`, `Welcome`, `Close`, the pairing messages, `AuthInit` and `Heartbeat` are valid, in plaintext frames. Any other message in that state is a protocol error. After `AuthResponse`, every frame in both directions is `Sealed` and carries `SessionRequest`, `SessionAccept`, `Settings`, `SettingsRequest`, `Heartbeat`, `IdrRequest` or `Close` inside (section 9.5).
+Before `AuthResponse`, only `Hello`, `Welcome`, `Close`, the pairing messages, `AuthInit` and `Heartbeat` are valid, in plaintext frames. Any other message in that state is a protocol error. After `AuthResponse`, every frame in both directions is `Sealed` and carries `SessionRequest`, `SessionAccept`, `Settings`, `SettingsRequest`, `Heartbeat`, `IdrRequest` or `Close` inside (section 9.5). The server seals every frame after `AuthResponse`, and the client every frame it sends once `AuthResponse` has arrived. Until the first `Sealed` frame from the client, the server also accepts plaintext `Heartbeat` frames, which the client may have sent before `AuthResponse` reached it.
+
+`SessionRequest` and `SessionAccept` are each sent once per connection. A second `SessionRequest`, or a second `SessionAccept` on the client, is a protocol error.
 
 ### 4.5 Handshake
 
@@ -187,7 +189,7 @@ Pairing runs once per client and server pair. The client shows a six-digit code 
 |---|---|
 | 1 | `CPACE-RISTR255-SHA512` with the inputs of section 9.3 |
 
-The client can send `PairStart` at once, because it knows the code. The server sends `PairResponse` only after the user has entered the code. If the suite is unknown, a value has the wrong length, a confirmation or a sealed key does not verify, or the user cancels, the side that notices sends `Close` with `PAIRING_FAILED`. After `PairComplete`, the connection continues with `AuthInit`.
+The client can send `PairStart` at once, because it knows the code. The server sends `PairResponse` only after the user has entered the code. If the suite is unknown, a value has the wrong length, a PAKE share does not decode or `K` is the identity element, a confirmation or a sealed key does not verify, or the user cancels, the side that notices sends `Close` with `PAIRING_FAILED`. After `PairComplete`, the connection continues with `AuthInit`.
 
 ### 4.7 Authentication
 
@@ -221,7 +223,7 @@ Each side sends datagrams to the peer's TCP address and the UDP port the peer na
 
 When the link is lost (section 4.10), the server keeps the session for a grace period (target 30 s) so the OpenXR app keeps running. A client that reconnects within it authenticates as on any connection and sends the token from its last `SessionAccept`. If the token names a live session that the same client key started, the server sets `resumed` and makes the next frame of every video stream a keyframe. Otherwise it starts a new session and sets `resumed` to false. Headset sleep, Wi-Fi drops and address changes all go through this path.
 
-After `SessionAccept`, the server sends `Settings` with every field set. Packet counters (section 5.1) restart at 0 in both directions after `SessionAccept`, under the datagram keys of the new connection (section 9.6). Frame indexes (section 5.2) continue across a resume, so frames the server dropped while the link was lost leave a gap; a new session starts them at 0.
+After `SessionAccept`, the server sends `Settings` with every field set. Packet counters (section 5.1) start at 0 in both directions at the connection's only `SessionAccept`, under the datagram keys of that connection (section 9.6). Frame indexes (section 5.2) continue across a resume, so frames the server dropped while the link was lost leave a gap; a new session starts them at 0.
 
 ### 4.9 Settings
 
@@ -239,7 +241,7 @@ The server is authoritative. `Settings` states what is in effect; the codec is a
 
 ### 4.10 Keepalive
 
-`Heartbeat` has no fields. Each side sends one whenever it has sent no other frame for 500 ms. A side that receives no frame for 2 s treats the link as lost. On the server, more than 2 s without an authenticated datagram from the client (section 9.6) also marks the link as lost. A lost link starts the grace period in section 4.8; it does not end the session.
+`Heartbeat` has no fields. Each side sends one whenever it has sent no other frame for 500 ms. A side that receives no frame for 2 s treats the link as lost. More than 2 s without an authenticated datagram from the peer (section 9.6) also marks the link as lost, on both sides. So that the client always has datagrams to watch, the server sends a clock sync query (section 8) at least every 500 ms after `SessionAccept`. A lost link starts the grace period in section 4.8; it does not end the session.
 
 ### 4.11 IDR request
 
@@ -282,7 +284,7 @@ One UDP socket on each side carries every stream. Each datagram is one header fo
 | 2 | 1 | stream id |
 | 3 | 8 | packet counter, `u64` |
 
-The packet counter counts every datagram one side sends in a session, across all streams. The first datagram has counter 0, and a counter never repeats within a connection; it restarts at 0 after every `SessionAccept`, including on resume. The receiver uses it for loss detection, feedback and replay protection, and it is part of the AEAD nonce (section 9.6). Counter 2^64 - 1 is never sent.
+The packet counter counts every datagram one side sends in a session, across all streams. The first datagram has counter 0, and a counter never repeats within a connection. Counters start at 0 at the connection's only `SessionAccept`, so a resumed session starts again from 0 on its new connection. The receiver uses it for loss detection, feedback and replay protection, and it is part of the AEAD nonce (section 9.6). Counter 2^64 - 1 is never sent.
 
 `H` is 11 for non-media streams and 26 for media streams. A minor version may append header fields, making `H` larger; a receiver skips bytes between the fields it knows and `H`. The receiver drops a datagram whose version differs from its own major, whose `H` is smaller than its stream requires, or that is shorter than `H` plus the 16-byte tag. The body is encrypted and the tag follows it (section 9.6); the sizes and layouts in sections 5.2 to 8 are those of the decrypted body.
 
@@ -480,7 +482,7 @@ Response, client to server:
 | 9 | 8 | query receive time `t1`, `XrTime` |
 | 17 | 8 | response send time `t2`, `XrTime` |
 
-With `t3` the server's receive time, the round trip is `(t3 - t0) - (t2 - t1)` and the offset from server time to `XrTime` is `((t1 - t0) + (t2 - t3)) / 2`. The server keeps the offset from the sample with the smallest round trip in a sliding window. The query rate and window length are implementation choices.
+With `t3` the server's receive time, the round trip is `(t3 - t0) - (t2 - t1)` and the offset from server time to `XrTime` is `((t1 - t0) + (t2 - t3)) / 2`. The server keeps the offset from the sample with the smallest round trip in a sliding window. The window length is an implementation choice, and the query rate too, as long as queries are at most 500 ms apart (section 4.10).
 
 ## 9. Security
 
@@ -518,8 +520,8 @@ The client generates the code: six decimal digits, uniformly random, shown to th
 | `ADa`, `ADb` | empty |
 
 1. The client computes `Ya` as in draft sections 7 and 8.3 and sends `PairStart` with suite 1 and `Ya`.
-2. After the user has entered the code on the PC, the server computes `Yb` and `ISK`, aborting if `K` is the identity element. It sends `PairResponse` with `Yb` and `Tb`.
-3. The client computes `ISK`, with the same abort, and checks `Tb`. It sends `PairFinish` with `Ta` and its static public key sealed under `seal_c`.
+2. After the user has entered the code on the PC, the server computes `Yb` and `ISK`, aborting if `Ya` does not decode or `K` is the identity element. It sends `PairResponse` with `Yb` and `Tb`.
+3. The client computes `ISK`, with the same aborts for `Yb`, and checks `Tb`. It sends `PairFinish` with `Ta` and its static public key sealed under `seal_c`.
 4. The server checks `Ta` and opens the client's key. It sends `PairComplete` with its static public key sealed under `seal_s`.
 5. The client opens the server's key.
 
@@ -533,9 +535,9 @@ seal_c  = HKDF-SHA256(salt = "", IKM = ISK, info = "KestrelVR 1 pair client", L 
 seal_s  = HKDF-SHA256(salt = "", IKM = ISK, info = "KestrelVR 1 pair server", L = 32)
 ```
 
-Both sides compare tags in constant time. A sealed key is the ChaCha20-Poly1305 encryption of the 32-byte X25519 public key with an all-zero nonce and empty associated data: 32 bytes of ciphertext followed by the tag. Each sealing key encrypts one message, so the nonce is never reused.
+An abort sends `Close` with `PAIRING_FAILED` and ends the run like a mismatch: the code is used up. Both sides compare tags in constant time. A sealed key is the ChaCha20-Poly1305 encryption of the 32-byte X25519 public key with an all-zero nonce and empty associated data: 32 bytes of ciphertext followed by the tag. Each sealing key encrypts one message, so the nonce is never reused.
 
-The connection continues with section 9.4, using the keys just exchanged. Each side stores the peer's key only after `AuthResponse` has been verified on that connection, and replaces any key it already holds for that peer.
+The connection continues with section 9.4, using the keys just exchanged. The client stores the server's key once `AuthResponse` has been verified on that connection, replacing any key it holds for the server address it connected to. The server stores the client's key once the first `Sealed` frame from the client has decrypted, which shows that the client finished the handshake. It adds an entry for that public key, or updates the entry that already has it; it never replaces an entry because a device name matches, since `Hello` names are chosen by the sender.
 
 Guessing is limited to one online guess per code, a 10^-6 chance:
 
@@ -601,7 +603,7 @@ After `AuthResponse`, a frame that is not `Sealed` or does not decrypt ends the 
 | `H` | `b` | body, encrypted |
 | `H + b` | 16 | Poly1305 tag |
 
-Each datagram is ChaCha20-Poly1305 encrypted under the sender's datagram key for the counter's epoch. The associated data is the header, bytes 0 to `H`, including extension bytes the receiver does not understand. The nonce:
+Each datagram is ChaCha20-Poly1305 encrypted under the sender's datagram key for the counter's epoch. The associated data is the header, the first `H` bytes of the datagram (offsets 0 to `H - 1`), including extension bytes the receiver does not understand. The nonce:
 
 | Offset | Size | Field |
 |---|---|---|
@@ -620,4 +622,4 @@ The receiver keeps the highest authenticated counter `hi`, a 4096-bit replay win
 
 Only datagrams that pass all five steps count for loss reports, receive times and link liveness. A receiver that has counted 2^36 failed decryptions on one connection closes it with `PROTOCOL_ERROR`.
 
-A resumed session runs on a new connection with new keys, and its counters restart at 0 (section 4.8), so no key and nonce pair repeats. Datagrams from the previous connection fail to decrypt and are dropped.
+Counters start at 0 only at a connection's single `SessionAccept` (section 4.8), and a resumed session runs on a new connection with new keys, so no key and nonce pair repeats. Datagrams from the previous connection fail to decrypt and are dropped.

@@ -72,7 +72,7 @@ On the PC, in `$XDG_CONFIG_HOME/kestrelvr/` (`~/.config/kestrelvr/` by default),
 
 The Linux clients, on the Steam Frame and the desktop, use the same directory with `client.key` and `servers.json`: for each server, the address the user entered, the server name from `Welcome` and its public key. The Quest client keeps the same two files in its app storage (`Context.getFilesDir()`). The client looks up the server key by the address it connects to, so a PC whose address changes has to be paired again until mDNS discovery lands (architecture.md section 14, phase 4).
 
-Every file is written to a temporary file in the same directory and renamed into place. A program refuses to load a key file that its group or other users can read, and its error names the `chmod 600` command that fixes it. `KESTREL_CONFIG_DIR` replaces the directory, for tests and for several instances on one machine.
+Every file is written to a temporary file in the same directory and renamed into place. A program refuses to use the directory, a key file or a list of paired devices that another user owns or that its group or other users can write, because whoever can write `headsets.json` or `servers.json` can add a key of their own. It also refuses a key file that its group or other users can read. The error names the file and the `chmod` command that fixes it. These checks also apply to a directory that already existed and to one named by `KESTREL_CONFIG_DIR`, which replaces the directory, for tests and for several instances on one machine.
 
 ## Pairing on the PC
 
