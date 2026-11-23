@@ -641,7 +641,6 @@ impl<D: Device> Machine<D> {
             self.device.queue_capture(index)?;
         }
         self.device.stream_on(Queue::Capture)?;
-        self.drained = false;
         tracing::info!(
             "V4L2 decoder output: {width}x{height} {}, coded {}x{}, stride {stride}, {count} buffers",
             if format.fourcc == PIX_FMT_P010 {

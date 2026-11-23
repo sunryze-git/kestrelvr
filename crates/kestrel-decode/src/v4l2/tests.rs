@@ -280,6 +280,24 @@ fn resolution_change_rebuilds_the_capture_queue() {
 }
 
 #[test]
+fn flush_drains_when_the_last_buffer_rebuilds_capture() {
+    let mut machine = machine(FakeDevice {
+        hold: 1,
+        ..FakeDevice::default()
+    });
+    decode(&mut machine, 1, &IDR);
+    machine
+        .device
+        .change_resolution_at_next_keyframe(nv12(2160, 2160), (2160, 2160));
+    // The new keyframe is still queued when the flush starts.
+    let index = machine.free_output.pop().unwrap();
+    machine.device.output_buffers[index][..IDR.len()].copy_from_slice(&IDR);
+    machine.device.queue_output(index, IDR.len(), 2).unwrap();
+    machine.flush(&mut Vec::new()).unwrap();
+    assert_eq!(machine.device.capture_requests.len(), 2);
+}
+
+#[test]
 fn other_capture_formats_switch_to_nv12() {
     let mut machine = machine(FakeDevice {
         format: CaptureFormat {
