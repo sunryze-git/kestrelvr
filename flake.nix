@@ -45,6 +45,8 @@
             systemdLibs
             vulkan-headers
             vulkan-loader
+            # kestrel-decode ffmpeg backend, and the ffmpeg CLI its tests use to make streams
+            ffmpeg
             # hello_xr, for running an OpenXR app against kestrel-session
             openxr-loader
           ];
