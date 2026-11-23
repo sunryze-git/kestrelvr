@@ -181,10 +181,10 @@ QUIC was considered for control and for datagram media. It was not chosen for th
 ### Discovery and pairing
 
 - Advertise over mDNS (`_kestrelvr._udp`) for convenience, but never require it.
-- Baseline (phase 1): manual host entry on the headset. The headset shows a short pairing code and the user types it into `kestrel pair` on the PC, so no headset camera access is needed.
+- Baseline (phase 1): manual host entry on the headset. The headset shows a short pairing code and the user enters it on the PC (`kestrel-session --pair` until the `kestrel pair` command exists), so no headset camera access is needed.
 - A QR code shown by the server is a later convenience. It needs per-vendor camera or passthrough access on the headset (on Quest this is a vendor permission, not OpenXR), so it is gated per headset.
 - Paired devices store each other's public keys and reconnect without prompts.
-- Proposed crypto: the short code is low entropy, so it must not be used as a Noise pre-shared key (the Noise spec requires 256-bit PSKs). Instead, derive the first-contact key with a PAKE (CPace or SPAKE2) from the code, then exchange long-term static keys; later sessions use a Noise IK handshake with the stored keys. Each UDP packet gets AEAD (ChaCha20-Poly1305 or AES-GCM) with a nonce built from a 64-bit packet counter plus a direction bit, separate keys per direction, and a sliding replay window on the receiver. Rekey before any counter limit. This was not researched against alternatives such as TLS 1.3 or DTLS and needs review before implementation.
+- Crypto (protocol 1.0, designed in [protocol.md](protocol.md) section 9, threat model in [security.md](security.md)): the headset generates a six-digit code and the first contact runs CPace over it, which allows no offline guessing. Each side then swaps its long-term X25519 key, sealed under the CPace output. Later sessions authenticate with a Noise IK handshake over the stored keys. Control frames and UDP datagrams are ChaCha20-Poly1305 with a nonce from a per-direction counter, separate keys per direction, and a replay window on datagrams.
 
 ### Versioning
 
@@ -387,7 +387,7 @@ Codec patents: Mesa's default `all_free` build excludes H.264 and H.265 encode, 
 ## 13. Packaging
 
 - **Server:** Nix flake (first, since it is the development environment), AUR, then Flatpak. The Flatpak must document which features it cannot provide (`uinput` forwarding, as WiVRn found). A systemd user unit runs `kestrel-server`.
-- **Quest client:** signed APK on GitHub releases from phase 2, once encryption and authenticated pairing are in. A Meta Horizon Store listing is optional, since Meta stops accepting new Quest 2 app submissions after December 2027.
+- **Quest client:** signed APK on GitHub releases from phase 2, now that encryption and authenticated pairing are in. A Meta Horizon Store listing is optional, since Meta stops accepting new Quest 2 app submissions after December 2027.
 - **Steam Frame client:** an ARM64 build cross-compiled against the pinned Steam Linux Runtime 4 SDK sysroot (`cargo xtask frame-build`, see [frame.md](frame.md)), shipped as an archive the user adds as a non-Steam game. A Steam store listing later; WiVRn's experience shows it needs a store video and release automation.
 - **`kestrel doctor`:** checks Vulkan ICDs and video encode capabilities per GPU, codec availability in Mesa, NVIDIA driver version and power-state profile, firewall ports, mDNS reachability, PipeWire, active runtime JSON, pressure-vessel variables, and xrizer/OpenComposite presence. Most of ALVR's Linux troubleshooting page is detectable this way.
 
@@ -401,7 +401,7 @@ Done:
 
 - Cargo workspace with the standards from section 11, CI (fmt, clippy, test, deny), `AGENTS.md`, `CONTRIBUTING.md`, Nix dev shell.
 - Monado spike: `kestrel-session` builds the pinned Monado with a C++ layer and a Rust core over `cxx`, and `hello_xr` runs against it ([spikes/monado.md](spikes/monado.md)).
-- Protocol spec v0 ([protocol.md](protocol.md)) and `kestrel-proto`; `kestrel-fec`.
+- Protocol spec 1.0 ([protocol.md](protocol.md)) and `kestrel-proto`; `kestrel-fec`.
 - `kestrel-probe` and the Frame build pipeline ([frame.md](frame.md)).
 
 Remaining:
@@ -411,12 +411,12 @@ Remaining:
 
 ### Phase 1: MVP on the Steam Frame
 
-Status: the server and a desktop client stream `hello_xr` end to end on one machine at 90 fps per eye, with 4.8 ms p50 from app commit to client decode ([results/phase1-loopback.md](results/phase1-loopback.md)). Remaining: the Frame client (V4L2 decode and OpenXR presentation), controller input, and the 30-minute exit run on the headset.
+Status: the server and a desktop client stream `hello_xr` end to end on one machine at 90 fps per eye, with 4.8 ms p50 from app commit to client decode ([results/phase1-loopback.md](results/phase1-loopback.md)). Pairing, authentication and encryption are in (protocol 1.0). Remaining: the Frame client (V4L2 decode and OpenXR presentation), controller input, and the 30-minute exit run on the headset.
 
 - Headset: Steam Frame over Wi-Fi. GPU: AMD RDNA4 on RADV.
 - Monado layer with head and controller tracking, single projection layer fast path, fixed foveation.
 - Vulkan Video H.265 encode, one session per eye, fixed bitrate.
-- UDP media plus TCP control, manual address entry and pairing code, no encryption beyond the pairing check.
+- UDP media plus TCP control, manual address entry, pairing code, authentication and encryption (protocol 1.0).
 - Loss handling: the client requests an IDR when a frame fails to reassemble. This is the baseline phase 3 is measured against.
 - Session lifecycle: keepalives, grace period and resume (section 6).
 - Client: `v4l2` decode to Vulkan, OpenXR loader from the Steam Linux Runtime, projection layer, per-frame timestamps. Audio output, Opus.
@@ -426,7 +426,6 @@ Status: the server and a desktop client stream `hello_xr` end to end on one mach
 ### Phase 2: Quest 2 and first public release
 
 - Quest client: `mediacodec` decode backend, APK packaging.
-- Encryption and authenticated pairing.
 - Exit: the phase 1 test passes on both headsets.
 
 ### Phase 3: transport
