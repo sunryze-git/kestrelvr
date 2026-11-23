@@ -2,6 +2,8 @@
 //! applies its events.
 
 use std::net::{Ipv4Addr, SocketAddr};
+use std::num::NonZeroI64;
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -38,7 +40,8 @@ const REFRESH_MILLIHERTZ: u32 = 90_000;
 /// Fixed bitrate of each eye's stream.
 const BITRATE_BPS: u64 = 50_000_000;
 
-/// How often the event thread logs telemetry when no events arrive.
+/// How long the event thread waits for an event before checking whether a
+/// telemetry summary is due.
 const IDLE_POLL: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Parser)]
@@ -111,12 +114,7 @@ impl Stream {
                 Err(error) => return Err(error).context("cannot accept headsets"),
             }
         };
-        let settings = settings_for(incoming.hello());
-        let config = StreamConfig {
-            eye_width: settings.view_size.map_or(0, |size| u32::from(size.width)),
-            eye_height: settings.view_size.map_or(0, |size| u32::from(size.height)),
-            refresh_millihertz: settings.refresh_millihertz.unwrap_or(REFRESH_MILLIHERTZ),
-        };
+        let config = stream_config(incoming.hello());
         info!(
             "{} connected from {}; streaming {}x{} per eye at {} Hz",
             incoming
@@ -130,7 +128,7 @@ impl Stream {
             f64::from(config.refresh_millihertz) / 1000.0
         );
         let (session, events) = incoming
-            .accept(settings)
+            .accept(settings(&config))
             .context("cannot start the session")?;
         let session = Arc::new(session);
         let state = Arc::new(StreamState {
@@ -211,22 +209,31 @@ impl StreamState {
     }
 }
 
-/// H.265 at the headset's eye size, 90 Hz and a fixed 50 Mbit/s per eye.
-fn settings_for(hello: &Hello) -> Settings {
+/// The headset's eye size, rounded down to even sizes for the encoder, at
+/// 90 Hz.
+fn stream_config(hello: &Hello) -> StreamConfig {
     let reported = hello.view_size;
     let size = if reported.width == 0 || reported.height == 0 {
         DEFAULT_EYE_SIZE
     } else {
         reported
     };
+    StreamConfig {
+        eye_width: u32::from(size.width & !1),
+        eye_height: u32::from(size.height & !1),
+        refresh_millihertz: REFRESH_MILLIHERTZ,
+    }
+}
+
+/// H.265 at a fixed bitrate.
+fn settings(config: &StreamConfig) -> Settings {
     Settings {
         codec: Some(Codec::H265),
-        // The encoder takes even sizes only.
         view_size: Some(ViewSize {
-            width: size.width & !1,
-            height: size.height & !1,
+            width: u16::try_from(config.eye_width).unwrap_or(u16::MAX),
+            height: u16::try_from(config.eye_height).unwrap_or(u16::MAX),
         }),
-        refresh_millihertz: Some(REFRESH_MILLIHERTZ),
+        refresh_millihertz: Some(config.refresh_millihertz),
         bitrate_bps: Some(BITRATE_BPS),
         bitrate_mode: Some(BitrateMode::Fixed),
     }
@@ -240,7 +247,7 @@ fn handle_events(
     loop {
         match events.recv_timeout(IDLE_POLL) {
             Ok(event) => {
-                if handle_event(event, session, state).is_err() {
+                if handle_event(event, session, state).is_break() {
                     return;
                 }
             }
@@ -251,12 +258,12 @@ fn handle_events(
     }
 }
 
-/// Applies one event. Returns `Err` once the session has closed.
+/// Applies one event. Breaks once the session has closed.
 fn handle_event(
     event: ServerEvent,
     session: &Weak<ServerSession>,
     state: &StreamState,
-) -> Result<(), ()> {
+) -> ControlFlow<()> {
     let clock = || session.upgrade().and_then(|session| session.clock_offset());
     match event {
         ServerEvent::Input(InputRecord::HeadPose(head)) => {
@@ -299,16 +306,15 @@ fn handle_event(
                 info!("stream closed ({cause:?}); stopping the session");
                 stop_monado();
             }
-            return Err(());
+            return ControlFlow::Break(());
         }
         ServerEvent::Input(_) | ServerEvent::Feedback(_) | ServerEvent::SettingsRequested(_) => {}
     }
-    Ok(())
+    ControlFlow::Continue(())
 }
 
 fn client_times(times: &FrameTimes, clock: ClockOffset) -> ClientTimes {
-    let server_ns =
-        |stage: Option<std::num::NonZeroI64>| stage.map(|time| clock.to_server_ns(time.get()));
+    let server_ns = |stage: Option<NonZeroI64>| stage.map(|time| clock.to_server_ns(time.get()));
     ClientTimes {
         received_ns: server_ns(times.reassembled),
         decode_start_ns: server_ns(times.decode_start),
@@ -316,9 +322,8 @@ fn client_times(times: &FrameTimes, clock: ClockOffset) -> ClientTimes {
     }
 }
 
-/// Asks Monado's IPC main loop to shut down, as SIGTERM does. Its handler
-/// only sets a flag that the loop polls, so the signal is sent to the whole
-/// process rather than raised on this thread.
+/// Asks Monado's IPC main loop to shut down: its SIGTERM handler sets a flag
+/// that the loop polls.
 fn stop_monado() {
     if let Err(error) = kill(Pid::this(), Signal::SIGTERM) {
         warn!("cannot stop the session with SIGTERM: {error}");
@@ -346,10 +351,18 @@ mod tests {
     }
 
     #[test]
-    fn settings_follow_the_headset_eye_size_rounded_to_even() {
-        let settings = settings_for(&hello(2161, 2160));
+    fn stream_follows_the_headset_eye_size_rounded_to_even() {
+        let config = stream_config(&hello(2161, 2160));
         assert_eq!(
-            settings,
+            config,
+            StreamConfig {
+                eye_width: 2160,
+                eye_height: 2160,
+                refresh_millihertz: 90_000,
+            }
+        );
+        assert_eq!(
+            settings(&config),
             Settings {
                 codec: Some(Codec::H265),
                 view_size: Some(ViewSize {
@@ -365,12 +378,7 @@ mod tests {
 
     #[test]
     fn missing_eye_size_falls_back_to_quest_2() {
-        assert_eq!(
-            settings_for(&hello(0, 1920)).view_size,
-            Some(ViewSize {
-                width: 1832,
-                height: 1920
-            })
-        );
+        let config = stream_config(&hello(0, 1920));
+        assert_eq!((config.eye_width, config.eye_height), (1832, 1920));
     }
 }

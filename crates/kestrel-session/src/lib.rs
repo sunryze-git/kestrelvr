@@ -1,9 +1,8 @@
 //! Rust core of the per-connection `kestrel-session` process.
 //!
 //! The C++ Monado layer in `server/monado/` links this crate as a static
-//! library and calls it through the `cxx` bridge below. The process serves
-//! one headset, so the session lives in process-wide state that the bridge
-//! functions share.
+//! library and calls it through the `cxx` bridge below. Every bridge function
+//! catches panics, so none unwinds into Monado.
 
 use std::any::Any;
 use std::io::{self, IsTerminal};
@@ -140,6 +139,7 @@ mod ffi {
 /// Head poses the headset reported, behind the lock Monado's threads share.
 static HEAD_POSES: Mutex<PoseHistory> = Mutex::new(PoseHistory::new());
 
+/// The process serves one headset, so the bridge functions share one session.
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
 /// Everything the session owns. Fields drop in order: the encoders before
@@ -208,10 +208,16 @@ fn submit_frame(frame: &ffi::Frame) -> Result<()> {
 }
 
 fn predicted_head_pose(at_timestamp_ns: i64) -> ffi::Pose {
-    let pose = HEAD_POSES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .predict(at_timestamp_ns);
+    let predicted = guarded(|| {
+        Ok(HEAD_POSES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .predict(at_timestamp_ns))
+    });
+    let pose = predicted.unwrap_or_else(|error| {
+        error!("{error:#}");
+        pose::STATIONARY
+    });
     ffi::Pose {
         orientation: pose.orientation,
         position: pose.position,
@@ -237,8 +243,7 @@ fn session() -> MutexGuard<'static, Option<Session>> {
     SESSION.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Runs `body`, turning a panic into an error, so that no panic unwinds into
-/// Monado.
+/// Runs `body`, turning a panic into an error.
 fn guarded<T>(body: impl FnOnce() -> Result<T>) -> Result<T> {
     panic::catch_unwind(AssertUnwindSafe(body)).unwrap_or_else(|payload| {
         Err(anyhow!(

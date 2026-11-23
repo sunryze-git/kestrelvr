@@ -14,7 +14,9 @@ use crate::window::convert::{Scale, nv12_to_rgb};
 /// the path.
 pub fn save(dir: &Path, frame: &EyeFrame) -> io::Result<PathBuf> {
     let FrameStorage::Cpu(planes) = &frame.decoded.storage else {
-        return Err(io::Error::other("only frames in system memory can be saved"));
+        return Err(io::Error::other(
+            "only frames in system memory can be saved",
+        ));
     };
     let width = frame.decoded.width as usize;
     let height = frame.decoded.height as usize;
