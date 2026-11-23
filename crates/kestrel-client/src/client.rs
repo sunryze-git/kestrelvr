@@ -128,9 +128,9 @@ impl Client {
     }
 
     /// Runs one iteration of the render loop: handles connection events and
-    /// passes haptics to `poses`, waits for the sink's next frame, presents the newest decoded frame of
-    /// each eye, reports their stage times, then samples `poses` at the
-    /// predicted display time and sends them.
+    /// passes haptics to `poses`, waits for the sink's next frame, presents
+    /// the newest decoded frame of each eye, reports their stage times, then
+    /// samples `poses` at the predicted display time and sends them.
     ///
     /// The loop keeps presenting while no session runs, so the sink can show
     /// the connection state.
