@@ -16,7 +16,7 @@ use kestrel_proto::control::{
     SessionAccept, SessionRequest, SessionToken, Settings, Welcome,
 };
 use kestrel_proto::datagram::{Datagram, StreamId};
-use kestrel_proto::feedback::{FeedbackRecord, FrameTimes, ReceiveSample};
+use kestrel_proto::feedback::{DisplayTiming, FeedbackRecord, FrameTimes, ReceiveSample};
 use kestrel_proto::input::{self, Haptics, InputRecord};
 use kestrel_proto::{PROTOCOL_MAJOR, ViewSize};
 
@@ -233,6 +233,19 @@ impl Client {
     pub fn send_frame_times(&self, times: FrameTimes) -> Result<(), Error> {
         self.core.send_datagram(StreamId::FEEDBACK, |body| {
             FeedbackRecord::FrameTimes(times).encode(body)
+        })
+    }
+
+    /// Reports the display timing of the frame the render loop is
+    /// composing. Only servers of protocol version 0.1 or later take it
+    /// ([`DisplayTiming::SINCE_MINOR`]).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the client has stopped or the datagram cannot be sent.
+    pub fn send_display_timing(&self, timing: DisplayTiming) -> Result<(), Error> {
+        self.core.send_datagram(StreamId::FEEDBACK, |body| {
+            FeedbackRecord::DisplayTiming(timing).encode(body)
         })
     }
 

@@ -331,6 +331,7 @@ impl FrameSink for XrSink {
         self.should_render = state.should_render;
         Ok(FrameTiming {
             predicted_display_time: state.predicted_display_time.as_nanos(),
+            predicted_display_period_ns: state.predicted_display_period.as_nanos(),
         })
     }
 

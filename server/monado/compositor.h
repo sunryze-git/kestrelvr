@@ -10,8 +10,8 @@ namespace kestrel {
 struct StreamConfig;
 
 // Creates the system compositor: Monado's multi-client compositor on top of a
-// native compositor that paces frames at the stream's refresh rate and hands
-// each committed frame to the Rust core for encoding.
+// native compositor that paces frames to the headset's display as the Rust
+// core predicts and hands each committed frame to it for encoding.
 xrt_result_t create_system_compositor(xrt_device *head, const StreamConfig &config,
                                       xrt_system_compositor **out_xsysc);
 

@@ -80,7 +80,7 @@ impl WindowSink {
         Self {
             window,
             surface,
-            pacer: Pacer::new(90_000),
+            pacer: Pacer::new(clock.clone(), 90_000),
             clock,
             eyes: [EyeImage::default(), EyeImage::default()],
             hud: Hud {
@@ -256,9 +256,9 @@ impl FrameSink for WindowSink {
     }
 
     fn wait_frame(&mut self) -> Result<FrameTiming, SinkError> {
-        self.pacer.wait();
         Ok(FrameTiming {
-            predicted_display_time: self.clock.now(),
+            predicted_display_time: self.pacer.wait(),
+            predicted_display_period_ns: self.pacer.interval_ns(),
         })
     }
 

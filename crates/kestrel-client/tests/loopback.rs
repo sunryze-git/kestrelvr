@@ -91,6 +91,7 @@ impl FrameSink for RecordingSink {
         thread::sleep(Duration::from_millis(2));
         Ok(FrameTiming {
             predicted_display_time: XrClock::monotonic().now() + 1_000_000,
+            predicted_display_period_ns: 11_111_111,
         })
     }
 
@@ -239,8 +240,13 @@ impl Harness {
     }
 
     fn send(&self, eye: Eye, kind: u8) -> u32 {
+        self.send_for(eye, kind, XrClock::monotonic().now())
+    }
+
+    /// Sends a frame stamped with `display_time`.
+    fn send_for(&self, eye: Eye, kind: u8, display_time: i64) -> u32 {
         let metadata = FrameMetadata {
-            display_time: XrClock::monotonic().now(),
+            display_time,
             view_pose: Pose::default(),
             fov: Fov::default(),
             flags: if kind == b'K' {
@@ -376,6 +382,13 @@ fn presents_frames_and_reports_their_stages() {
     harness.wait_for_server("a head pose", |event| {
         matches!(event, ServerEvent::Input(InputRecord::HeadPose(_))).then_some(())
     });
+    let timing = harness.wait_for_server("display timing", |event| match event {
+        ServerEvent::Feedback(FeedbackRecord::DisplayTiming(timing)) => Some(timing),
+        _ => None,
+    });
+    assert_eq!(timing.predicted_display_period_ns, 11_111_111);
+    // The sink predicts display 1 ms after it returns.
+    assert!(timing.latch_time < timing.predicted_display_time);
 }
 
 #[test]
@@ -417,6 +430,38 @@ fn decoder_error_asks_for_a_keyframe_and_recovers() {
         Some(FrameOutcome::Presented)
     );
     assert!(harness.sink.shown.contains(&(Eye::Left, keyframe)));
+}
+
+#[test]
+fn frames_wait_for_their_display_time() {
+    let mut harness = Harness::new();
+    let first = harness.send(Eye::Left, b'K');
+    harness.run_until("the keyframe", |harness| {
+        harness.outcome(Eye::Left, first).is_some()
+    });
+
+    let display_time = XrClock::monotonic().now() + 60_000_000;
+    let held = harness.send_for(Eye::Left, b'P', display_time);
+    harness.run_until("the held frame", |harness| {
+        harness.outcome(Eye::Left, held).is_some()
+    });
+    let record = harness.records.last().expect("a record");
+    assert_eq!(record.outcome, FrameOutcome::Presented);
+    let displayed = record.times.displayed.expect("a display time").get();
+    // The sink's display times are about 2 ms apart, and the client treats
+    // its period as 11.1 ms.
+    assert!(displayed >= display_time - 5_600_000);
+    assert!(displayed < display_time);
+
+    // A display time that cannot be right does not hold the frame back.
+    let far = XrClock::monotonic().now() + 10_000_000_000;
+    let at_once = harness.send_for(Eye::Left, b'P', far);
+    harness.run_until("the far frame", |harness| {
+        harness.outcome(Eye::Left, at_once).is_some()
+    });
+    let record = harness.records.last().expect("a record");
+    assert_eq!(record.outcome, FrameOutcome::Presented);
+    assert!(record.times.displayed.expect("a display time").get() < far - 9_000_000_000);
 }
 
 #[test]

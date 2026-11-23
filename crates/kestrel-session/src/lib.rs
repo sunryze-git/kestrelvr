@@ -21,6 +21,7 @@ use tracing_subscriber::EnvFilter;
 
 pub mod controller;
 mod encode;
+mod pacing;
 pub mod pose;
 mod stream;
 pub mod telemetry;
@@ -28,6 +29,7 @@ pub mod vulkan;
 
 use controller::Controllers;
 use encode::EyeEncoders;
+use pacing::FramePacer;
 use pose::PoseHistory;
 use stream::Stream;
 use vulkan::{MonadoQueueLock, Vulkan};
@@ -150,6 +152,17 @@ mod ffi {
         display_time_ns: i64,
     }
 
+    /// When Monado's compositor commits its next frame, on Monado's
+    /// monotonic clock.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct FramePrediction {
+        frame_id: i64,
+        wake_up_time_ns: i64,
+        /// When the headset shows the frame. Apps render for this time.
+        display_time_ns: i64,
+        display_period_ns: i64,
+    }
+
     unsafe extern "C++" {
         include!(<pthread.h>);
 
@@ -183,6 +196,10 @@ mod ffi {
         /// unmodified until this returns. Does nothing while the headset is
         /// away.
         fn submit_frame(frame: &Frame) -> Result<()>;
+
+        /// The compositor's next frame after `now_ns`, placed so that both
+        /// eyes reach the headset just before it takes them for display.
+        fn predict_frame(now_ns: i64) -> FramePrediction;
 
         /// Head pose predicted for `at_timestamp_ns` on Monado's monotonic
         /// clock. Monado calls this concurrently from its IPC client threads
@@ -223,6 +240,10 @@ static CONTROLLERS: Mutex<Controllers> = Mutex::new(Controllers::new());
 /// not wait behind an encode holding the session lock.
 static STREAM: Mutex<Weak<Stream>> = Mutex::new(Weak::new());
 
+/// Places the compositor's frames on the headset's display timing. The event
+/// thread feeds it and Monado's compositor thread asks it.
+static FRAME_PACER: Mutex<FramePacer> = Mutex::new(FramePacer::new());
+
 /// Set when the process is asked to stop before a headset has connected.
 static START_CANCELLED: AtomicBool = AtomicBool::new(false);
 
@@ -245,6 +266,7 @@ fn start_session() -> Result<ffi::StreamConfig> {
         let config = stream.config();
         let stream = Arc::new(stream);
         *STREAM.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&stream);
+        frame_pacer().set_stream_rate(config.refresh_millihertz);
         *session() = Some(Session {
             encoders: None,
             vulkan: None,
@@ -296,6 +318,20 @@ fn submit_frame(frame: &ffi::Frame) -> Result<()> {
             .context("the encoders have not started")?;
         encoders.encode(frame)
     })
+}
+
+fn predict_frame(now_ns: i64) -> ffi::FramePrediction {
+    let predicted = guarded(|| Ok(frame_pacer().predict(now_ns)));
+    let prediction = predicted.unwrap_or_else(|error| {
+        error!("{error:#}");
+        pacing::unpaced(now_ns)
+    });
+    ffi::FramePrediction {
+        frame_id: prediction.frame_id,
+        wake_up_time_ns: prediction.wake_up_ns,
+        display_time_ns: prediction.display_ns,
+        display_period_ns: prediction.period_ns,
+    }
 }
 
 fn predicted_head_pose(at_timestamp_ns: i64) -> ffi::Pose {
@@ -457,6 +493,10 @@ fn stop_monado() {
     if let Err(error) = kill(Pid::this(), Signal::SIGTERM) {
         warn!("cannot stop the session with SIGTERM: {error}");
     }
+}
+
+fn frame_pacer() -> MutexGuard<'static, FramePacer> {
+    FRAME_PACER.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn session() -> MutexGuard<'static, Option<Session>> {

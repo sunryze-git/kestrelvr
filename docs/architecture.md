@@ -208,8 +208,9 @@ Every frame payload starts with a 7-byte prefix (frame length, FEC block count, 
 
 ### Feedback and congestion control
 
-- The client returns, at least once per frame: highest received sequence, a loss bitmap, receive timestamps for a sample of packets, and the per-frame stage timestamps (received, decode start/end, composited, displayed), modelled on WiVRn's ten-timestamp feedback.
+- The client returns, at least once per frame: highest received sequence, a loss bitmap, receive timestamps for a sample of packets, the per-frame stage timestamps (received, decode start/end, composited, displayed), modelled on WiVRn's ten-timestamp feedback, and from protocol 0.1 the display timing of each frame it composes (predicted display time, period and latch time).
 - The server runs a delay-gradient controller (in the style of WebRTC's GCC: increase while queuing delay is flat, decrease when it trends up or loss rises) and sets the encoder bitrate per frame within user-set bounds.
+- The server paces the compositor to the display timing, so both eyes are decoded before the latch they are meant for ([session.md](session.md#pacing)).
 - Decode time reported by the client is a separate limiter, since the server cannot otherwise see decoder load (the problem WiVRn's maintainer raised in #540).
 - Fixed-bitrate mode is kept and selectable.
 
@@ -248,6 +249,7 @@ Shared design:
 - Required OpenXR extensions are checked at instance creation, and a missing one fails with a clear message naming it. Optional extensions are enabled only when the runtime reports them.
 - The Frame's Android runtime (Lepton) is not used. It lacks `XR_KHR_convert_timespec_time`, which is why ALVR's client shows a blank screen there, and it exposes only software decoders.
 - Quest decoder setup probes `FEATURE_LowLatency`, `KEY_LOW_LATENCY` and the Qualcomm vendor key, logs which were accepted, and reports measured decode time in feedback. Hold `WIFI_MODE_FULL_LOW_LATENCY` on API 29 and later.
+- Decoded frames wait in a short queue per eye until their display time, and the render loop presents the newest one that is due ([client.md](client.md#core-loop)).
 - Rendering: defoveation pass into the swapchain, submitted as a projection layer carrying the pose the frame was rendered with, so the headset runtime reprojects to the latest pose.
 - Depth submission and `FB_space_warp` / `EXT_frame_synthesis` are later research items: they need depth and motion vectors from the server, which neither existing project sends.
 - The same `kestrel-client-linux` binary runs on an x86_64 desktop with the `ffmpeg` backend (software decode; VAAPI later) for development and CI without a headset. The Frame build is that binary cross-compiled for ARM64 with the `v4l2` backend.
@@ -270,7 +272,7 @@ Targets at 90 Hz (11.1 ms frame). These are planning targets based on rules of t
 | Client composite and scanout | about 1 frame | Runtime reprojection happens here |
 | **Pose used for render to photons** | **about 30-45 ms** | Sum of the rows below the uplink row, before pacing spread and jitter. Rotational error is hidden by headset reprojection; prediction covers the rest |
 
-Pose prediction targets the predicted display time computed from measured stage latencies, not a fixed frame count. This addresses ALVR's admission that the pipeline depth "cannot be reliably estimated automatically".
+Pose prediction targets the predicted display time computed from measured stage latencies, not a fixed frame count. The pacer measures commit to the later eye's decode end and commits that long, plus a 1 ms margin, before the client's latch. This addresses ALVR's admission that the pipeline depth "cannot be reliably estimated automatically".
 
 ## 9. Tracking and input
 
@@ -411,7 +413,7 @@ Remaining:
 
 ### Phase 1: MVP on the Steam Frame
 
-Status: the server and a desktop client stream `hello_xr` end to end on one machine at 90 fps per eye, with 4.8 ms p50 from app commit to client decode ([results/phase1-loopback.md](results/phase1-loopback.md)). Controllers and haptics run end to end with `hello_xr` ([session.md](session.md#controllers)). Remaining: running the Frame client on a Frame (OpenXR presentation and V4L2 decode are written but untested there) and the 30-minute exit run on the headset.
+Status: the server and a desktop client stream `hello_xr` end to end on one machine at 90 fps per eye, with 4.8 ms p50 from app commit to client decode ([results/phase1-loopback.md](results/phase1-loopback.md)). The session paces frames to the client's display timing, which cut superseded frames to 0.04 to 0.52% per eye in loopback runs ([results/phase1-pacing.md](results/phase1-pacing.md)). Controllers and haptics run end to end with `hello_xr` ([session.md](session.md#controllers)). Remaining: running the Frame client on a Frame (OpenXR presentation and V4L2 decode are written but untested there) and the 30-minute exit run on the headset.
 
 - Headset: Steam Frame over Wi-Fi. GPU: AMD RDNA4 on RADV.
 - Monado layer with head and controller tracking, single projection layer fast path, fixed foveation.

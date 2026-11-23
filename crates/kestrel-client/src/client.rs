@@ -5,8 +5,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use kestrel_decode::{DecodeError, Decoder};
-use kestrel_proto::control::{Codec, Settings};
-use kestrel_proto::frame::FrameFlags;
+use kestrel_proto::control::{Codec, ProtocolVersion, Settings};
+use kestrel_proto::feedback::DisplayTiming;
 use kestrel_proto::input::InputRecord;
 use kestrel_transport::{
     ClientConfig, ClientEvent, CloseCause, Eye, ReassemblyStats, ReceivedFrame, SessionInfo,
@@ -14,9 +14,19 @@ use kestrel_transport::{
 
 use crate::error::Error;
 use crate::pose::{self, PoseSource};
-use crate::sink::{EyeFrame, EyeView, FrameSink};
+use crate::sink::{EyeFrame, EyeView, FrameSink, FrameTiming};
 use crate::stats::{FrameOutcome, FrameRecord};
 use crate::worker::{Report, Shared, Slot, Worker};
+
+/// A frame stamped for later than this after the display time being
+/// composed is shown at once rather than held: its display time cannot be
+/// right, as before the server's first clock sync.
+const MAX_WAIT_NS: i64 = 100_000_000;
+
+/// Whether a server of `version` understands display timing records.
+fn accepts_display_timing(version: ProtocolVersion) -> bool {
+    version.minor >= DisplayTiming::SINCE_MINOR
+}
 
 /// Opens a decoder for a codec. Called on a decoder thread whenever a
 /// session starts or changes codec.
@@ -151,12 +161,8 @@ impl Client {
         self.handle_reports()?;
 
         let timing = sink.wait_frame().map_err(Error::Sink)?;
-        let new = self.eyes.each_ref().map(|eye| {
-            eye.slot
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take()
-        });
+        let latch_time = self.shared.clock.now();
+        let new = [0, 1].map(|index| self.take_due(index, &timing));
         let views = [0, 1].map(|index| match &new[index] {
             Some(frame) => Some(EyeView {
                 frame,
@@ -168,22 +174,20 @@ impl Client {
             }),
         });
         let composited = sink.present(&timing, views).map_err(Error::Sink)?;
+        self.send_display_timing(&timing, latch_time);
 
         for (eye, frame) in self.eyes.iter_mut().zip(new) {
             let Some(mut frame) = frame else { continue };
             frame.times.composited = NonZeroI64::new(composited);
             frame.times.displayed = NonZeroI64::new(timing.predicted_display_time);
-            if let Err(error) = self.transport.send_frame_times(frame.times) {
-                tracing::debug!("frame times not sent: {error}");
-            }
-            self.records.push(FrameRecord {
-                eye: frame.eye,
-                frame_index: frame.frame_index,
-                outcome: FrameOutcome::Presented,
-                keyframe: frame.metadata.flags.contains(FrameFlags::KEYFRAME),
-                display_time: Some(frame.metadata.display_time),
-                times: frame.times,
-            });
+            self.shared.send_frame_times(frame.times);
+            self.records.push(FrameRecord::new(
+                frame.eye,
+                frame.frame_index,
+                FrameOutcome::Presented,
+                &frame.metadata,
+                frame.times,
+            ));
             if let (Some(previous), Some(worker)) = (eye.shown.replace(frame), &eye.worker) {
                 worker.recycle(previous);
             }
@@ -202,6 +206,61 @@ impl Client {
             }
         }
         Ok(())
+    }
+
+    /// Takes the frames of eye `index` that are due at `timing` from its
+    /// slot and returns the newest. The older ones count as superseded.
+    /// Frames for later display times stay.
+    fn take_due(&mut self, index: usize, timing: &FrameTiming) -> Option<EyeFrame> {
+        let due_by = timing.predicted_display_time + timing.predicted_display_period_ns / 2;
+        let untrusted_after = timing.predicted_display_time + MAX_WAIT_NS;
+        let mut newest = None;
+        let mut superseded = Vec::new();
+        {
+            let mut slot = self.eyes[index]
+                .slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            while let Some(frame) = slot.pop_front_if(|frame| {
+                let display_time = frame.metadata.display_time;
+                display_time <= due_by || display_time > untrusted_after
+            }) {
+                superseded.extend(newest.replace(frame));
+            }
+        }
+        for frame in superseded {
+            self.shared.send_frame_times(frame.times);
+            self.records.push(FrameRecord::new(
+                frame.eye,
+                frame.frame_index,
+                FrameOutcome::Superseded,
+                &frame.metadata,
+                frame.times,
+            ));
+            if let Some(worker) = &self.eyes[index].worker {
+                worker.recycle(frame);
+            }
+        }
+        newest
+    }
+
+    /// Tells a server that paces to it when this frame took the decoded
+    /// frames and when it will be shown.
+    fn send_display_timing(&self, timing: &FrameTiming, latch_time: i64) {
+        let State::Streaming(info) = &self.state else {
+            return;
+        };
+        if !accepts_display_timing(info.server_version) {
+            return;
+        }
+        let sent = self.transport.send_display_timing(DisplayTiming {
+            predicted_display_time: timing.predicted_display_time,
+            predicted_display_period_ns: timing.predicted_display_period_ns,
+            latch_time,
+        });
+        if let Err(error) = sent {
+            tracing::debug!("display timing not sent: {error}");
+        }
     }
 
     fn handle_events(
@@ -301,7 +360,7 @@ impl Client {
                 .slot
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .take();
+                .clear();
             state.worker = Some(Worker::spawn(
                 eye,
                 decoder_codec,
@@ -346,5 +405,20 @@ impl Client {
 impl Drop for Client {
     fn drop(&mut self) {
         self.stop_decoders();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_timing_goes_to_servers_that_understand_it() {
+        let version = |minor| ProtocolVersion { major: 0, minor };
+        assert!(!accepts_display_timing(version(0)));
+        assert!(accepts_display_timing(version(DisplayTiming::SINCE_MINOR)));
+        assert!(accepts_display_timing(version(
+            DisplayTiming::SINCE_MINOR + 1
+        )));
     }
 }

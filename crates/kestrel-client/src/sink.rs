@@ -6,12 +6,14 @@ use kestrel_transport::Eye;
 /// A failure the sink reports, such as a lost window or OpenXR session.
 pub type SinkError = Box<dyn std::error::Error + Send + Sync>;
 
-/// When the frame being composed will be shown.
+/// When the frame being composed will be shown, as `xrWaitFrame` reports
+/// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameTiming {
-    /// `XrTime` at which the composed image is expected on the display, as
-    /// `xrWaitFrame` reports it.
+    /// `XrTime` at which the composed image is expected on the display.
     pub predicted_display_time: i64,
+    /// Time between display refreshes in nanoseconds.
+    pub predicted_display_period_ns: i64,
 }
 
 /// One eye's decoded frame and what the server said about it.
