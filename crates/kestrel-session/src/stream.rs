@@ -377,11 +377,14 @@ fn handle_event(event: &ServerEvent, state: &StreamState) {
         ServerEvent::Feedback(FeedbackRecord::DisplayTiming(timing)) => {
             if let Some(clock) = clock() {
                 let server_ns = |xr_time| clock.to_server_ns(xr_time).cast_signed();
-                frame_pacer().set_headset_timing(HeadsetTiming {
-                    display_ns: server_ns(timing.predicted_display_time),
-                    period_ns: timing.predicted_display_period_ns,
-                    latch_ns: server_ns(timing.latch_time),
-                });
+                frame_pacer().set_headset_timing(
+                    HeadsetTiming {
+                        display_ns: server_ns(timing.predicted_display_time),
+                        period_ns: timing.predicted_display_period_ns,
+                        latch_ns: server_ns(timing.latch_time),
+                    },
+                    monotonic_ns().cast_signed(),
+                );
             }
         }
         ServerEvent::IdrRequested { eye, frame_index } => {

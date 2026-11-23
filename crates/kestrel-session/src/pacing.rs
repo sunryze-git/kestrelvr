@@ -3,6 +3,7 @@
 //! the headset takes them.
 
 use std::collections::VecDeque;
+use std::ops::RangeInclusive;
 
 use kestrel_transport::Eye;
 
@@ -26,6 +27,16 @@ const LATCH_SAMPLES: usize = 90;
 
 /// Frames whose eyes are still waiting for the other eye's feedback.
 const PENDING_FRAMES: usize = 16;
+
+/// Display periods the headset may report: 1 ms to 100 ms.
+const PERIOD_RANGE_NS: RangeInclusive<i64> = 1_000_000..=100_000_000;
+
+/// How far a reported display time or latch may be from the server's clock.
+/// A larger gap means a bad clock sync or a corrupt record.
+const MAX_TIMING_SKEW_NS: i64 = 1_000_000_000;
+
+/// The compositor never waits longer than this many periods for a commit.
+const MAX_WAKE_PERIODS: i64 = 4;
 
 /// The 90 Hz frame interval, used until the session starts and when the
 /// pacer fails.
@@ -68,6 +79,8 @@ pub struct FramePacer {
     latch_offsets: VecDeque<i64>,
     /// Commit to decode end of the later eye of recent frames, newest last.
     pipeline: VecDeque<i64>,
+    /// The same times in ascending order.
+    pipeline_sorted: Vec<i64>,
     pending: VecDeque<PendingFrame>,
     last_display_ns: Option<i64>,
     next_frame_id: i64,
@@ -87,6 +100,7 @@ impl FramePacer {
             grid: None,
             latch_offsets: VecDeque::new(),
             pipeline: VecDeque::new(),
+            pipeline_sorted: Vec::new(),
             pending: VecDeque::new(),
             last_display_ns: None,
             next_frame_id: 0,
@@ -99,9 +113,14 @@ impl FramePacer {
         self.stream_period_ns = 1_000_000_000_000 / i64::from(refresh_millihertz.max(1));
     }
 
-    /// Takes the headset's latest display timing.
-    pub fn set_headset_timing(&mut self, timing: HeadsetTiming) {
-        if timing.period_ns <= 0 {
+    /// Takes the headset's latest display timing, ignoring records that
+    /// cannot be right at `now_ns`.
+    pub fn set_headset_timing(&mut self, timing: HeadsetTiming, now_ns: i64) {
+        let near_now = |time_ns: i64| time_ns.abs_diff(now_ns) <= MAX_TIMING_SKEW_NS.unsigned_abs();
+        if !PERIOD_RANGE_NS.contains(&timing.period_ns)
+            || !near_now(timing.display_ns)
+            || !near_now(timing.latch_ns)
+        {
             return;
         }
         if self.latch_offsets.len() == LATCH_SAMPLES {
@@ -140,21 +159,26 @@ impl FramePacer {
         frame.decode_end_ns[eye as usize] = Some(decode_end_ns);
         if let [Some(left), Some(right)] = frame.decode_end_ns {
             self.pending.remove(index);
-            if self.pipeline.len() == PIPELINE_SAMPLES {
-                self.pipeline.pop_front();
+            if self.pipeline.len() == PIPELINE_SAMPLES
+                && let Some(oldest) = self.pipeline.pop_front()
+            {
+                let at = self.pipeline_sorted.partition_point(|&time| time < oldest);
+                self.pipeline_sorted.remove(at);
             }
-            self.pipeline.push_back(left.max(right) - commit_ns);
+            let time_ns = left.max(right) - commit_ns;
+            self.pipeline.push_back(time_ns);
+            let at = self.pipeline_sorted.partition_point(|&time| time < time_ns);
+            self.pipeline_sorted.insert(at, time_ns);
         }
     }
 
     /// Time from commit to the latch the frame is meant for. Frames that
     /// arrive earlier wait in the client until their display time.
     fn lead_ns(&self) -> i64 {
-        if self.pipeline.is_empty() {
+        let sorted = &self.pipeline_sorted;
+        if sorted.is_empty() {
             return DEFAULT_PIPELINE_NS + MARGIN_NS;
         }
-        let mut sorted: Vec<i64> = self.pipeline.iter().copied().collect();
-        sorted.sort_unstable();
         sorted[(sorted.len() - 1) * PIPELINE_PERCENTILE / 100] + MARGIN_NS
     }
 
@@ -179,7 +203,8 @@ impl FramePacer {
         self.next_frame_id += 1;
         FramePrediction {
             frame_id: self.next_frame_id,
-            wake_up_ns: display_ns + latch_offset_ns - lead_ns,
+            wake_up_ns: (display_ns + latch_offset_ns - lead_ns)
+                .clamp(now_ns, now_ns + MAX_WAKE_PERIODS * grid.period_ns),
             display_ns,
             period_ns: grid.period_ns,
         }
@@ -224,6 +249,12 @@ mod tests {
     const PERIOD: i64 = 11_111_111;
     const MS: i64 = 1_000_000;
 
+    impl HeadsetTiming {
+        fn with_period(self, period_ns: i64) -> Self {
+            Self { period_ns, ..self }
+        }
+    }
+
     fn headset(display_ns: i64, latch_ns: i64) -> HeadsetTiming {
         HeadsetTiming {
             display_ns,
@@ -261,7 +292,7 @@ mod tests {
         let mut pacer = FramePacer::new();
         measure(&mut pacer, [4 * MS, 6 * MS], 100);
         // The headset shows at 500 ms and latches 2 ms before.
-        pacer.set_headset_timing(headset(500 * MS, 498 * MS));
+        pacer.set_headset_timing(headset(500 * MS, 498 * MS), 490 * MS);
         let next = pacer.predict(490 * MS);
         assert_eq!(next.display_ns, 500 * MS);
         assert_eq!(next.wake_up_ns, 491 * MS);
@@ -294,8 +325,11 @@ mod tests {
     #[test]
     fn a_late_latch_does_not_move_the_deadline() {
         let mut pacer = FramePacer::new();
-        pacer.set_headset_timing(headset(100 * MS, 100 * MS));
-        pacer.set_headset_timing(headset(100 * MS + PERIOD, 100 * MS + PERIOD + 3 * MS));
+        pacer.set_headset_timing(headset(100 * MS, 100 * MS), 100 * MS);
+        pacer.set_headset_timing(
+            headset(100 * MS + PERIOD, 100 * MS + PERIOD + 3 * MS),
+            100 * MS + PERIOD,
+        );
         let next = pacer.predict(100 * MS + PERIOD);
         assert_eq!(next.wake_up_ns, next.display_ns - pacer.lead_ns());
     }
@@ -304,7 +338,7 @@ mod tests {
     fn predictions_advance_by_whole_periods() {
         let mut pacer = FramePacer::new();
         measure(&mut pacer, [3 * MS, 5 * MS], 10);
-        pacer.set_headset_timing(headset(0, 0));
+        pacer.set_headset_timing(headset(0, 0), 0);
         let mut now_ns = 0;
         let mut last: Option<FramePrediction> = None;
         for _ in 0..50 {
@@ -323,10 +357,79 @@ mod tests {
     #[test]
     fn a_late_compositor_skips_to_the_next_display_time() {
         let mut pacer = FramePacer::new();
-        pacer.set_headset_timing(headset(0, 0));
+        pacer.set_headset_timing(headset(0, 0), 0);
         let first = pacer.predict(0);
         let second = pacer.predict(first.wake_up_ns + PERIOD + MS);
         assert_eq!(second.display_ns - first.display_ns, 2 * PERIOD);
         assert!(second.wake_up_ns >= first.wake_up_ns + PERIOD + MS);
+    }
+
+    #[test]
+    fn records_that_cannot_be_right_are_ignored() {
+        let now_ns = 5_000 * MS;
+        let rejected = |timing: HeadsetTiming| {
+            let mut pacer = FramePacer::new();
+            pacer.set_headset_timing(timing, now_ns);
+            pacer.grid.is_none()
+        };
+        let valid = headset(now_ns, now_ns - 2 * MS);
+        assert!(!rejected(valid));
+        for period_ns in [0, -PERIOD, 999_999, 100_000_001, i64::MAX] {
+            assert!(
+                rejected(HeadsetTiming { period_ns, ..valid }),
+                "{period_ns}"
+            );
+        }
+        for display_ns in [
+            now_ns - 2_000 * MS,
+            now_ns + 3_600_000 * MS,
+            i64::MIN,
+            i64::MAX,
+        ] {
+            assert!(
+                rejected(HeadsetTiming {
+                    display_ns,
+                    ..valid
+                }),
+                "{display_ns}"
+            );
+        }
+        for latch_ns in [now_ns - 2_000 * MS, now_ns + 2_000 * MS, i64::MIN, i64::MAX] {
+            assert!(rejected(HeadsetTiming { latch_ns, ..valid }), "{latch_ns}");
+        }
+    }
+
+    #[test]
+    fn a_rejected_record_keeps_the_previous_grid() {
+        let mut pacer = FramePacer::new();
+        pacer.set_headset_timing(headset(100 * MS, 100 * MS), 100 * MS);
+        let grid = pacer.grid;
+        pacer.set_headset_timing(headset(100 * MS, 100 * MS).with_period(0), 100 * MS);
+        assert_eq!(pacer.grid, grid);
+    }
+
+    #[test]
+    fn the_wake_up_stays_within_a_few_periods_of_now() {
+        let mut pacer = FramePacer::new();
+        // A latch a second before its display time, the most a record may claim.
+        pacer.set_headset_timing(headset(1_000 * MS, 0), 1_000 * MS);
+        for step in 0..10 {
+            let now_ns = 1_000 * MS + step * PERIOD;
+            let next = pacer.predict(now_ns);
+            assert!(next.wake_up_ns >= now_ns);
+            assert!(next.wake_up_ns <= now_ns + MAX_WAKE_PERIODS * PERIOD);
+        }
+    }
+
+    #[test]
+    fn the_lead_follows_the_sorted_window() {
+        let mut pacer = FramePacer::new();
+        for (frame, pipeline_ns) in (0..).zip([5, 1, 9, 3]) {
+            let commit_ns = frame * PERIOD;
+            pacer.record_decoded(Eye::Left, commit_ns, commit_ns + pipeline_ns * MS);
+            pacer.record_decoded(Eye::Right, commit_ns, commit_ns + pipeline_ns * MS);
+        }
+        assert_eq!(pacer.pipeline_sorted, [MS, 3 * MS, 5 * MS, 9 * MS]);
+        assert_eq!(pacer.lead_ns(), 5 * MS + MARGIN_NS);
     }
 }
