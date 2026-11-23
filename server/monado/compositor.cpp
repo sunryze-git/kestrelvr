@@ -108,6 +108,9 @@ EyeImage eye_image(const struct comp_swapchain &sc, const xrt_layer_projection_v
 // Streams the first projection layer and drops every other layer.
 void stream_frame(Compositor &c) {
     const comp_layer_accum &layers = c.base.layer_accum;
+    if (layers.layer_count == 0) {
+        return;
+    }
     const comp_layer *layer = first_projection_layer(layers);
     if (layer == nullptr || layers.layer_count > 1) {
         warn_once(c.warned_layers, "Only a single projection layer is streamed; other layers in "
@@ -248,6 +251,9 @@ bool init_vulkan(Compositor &c) {
         U_LOG_E("vk_init_from_given: %s", vk_result_string(ret));
         return false;
     }
+    // vk_init_from_given leaves the version at zero, which makes Monado take
+    // Vulkan 1.0 code paths.
+    vk->version = device.api_version;
     if (vk_init_mutex(vk) != VK_SUCCESS) {
         return false;
     }
