@@ -14,7 +14,7 @@ v0 has no encryption. Control frames and datagrams are plaintext; the crypto lay
 
 ## 2. Versioning
 
-The protocol version is a major and a minor number, both `u16`. This document is version 0.0.
+The protocol version is a major and a minor number, both `u16`. This document is version 0.1.
 
 - The client sends its version in `Hello`. If the majors differ, the server answers `Close` with reason `VERSION_MISMATCH` and its own version, and closes. Both sides show the user both versions and which side to update.
 - With equal majors, each side uses only the features of the lower minor version.
@@ -421,13 +421,14 @@ Haptics, after `XrHapticVibration`:
 
 ## 7. Feedback
 
-The client sends at least one feedback datagram per received frame. Its body is a record list.
+The client sends at least one feedback datagram per received frame, and one display timing record per frame it composes. The body is a record list.
 
 | Tag | Record | Length |
 |---|---|---|
 | 1 | loss report | `8 + n` |
 | 2 | receive times | `12 * n` |
 | 3 | frame times | 53 |
+| 4 | display timing, from version 0.1 | 24 |
 
 Loss report:
 
@@ -454,6 +455,16 @@ Frame times record when one frame passed each client stage. A time of 0 means th
 | 45 | 8 | display time of the submitted frame |
 
 The server joins these with its own encode and send times by frame index to build the latency timeline. Decode end minus decode start is the decoder load signal the server cannot measure itself.
+
+Display timing describes one frame of the client's render loop, after `XrFrameState`:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 8 | predicted display time of the frame being composed, `XrTime` |
+| 8 | 8 | predicted display period in ns, `i64` |
+| 16 | 8 | latch time: when the client took the newest decoded frame of each eye for this display time, `XrTime` |
+
+A decoded frame can be shown at a display time only if its decode ended before that display time's latch. Later frames of the render loop follow at multiples of the period. The server paces the app so that both eyes of a frame are decoded before a latch, and sets the frame's predicted display time (section 5.3) to that latch's display time.
 
 ## 8. Clock sync
 
