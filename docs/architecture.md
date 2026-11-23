@@ -411,7 +411,7 @@ Remaining:
 
 ### Phase 1: MVP on the Steam Frame
 
-Status: the server and a desktop client stream `hello_xr` end to end on one machine at 90 fps per eye, with 4.8 ms p50 from app commit to client decode ([results/phase1-loopback.md](results/phase1-loopback.md)). Remaining: the Frame client (V4L2 decode and OpenXR presentation), controller input, and the 30-minute exit run on the headset.
+Status: the server and a desktop client stream `hello_xr` end to end on one machine at 90 fps per eye, with 4.8 ms p50 from app commit to client decode ([results/phase1-loopback.md](results/phase1-loopback.md)). Controllers and haptics run end to end with `hello_xr` ([session.md](session.md#controllers)). Remaining: the Frame client (V4L2 decode and OpenXR presentation) and the 30-minute exit run on the headset.
 
 - Headset: Steam Frame over Wi-Fi. GPU: AMD RDNA4 on RADV.
 - Monado layer with head and controller tracking, single projection layer fast path, fixed foveation.
