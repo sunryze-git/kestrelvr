@@ -1,0 +1,18 @@
+[package]
+name = "kestrel-decode"
+version = "0.0.0"
+description = "Client video decoder abstraction with an FFmpeg desktop backend"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+ffmpeg = ["dep:ffmpeg-next"]
+
+[dependencies]
+ffmpeg-next = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[lints]
+workspace = true
