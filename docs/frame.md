@@ -12,7 +12,7 @@ The first run downloads the pinned SDK sysroot (775 MB, 2.5 GB unpacked) from `r
 
 Outside the Nix shell, the build needs `curl`, `sha256sum`, `tar`, an unwrapped `clang`, `ld.lld` and the `aarch64-unknown-linux-gnu` Rust target. Set `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER` if `clang` on `PATH` is a wrapper that adds host library paths, as the Nix one does.
 
-### Why a sysroot instead of the SDK container
+### Sysroot instead of the SDK container
 
 WiVRn builds its Frame client inside the `registry.gitlab.steamos.cloud/steamrt/steamrt4/sdk/arm64` image on an arm64 CI runner. That image is the same sysroot tarball plus a sudoers file (see the image's `.Dockerfile` next to the tarball). On an x86_64 host that container needs qemu-user registered with binfmt_misc, which needs root, and runs the whole compiler under emulation. Linking against the unpacked sysroot gives the same glibc (2.41) and libraries without either.
 
