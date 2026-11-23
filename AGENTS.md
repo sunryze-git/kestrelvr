@@ -1,0 +1,51 @@
+# Agent instructions
+
+KestrelVR streams OpenXR and OpenVR games from a Linux PC to a standalone VR headset. It has a server daemon, a `kestrel` CLI and a desktop dashboard on the PC, and a client on the headset. Read [docs/architecture.md](docs/architecture.md) before changing anything structural; [docs/research.md](docs/research.md) holds the sources behind it.
+
+Code, docs, UI text and commit messages should read as if one careful engineer wrote them.
+
+## Skills
+
+The names below are Claude Code skills. Use the one that matches the task when your tool provides it:
+
+| Task | Skill |
+|---|---|
+| Any prose a person will read: docs, README, UI text, commit messages, PR descriptions, release notes | `declauding`, on the draft before it is saved or posted |
+| Dashboard or any other UI | `frontend-design` for direction; `design:ux-copy`, `design:accessibility-review` and `design:design-critique` before calling it done |
+| Bugs, crashes, latency regressions | `systematic-debugging` |
+| Checking that docs still match the code | `verifying-claims` |
+| Reviewing a diff | `code-review`, then `simplify` |
+| Before reporting work as finished | `verification-before-completion` |
+
+Without skills, follow the rules below directly.
+
+## Code
+
+- Rust by default. C++ only where architecture.md section 11 lists a reason, currently the Monado integration layer.
+- Idiomatic, current Rust: edition 2024, `rustfmt` defaults, no warnings from the workspace lint set (architecture.md section 11). `thiserror` in libraries, `anyhow` in binaries, `tracing` for logs.
+- `unsafe` only in FFI and platform backends, each block with a `// SAFETY:` comment.
+- Small crates with one job each. Crates without native dependencies must build and test with plain `cargo test`.
+- Names say what a thing is. Prefer a clear name over a comment.
+- Comments explain constraints the code cannot show: a hardware quirk, a protocol rule, a workaround with its issue link. Do not narrate what the next line does, and do not leave notes addressed to a reviewer.
+- No dead code, commented-out code, placeholder modules or TODOs without an issue link.
+- Match the patterns already in the crate you are editing.
+
+## Writing
+
+Applies to docs, comments, UI text, logs, errors and commit messages.
+
+- Say the thing once, then stop. Cut any sentence the reader would not miss.
+- Describe how things are now. History belongs in commit messages.
+- Specific over general: name the API, the number, the issue. If a fact is unverified, say so.
+- No em dashes. No marketing words ("seamless", "powerful", "robust", "blazing"). No staged reveals, verdict headers or closing morals. No "Note that", "It's worth noting", "In summary".
+- Headers are labels, not conclusions.
+- Error messages say what failed and what the user can do about it.
+
+## UI
+
+The dashboard should feel like a native Linux app made with care: consistent spacing, clear hierarchy, few colors, readable type, keyboard accessible. Every control works in both the dashboard and the `kestrel` CLI. Design the empty, loading and error states.
+
+## Git
+
+- One commit per logical change. Short imperative subject; a body only when the why is not obvious.
+- Contributions are GPL-3.0-or-later. Code taken from WiVRn or other GPL projects keeps its copyright header, and the commit names its origin.
