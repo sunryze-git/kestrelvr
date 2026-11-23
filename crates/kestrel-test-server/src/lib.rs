@@ -152,7 +152,7 @@ impl TestServer {
             Capabilities {
                 codecs: CodecSet::H265,
                 fec: FecSet::REED_SOLOMON_GF8,
-                tracking: TrackingSet::empty(),
+                tracking: TrackingSet::CONTROLLER_POSE,
             },
             config.keys.clone(),
         );
