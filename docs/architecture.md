@@ -341,7 +341,7 @@ Rule: only `server/monado/`, `kestrel-session` and the platform backends need na
 
 Sources are in research.md section 8.
 
-- `ash` 0.38 (April 2024, Vulkan headers 1.3.281) is the latest release and predates `VK_KHR_video_encode_av1` and `VK_KHR_video_encode_intra_refresh`. `ash` master has headers 1.4.352 with both, but is unreleased. Options: pin `ash` to a git revision, or use `vulkanalia` (0.35, February 2026). Decide in phase 0.
+- Vulkan bindings: `ash` pinned to a git revision of master (headers 1.4.352), because the latest release, 0.38 (April 2024, headers 1.3.281), predates `VK_KHR_video_encode_av1` and `VK_KHR_video_encode_intra_refresh`. Switch to the crates.io release once one includes them. `vulkanalia` 0.35 has both extensions and was the alternative; `ash` won on ecosystem size.
 - `ndk` 0.9.0 (April 2024) covers MediaCodec and ImageReader. ALVR pins `android-activity` to `=0.6.0` because 0.6.1 causes freezes with one of its dependencies; test before upgrading.
 - `cargo-apk` is deprecated. Use `cargo-ndk` with a minimal Gradle project, or `xbuild`.
 - V4L2 stateful decode: `v4l2r` (0.0.8, July 2026) is the candidate; its fit for the Frame's Iris decoder is unverified.
@@ -396,7 +396,6 @@ Each phase ends with a tagged release; phase 1 is a development preview only. Ph
 ### Phase 0: groundwork
 
 - Cargo workspace with the crate layout and standards from section 11, CI (fmt, clippy, test, deny), `AGENTS.md`, `CONTRIBUTING.md`, Nix dev shell.
-- Choose `ash` from git or `vulkanalia`.
 - Spike: build the pinned Monado with the C++ layer exposing a no-op HMD, linked to a stub Rust core through `cxx` and Corrosion, and confirm `hello_xr` starts. Try driving Vulkan Video from Rust with `ash` on Monado's device to settle the open point in section 11. Read `comp_base`, `comp_multi` and `ipc_server` for threading rules.
 - `kestrel probe` on the Steam Frame and the Quest 2: OpenXR extensions, interaction profiles, decoder codecs and formats.
 - Frame build pipeline: ARM64 cross-build in the Steam Linux Runtime 4 SDK container, deploy and run on the headset.
