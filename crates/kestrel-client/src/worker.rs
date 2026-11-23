@@ -1,6 +1,5 @@
 //! One decoder thread per eye. It takes reassembled frames from the
-//! transport, decodes them and leaves the newest in a slot for the render
-//! loop.
+//! transport, decodes them and queues them in a slot for the render loop.
 
 use std::collections::VecDeque;
 use std::num::NonZeroI64;
@@ -32,8 +31,13 @@ const MAX_GAP: u32 = 100_000;
 /// holds none but returns nothing either.
 const MAX_PENDING: usize = 16;
 
-/// The newest decoded frame of one eye, not yet presented.
-pub(crate) type Slot = Arc<Mutex<Option<EyeFrame>>>;
+/// Decoded frames of one eye not yet presented, oldest first. Frames wait
+/// here until their display time.
+pub(crate) type Slot = Arc<Mutex<VecDeque<EyeFrame>>>;
+
+/// Frames a slot holds. A frame decoded into a full slot replaces the
+/// oldest, which counts as superseded.
+const SLOT_FRAMES: usize = 4;
 
 /// What workers tell the render loop.
 #[derive(Debug)]
@@ -228,7 +232,7 @@ impl DecodeLoop {
             Err(error) => return Err(error),
         }
         for decoded in mem::take(&mut self.output) {
-            if let Some(superseded) = self.deliver(decoded) {
+            for superseded in self.deliver(decoded) {
                 decoder.recycle(superseded);
             }
         }
@@ -289,11 +293,15 @@ impl DecodeLoop {
         }
     }
 
-    /// Puts a decoded frame in the slot and returns the unpresented frame it
-    /// replaced, for recycling.
-    fn deliver(&mut self, decoded: DecodedFrame) -> Option<DecodedFrame> {
+    /// Queues a decoded frame in the slot and returns the unpresented frames
+    /// it replaced, for recycling.
+    ///
+    /// A frame whose display time has passed is due at the next present, so
+    /// it replaces every frame queued before it. A full slot drops its
+    /// oldest frame.
+    fn deliver(&mut self, decoded: DecodedFrame) -> Vec<DecodedFrame> {
         let Ok(frame_index) = u32::try_from(decoded.frame_id) else {
-            return Some(decoded);
+            return vec![decoded];
         };
         self.skip_pending_before(Some(frame_index));
         let Some(mut info) = self.pending.pop_front() else {
@@ -301,10 +309,11 @@ impl DecodeLoop {
                 "{:?} decoder returned unknown frame {frame_index}",
                 self.eye
             );
-            return Some(decoded);
+            return vec![decoded];
         };
         info.times.decode_start = NonZeroI64::new(self.xr_time_at(decoded.decode_start));
         info.times.decode_end = NonZeroI64::new(self.xr_time_at(decoded.decode_end));
+        let is_due = info.metadata.display_time <= self.shared.clock.now();
         let frame = EyeFrame {
             eye: self.eye,
             frame_index,
@@ -313,20 +322,30 @@ impl DecodeLoop {
             times: info.times,
             generation: self.generation,
         };
-        let replaced = self
-            .slot
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .replace(frame)?;
-        self.finish(
-            FrameInfo {
-                frame_index: replaced.frame_index,
-                metadata: replaced.metadata,
-                times: replaced.times,
-            },
-            FrameOutcome::Superseded,
-        );
-        (replaced.generation == self.generation).then_some(replaced.decoded)
+        let replaced: Vec<EyeFrame> = {
+            let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+            let replaced_count = if is_due {
+                slot.len()
+            } else {
+                slot.len().saturating_sub(SLOT_FRAMES - 1)
+            };
+            slot.push_back(frame);
+            slot.drain(..replaced_count).collect()
+        };
+        replaced
+            .into_iter()
+            .filter_map(|frame| {
+                self.finish(
+                    FrameInfo {
+                        frame_index: frame.frame_index,
+                        metadata: frame.metadata,
+                        times: frame.times,
+                    },
+                    FrameOutcome::Superseded,
+                );
+                (frame.generation == self.generation).then_some(frame.decoded)
+            })
+            .collect()
     }
 
     /// Reports a frame that will not be presented to the server and the

@@ -199,8 +199,13 @@ impl Harness {
     }
 
     fn send(&self, eye: Eye, kind: u8) -> u32 {
+        self.send_for(eye, kind, XrClock::monotonic().now())
+    }
+
+    /// Sends a frame stamped with `display_time`.
+    fn send_for(&self, eye: Eye, kind: u8, display_time: i64) -> u32 {
         let metadata = FrameMetadata {
-            display_time: XrClock::monotonic().now(),
+            display_time,
             view_pose: Pose::default(),
             fov: Fov::default(),
             flags: if kind == b'K' {
@@ -384,6 +389,38 @@ fn decoder_error_asks_for_a_keyframe_and_recovers() {
         Some(FrameOutcome::Presented)
     );
     assert!(harness.sink.shown.contains(&(Eye::Left, keyframe)));
+}
+
+#[test]
+fn frames_wait_for_their_display_time() {
+    let mut harness = Harness::new();
+    let first = harness.send(Eye::Left, b'K');
+    harness.run_until("the keyframe", |harness| {
+        harness.outcome(Eye::Left, first).is_some()
+    });
+
+    let display_time = XrClock::monotonic().now() + 60_000_000;
+    let held = harness.send_for(Eye::Left, b'P', display_time);
+    harness.run_until("the held frame", |harness| {
+        harness.outcome(Eye::Left, held).is_some()
+    });
+    let record = harness.records.last().expect("a record");
+    assert_eq!(record.outcome, FrameOutcome::Presented);
+    let displayed = record.times.displayed.expect("a display time").get();
+    // The sink's display times are about 2 ms apart, and the client treats
+    // its period as 11.1 ms.
+    assert!(displayed >= display_time - 5_600_000);
+    assert!(displayed < display_time);
+
+    // A display time that cannot be right does not hold the frame back.
+    let far = XrClock::monotonic().now() + 10_000_000_000;
+    let at_once = harness.send_for(Eye::Left, b'P', far);
+    harness.run_until("the far frame", |harness| {
+        harness.outcome(Eye::Left, at_once).is_some()
+    });
+    let record = harness.records.last().expect("a record");
+    assert_eq!(record.outcome, FrameOutcome::Presented);
+    assert!(record.times.displayed.expect("a display time").get() < far - 9_000_000_000);
 }
 
 #[test]

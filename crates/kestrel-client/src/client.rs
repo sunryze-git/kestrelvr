@@ -19,6 +19,11 @@ use crate::sink::{EyeFrame, EyeView, FrameSink, FrameTiming};
 use crate::stats::{FrameOutcome, FrameRecord};
 use crate::worker::{Report, Shared, Slot, Worker};
 
+/// A frame stamped for later than this after the display time being
+/// composed is shown at once rather than held: its display time cannot be
+/// right, as before the server's first clock sync.
+const MAX_WAIT_NS: i64 = 100_000_000;
+
 /// Opens a decoder for a codec. Called on a decoder thread whenever a
 /// session starts or changes codec.
 pub type DecoderFactory =
@@ -153,12 +158,7 @@ impl Client {
 
         let timing = sink.wait_frame().map_err(Error::Sink)?;
         let latch_time = self.shared.clock.now();
-        let new = self.eyes.each_ref().map(|eye| {
-            eye.slot
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take()
-        });
+        let new = [0, 1].map(|index| self.take_due(index, &timing));
         let views = [0, 1].map(|index| match &new[index] {
             Some(frame) => Some(EyeView {
                 frame,
@@ -201,6 +201,45 @@ impl Client {
             tracing::debug!("poses not sent: {error}");
         }
         Ok(())
+    }
+
+    /// Takes the frames of eye `index` that are due at `timing` from its
+    /// slot and returns the newest. The older ones count as superseded.
+    /// Frames for later display times stay.
+    fn take_due(&mut self, index: usize, timing: &FrameTiming) -> Option<EyeFrame> {
+        let due_by = timing.predicted_display_time + timing.predicted_display_period_ns / 2;
+        let untrusted_after = timing.predicted_display_time + MAX_WAIT_NS;
+        let mut due = Vec::new();
+        {
+            let mut slot = self.eyes[index]
+                .slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            while let Some(frame) = slot.pop_front_if(|frame| {
+                let display_time = frame.metadata.display_time;
+                display_time <= due_by || display_time > untrusted_after
+            }) {
+                due.push(frame);
+            }
+        }
+        let newest = due.pop();
+        for frame in due {
+            self.records.push(FrameRecord {
+                eye: frame.eye,
+                frame_index: frame.frame_index,
+                outcome: FrameOutcome::Superseded,
+                keyframe: frame.metadata.flags.contains(FrameFlags::KEYFRAME),
+                display_time: Some(frame.metadata.display_time),
+                times: frame.times,
+            });
+            if let Err(error) = self.transport.send_frame_times(frame.times) {
+                tracing::debug!("frame times not sent: {error}");
+            }
+            if let Some(worker) = &self.eyes[index].worker {
+                worker.recycle(frame);
+            }
+        }
+        newest
     }
 
     /// Tells a server that paces to it when this frame took the decoded
@@ -317,7 +356,7 @@ impl Client {
                 .slot
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .take();
+                .clear();
             state.worker = Some(Worker::spawn(
                 eye,
                 decoder_codec,
