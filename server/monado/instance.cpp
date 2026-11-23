@@ -53,7 +53,9 @@ xrt_result_t create_system(xrt_instance * /*xinst*/, xrt_system **out_xsys,
         return fail(xret);
     }
 
-    // Local space 1.6 m above the stage floor, the default of Monado's builders.
+    // LOCAL is an offset from the stage-origin root, and the head pose is relative to the same
+    // root. The offset must equal the Rust core's STANDING_EYE_HEIGHT_M so that LOCAL sits at
+    // the head and the heights do not add up.
     const xrt_pose stage_to_local = {.orientation = XRT_QUAT_IDENTITY, .position = {0, 1.6F, 0}};
     t_builder_create_space_overseer_legacy(&bsys->broadcast, head, nullptr, nullptr, nullptr,
                                            nullptr, xsysd->static_xdevs, xsysd->static_xdev_count,
@@ -101,6 +103,9 @@ extern "C" xrt_result_t xrt_instance_create(xrt_instance_info * /*ii*/, xrt_inst
     kestrel::start_session();
 
     auto *xinst = U_TYPED_CALLOC(xrt_instance);
+    if (xinst == nullptr) {
+        return XRT_ERROR_ALLOCATION;
+    }
     xinst->is_system_available = is_system_available;
     xinst->create_system = create_system;
     xinst->get_prober = get_prober;

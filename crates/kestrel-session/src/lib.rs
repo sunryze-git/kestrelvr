@@ -31,6 +31,7 @@ mod ffi {
 }
 
 /// Eye height above the stage origin of the stationary head.
+/// `server/monado/instance.cpp` uses the same value for the LOCAL space offset.
 const STANDING_EYE_HEIGHT_M: f32 = 1.6;
 
 fn start_session() {
