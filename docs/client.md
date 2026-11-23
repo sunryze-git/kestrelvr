@@ -15,10 +15,10 @@ cargo run --release -p kestrel-client-linux -- 127.0.0.1:9870 --motion
 
 | Flag | Effect |
 |---|---|
-| `--headless` | No window. Prints a summary line every second. |
+| `--headless` | No window. Prints a summary line every second, with the reassembly counts of that second as left/right pairs. |
 | `--frames N` | With `--headless`: exit after the first N frames of each eye. The exit status is nonzero if any of them was not decoded. Gives up after 10 s without frames. |
 | `--snapshot DIR` | With `--frames`: save the last decoded image of each eye as `left.ppm` and `right.ppm` in `DIR`. |
-| `--stats-json FILE` | One JSON object per frame and eye (JSON Lines): outcome, keyframe flag, the server's display time and the client stage times, all as `XrTime` nanoseconds. |
+| `--stats-json FILE` | One JSON object per frame and eye (JSON Lines): outcome, keyframe flag, the server's display time and the client stage times, all as `XrTime` nanoseconds. Readers must skip lines without an `"eye"` key. Every second and at exit, one such line holds the reassembly counts so far: `{"reassembly":{"left":{"complete":…,"lost":…,"recovered":…},"right":{…}}}`. |
 | `--motion` | Turn the head 0.35 rad to each side over 8 s instead of holding it still. |
 | `--udp-port PORT` | Bind this local UDP port instead of a free one. |
 | `--advertise-udp-port PORT` | Name this UDP port to the server, for port forwarding or relays. |
@@ -36,15 +36,17 @@ In the window, dragging with the left mouse button turns the head, on top of `--
 
 `Client::run_frame` is one iteration of the render loop, in the order an OpenXR loop needs:
 
-1. Apply transport events. `Connected` restarts both decoders with the session's codec, since each eye restarts at a keyframe. `LinkLost` sets the state to `Reconnecting`; the transport reconnects and resumes in the background. `Closed` stops the decoders and makes this and every later call return `Error::Closed`.
+1. Apply transport events. `Connected` restarts both decoders with the session's codec, since each eye restarts at a keyframe. After a resume with the same codec and working decoders they keep running instead: the transport passes on the resumed stream's keyframe as soon as it arrives, often before the render loop sees the event, and restarted decoders would not get it. `LinkLost` sets the state to `Reconnecting`; the transport reconnects and resumes in the background. `Closed` stops the decoders and makes this and every later call return `Error::Closed`.
 2. `wait_frame`.
 3. Take the newest decoded frame of each eye. An eye with nothing new shows its previous frame, which stays alive until a newer frame of that eye has been presented, so a GPU sink can keep sampling it.
 4. `present`, then send each new frame's stage times with `send_frame_times`: first shard received, reassembled, decode start and end, composited, and the predicted display time.
 5. Sample the pose at the predicted display time and send it.
 
-Each decoder thread reads reassembled frames from the transport, decodes them and leaves the newest in a slot for the render loop. On `DecodeError::NeedKeyframe` it sends `IdrRequest` for that frame. The decoder then drops frames until a keyframe arrives. A decoded frame that is replaced in the slot before a present counts as superseded, and its times are sent with composition left empty.
+Each decoder thread reads reassembled frames from the transport, decodes them and leaves the newest in a slot for the render loop. On `DecodeError::NeedKeyframe` it sends `IdrRequest` for that frame. The decoder then drops frames until a keyframe arrives. A new decoder whose first frame is not a keyframe sends `IdrRequest` as well, because the keyframe went to the decoder it replaced, as after a codec change. A decoded frame that is replaced in the slot before a present counts as superseded, and its times are sent with composition left empty.
 
-Every frame index of each eye gets one `FrameRecord`, which the application takes with `take_records`. The outcome is `presented`, `superseded`, `undecodable`, `skipped` (dropped by the decoder while waiting for a keyframe) or `lost` (a gap in frame indexes: the transport could not reassemble the frame, or the server dropped it while the link was down). `Stats` sums records into a `Summary`: presented frames per eye per second, mean decode time, mean latency and the number of missing frames.
+Every frame index of each eye gets one `FrameRecord`, which the application takes with `take_records`. The outcome is `presented`, `superseded`, `undecodable`, `skipped` (dropped by the decoder while waiting for a keyframe) or `lost` (a gap in frame indexes: the transport could not reassemble the frame, or the server dropped it while the link was down). `Stats` sums records into a `Summary`: presented frames per second averaged over both eyes (an eye that shows nothing halves it), mean decode time, mean latency and the number of missing frames.
+
+`Client::reassembly_stats` returns the transport's counts per eye since the client started: frames rebuilt from data shards alone (`complete`), frames rebuilt with at least one block recovered from parity (`recovered`), and frames never rebuilt (`lost`: still incomplete at the 100 ms frame deadline, overtaken by a newer frame that completed first, or not a single shard received). A frame counts when it is rebuilt, even if the transport then drops it while the eye waits for a keyframe.
 
 Latency is the display time of the presentation minus the display time the server put in the frame metadata. The test server stamps frames with the time it captured them, so with it this is capture to display. A server that predicts the display time ahead of capture lowers the number, to the prediction error in the ideal case.
 
@@ -64,18 +66,20 @@ Both eyes at full size take about 3 ms of the 11.1 ms frame at 90 Hz, so a GPU p
 
 The desktop sinks have no display timing. They pace at the session's refresh rate with a timer, and the predicted display time is the tick time.
 
+Server and client keep their 90 Hz schedules on the same monotonic clock, so the phase between frame arrival and the client's tick stays fixed for a whole run. In six 30 s headless runs against `kestrel-session` through the netsim relay, every client tick was within 0.3 ms of one 11.111 ms grid. A frame is superseded when its decode ends just after a tick and the next frame's decode ends before the following one. On RADV both eyes share one encode queue, so in each frame the eye encoded second arrives 1.4 to 1.8 ms after the other. When the phase puts decode end close to the tick, the later eye's frames miss it. Superseded frames were 4 to 12% of decoded frames in three runs without loss and 5 to 21% in three runs with 1% loss. The share followed the phase: the 21% run had the latest arrivals, and one run with loss had fewer superseded frames than one without. Keeping frames clear of the headset's refresh needs the display timing feedback that session.md lists as not done, not a change to the client's pacing.
+
 Headless against the test server on loopback, release build: 90 presented frames per eye per second, decode 3.7 ms mean (software HEVC, libavcodec), latency 15 ms mean, and 12.5 ms from the first shard to display, most of which is waiting for the next 90 Hz tick.
 
 ## Tests
 
-- `crates/kestrel-client/tests/loopback.rs` runs the core against a `kestrel-transport` server with a stand-in decoder: frame times and poses reach the server, a decoder error sends an `IdrRequest` and decoding resumes at the next keyframe, and the session resumes after the TCP connection is cut. These run with plain `cargo test`.
+- `crates/kestrel-client/tests/loopback.rs` runs the core against a `kestrel-transport` server with a stand-in decoder: frame times and poses reach the server, a decoder error sends an `IdrRequest` and decoding resumes at the next keyframe, and the session resumes after the TCP connection is cut, also when the decoders take the resumed stream's keyframe before the render loop handles the resume. Decoders restarted for a codec change after the new keyframe has passed ask for another. These run with plain `cargo test`.
 - `crates/kestrel-client-linux/tests/loopback.rs` runs the `kestrel-client` binary headless against `kestrel-test-server` through `kestrel-netsim` relays. They need a GPU with Vulkan Video H.265 encode, so they are ignored by default:
 
   ```sh
   nix develop --command cargo nextest run -p kestrel-client-linux --run-ignored only --test-threads 1
   ```
 
-  At 0% loss every one of 450 frames per eye is decoded, at least 75% are presented (server and client tick on separate 90 Hz timers, so when their phases nearly match about one frame in ten is superseded), and every presented frame has all stage times. At 2% loss in both directions at least 95% are decoded, keyframe requests are answered, and the stream is decoding at the end. With `--corrupt-frame 100` the left eye reports frame 100 as undecodable, the server receives `IdrRequest` for frame 100, and the next frame is a keyframe the client decodes; the client exits nonzero and names the missing frame.
+  At 0% loss every one of 450 frames per eye is decoded, at least 75% are presented (server and client tick on separate 90 Hz timers, so when their phases nearly match about one frame in ten is superseded), every presented frame has all stage times, and no frame is counted as recovered or lost in reassembly. At 2% loss in both directions at least 95% are decoded, parity rebuilds at least 10 frames per eye, keyframe requests are answered, and the stream is decoding at the end. With `--corrupt-frame 100` the left eye reports frame 100 as undecodable, the server receives `IdrRequest` for frame 100, and the next frame is a keyframe the client decodes; the client exits nonzero and names the missing frame.
 
 `kestrel-decode` is built with `opt-level = 3` in dev builds. Unoptimized, its NV12 copy made decoding take 26 ms per frame at 1832x1920, so a debug client fell behind and the transport dropped frames it did not take in time.
 

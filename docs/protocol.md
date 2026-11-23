@@ -216,7 +216,7 @@ Each side sends datagrams to the peer's TCP address and the UDP port the peer na
 
 When the link is lost (section 4.10), the server keeps the session for a grace period (target 30 s) so the OpenXR app keeps running. A client that reconnects within it sends the token from its last `SessionAccept`. If the token names a live session, the server sets `resumed` and makes the next frame of every video stream a keyframe. Otherwise it starts a new session and sets `resumed` to false. Headset sleep, Wi-Fi drops and address changes all go through this path.
 
-After `SessionAccept`, the server sends `Settings` with every field set. Packet counters (section 5.1) restart at 0 in both directions after `SessionAccept`.
+After `SessionAccept`, the server sends `Settings` with every field set. Packet counters (section 5.1) restart at 0 in both directions after `SessionAccept`. Frame indexes (section 5.2) continue across a resume, so frames the server dropped while the link was lost leave a gap; a new session starts them at 0.
 
 ### 4.9 Settings
 

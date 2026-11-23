@@ -38,7 +38,7 @@ use kestrel_proto::datagram::StreamId;
 pub use client::{Client, ClientConfig, ClientEvent, ClientReceivers, SessionInfo};
 pub use clock::ClockOffset;
 pub use error::{CloseCause, Error};
-pub use reassembly::ReceivedFrame;
+pub use reassembly::{ReassemblyStats, ReceivedFrame};
 pub use server::{Incoming, Server, ServerConfig, ServerEvent, ServerSession};
 pub use time::{XrClock, monotonic_ns};
 

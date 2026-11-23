@@ -23,7 +23,7 @@ use kestrel_proto::{PROTOCOL_MAJOR, ViewSize};
 use crate::clock::MinWindow;
 use crate::control::{self, ControlLink, Interrupted, LinkEvent, LinkLoss};
 use crate::loss::LossTracker;
-use crate::reassembly::{Outcome, Reassembler, ReceivedFrame};
+use crate::reassembly::{Outcome, Reassembler, ReassemblyStats, ReceivedFrame};
 use crate::time::{XrClock, monotonic_ns, monotonic_us};
 use crate::udp::{self, PacketCounter};
 use crate::{CloseCause, Error, Eye, LINK_TIMEOUT, MAX_DATAGRAM, is_complete, lock, spawn};
@@ -176,6 +176,7 @@ impl Client {
             link: Mutex::new(None),
             epochs: AtomicU64::new(0),
             server_clock: Mutex::new(MinWindow::new()),
+            reassembly: Mutex::default(),
             events,
             stopping: AtomicBool::new(false),
             closed: AtomicBool::new(false),
@@ -276,6 +277,12 @@ impl Client {
             .map(|ahead| xr_time.wrapping_sub(ahead).cast_unsigned())
     }
 
+    /// What became of each eye's frames in reassembly so far, left first.
+    #[must_use]
+    pub fn reassembly_stats(&self) -> [ReassemblyStats; 2] {
+        *lock(&self.core.reassembly)
+    }
+
     /// Ends the session and tells the server.
     pub fn close(self) {
         drop(self);
@@ -306,6 +313,8 @@ struct ClientCore {
     epochs: AtomicU64,
     /// Smallest `XrTime` minus server time seen in clock queries.
     server_clock: Mutex<MinWindow<i64, i64>>,
+    /// The datagram receiver's counts, kept current by its thread.
+    reassembly: Mutex<[ReassemblyStats; 2]>,
     events: SyncSender<ClientEvent>,
     stopping: AtomicBool,
     closed: AtomicBool,
@@ -597,6 +606,7 @@ impl ClientCore {
                 .reassembler
                 .expire(Instant::now(), &mut receiver.outcomes);
             receiver.handle_outcomes(frames);
+            *lock(&self.reassembly) = receiver.reassembler.stats();
         }
     }
 }

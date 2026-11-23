@@ -40,6 +40,16 @@ impl Run {
             .and_then(|record| record["outcome"].as_str())
     }
 
+    /// The transport's counts of `eye` at the end of the run.
+    fn reassembly(&self, eye: &str) -> &Value {
+        let last = self
+            .records
+            .iter()
+            .rfind(|record| record.get("reassembly").is_some())
+            .expect("the client wrote its reassembly counts");
+        &last["reassembly"][eye]
+    }
+
     fn stdout(&self) -> String {
         String::from_utf8_lossy(&self.output.stdout).into_owned()
     }
@@ -176,6 +186,13 @@ fn decodes_and_presents_every_frame_without_loss() {
                 assert!(record[stage].is_i64(), "{eye} {stage} missing in {record}");
             }
         }
+        let reassembly = run.reassembly(eye);
+        assert!(
+            reassembly["complete"].as_u64() >= Some(FRAMES.into()),
+            "{eye}: {reassembly}"
+        );
+        assert_eq!(reassembly["recovered"], 0, "{eye}: {reassembly}");
+        assert_eq!(reassembly["lost"], 0, "{eye}: {reassembly}");
     }
     assert_eq!(run.report.idr_requests, []);
     assert!(run.report.head_poses > 0);
@@ -209,6 +226,11 @@ fn recovers_from_two_percent_loss() {
         assert!(
             tail_decoded >= 8,
             "{eye}: {tail_decoded} of the last 11 decoded"
+        );
+        let reassembly = run.reassembly(eye);
+        assert!(
+            reassembly["recovered"].as_u64() >= Some(10),
+            "{eye}: {reassembly}"
         );
     }
     // Every keyframe request was answered with a later keyframe of that eye.
