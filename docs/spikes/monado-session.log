@@ -1,0 +1,48 @@
+ INFO [ipc_server_main_common]  '8b259763fdd23c46592fd4cdd30b4eea997d4b70' starting up...
+2026-11-23T06:03:08.879585Z  INFO kestrel_session: Rust core started version="0.1.0"
+[...]
+ INFO [vk_print_external_handles_info] Supported semaphores:
+	VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT(binary): true
+	VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT(binary): true
+	VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT(timeline): false
+	VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT(timeline): true
+[...]
+2026-11-23T06:03:10.908811Z TRACE kestrel_session: head pose query at_timestamp_ns=6898160309955
+DEBUG [comp_swapchain_create_init] CREATE 0x7fffc40044b0 1832x1920 VK_FORMAT_R8G8B8A8_SRGB (43)
+DEBUG [comp_swapchain_create_init] CREATE 0x7fffc4013c30 1832x1920 VK_FORMAT_D32_SFLOAT (126)
+DEBUG [comp_swapchain_create_init] CREATE 0x7fffc4016a90 1832x1920 VK_FORMAT_R8G8B8A8_SRGB (43)
+DEBUG [comp_swapchain_create_init] CREATE 0x7fffc4019940 1832x1920 VK_FORMAT_D32_SFLOAT (126)
+DEBUG [null_compositor_begin_session] BEGIN_SESSION
+TRACE [null_compositor_predict_frame] PREDICT_FRAME
+TRACE [null_compositor_mark_frame] MARK_FRAME 0
+TRACE [null_compositor_begin_frame] BEGIN_FRAME
+TRACE [null_compositor_layer_commit] LAYER_COMMIT
+2026-11-23T06:03:10.969762Z TRACE kestrel_session: head pose query at_timestamp_ns=0
+TRACE [null_compositor_predict_frame] PREDICT_FRAME
+2026-11-23T06:03:11.013804Z TRACE kestrel_session: head pose query at_timestamp_ns=6898285226882
+2026-11-23T06:03:11.013843Z TRACE kestrel_session: head pose query at_timestamp_ns=6898285226882
+TRACE [swapchain_acquire_image] ACQUIRE_IMAGE
+TRACE [swapchain_wait_image] 0x7fffc40044b0 WAIT_IMAGE 0 (use 0)
+TRACE [swapchain_wait_image] 0x7fffc40044b0 WAIT_IMAGE 0: NO WAIT
+TRACE [swapchain_acquire_image] ACQUIRE_IMAGE
+TRACE [swapchain_wait_image] 0x7fffc4013c30 WAIT_IMAGE 0 (use 0)
+TRACE [swapchain_wait_image] 0x7fffc4013c30 WAIT_IMAGE 0: NO WAIT
+TRACE [swapchain_release_image] RELEASE_IMAGE
+TRACE [swapchain_release_image] RELEASE_IMAGE
+TRACE [swapchain_acquire_image] ACQUIRE_IMAGE
+TRACE [swapchain_wait_image] 0x7fffc4016a90 WAIT_IMAGE 0 (use 0)
+TRACE [swapchain_wait_image] 0x7fffc4016a90 WAIT_IMAGE 0: NO WAIT
+TRACE [swapchain_acquire_image] ACQUIRE_IMAGE
+TRACE [swapchain_wait_image] 0x7fffc4019940 WAIT_IMAGE 0 (use 0)
+TRACE [swapchain_wait_image] 0x7fffc4019940 WAIT_IMAGE 0: NO WAIT
+TRACE [swapchain_release_image] RELEASE_IMAGE
+TRACE [swapchain_release_image] RELEASE_IMAGE
+TRACE [null_compositor_mark_frame] MARK_FRAME 0
+TRACE [null_compositor_begin_frame] BEGIN_FRAME
+TRACE [null_compositor_layer_commit] LAYER_COMMIT
+[...]
+2026-11-23T06:03:13.969742Z TRACE kestrel_session: head pose query at_timestamp_ns=6901135226882
+DEBUG [null_compositor_end_session] END_SESSION
+DEBUG [null_compositor_destroy] NULL_COMP_DESTROY
+ INFO [ipc_server_main_common] Server exiting: '0'
+kestrel-session exit=0

@@ -1,0 +1,74 @@
+#include "hmd.h"
+
+#include "kestrel-session-bridge/lib.h"
+
+#include "util/u_device.h"
+#include "util/u_distortion_mesh.h"
+#include "xrt/xrt_device.h"
+
+#include <cstdio>
+#include <numbers>
+
+namespace kestrel {
+namespace {
+
+constexpr uint32_t eye_width_px = 1832;
+constexpr uint32_t eye_height_px = 1920;
+constexpr float display_width_m = 0.13F;
+constexpr float display_height_m = 0.07F;
+constexpr float fov_rad = 100.0F * std::numbers::pi_v<float> / 180.0F;
+
+xrt_result_t get_tracked_pose(xrt_device * /*xdev*/, xrt_input_name name, int64_t at_timestamp_ns,
+                              xrt_space_relation *out_relation) {
+    if (name != XRT_INPUT_GENERIC_HEAD_POSE) {
+        return XRT_ERROR_INPUT_UNSUPPORTED;
+    }
+
+    const Pose pose = predicted_head_pose(at_timestamp_ns);
+    const auto &[qx, qy, qz, qw] = pose.orientation;
+    const auto &[px, py, pz] = pose.position;
+    out_relation->pose = {.orientation = {qx, qy, qz, qw}, .position = {px, py, pz}};
+    out_relation->relation_flags = static_cast<xrt_space_relation_flags>(
+        XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_POSITION_VALID_BIT |
+        XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT | XRT_SPACE_RELATION_POSITION_TRACKED_BIT);
+    return XRT_SUCCESS;
+}
+
+void destroy(xrt_device *xdev) { u_device_free(xdev); }
+
+} // namespace
+
+xrt_device *create_hmd(xrt_tracking_origin *origin) {
+    xrt_device *hmd = U_DEVICE_ALLOCATE(xrt_device, U_DEVICE_ALLOC_HMD, 1, 0);
+    u_device_populate_function_pointers(hmd, get_tracked_pose, destroy);
+    hmd->get_view_poses = u_device_get_view_poses;
+    hmd->get_visibility_mask = u_device_get_visibility_mask;
+
+    hmd->name = XRT_DEVICE_GENERIC_HMD;
+    hmd->device_type = XRT_DEVICE_TYPE_HMD;
+    hmd->tracking_origin = origin;
+    hmd->supported.orientation_tracking = true;
+    hmd->supported.position_tracking = true;
+    hmd->inputs[0].name = XRT_INPUT_GENERIC_HEAD_POSE;
+    std::snprintf(hmd->str, XRT_DEVICE_NAME_LEN, "KestrelVR HMD");
+    std::snprintf(hmd->serial, XRT_DEVICE_NAME_LEN, "KestrelVR HMD");
+
+    u_device_simple_info info{};
+    info.display.w_pixels = 2 * eye_width_px;
+    info.display.h_pixels = eye_height_px;
+    info.display.w_meters = display_width_m;
+    info.display.h_meters = display_height_m;
+    info.lens_horizontal_separation_meters = display_width_m / 2;
+    info.lens_vertical_position_meters = display_height_m / 2;
+    info.fov[0] = fov_rad;
+    info.fov[1] = fov_rad;
+    if (!u_device_setup_split_side_by_side(hmd, &info)) {
+        destroy(hmd);
+        return nullptr;
+    }
+    u_distortion_mesh_set_none(hmd);
+
+    return hmd;
+}
+
+} // namespace kestrel

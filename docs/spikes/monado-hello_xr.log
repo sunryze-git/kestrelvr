@@ -1,0 +1,150 @@
+[01:03:10.884][Info   ] Creating OpenXR Program: Default
+[01:03:10.884][Info   ] Press any key to shutdown...
+[01:03:10.885][Verbose] Available Extensions: (54)
+[01:03:10.885][Verbose]   Name=XR_KHR_binding_modification SpecVersion=1
+[01:03:10.885][Verbose]   Name=XR_KHR_composition_layer_color_scale_bias SpecVersion=5
+[01:03:10.885][Verbose]   Name=XR_KHR_composition_layer_cylinder SpecVersion=4
+[01:03:10.885][Verbose]   Name=XR_KHR_composition_layer_depth SpecVersion=6
+[01:03:10.885][Verbose]   Name=XR_KHR_composition_layer_equirect2 SpecVersion=1
+[01:03:10.885][Verbose]   Name=XR_KHR_convert_timespec_time SpecVersion=1
+[01:03:10.885][Verbose]   Name=XR_KHR_extended_struct_name_lengths SpecVersion=2
+[01:03:10.885][Verbose]   Name=XR_KHR_locate_spaces SpecVersion=1
+[01:03:10.885][Verbose]   Name=XR_KHR_maintenance1 SpecVersion=1
+[01:03:10.885][Verbose]   Name=XR_KHR_swapchain_usage_input_attachment_bit SpecVersion=3
+[01:03:10.885][Verbose]   Name=XR_KHR_visibility_mask SpecVersion=2
+[01:03:10.885][Verbose]   Name=XR_KHR_vulkan_enable SpecVersion=10
+[01:03:10.885][Verbose]   Name=XR_KHR_vulkan_enable2 SpecVersion=4
+[01:03:10.885][Verbose]   Name=XR_KHR_vulkan_swapchain_format_list SpecVersion=5
+[01:03:10.885][Verbose]   Name=XR_EXT_active_action_set_priority SpecVersion=1
+[01:03:10.885][Verbose]   Name=XR_EXT_dpad_binding SpecVersion=1
+[01:03:10.885][Verbose]   Name=XR_EXT_eye_gaze_interaction SpecVersion=2
+[01:03:10.885][Verbose]   Name=XR_EXT_future SpecVersion=2
+[01:03:10.885][Verbose]   Name=XR_EXT_hand_interaction SpecVersion=2
+[01:03:10.885][Verbose]   Name=XR_EXT_hand_tracking SpecVersion=4
+[01:03:10.885][Verbose]   Name=XR_EXT_hand_tracking_data_source SpecVersion=1
+[01:03:10.885][Verbose]   Name=XR_EXT_hp_mixed_reality_controller SpecVersion=1
+[01:03:10.885][Verbose]   Name=XR_EXT_local_floor SpecVersion=1
+[01:03:10.885][Verbose]   Name=XR_EXT_samsung_odyssey_controller SpecVersion=1
+[01:03:10.885][Verbose]   Name=XR_EXT_user_presence SpecVersion=1
+[01:03:10.885][Verbose]   Name=XR_ANDROID_face_tracking SpecVersion=1
+[01:03:10.885][Verbose]   Name=XR_BD_controller_interaction SpecVersion=2
+[01:03:10.885][Verbose]   Name=XR_FB_display_refresh_rate SpecVersion=1
+[01:03:10.885][Verbose]   Name=XR_FB_face_tracking2 SpecVersion=1
+[01:03:10.885][Verbose]   Name=XR_FB_haptic_pcm SpecVersion=1
+[01:03:10.885][Verbose]   Name=XR_FB_touch_controller_pro SpecVersion=1
+[01:03:10.885][Verbose]   Name=XR_FB_touch_controller_proximity SpecVersion=1
+[01:03:10.885][Verbose]   Name=XR_HTC_facial_tracking SpecVersion=3
+[01:03:10.885][Verbose]   Name=XR_HTC_vive_cosmos_controller_interaction SpecVersion=1
+[01:03:10.885][Verbose]   Name=XR_HTC_vive_focus3_controller_interaction SpecVersion=2
+[01:03:10.885][Verbose]   Name=XR_META_touch_controller_plus SpecVersion=1
+[01:03:10.885][Verbose]   Name=XR_ML_ml2_controller_interaction SpecVersion=1
+[01:03:10.885][Verbose]   Name=XR_MND_headless SpecVersion=3
+[01:03:10.885][Verbose]   Name=XR_MND_swapchain_usage_input_attachment_bit SpecVersion=2
+[01:03:10.885][Verbose]   Name=XR_MND_contactglove2_interaction SpecVersion=1
+[01:03:10.885][Verbose]   Name=XR_MSFT_unbounded_reference_space SpecVersion=1
+[01:03:10.885][Verbose]   Name=XR_OPPO_controller_interaction SpecVersion=1
+[01:03:10.885][Verbose]   Name=XR_VARJO_quad_views SpecVersion=2
+[01:03:10.885][Verbose]   Name=XR_EXTX_overlay SpecVersion=5
+[01:03:10.885][Verbose]   Name=XR_MNDX_ball_on_a_stick_controller SpecVersion=1
+[01:03:10.885][Verbose]   Name=XR_MNDX_blubur_s1 SpecVersion=1
+[01:03:10.885][Verbose]   Name=XR_MNDX_flipvr SpecVersion=1
+[01:03:10.885][Verbose]   Name=XR_MNDX_force_feedback_curl SpecVersion=1
+[01:03:10.885][Verbose]   Name=XR_MNDX_hydra SpecVersion=1
+[01:03:10.885][Verbose]   Name=XR_MNDX_oculus_remote SpecVersion=1
+[01:03:10.885][Verbose]   Name=XR_MNDX_psvr2_interaction SpecVersion=1
+[01:03:10.885][Verbose]   Name=XR_MNDX_system_buttons SpecVersion=1
+[01:03:10.885][Verbose]   Name=XR_MNDX_xdev_space SpecVersion=3
+[01:03:10.885][Verbose]   Name=XR_EXT_debug_utils SpecVersion=5
+[01:03:10.885][Info   ] Available Layers: (0)
+[01:03:10.886][Info   ] Depth submission supported (XR_KHR_composition_layer_depth)
+LOG in xrCreateInstance: Instance created
+	createInfo->applicationInfo.applicationName: HelloXR
+	createInfo->applicationInfo.applicationVersion: 0
+	createInfo->applicationInfo.engineName: 
+	createInfo->applicationInfo.engineVersion: 0
+	createInfo->applicationInfo.apiVersion: 1.0.65
+	appinfo.detected.engine.name: (null)
+	appinfo.detected.engine.version: 0.0.0
+	quirks.disable_vulkan_format_depth: false
+	quirks.disable_vulkan_format_depth_stencil: false
+	quirks.disable_quad_views: false
+	quirks.no_validation_error_in_create_ref_space: true
+	quirks.skip_end_session: false
+	quirks.parallel_views: false
+	quirks.no_texture_source_alpha: false
+	quirks.ignore_invalid_swapchain_usage_bits: false
+
+[01:03:10.908][Info   ] Instance RuntimeName= '8b259763fdd23c46592fd4cdd30b4eea997d4b70' RuntimeVersion=0.1.0
+LOG in xrGetSystem: Selected devices
+	Head: 'KestrelVR HMD'
+	Eyes: '<none>'
+	Left: '<none>'
+	Right: '<none>'
+	Gamepad: '<none>'
+	Hand-Tracking Left (unobstructed): '<none>'
+	Hand-Tracking Right (unobstructed): '<none>'
+	Hand-Tracking Left (conforming): '<none>'
+	Hand-Tracking Right (conforming): '<none>'
+[01:03:10.908][Verbose] Using system 1 for form factor XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY
+[01:03:10.908][Info   ] Available View Configuration Types: (1)
+[01:03:10.908][Verbose]   View Configuration Type: XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO (Selected)
+[01:03:10.908][Verbose]   View configuration FovMutable=False
+[01:03:10.908][Verbose]     View [0]: Recommended Width=1832 Height=1920 SampleCount=1
+[01:03:10.908][Verbose]     View [0]:     Maximum Width=1832 Height=1920 SampleCount=1
+[01:03:10.908][Verbose]     View [1]: Recommended Width=1832 Height=1920 SampleCount=1
+[01:03:10.908][Verbose]     View [1]:     Maximum Width=1832 Height=1920 SampleCount=1
+[01:03:10.908][Info   ]   Available Environment Blend Mode count : (1)
+[01:03:10.908][Info   ]     Environment Blend Mode (XR_ENVIRONMENT_BLEND_MODE_OPAQUE) : (Selected)
+[01:03:10.929][Warning] WARN: (INSTANCE 0x555555678a00) Removing layer VK_LAYER_MESA_device_select (/run/opengl-driver-32/share/vulkan/implicit_layer.d/VkLayer_MESA_device_select.json) because it is a duplicate of VK_LAYER_MESA_device_select (/run/opengl-driver/share/vulkan/implicit_layer.d/VkLayer_MESA_device_select.json)
+[01:03:10.929][Warning] WARN: (INSTANCE 0x555555678a00) Removing layer VK_LAYER_INTEL_nullhw (/run/opengl-driver-32/share/vulkan/explicit_layer.d/VkLayer_INTEL_nullhw.json) because it is a duplicate of VK_LAYER_INTEL_nullhw (/run/opengl-driver/share/vulkan/explicit_layer.d/VkLayer_INTEL_nullhw.json)
+[01:03:10.929][Warning] WARN: (INSTANCE 0x555555678a00) Removing layer VK_LAYER_MESA_overlay (/run/opengl-driver-32/share/vulkan/explicit_layer.d/VkLayer_MESA_overlay.json) because it is a duplicate of VK_LAYER_MESA_overlay (/run/opengl-driver/share/vulkan/explicit_layer.d/VkLayer_MESA_overlay.json)
+[01:03:10.929][Warning] WARN: (INSTANCE 0x555555678a00) Removing layer VK_LAYER_MESA_screenshot (/run/opengl-driver-32/share/vulkan/explicit_layer.d/VkLayer_MESA_screenshot.json) because it is a duplicate of VK_LAYER_MESA_screenshot (/run/opengl-driver/share/vulkan/explicit_layer.d/VkLayer_MESA_screenshot.json)
+[01:03:10.929][Warning] WARN: (INSTANCE 0x555555678a00) Removing layer VK_LAYER_MESA_vram_report_limit (/run/opengl-driver-32/share/vulkan/explicit_layer.d/VkLayer_MESA_vram_report_limit.json) because it is a duplicate of VK_LAYER_MESA_vram_report_limit (/run/opengl-driver/share/vulkan/explicit_layer.d/VkLayer_MESA_vram_report_limit.json)
+LOG in xrCreateVulkanInstanceKHR: Creation of VkInstance:
+	result: VK_SUCCESS
+	vulkanInstance: 0x555555678a00
+	extensions:
+		VK_KHR_external_fence_capabilities
+		VK_KHR_external_memory_capabilities
+		VK_KHR_external_semaphore_capabilities
+		VK_KHR_get_physical_device_properties2
+		VK_EXT_debug_utils
+WARNING: radv is not a conformant Vulkan implementation, testing use only.
+LOG in xrGetVulkanGraphicsDevice2KHR: GPU: #0, uuid: 00 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 
+LOG in xrGetVulkanGraphicsDevice2KHR: Using GPU #0 with uuid 00 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00  suggested by runtime
+LOG in xrGetVulkanGraphicsDevice2KHR: Suggesting vulkan physical device 0x5555556c7bd0
+LOG in xrCreateVulkanDeviceKHR: Creation of VkDevice:
+	result: VK_SUCCESS
+	vulkanDevice: 0x5555556ed140
+	vulkanInstance: 0x555555678a00
+	external_fence_fd: true
+	external_semaphore_fd: true
+	timelineSemaphore: true
+	extensions:
+		VK_KHR_dedicated_allocation
+		VK_KHR_external_fence
+		VK_KHR_external_memory
+		VK_KHR_external_semaphore
+		VK_KHR_get_memory_requirements2
+		VK_KHR_external_memory_fd
+		VK_KHR_external_semaphore_fd
+		VK_KHR_external_fence_fd
+		VK_KHR_image_format_list
+		VK_KHR_timeline_semaphore
+[01:03:10.952][Verbose] Creating session...
+[01:03:10.952][Info   ] Available reference spaces: 3
+[01:03:10.952][Verbose]   Name: XR_REFERENCE_SPACE_TYPE_VIEW
+[01:03:10.952][Verbose]   Name: XR_REFERENCE_SPACE_TYPE_LOCAL
+[01:03:10.952][Verbose]   Name: XR_REFERENCE_SPACE_TYPE_STAGE
+[01:03:10.952][Info   ] System Properties: Name=Monado: KestrelVR HMD VendorId=42
+[01:03:10.952][Info   ] System Graphics Properties: MaxWidth=16384 MaxHeight=16384 MaxLayers=128
+[01:03:10.952][Info   ] System Tracking Properties: OrientationTracking=True PositionTracking=True
+[01:03:10.952][Verbose] Swapchain Formats:  91 97 [43] 50 37 44 4 100 [126] 124 130
+[01:03:10.952][Info   ] Creating color and depth swapchain for view 0 with dimensions Width=1832 Height=1920 SampleCount=1
+[01:03:10.957][Info   ] Creating color and depth swapchain for view 1 with dimensions Width=1832 Height=1920 SampleCount=1
+[01:03:10.960][Info   ] XrEventDataSessionStateChanged: state XR_SESSION_STATE_UNKNOWN->XR_SESSION_STATE_IDLE session=93824993368800 time=2821180715621
+[01:03:10.960][Info   ] XrEventDataSessionStateChanged: state XR_SESSION_STATE_IDLE->XR_SESSION_STATE_READY session=93824993368800 time=2821180715621
+[01:03:10.975][Info   ] XrEventDataSessionStateChanged: state XR_SESSION_STATE_READY->XR_SESSION_STATE_SYNCHRONIZED session=93824993368800 time=2821203806373
+[01:03:10.975][Info   ] XrEventDataSessionStateChanged: state XR_SESSION_STATE_SYNCHRONIZED->XR_SESSION_STATE_VISIBLE session=93824993368800 time=2821203849686
+[01:03:10.975][Info   ] XrEventDataSessionStateChanged: state XR_SESSION_STATE_VISIBLE->XR_SESSION_STATE_FOCUSED session=93824993368800 time=2821203849686
+hello_xr exit=0

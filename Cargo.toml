@@ -14,6 +14,7 @@ ash = { git = "https://github.com/ash-rs/ash", rev = "80e5856982af6651d56337f9a1
 bitflags = "2.13"
 clap = { version = "4.6", features = ["derive"] }
 criterion = { version = "0.8", default-features = false }
+cxx = "1.0"
 nix = "0.32"
 openxr = { version = "0.22", default-features = false, features = ["loaded"] }
 proptest = "1.12"
@@ -21,6 +22,8 @@ reed-solomon-simd = "3.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [profile.dev.package.reed-solomon-simd]
 opt-level = 3
