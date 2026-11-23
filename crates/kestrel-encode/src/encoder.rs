@@ -1,0 +1,1457 @@
+use std::{
+    ffi::c_void,
+    mem::MaybeUninit,
+    ptr::{self, NonNull},
+    slice,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use ash::vk::{self, TaggedStructure as _};
+use tracing::{debug, info, warn};
+
+use crate::{
+    caps::{self, Capabilities, PICTURE_FORMAT, Profile},
+    convert::{self, Converter},
+    device::{Device, Queue},
+    error::{Error, VkResultExt as _},
+    h265::{self, BlockSizes, FrameType, Picture, Sequence},
+};
+
+/// How long `encode` waits for the GPU before giving up on a frame.
+const FRAME_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Reference picture slots: the picture being encoded and the one it references.
+const DPB_SLOTS: u32 = 2;
+
+/// Stream settings for one encoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// Picture width in pixels. Must be even.
+    pub width: u32,
+    /// Picture height in pixels. Must be even.
+    pub height: u32,
+    /// Frames per second, used by rate control.
+    pub frame_rate: u32,
+    /// Constant bitrate in bits per second. Clamped to the driver's maximum.
+    pub bitrate: u64,
+}
+
+/// A timeline semaphore value to wait for before reading the input image.
+#[derive(Clone, Copy, Debug)]
+pub struct SemaphoreWait {
+    /// A timeline semaphore.
+    pub semaphore: vk::Semaphore,
+    /// The value to wait for.
+    pub value: u64,
+}
+
+/// An RGB eye image to encode, as the compositor produces it.
+#[derive(Clone, Copy, Debug)]
+pub struct InputImage {
+    /// A 2D image with `SAMPLED` usage, owned by the compute queue's family.
+    pub image: vk::Image,
+    /// One of `R8G8B8A8_UNORM`, `R8G8B8A8_SRGB`, `B8G8R8A8_UNORM` or `B8G8R8A8_SRGB`.
+    pub format: vk::Format,
+    /// Size of the image, equal to the configured picture size.
+    pub extent: vk::Extent2D,
+    /// Array layer holding this eye.
+    pub array_layer: u32,
+    /// The image's layout, `SHADER_READ_ONLY_OPTIMAL` or `GENERAL`. It is left unchanged.
+    pub layout: vk::ImageLayout,
+    /// Semaphore to wait for before reading. Without it, the work that wrote the image must
+    /// have been submitted to the compute queue before [`Encoder::encode`].
+    pub wait: Option<SemaphoreWait>,
+}
+
+/// One encoded frame.
+#[derive(Clone, Debug)]
+pub struct EncodedFrame {
+    /// H.265 Annex B byte stream for the frame. IDR frames start with VPS, SPS and PPS.
+    /// Filler data NAL units are removed, so frames can be smaller than the bitrate allows.
+    pub data: Vec<u8>,
+    /// Picture type.
+    pub frame_type: FrameType,
+    /// Time spent on the frame.
+    pub timing: Timing,
+}
+
+/// Time spent on one frame.
+#[derive(Clone, Copy, Debug)]
+pub struct Timing {
+    /// Wall time of [`Encoder::encode`], from the call to the bitstream being ready.
+    pub total: Duration,
+    /// GPU time of the colour conversion, if the queues support timestamps.
+    pub gpu_convert: Option<Duration>,
+    /// GPU time of the encode, if the queues support timestamps.
+    pub gpu_encode: Option<Duration>,
+}
+
+/// An H.265 encode session for one eye.
+///
+/// Each frame is an IDR picture or a P picture that references the frame before it, with
+/// constant bitrate rate control and a virtual buffer of about one frame.
+pub struct Encoder {
+    resources: Resources,
+    converter: Converter,
+    config: Config,
+    coded: vk::Extent2D,
+    /// Annex B VPS, SPS and PPS, sent before every IDR picture.
+    parameter_sets: Vec<u8>,
+    result_status: bool,
+    timestamp_period: Option<f64>,
+    /// The last reconstructed picture, which the next P picture references.
+    previous: Option<Reference>,
+    idr_requested: bool,
+    /// Rate control has been set on the session.
+    session_initialized: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Reference {
+    slot: usize,
+    frame_type: FrameType,
+    poc: i32,
+}
+
+impl std::fmt::Debug for Encoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Encoder")
+            .field("config", &self.config)
+            .field("coded", &self.coded)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Encoder {
+    /// Creates an encode session on `device`, running on the queue `encode_queue` of
+    /// [`Device::encode_queues`]. Encoders on different queues run in parallel.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Unsupported`] if the device cannot encode H.265 Main 8-bit 4:2:0 with
+    /// CBR rate control at this size, and [`Error::InvalidInput`] for an invalid `config` or an
+    /// `encode_queue` the device does not have.
+    pub fn new(device: Arc<Device>, encode_queue: usize, config: Config) -> Result<Self, Error> {
+        check_config(&config)?;
+        let queue = device
+            .encode_queues()
+            .get(encode_queue)
+            .cloned()
+            .ok_or_else(|| {
+                Error::InvalidInput(format!(
+                    "encode queue {encode_queue} does not exist; the device has {}",
+                    device.encode_queues().len()
+                ))
+            })?;
+        let profile = Profile::new();
+        let caps = Capabilities::probe(&device, queue.family_index, &profile)?;
+        caps.check()?;
+
+        let picture = vk::Extent2D {
+            width: config.width,
+            height: config.height,
+        };
+        let (min, max) = (caps.video.min_coded_extent, caps.video.max_coded_extent);
+        let coded = caps
+            .coded_extent(picture, 1 << h265::MIN_CB_LOG2)
+            .filter(|coded| {
+                coded.width >= min.width
+                    && coded.height >= min.height
+                    && coded.width <= max.width
+                    && coded.height <= max.height
+            })
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "the encoder supports pictures from {}x{} to {}x{}; {}x{} is outside that \
+                     range",
+                    min.width, min.height, max.width, max.height, config.width, config.height
+                ))
+            })?;
+
+        let mut config = config;
+        if config.bitrate > caps.encode.max_bitrate {
+            warn!(
+                requested = config.bitrate,
+                max = caps.encode.max_bitrate,
+                "bitrate above the driver's maximum, clamping"
+            );
+            config.bitrate = caps.encode.max_bitrate;
+        }
+        let level = h265::level_idc(coded, config.frame_rate, config.bitrate)
+            .filter(|level| *level <= caps.h265.max_level_idc)
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "no H.265 level up to the driver's maximum ({}) allows {}x{} at {} Hz and \
+                     {} bit/s",
+                    caps.h265.max_level_idc,
+                    coded.width,
+                    coded.height,
+                    config.frame_rate,
+                    config.bitrate
+                ))
+            })?;
+        let blocks = BlockSizes::from_capabilities(&caps.h265).ok_or_else(|| {
+            Error::Unsupported("the driver lists no H.265 CTB or transform sizes".into())
+        })?;
+        let sequence = Sequence::new(picture, coded, level, blocks);
+
+        let mut resources = Resources::new(device, queue);
+        resources.create(&profile, &caps, coded, &sequence)?;
+        let parameter_sets = resources.encoded_parameter_sets()?;
+        let device = &resources.device;
+        let converter =
+            Converter::new(device.device(), resources.luma_view, resources.chroma_view)?;
+
+        let timestamp_period = caps.timestamps.then(|| {
+            // SAFETY: the physical device belongs to the instance.
+            let properties = unsafe {
+                device
+                    .instance()
+                    .get_physical_device_properties(device.physical_device())
+            };
+            f64::from(properties.limits.timestamp_period)
+        });
+        info!(
+            width = config.width,
+            height = config.height,
+            coded_width = coded.width,
+            coded_height = coded.height,
+            frame_rate = config.frame_rate,
+            bitrate = config.bitrate,
+            level,
+            "created H.265 encoder"
+        );
+        Ok(Self {
+            resources,
+            converter,
+            config,
+            coded,
+            parameter_sets,
+            result_status: caps.result_status,
+            timestamp_period,
+            previous: None,
+            idr_requested: true,
+            session_initialized: false,
+        })
+    }
+
+    /// The configuration in effect, after clamping the bitrate.
+    #[must_use]
+    pub fn config(&self) -> Config {
+        self.config
+    }
+
+    /// Makes the next frame an IDR picture.
+    pub fn request_idr(&mut self) {
+        self.idr_requested = true;
+    }
+
+    /// Converts `input` to NV12 and encodes it, waiting for the result.
+    ///
+    /// The input image can be reused once this returns, except after [`Error::Timeout`]: the GPU
+    /// may still read it until a later call succeeds or the encoder is dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] if `input` does not match the configuration,
+    /// [`Error::Timeout`] if the GPU does not finish within a second, and
+    /// [`Error::EncodeFailed`] or [`Error::Vulkan`] if the driver fails. After an error from
+    /// the GPU work the next frame is an IDR picture.
+    ///
+    /// # Safety
+    ///
+    /// Vulkan cannot check the handles in `input`, so the caller must guarantee that:
+    ///
+    /// - `input.image` is a live 2D image of `input.format` and `input.extent`, created with
+    ///   `SAMPLED` usage, with a layer `input.array_layer`, and in layout `input.layout`;
+    /// - the compute queue's family owns the image, and the writes that produced its contents
+    ///   have been submitted to the compute queue or are covered by `input.wait`;
+    /// - `input.wait` names a live timeline semaphore of this device whose value will be
+    ///   reached;
+    /// - the image and semaphore stay alive and unmodified until this call returns.
+    pub unsafe fn encode(&mut self, input: &InputImage) -> Result<EncodedFrame, Error> {
+        let start = Instant::now();
+        self.resources.wait_idle(FRAME_TIMEOUT)?;
+        let srgb = self.check_input(input)?;
+
+        let (frame_type, poc, reference) = match self.previous {
+            Some(previous) if !self.idr_requested && previous.poc < i32::MAX => {
+                (FrameType::P, previous.poc + 1, Some(previous))
+            }
+            _ => (FrameType::Idr, 0, None),
+        };
+        let slot = reference.map_or(0, |reference| 1 - reference.slot);
+        // The DPB holds an unknown state if this frame fails.
+        self.previous = None;
+
+        let (bitstream_offset, bitstream_size) =
+            self.encode_picture(input, srgb, frame_type, poc, slot, reference)?;
+
+        let mut data = Vec::new();
+        if frame_type == FrameType::Idr {
+            data.extend_from_slice(&self.parameter_sets);
+        }
+        h265::append_without_filler(
+            self.resources.bitstream(bitstream_offset, bitstream_size)?,
+            &mut data,
+        );
+        let (gpu_convert, gpu_encode) = self.gpu_times()?;
+
+        self.previous = Some(Reference {
+            slot,
+            frame_type,
+            poc,
+        });
+        self.idr_requested = false;
+        Ok(EncodedFrame {
+            data,
+            frame_type,
+            timing: Timing {
+                total: start.elapsed(),
+                gpu_convert,
+                gpu_encode,
+            },
+        })
+    }
+
+    fn check_input(&self, input: &InputImage) -> Result<bool, Error> {
+        let srgb = convert::is_srgb(input.format).ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "input format {:?} is not an 8-bit RGBA or BGRA format",
+                input.format
+            ))
+        })?;
+        if input.extent.width != self.config.width || input.extent.height != self.config.height {
+            return Err(Error::InvalidInput(format!(
+                "input image is {}x{} but the encoder was configured for {}x{}",
+                input.extent.width, input.extent.height, self.config.width, self.config.height
+            )));
+        }
+        if !matches!(
+            input.layout,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL | vk::ImageLayout::GENERAL
+        ) {
+            return Err(Error::InvalidInput(format!(
+                "input image layout {:?} is not SHADER_READ_ONLY_OPTIMAL or GENERAL",
+                input.layout
+            )));
+        }
+        Ok(srgb)
+    }
+
+    /// Records, submits and waits for one frame. Returns the bitstream's offset and size.
+    fn encode_picture(
+        &mut self,
+        input: &InputImage,
+        srgb: bool,
+        frame_type: FrameType,
+        poc: i32,
+        slot: usize,
+        reference: Option<Reference>,
+    ) -> Result<(u64, u64), Error> {
+        let device = Arc::clone(&self.resources.device);
+        let vk_device = device.device();
+
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(input.image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(input.format)
+            .subresource_range(color_range(input.array_layer, 1));
+        // SAFETY: the caller of `encode` guarantees `input.image` is a valid image of
+        // `input.format` with layer `input.array_layer`.
+        self.resources.input_view =
+            unsafe { vk_device.create_image_view(&view_info, None) }.call("vkCreateImageView")?;
+
+        self.record_convert(input, srgb)?;
+        let mut picture = Picture::new(
+            frame_type,
+            poc,
+            reference.map_or(0, |reference| slot_index(reference.slot)),
+        );
+        picture.link();
+        self.record_encode(&picture, slot, reference)?;
+        self.resources.submit(input.wait)?;
+        // The control command that sets rate control runs once submitted, even if this frame
+        // later fails.
+        self.session_initialized = true;
+        self.resources.wait_idle(FRAME_TIMEOUT)?;
+        self.feedback()
+    }
+
+    fn record_convert(&self, input: &InputImage, srgb: bool) -> Result<(), Error> {
+        let resources = &self.resources;
+        let device = resources.device.device();
+        let cmd = resources.compute_command_buffer;
+        // SAFETY: the previous submission has completed, so the command buffer and every
+        // object recorded into it are idle.
+        unsafe {
+            device
+                .begin_command_buffer(
+                    cmd,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .call("vkBeginCommandBuffer")?;
+            if resources.timestamp_pool != vk::QueryPool::null() {
+                device.cmd_reset_query_pool(cmd, resources.timestamp_pool, 0, 2);
+                device.cmd_write_timestamp2(
+                    cmd,
+                    vk::PipelineStageFlags2::TOP_OF_PIPE,
+                    resources.timestamp_pool,
+                    0,
+                );
+            }
+            // Covers writes to the input submitted earlier to this queue. The picture's previous
+            // frame has completed, so its old contents can be discarded without a source stage.
+            let memory_barrier = vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ);
+            let picture_barrier = vk::ImageMemoryBarrier2::default()
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::GENERAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(resources.picture.image)
+                .subresource_range(color_range(0, 1));
+            device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default()
+                    .memory_barriers(slice::from_ref(&memory_barrier))
+                    .image_memory_barriers(slice::from_ref(&picture_barrier)),
+            );
+            self.converter.record(
+                device,
+                cmd,
+                &convert::Source {
+                    view: resources.input_view,
+                    layout: input.layout,
+                    extent: input.extent,
+                    srgb,
+                },
+                self.coded,
+            );
+            if resources.timestamp_pool != vk::QueryPool::null() {
+                device.cmd_write_timestamp2(
+                    cmd,
+                    vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    resources.timestamp_pool,
+                    1,
+                );
+            }
+            device.end_command_buffer(cmd).call("vkEndCommandBuffer")
+        }
+    }
+
+    fn record_encode(
+        &self,
+        picture: &Picture,
+        slot: usize,
+        reference: Option<Reference>,
+    ) -> Result<(), Error> {
+        let resources = &self.resources;
+        let device = &resources.device;
+        let cmd = resources.encode_command_buffer;
+
+        let dpb_resources = resources.dpb_views.map(|view| {
+            vk::VideoPictureResourceInfoKHR::default()
+                .coded_extent(self.coded)
+                .image_view_binding(view)
+        });
+        let mut setup_h265 =
+            vk::VideoEncodeH265DpbSlotInfoKHR::default().std_reference_info(&picture.reference);
+        let setup_slot = vk::VideoReferenceSlotInfoKHR::default()
+            .slot_index(slot_index(slot).into())
+            .picture_resource(&dpb_resources[slot])
+            .push(&mut setup_h265);
+        let reference_std =
+            reference.map(|reference| h265::reference_info(reference.frame_type, reference.poc));
+        let mut reference_h265 = reference_std
+            .as_ref()
+            .map(|std| vk::VideoEncodeH265DpbSlotInfoKHR::default().std_reference_info(std));
+        let reference_slot = reference
+            .zip(reference_h265.as_mut())
+            .map(|(reference, h265)| {
+                vk::VideoReferenceSlotInfoKHR::default()
+                    .slot_index(slot_index(reference.slot).into())
+                    .picture_resource(&dpb_resources[reference.slot])
+                    .push(h265)
+            });
+
+        // Begin binds the setup picture without a slot, as it is about to be written, plus the
+        // reference picture.
+        let bound_slots: Vec<_> = std::iter::once((-1, slot))
+            .chain(reference.map(|reference| (slot_index(reference.slot).into(), reference.slot)))
+            .map(|(index, slot)| {
+                vk::VideoReferenceSlotInfoKHR::default()
+                    .slot_index(index)
+                    .picture_resource(&dpb_resources[slot])
+            })
+            .collect();
+
+        let layers = [self.rate_control_layer()];
+        let mut rate_control = vk::VideoEncodeRateControlInfoKHR::default()
+            .rate_control_mode(vk::VideoEncodeRateControlModeFlagsKHR::CBR)
+            .layers(&layers)
+            .virtual_buffer_size_in_ms(self.virtual_buffer_ms())
+            .initial_virtual_buffer_size_in_ms(self.virtual_buffer_ms());
+        // No reference pattern flag: those require a regular GOP, and IDRs come on request.
+        let mut rate_control_h265 = vk::VideoEncodeH265RateControlInfoKHR::default()
+            .gop_frame_count(u32::MAX)
+            .idr_period(u32::MAX)
+            .sub_layer_count(1);
+
+        let slice_segments = [vk::VideoEncodeH265NaluSliceSegmentInfoKHR::default()
+            .std_slice_segment_header(&picture.slice_header)];
+        let mut picture_h265 = vk::VideoEncodeH265PictureInfoKHR::default()
+            .nalu_slice_segment_entries(&slice_segments)
+            .std_picture_info(&picture.info);
+        let encode_info = vk::VideoEncodeInfoKHR::default()
+            .dst_buffer(resources.bitstream.buffer)
+            .dst_buffer_offset(0)
+            .dst_buffer_range(resources.bitstream.size)
+            .src_picture_resource(
+                vk::VideoPictureResourceInfoKHR::default()
+                    .coded_extent(self.coded)
+                    .image_view_binding(resources.picture_view),
+            )
+            .setup_reference_slot(&setup_slot)
+            .reference_slots(reference_slot.as_slice())
+            .push(&mut picture_h265);
+
+        let vk_device = device.device();
+        // SAFETY: the previous submission has completed, so the command buffer and every
+        // object recorded into it are idle. Every structure the commands point to lives until
+        // recording ends.
+        unsafe {
+            self.begin_encode_commands(cmd)?;
+            let mut begin_info = vk::VideoBeginCodingInfoKHR::default()
+                .video_session(resources.session)
+                .video_session_parameters(resources.parameters)
+                .reference_slots(&bound_slots);
+            // Once rate control is set, every begin must restate it. Only one of the begin and
+            // control chains takes the rate control structures in a frame.
+            if self.session_initialized {
+                begin_info = begin_info
+                    .push(&mut rate_control)
+                    .push(&mut rate_control_h265);
+            }
+            device.video_queue.cmd_begin_video_coding(cmd, &begin_info);
+            if !self.session_initialized {
+                let control = vk::VideoCodingControlInfoKHR::default()
+                    .flags(
+                        vk::VideoCodingControlFlagsKHR::RESET
+                            | vk::VideoCodingControlFlagsKHR::ENCODE_RATE_CONTROL,
+                    )
+                    .push(&mut rate_control)
+                    .push(&mut rate_control_h265);
+                device.video_queue.cmd_control_video_coding(cmd, &control);
+            }
+            vk_device.cmd_begin_query(
+                cmd,
+                resources.feedback_pool,
+                0,
+                vk::QueryControlFlags::empty(),
+            );
+            device
+                .video_encode_queue
+                .cmd_encode_video(cmd, &encode_info);
+            vk_device.cmd_end_query(cmd, resources.feedback_pool, 0);
+            device
+                .video_queue
+                .cmd_end_video_coding(cmd, &vk::VideoEndCodingInfoKHR::default());
+
+            self.end_encode_commands(cmd)
+        }
+    }
+
+    fn rate_control_layer(&self) -> vk::VideoEncodeRateControlLayerInfoKHR<'static> {
+        vk::VideoEncodeRateControlLayerInfoKHR::default()
+            .average_bitrate(self.config.bitrate)
+            .max_bitrate(self.config.bitrate)
+            .frame_rate_numerator(self.config.frame_rate)
+            .frame_rate_denominator(1)
+    }
+
+    /// The rate control buffer: one frame interval, rounded up to whole milliseconds.
+    fn virtual_buffer_ms(&self) -> u32 {
+        1000_u32.div_ceil(self.config.frame_rate)
+    }
+
+    /// Begins the encode command buffer: query resets, the start timestamp and the layout
+    /// transitions of the input picture and, on the first frame, the DPB.
+    ///
+    /// # Safety
+    ///
+    /// The command buffer must be idle.
+    unsafe fn begin_encode_commands(&self, cmd: vk::CommandBuffer) -> Result<(), Error> {
+        let resources = &self.resources;
+        let vk_device = resources.device.device();
+        // SAFETY: the caller guarantees the command buffer is idle.
+        unsafe {
+            vk_device
+                .begin_command_buffer(
+                    cmd,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .call("vkBeginCommandBuffer")?;
+            vk_device.cmd_reset_query_pool(cmd, resources.feedback_pool, 0, 1);
+            if resources.timestamp_pool != vk::QueryPool::null() {
+                vk_device.cmd_reset_query_pool(cmd, resources.timestamp_pool, 2, 2);
+                vk_device.cmd_write_timestamp2(
+                    cmd,
+                    vk::PipelineStageFlags2::TOP_OF_PIPE,
+                    resources.timestamp_pool,
+                    2,
+                );
+            }
+
+            // The source stage matches the stage the submission waits for the conversion at.
+            let mut image_barriers = vec![
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .dst_stage_mask(vk::PipelineStageFlags2::VIDEO_ENCODE_KHR)
+                    .dst_access_mask(vk::AccessFlags2::VIDEO_ENCODE_READ_KHR)
+                    .old_layout(vk::ImageLayout::GENERAL)
+                    .new_layout(vk::ImageLayout::VIDEO_ENCODE_SRC_KHR)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(resources.picture.image)
+                    .subresource_range(color_range(0, 1)),
+            ];
+            if !self.session_initialized {
+                image_barriers.push(
+                    vk::ImageMemoryBarrier2::default()
+                        .dst_stage_mask(vk::PipelineStageFlags2::VIDEO_ENCODE_KHR)
+                        .dst_access_mask(
+                            vk::AccessFlags2::VIDEO_ENCODE_READ_KHR
+                                | vk::AccessFlags2::VIDEO_ENCODE_WRITE_KHR,
+                        )
+                        .old_layout(vk::ImageLayout::UNDEFINED)
+                        .new_layout(vk::ImageLayout::VIDEO_ENCODE_DPB_KHR)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(resources.dpb.image)
+                        .subresource_range(color_range(0, DPB_SLOTS)),
+                );
+            }
+            vk_device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().image_memory_barriers(&image_barriers),
+            );
+        }
+        Ok(())
+    }
+
+    /// Makes the bitstream visible to the host, writes the end timestamp and ends the encode
+    /// command buffer.
+    ///
+    /// # Safety
+    ///
+    /// The command buffer must be recording, outside a video coding scope.
+    unsafe fn end_encode_commands(&self, cmd: vk::CommandBuffer) -> Result<(), Error> {
+        let resources = &self.resources;
+        let vk_device = resources.device.device();
+        // SAFETY: the caller guarantees the command buffer is recording.
+        unsafe {
+            let host_barrier = vk::BufferMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::VIDEO_ENCODE_KHR)
+                .src_access_mask(vk::AccessFlags2::VIDEO_ENCODE_WRITE_KHR)
+                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                .dst_access_mask(vk::AccessFlags2::HOST_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(resources.bitstream.buffer)
+                .size(vk::WHOLE_SIZE);
+            vk_device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default()
+                    .buffer_memory_barriers(slice::from_ref(&host_barrier)),
+            );
+            if resources.timestamp_pool != vk::QueryPool::null() {
+                vk_device.cmd_write_timestamp2(
+                    cmd,
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    resources.timestamp_pool,
+                    3,
+                );
+            }
+            vk_device.end_command_buffer(cmd).call("vkEndCommandBuffer")
+        }
+    }
+
+    /// Reads the bitstream offset and size of the last frame.
+    fn feedback(&self) -> Result<(u64, u64), Error> {
+        let device = self.resources.device.device();
+        let pool = self.resources.feedback_pool;
+        let (offset, size, status) = if self.result_status {
+            let mut results = [[0_u32; 3]];
+            // SAFETY: the query was written by the completed submission.
+            unsafe {
+                device.get_query_pool_results(
+                    pool,
+                    0,
+                    &mut results,
+                    vk::QueryResultFlags::WAIT | vk::QueryResultFlags::WITH_STATUS_KHR,
+                )
+            }
+            .call("vkGetQueryPoolResults")?;
+            let [offset, size, status] = results[0];
+            (offset, size, Some(status.cast_signed()))
+        } else {
+            let mut results = [[0_u32; 2]];
+            // SAFETY: as above.
+            unsafe {
+                device.get_query_pool_results(pool, 0, &mut results, vk::QueryResultFlags::WAIT)
+            }
+            .call("vkGetQueryPoolResults")?;
+            let [offset, size] = results[0];
+            (offset, size, None)
+        };
+        if let Some(status) = status.map(vk::QueryResultStatusKHR::from_raw)
+            && status != vk::QueryResultStatusKHR::COMPLETE
+        {
+            return Err(Error::EncodeFailed(status));
+        }
+        Ok((offset.into(), size.into()))
+    }
+
+    fn gpu_times(&self) -> Result<(Option<Duration>, Option<Duration>), Error> {
+        let Some(period) = self.timestamp_period else {
+            return Ok((None, None));
+        };
+        let mut ticks = [0_u64; 4];
+        // SAFETY: the timestamps were written by the completed submission.
+        unsafe {
+            self.resources.device.device().get_query_pool_results(
+                self.resources.timestamp_pool,
+                0,
+                &mut ticks,
+                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+            )
+        }
+        .call("vkGetQueryPoolResults")?;
+        let duration = |begin: u64, end: u64| {
+            #[expect(
+                clippy::cast_precision_loss,
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "a frame's tick count is far below 2^52 and the result is positive"
+            )]
+            let nanos = (end.saturating_sub(begin) as f64 * period) as u64;
+            Duration::from_nanos(nanos)
+        };
+        Ok((
+            Some(duration(ticks[0], ticks[1])),
+            Some(duration(ticks[2], ticks[3])),
+        ))
+    }
+}
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        if self.resources.wait_idle(FRAME_TIMEOUT).is_err() {
+            warn!("GPU still busy with an encoder that is being dropped, leaking its objects");
+            self.resources.leak = true;
+            return;
+        }
+        // SAFETY: no submission is pending.
+        unsafe { self.converter.destroy(self.resources.device.device()) };
+    }
+}
+
+fn check_config(config: &Config) -> Result<(), Error> {
+    if config.width == 0
+        || config.height == 0
+        || !config.width.is_multiple_of(2)
+        || !config.height.is_multiple_of(2)
+    {
+        return Err(Error::InvalidInput(format!(
+            "picture size {}x{} must be nonzero and even for 4:2:0",
+            config.width, config.height
+        )));
+    }
+    if config.frame_rate == 0 || config.bitrate == 0 {
+        return Err(Error::InvalidInput(
+            "frame rate and bitrate must be nonzero".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn slot_index(slot: usize) -> u8 {
+    u8::try_from(slot).expect("there are only two DPB slots")
+}
+
+fn color_range(base_layer: u32, layers: u32) -> vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: base_layer,
+        layer_count: layers,
+    }
+}
+
+#[derive(Default)]
+struct Image {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+}
+
+struct Bitstream {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    size: u64,
+    mapping: Option<NonNull<u8>>,
+}
+
+/// Vulkan objects of an encoder. Handles start null and are filled in as they are created, so
+/// a partly created set can be dropped.
+struct Resources {
+    device: Arc<Device>,
+    /// The queue that runs the encode.
+    encode_queue: Queue,
+    session: vk::VideoSessionKHR,
+    session_memory: Vec<vk::DeviceMemory>,
+    parameters: vk::VideoSessionParametersKHR,
+    picture: Image,
+    picture_view: vk::ImageView,
+    luma_view: vk::ImageView,
+    chroma_view: vk::ImageView,
+    dpb: Image,
+    dpb_views: [vk::ImageView; DPB_SLOTS as usize],
+    bitstream: Bitstream,
+    feedback_pool: vk::QueryPool,
+    /// Null when the queues cannot write timestamps.
+    timestamp_pool: vk::QueryPool,
+    compute_pool: vk::CommandPool,
+    compute_command_buffer: vk::CommandBuffer,
+    encode_pool: vk::CommandPool,
+    encode_command_buffer: vk::CommandBuffer,
+    /// Timeline: the conversion signals odd values, the encode the even value after it.
+    progress: vk::Semaphore,
+    submitted: u64,
+    /// View of the current input image, destroyed once its frame completes.
+    input_view: vk::ImageView,
+    /// Set when the GPU may still use the objects, which are then leaked instead of destroyed.
+    leak: bool,
+}
+
+// SAFETY: the bitstream mapping is plain host memory, only accessed through `&mut Encoder`.
+unsafe impl Send for Resources {}
+
+impl Resources {
+    fn new(device: Arc<Device>, encode_queue: Queue) -> Self {
+        Self {
+            device,
+            encode_queue,
+            session: vk::VideoSessionKHR::null(),
+            session_memory: Vec::new(),
+            parameters: vk::VideoSessionParametersKHR::null(),
+            picture: Image::default(),
+            picture_view: vk::ImageView::null(),
+            luma_view: vk::ImageView::null(),
+            chroma_view: vk::ImageView::null(),
+            dpb: Image::default(),
+            dpb_views: [vk::ImageView::null(); DPB_SLOTS as usize],
+            bitstream: Bitstream {
+                buffer: vk::Buffer::null(),
+                memory: vk::DeviceMemory::null(),
+                size: 0,
+                mapping: None,
+            },
+            feedback_pool: vk::QueryPool::null(),
+            timestamp_pool: vk::QueryPool::null(),
+            compute_pool: vk::CommandPool::null(),
+            compute_command_buffer: vk::CommandBuffer::null(),
+            encode_pool: vk::CommandPool::null(),
+            encode_command_buffer: vk::CommandBuffer::null(),
+            progress: vk::Semaphore::null(),
+            submitted: 0,
+            input_view: vk::ImageView::null(),
+            leak: false,
+        }
+    }
+
+    fn create(
+        &mut self,
+        profile: &Profile,
+        caps: &Capabilities,
+        coded: vk::Extent2D,
+        sequence: &Sequence,
+    ) -> Result<(), Error> {
+        self.create_session(profile, caps, coded)?;
+        self.create_parameters(sequence)?;
+        self.create_images(profile, caps, coded)?;
+        self.create_bitstream(profile, caps, coded)?;
+        self.create_queries(profile, caps)?;
+        self.create_commands()
+    }
+
+    fn create_session(
+        &mut self,
+        profile: &Profile,
+        caps: &Capabilities,
+        coded: vk::Extent2D,
+    ) -> Result<(), Error> {
+        let device = Arc::clone(&self.device);
+        let session_info = vk::VideoSessionCreateInfoKHR::default()
+            .queue_family_index(self.encode_queue.family_index)
+            .video_profile(profile.info())
+            .picture_format(PICTURE_FORMAT)
+            .max_coded_extent(coded)
+            .reference_picture_format(caps.dpb_format.format)
+            .max_dpb_slots(DPB_SLOTS)
+            .max_active_reference_pictures(1)
+            .std_header_version(&caps.video.std_header_version);
+        // SAFETY: `session_info` and what it points to are valid.
+        self.session = unsafe { device.video_queue.create_video_session(&session_info, None) }
+            .call("vkCreateVideoSessionKHR")?;
+
+        // SAFETY: the session is valid.
+        let count = unsafe {
+            device
+                .video_queue
+                .get_video_session_memory_requirements_len(self.session)
+        }
+        .call("vkGetVideoSessionMemoryRequirementsKHR")?;
+        let mut requirements = vec![vk::VideoSessionMemoryRequirementsKHR::default(); count];
+        // SAFETY: as above, with `count` output elements.
+        unsafe {
+            device
+                .video_queue
+                .get_video_session_memory_requirements(self.session, &mut requirements)
+        }
+        .call("vkGetVideoSessionMemoryRequirementsKHR")?;
+        let mut binds = Vec::with_capacity(count);
+        for requirement in &requirements {
+            let memory = self.allocate(
+                requirement.memory_requirements,
+                vk::MemoryPropertyFlags::empty(),
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )?;
+            self.session_memory.push(memory);
+            binds.push(
+                vk::BindVideoSessionMemoryInfoKHR::default()
+                    .memory_bind_index(requirement.memory_bind_index)
+                    .memory(memory)
+                    .memory_size(requirement.memory_requirements.size),
+            );
+        }
+        // SAFETY: each allocation fits its requirement and is bound once.
+        unsafe {
+            device
+                .video_queue
+                .bind_video_session_memory(self.session, &binds)
+        }
+        .call("vkBindVideoSessionMemoryKHR")
+    }
+
+    fn create_parameters(&mut self, sequence: &Sequence) -> Result<(), Error> {
+        let device = Arc::clone(&self.device);
+        let vps = sequence.vps();
+        let sps = sequence.sps();
+        let pps = h265::pps();
+        let add_info = vk::VideoEncodeH265SessionParametersAddInfoKHR::default()
+            .std_vp_ss(slice::from_ref(&vps))
+            .std_sp_ss(slice::from_ref(&sps))
+            .std_pp_ss(slice::from_ref(&pps));
+        let mut h265_info = vk::VideoEncodeH265SessionParametersCreateInfoKHR::default()
+            .max_std_vps_count(1)
+            .max_std_sps_count(1)
+            .max_std_pps_count(1)
+            .parameters_add_info(&add_info);
+        let info = vk::VideoSessionParametersCreateInfoKHR::default()
+            .video_session(self.session)
+            .push(&mut h265_info);
+        // SAFETY: `info`, the parameter sets and the sequence they point into are valid.
+        self.parameters = unsafe {
+            device
+                .video_queue
+                .create_video_session_parameters(&info, None)
+        }
+        .call("vkCreateVideoSessionParametersKHR")?;
+        Ok(())
+    }
+
+    /// The driver's Annex B encoding of the session's VPS, SPS and PPS.
+    fn encoded_parameter_sets(&self) -> Result<Vec<u8>, Error> {
+        let mut h265_info = vk::VideoEncodeH265SessionParametersGetInfoKHR::default()
+            .write_std_vps(true)
+            .write_std_sps(true)
+            .write_std_pps(true);
+        let info = vk::VideoEncodeSessionParametersGetInfoKHR::default()
+            .video_session_parameters(self.parameters)
+            .push(&mut h265_info);
+        let encode_queue = &self.device.video_encode_queue;
+        // SAFETY: `info` names valid session parameters.
+        let size = unsafe { encode_queue.get_encoded_video_session_parameters_len(&info, None) }
+            .call("vkGetEncodedVideoSessionParametersKHR")?;
+        let mut h265_feedback = vk::VideoEncodeH265SessionParametersFeedbackInfoKHR::default();
+        let mut feedback =
+            vk::VideoEncodeSessionParametersFeedbackInfoKHR::default().push(&mut h265_feedback);
+        let mut data = vec![0_u8; size];
+        // SAFETY: `u8` and `MaybeUninit<u8>` have the same layout, and the driver only writes
+        // bytes.
+        let out = unsafe { &mut *(ptr::from_mut(data.as_mut_slice()) as *mut [MaybeUninit<u8>]) };
+        // SAFETY: as above, with `size` bytes of output.
+        unsafe {
+            encode_queue.get_encoded_video_session_parameters(&info, Some(&mut feedback), out)
+        }
+        .call("vkGetEncodedVideoSessionParametersKHR")?;
+        if feedback.has_overrides == vk::TRUE {
+            debug!(
+                vps = h265_feedback.has_std_vps_overrides,
+                sps = h265_feedback.has_std_sps_overrides,
+                pps = h265_feedback.has_std_pps_overrides,
+                "driver overrode parameter set fields"
+            );
+        }
+        Ok(data)
+    }
+
+    fn create_images(
+        &mut self,
+        profile: &Profile,
+        caps: &Capabilities,
+        coded: vk::Extent2D,
+    ) -> Result<(), Error> {
+        let device = Arc::clone(&self.device);
+        let extent = vk::Extent3D {
+            width: coded.width,
+            height: coded.height,
+            depth: 1,
+        };
+        let families = [
+            device.compute_queue().family_index,
+            self.encode_queue.family_index,
+        ];
+        let plane_formats = [PICTURE_FORMAT, vk::Format::R8_UNORM, vk::Format::R8G8_UNORM];
+        let mut format_list = vk::ImageFormatListCreateInfo::default().view_formats(&plane_formats);
+        let mut profiles = profile.list();
+        let mut picture_info = vk::ImageCreateInfo::default()
+            .flags(caps::input_image_flags())
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(PICTURE_FORMAT)
+            .extent(extent)
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(caps::input_image_usage())
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .push(&mut format_list)
+            .push(&mut profiles);
+        picture_info = if families[0] == families[1] {
+            picture_info.sharing_mode(vk::SharingMode::EXCLUSIVE)
+        } else {
+            picture_info
+                .sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(&families)
+        };
+        self.picture = self.create_image(&picture_info)?;
+        self.luma_view = self.create_view(
+            self.picture.image,
+            vk::Format::R8_UNORM,
+            vk::ImageAspectFlags::PLANE_0,
+            0,
+            vk::ImageUsageFlags::STORAGE,
+        )?;
+        self.chroma_view = self.create_view(
+            self.picture.image,
+            vk::Format::R8G8_UNORM,
+            vk::ImageAspectFlags::PLANE_1,
+            0,
+            vk::ImageUsageFlags::STORAGE,
+        )?;
+        self.picture_view = self.create_view(
+            self.picture.image,
+            PICTURE_FORMAT,
+            vk::ImageAspectFlags::COLOR,
+            0,
+            vk::ImageUsageFlags::VIDEO_ENCODE_SRC_KHR,
+        )?;
+
+        let mut profiles = profile.list();
+        let dpb_info = vk::ImageCreateInfo::default()
+            .flags(caps.dpb_format.image_create_flags)
+            .image_type(caps.dpb_format.image_type)
+            .format(caps.dpb_format.format)
+            .extent(extent)
+            .mip_levels(1)
+            .array_layers(DPB_SLOTS)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(caps.dpb_format.image_tiling)
+            .usage(vk::ImageUsageFlags::VIDEO_ENCODE_DPB_KHR)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .push(&mut profiles);
+        self.dpb = self.create_image(&dpb_info)?;
+        for layer in 0..DPB_SLOTS {
+            self.dpb_views[layer as usize] = self.create_view(
+                self.dpb.image,
+                caps.dpb_format.format,
+                vk::ImageAspectFlags::COLOR,
+                layer,
+                vk::ImageUsageFlags::VIDEO_ENCODE_DPB_KHR,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn create_image(&self, info: &vk::ImageCreateInfo<'_>) -> Result<Image, Error> {
+        let device = self.device.device();
+        // SAFETY: `info` and what it points to are valid.
+        let image = unsafe { device.create_image(info, None) }.call("vkCreateImage")?;
+        // SAFETY: `image` is valid.
+        let requirements = unsafe { device.get_image_memory_requirements(image) };
+        let memory = self
+            .allocate(
+                requirements,
+                vk::MemoryPropertyFlags::empty(),
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+            .and_then(|memory| {
+                // SAFETY: `memory` fits `requirements` and the image has no memory bound.
+                unsafe { device.bind_image_memory(image, memory, 0) }
+                    .call("vkBindImageMemory")
+                    .map(|()| memory)
+                    .inspect_err(|_| {
+                        // SAFETY: nothing uses the allocation.
+                        unsafe { device.free_memory(memory, None) };
+                    })
+            });
+        match memory {
+            Ok(memory) => Ok(Image { image, memory }),
+            Err(error) => {
+                // SAFETY: nothing uses the image.
+                unsafe { device.destroy_image(image, None) };
+                Err(error)
+            }
+        }
+    }
+
+    fn create_view(
+        &self,
+        image: vk::Image,
+        format: vk::Format,
+        aspect: vk::ImageAspectFlags,
+        layer: u32,
+        usage: vk::ImageUsageFlags,
+    ) -> Result<vk::ImageView, Error> {
+        // The picture's usage combines storage and encode, which no single view format allows.
+        let mut usage_info = vk::ImageViewUsageCreateInfo::default().usage(usage);
+        let info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: aspect,
+                ..color_range(layer, 1)
+            })
+            .push(&mut usage_info);
+        // SAFETY: `info` describes a view compatible with `image`.
+        unsafe { self.device.device().create_image_view(&info, None) }.call("vkCreateImageView")
+    }
+
+    fn create_bitstream(
+        &mut self,
+        profile: &Profile,
+        caps: &Capabilities,
+        coded: vk::Extent2D,
+    ) -> Result<(), Error> {
+        let device = Arc::clone(&self.device);
+        // An uncompressed NV12 picture; a CBR frame is far smaller.
+        let size = (u64::from(coded.width) * u64::from(coded.height) * 3 / 2)
+            .next_multiple_of(caps.video.min_bitstream_buffer_size_alignment);
+        let mut profiles = profile.list();
+        let info = vk::BufferCreateInfo::default()
+            .size(size)
+            .usage(vk::BufferUsageFlags::VIDEO_ENCODE_DST_KHR)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .push(&mut profiles);
+        // SAFETY: `info` and what it points to are valid.
+        self.bitstream.buffer =
+            unsafe { device.device().create_buffer(&info, None) }.call("vkCreateBuffer")?;
+        self.bitstream.size = size;
+        // SAFETY: the buffer is valid.
+        let requirements = unsafe {
+            device
+                .device()
+                .get_buffer_memory_requirements(self.bitstream.buffer)
+        };
+        self.bitstream.memory = self.allocate(
+            requirements,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            vk::MemoryPropertyFlags::HOST_CACHED,
+        )?;
+        // SAFETY: the memory fits the buffer and is host visible.
+        unsafe {
+            device
+                .device()
+                .bind_buffer_memory(self.bitstream.buffer, self.bitstream.memory, 0)
+                .call("vkBindBufferMemory")?;
+            let mapping = device
+                .device()
+                .map_memory(
+                    self.bitstream.memory,
+                    0,
+                    vk::WHOLE_SIZE,
+                    vk::MemoryMapFlags::empty(),
+                )
+                .call("vkMapMemory")?;
+            self.bitstream.mapping = NonNull::new(mapping.cast::<u8>());
+        }
+        Ok(())
+    }
+
+    fn create_queries(&mut self, profile: &Profile, caps: &Capabilities) -> Result<(), Error> {
+        let device = Arc::clone(&self.device);
+        let mut feedback_info = vk::QueryPoolVideoEncodeFeedbackCreateInfoKHR::default()
+            .encode_feedback_flags(
+                vk::VideoEncodeFeedbackFlagsKHR::BITSTREAM_BUFFER_OFFSET
+                    | vk::VideoEncodeFeedbackFlagsKHR::BITSTREAM_BYTES_WRITTEN,
+            );
+        // The profile carries its own chain, which `push` would have to modify.
+        feedback_info.p_next = ptr::from_ref(profile.info()).cast::<c_void>();
+        let mut info = vk::QueryPoolCreateInfo::default()
+            .query_type(vk::QueryType::VIDEO_ENCODE_FEEDBACK_KHR)
+            .query_count(1);
+        info.p_next = ptr::from_ref(&feedback_info).cast::<c_void>();
+        // SAFETY: `info` and its chain are valid.
+        self.feedback_pool =
+            unsafe { device.device().create_query_pool(&info, None) }.call("vkCreateQueryPool")?;
+
+        if caps.timestamps {
+            let info = vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP)
+                .query_count(4);
+            // SAFETY: `info` is valid.
+            self.timestamp_pool = unsafe { device.device().create_query_pool(&info, None) }
+                .call("vkCreateQueryPool")?;
+        }
+        Ok(())
+    }
+
+    fn create_commands(&mut self) -> Result<(), Error> {
+        let device = Arc::clone(&self.device);
+        let vk_device = device.device();
+        let create = |family_index| -> Result<(vk::CommandPool, vk::CommandBuffer), Error> {
+            let info = vk::CommandPoolCreateInfo::default()
+                .flags(
+                    vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER
+                        | vk::CommandPoolCreateFlags::TRANSIENT,
+                )
+                .queue_family_index(family_index);
+            // SAFETY: `info` is valid.
+            let pool = unsafe { vk_device.create_command_pool(&info, None) }
+                .call("vkCreateCommandPool")?;
+            let allocate_info = vk::CommandBufferAllocateInfo::default()
+                .command_pool(pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1);
+            // SAFETY: `pool` is valid.
+            match unsafe { vk_device.allocate_command_buffers(&allocate_info) } {
+                Ok(buffers) => Ok((pool, buffers[0])),
+                Err(result) => {
+                    // SAFETY: nothing uses the pool.
+                    unsafe { vk_device.destroy_command_pool(pool, None) };
+                    Err(Error::Vulkan {
+                        call: "vkAllocateCommandBuffers",
+                        result,
+                    })
+                }
+            }
+        };
+        (self.compute_pool, self.compute_command_buffer) =
+            create(device.compute_queue().family_index)?;
+        (self.encode_pool, self.encode_command_buffer) = create(self.encode_queue.family_index)?;
+
+        let mut timeline = vk::SemaphoreTypeCreateInfo::default()
+            .semaphore_type(vk::SemaphoreType::TIMELINE)
+            .initial_value(0);
+        let info = vk::SemaphoreCreateInfo::default().push(&mut timeline);
+        // SAFETY: `info` is valid.
+        self.progress =
+            unsafe { vk_device.create_semaphore(&info, None) }.call("vkCreateSemaphore")?;
+        Ok(())
+    }
+
+    fn allocate(
+        &self,
+        requirements: vk::MemoryRequirements,
+        required: vk::MemoryPropertyFlags,
+        preferred: vk::MemoryPropertyFlags,
+    ) -> Result<vk::DeviceMemory, Error> {
+        let memory_type = self
+            .device
+            .memory_type(requirements.memory_type_bits, required, preferred)
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "no memory type with {required:?} for the encoder's resources"
+                ))
+            })?;
+        let info = vk::MemoryAllocateInfo::default()
+            .allocation_size(requirements.size)
+            .memory_type_index(memory_type);
+        // SAFETY: `info` names a memory type of this device.
+        unsafe { self.device.device().allocate_memory(&info, None) }.call("vkAllocateMemory")
+    }
+
+    /// Submits the recorded conversion and encode.
+    fn submit(&mut self, wait: Option<SemaphoreWait>) -> Result<(), Error> {
+        let device = Arc::clone(&self.device);
+        let convert_done = self.submitted + 1;
+        let encode_done = self.submitted + 2;
+
+        let waits: Vec<_> = wait
+            .iter()
+            .map(|wait| {
+                vk::SemaphoreSubmitInfo::default()
+                    .semaphore(wait.semaphore)
+                    .value(wait.value)
+                    .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            })
+            .collect();
+        let convert_signal = [vk::SemaphoreSubmitInfo::default()
+            .semaphore(self.progress)
+            .value(convert_done)
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        let convert_commands =
+            [vk::CommandBufferSubmitInfo::default().command_buffer(self.compute_command_buffer)];
+        let convert = vk::SubmitInfo2::default()
+            .wait_semaphore_infos(&waits)
+            .command_buffer_infos(&convert_commands)
+            .signal_semaphore_infos(&convert_signal);
+        device
+            .compute_queue()
+            .submit(device.device(), &convert, vk::Fence::null())?;
+        self.submitted = convert_done;
+
+        let encode_wait = [vk::SemaphoreSubmitInfo::default()
+            .semaphore(self.progress)
+            .value(convert_done)
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        let encode_signal = [vk::SemaphoreSubmitInfo::default()
+            .semaphore(self.progress)
+            .value(encode_done)
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        let encode_commands =
+            [vk::CommandBufferSubmitInfo::default().command_buffer(self.encode_command_buffer)];
+        let encode = vk::SubmitInfo2::default()
+            .wait_semaphore_infos(&encode_wait)
+            .command_buffer_infos(&encode_commands)
+            .signal_semaphore_infos(&encode_signal);
+        self.encode_queue
+            .submit(device.device(), &encode, vk::Fence::null())?;
+        self.submitted = encode_done;
+        Ok(())
+    }
+
+    /// Waits for everything submitted so far, then destroys the frame's input view.
+    fn wait_idle(&mut self, timeout: Duration) -> Result<(), Error> {
+        if self.progress != vk::Semaphore::null() && self.submitted > 0 {
+            let semaphores = [self.progress];
+            let values = [self.submitted];
+            let info = vk::SemaphoreWaitInfo::default()
+                .semaphores(&semaphores)
+                .values(&values);
+            let timeout_ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
+            // SAFETY: the semaphore is a valid timeline semaphore.
+            match unsafe { self.device.device().wait_semaphores(&info, timeout_ns) } {
+                Ok(()) => {}
+                Err(vk::Result::TIMEOUT) => return Err(Error::Timeout(timeout)),
+                Err(result) => {
+                    return Err(Error::Vulkan {
+                        call: "vkWaitSemaphores",
+                        result,
+                    });
+                }
+            }
+        }
+        // SAFETY: the frame that used the view has completed; a null view is ignored.
+        unsafe {
+            self.device
+                .device()
+                .destroy_image_view(self.input_view, None);
+        }
+        self.input_view = vk::ImageView::null();
+        Ok(())
+    }
+
+    /// The encoded bytes of the last frame.
+    fn bitstream(&self, offset: u64, size: u64) -> Result<&[u8], Error> {
+        let mapping = self.bitstream.mapping.ok_or(Error::Vulkan {
+            call: "vkMapMemory",
+            result: vk::Result::ERROR_MEMORY_MAP_FAILED,
+        })?;
+        let end = offset
+            .checked_add(size)
+            .filter(|end| *end <= self.bitstream.size);
+        let (Some(_), Ok(offset), Ok(size)) = (end, usize::try_from(offset), usize::try_from(size))
+        else {
+            return Err(Error::EncodeFailed(
+                vk::QueryResultStatusKHR::INSUFFICIENTSTREAM_BUFFER_RANGE,
+            ));
+        };
+        // SAFETY: the range lies within the mapped buffer, and the completed frame's writes
+        // were made visible to the host.
+        Ok(unsafe { slice::from_raw_parts(mapping.as_ptr().add(offset), size) })
+    }
+}
+
+impl Drop for Resources {
+    fn drop(&mut self) {
+        if self.leak {
+            return;
+        }
+        let device = Arc::clone(&self.device);
+        let vk_device = device.device();
+        // SAFETY: the owning encoder waited for its submissions, or none were made. Null
+        // handles are ignored.
+        unsafe {
+            vk_device.destroy_image_view(self.input_view, None);
+            vk_device.destroy_semaphore(self.progress, None);
+            vk_device.destroy_command_pool(self.encode_pool, None);
+            vk_device.destroy_command_pool(self.compute_pool, None);
+            vk_device.destroy_query_pool(self.timestamp_pool, None);
+            vk_device.destroy_query_pool(self.feedback_pool, None);
+            vk_device.destroy_buffer(self.bitstream.buffer, None);
+            vk_device.free_memory(self.bitstream.memory, None);
+            for view in self.dpb_views {
+                vk_device.destroy_image_view(view, None);
+            }
+            for view in [self.picture_view, self.luma_view, self.chroma_view] {
+                vk_device.destroy_image_view(view, None);
+            }
+            for image in [&self.dpb, &self.picture] {
+                vk_device.destroy_image(image.image, None);
+                vk_device.free_memory(image.memory, None);
+            }
+            device
+                .video_queue
+                .destroy_video_session_parameters(self.parameters, None);
+            device.video_queue.destroy_video_session(self.session, None);
+            for memory in &self.session_memory {
+                vk_device.free_memory(*memory, None);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Encoder;
+
+    #[test]
+    fn encoder_moves_between_threads() {
+        fn assert_send<T: Send>() {}
+        assert_send::<Encoder>();
+    }
+}

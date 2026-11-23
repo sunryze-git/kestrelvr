@@ -47,6 +47,8 @@
             vulkan-loader
             # hello_xr, for running an OpenXR app against kestrel-session
             openxr-loader
+            # Decodes and scores kestrel-encode output in its GPU tests
+            ffmpeg-headless
           ];
           env = {
             LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
