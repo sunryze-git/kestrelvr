@@ -12,5 +12,9 @@ fastrand.workspace = true
 nix = { workspace = true, features = ["socket"] }
 tracing.workspace = true
 
+[dev-dependencies]
+anyhow.workspace = true
+clap.workspace = true
+
 [lints]
 workspace = true

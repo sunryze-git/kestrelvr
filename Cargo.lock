@@ -1067,6 +1067,8 @@ dependencies = [
 name = "kestrel-netsim"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
+ "clap",
  "fastrand",
  "nix",
  "tracing",
