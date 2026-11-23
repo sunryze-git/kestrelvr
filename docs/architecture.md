@@ -252,7 +252,7 @@ Shared design:
 - Decoded frames wait in a short queue per eye until their display time, and the render loop presents the newest one that is due ([client.md](client.md#core-loop)).
 - Rendering: defoveation pass into the swapchain, submitted as a projection layer carrying the pose the frame was rendered with, so the headset runtime reprojects to the latest pose.
 - Depth submission and `FB_space_warp` / `EXT_frame_synthesis` are later research items: they need depth and motion vectors from the server, which neither existing project sends.
-- The same `kestrel-client-linux` binary runs on an x86_64 desktop with the `ffmpeg` backend (software decode; VAAPI later) for development and CI without a headset. The Frame build is that binary cross-compiled for ARM64 with the `v4l2` backend.
+- The same `kestrel-client-linux` binary runs on an x86_64 desktop with the `ffmpeg` backend (software decode; VAAPI later) for development and CI without a headset. The Frame build is that binary cross-compiled for ARM64. It has no decoder yet, because `kestrel-client-linux` has no `v4l2` feature; the `v4l2` backend runs only in `kestrel-probe --decode`.
 - `kestrel-probe` reports the OpenXR runtime, extensions, views, blend modes and refresh rates, Vulkan external-memory and video-decode support, and V4L2 decoder formats. Running it on each headset replaces the unverified rows in the table above; see [frame.md](frame.md) for the Frame.
 
 ## 8. Latency budget
@@ -305,6 +305,8 @@ Rust is the default. A part is written in C++ only when C++ is clearly the bette
 
 ### Crate layout
 
+The layout below is the plan. `kestrel-telemetry`, `kestrel-audio`, `kestrel-server`, `kestrel-cli`, `kestrel-dashboard`, `kestrel-client-android` and `patches/monado/` do not exist yet; stage telemetry lives in `kestrel-session`.
+
 ```
 crates/
   kestrel-proto        wire types, versioning, (de)serialization; no I/O
@@ -321,6 +323,7 @@ crates/
   kestrel-dashboard    binary: desktop GUI client
   kestrel-client       headset client core
   kestrel-client-android, kestrel-client-linux   thin platform binaries
+  kestrel-test-server  streams moving test content without Monado, for client tests and tools
   kestrel-probe        binary: headset and desktop capability report
   xtask                build tasks (`cargo xtask frame-build`)
 server/monado/         C++ Monado integration layer, session main and CMake top level; `monado-rev` holds the Monado pin
@@ -405,15 +408,15 @@ Done:
 - Monado spike: `kestrel-session` builds the pinned Monado with a C++ layer and a Rust core over `cxx`, and `hello_xr` runs against it ([spikes/monado.md](spikes/monado.md)).
 - Protocol spec 1.0 ([protocol.md](protocol.md)) and `kestrel-proto`; `kestrel-fec`.
 - `kestrel-probe` and the Frame build pipeline ([frame.md](frame.md)).
+- Loopback harness: the server streams to the desktop client on the same machine through `kestrel-netsim` relays, which inject loss, burst loss, delay and jitter without root ([results/phase1-loopback.md](results/phase1-loopback.md)).
 
 Remaining:
 
 - Run `kestrel-probe` on the Steam Frame and record the results.
-- Loopback harness: server streams to the desktop client on the same machine through `kestrel-netsim` relays, which inject loss, burst loss, delay and jitter without root.
 
 ### Phase 1: MVP on the Steam Frame
 
-Status: the server and a desktop client stream `hello_xr` end to end on one machine at 90 fps per eye, with 4.8 ms p50 from app commit to client decode ([results/phase1-loopback.md](results/phase1-loopback.md)). The session paces frames to the client's display timing, which cut superseded frames to 0.04 to 0.52% per eye in loopback runs ([results/phase1-pacing.md](results/phase1-pacing.md)). Controllers and haptics run end to end with `hello_xr` ([session.md](session.md#controllers)). Pairing, authentication and encryption are in (protocol 1.0). Remaining: running the Frame client on a Frame (OpenXR presentation and V4L2 decode are written but untested there) and the 30-minute exit run on the headset.
+Status: the server and a desktop client stream `hello_xr` end to end on one machine at 90 fps per eye, with 4.8 ms p50 from app commit to client decode ([results/phase1-loopback.md](results/phase1-loopback.md)). The session paces frames to the client's display timing, which cut superseded frames to 0.04 to 0.52% per eye in loopback runs ([results/phase1-pacing.md](results/phase1-pacing.md)). Controllers and haptics run end to end with `hello_xr` ([session.md](session.md#controllers)). Pairing, authentication and encryption are in (protocol 1.0). Remaining: running the Frame client on a Frame (OpenXR presentation is written but untested there, and the client does not use the V4L2 decoder yet) and the 30-minute exit run on the headset.
 
 - Headset: Steam Frame over Wi-Fi. GPU: AMD RDNA4 on RADV.
 - Monado layer with head and controller tracking, single projection layer fast path, fixed foveation.
