@@ -4,6 +4,7 @@
 mod headless;
 mod pacer;
 mod poses;
+mod snapshot;
 mod telemetry;
 mod window;
 
@@ -37,6 +38,10 @@ struct Args {
     /// status is nonzero if any of them was not decoded.
     #[arg(long, value_name = "N", requires = "headless")]
     frames: Option<u32>,
+    /// With --frames, save the last image of each eye as left.ppm and
+    /// right.ppm in DIR.
+    #[arg(long, value_name = "DIR", requires = "frames")]
+    snapshot: Option<PathBuf>,
     /// Write one JSON object per frame to FILE, with its stage times.
     #[arg(long, value_name = "FILE")]
     stats_json: Option<PathBuf>,
@@ -97,7 +102,7 @@ fn main() -> anyhow::Result<()> {
     let telemetry = Telemetry::new(args.stats_json.as_deref(), args.frames)?;
     if args.headless {
         let poses = DesktopPoses::new(args.motion, Arc::default());
-        headless::run(client, clock, poses, telemetry)
+        headless::run(client, clock, poses, telemetry, args.snapshot)
     } else {
         window::run(client, clock, args.motion, telemetry, args.server)
     }

@@ -3,7 +3,7 @@
 //! as an OpenXR render loop would run apart from the platform's event loop.
 
 mod canvas;
-mod convert;
+pub mod convert;
 mod sink;
 
 use std::sync::atomic::{AtomicBool, Ordering};
