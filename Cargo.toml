@@ -8,6 +8,11 @@ license = "GPL-3.0-or-later"
 repository = "https://github.com/sunryze-git/kestrelvr"
 publish = false
 
+[workspace.dependencies]
+bitflags = "2.13"
+proptest = "1.12"
+thiserror = "2.0"
+
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 missing_debug_implementations = "warn"

@@ -1,0 +1,983 @@
+//! Control channel messages and their TCP framing.
+//!
+//! A frame is `length u32, type u16, body`, where `length` counts the type
+//! and body. The body is a set of fields; unknown fields are skipped and
+//! unknown message types are reported as [`Received::Unknown`], so a minor
+//! version can add both.
+
+use bitflags::bitflags;
+
+use crate::codec::{FieldReader, FieldValue, FieldWriter, Put, Reader, exact};
+use crate::datagram::StreamId;
+use crate::error::{DecodeError, EncodeError};
+use crate::types::ViewSize;
+
+/// Largest value of the frame length field.
+pub const MAX_FRAME_LEN: u32 = 65_536;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ProtocolVersion {
+    pub major: u16,
+    pub minor: u16,
+}
+
+impl ProtocolVersion {
+    /// The version this build implements.
+    pub const CURRENT: Self = Self {
+        major: crate::PROTOCOL_MAJOR,
+        minor: crate::PROTOCOL_MINOR,
+    };
+}
+
+impl FieldValue for ProtocolVersion {
+    fn decode(value: &[u8]) -> Result<Self, DecodeError> {
+        let bytes = exact::<4>(value)?;
+        let mut reader = Reader::new(&bytes);
+        Ok(Self {
+            major: reader.u16()?,
+            minor: reader.u16()?,
+        })
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.put_u16(self.major);
+        out.put_u16(self.minor);
+    }
+}
+
+bitflags! {
+    /// Bit `n` is set when [`Codec`] value `n` is supported.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct CodecSet: u32 {
+        const H264 = 1 << Codec::H264 as u32;
+        const H265 = 1 << Codec::H265 as u32;
+        const H265_10BIT = 1 << Codec::H265TenBit as u32;
+        const AV1 = 1 << Codec::Av1 as u32;
+        const AV1_10BIT = 1 << Codec::Av1TenBit as u32;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct FecSet: u32 {
+        /// Systematic Reed-Solomon over GF(2^8), so `k + m <= 255` per block.
+        const REED_SOLOMON_GF8 = 1 << 0;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct TrackingSet: u32 {
+        const CONTROLLER_POSE = 1 << 0;
+        const CONTROLLER_INPUT = 1 << 1;
+        const HAPTICS = 1 << 2;
+    }
+}
+
+macro_rules! flags_field {
+    ($($ty:ty),*) => {$(
+        impl FieldValue for $ty {
+            fn decode(value: &[u8]) -> Result<Self, DecodeError> {
+                u32::decode(value).map(Self::from_bits_retain)
+            }
+
+            fn encode(&self, out: &mut Vec<u8>) {
+                out.put_u32(self.bits());
+            }
+        }
+    )*};
+}
+
+flags_field!(CodecSet, FecSet, TrackingSet);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Codec {
+    H264 = 0,
+    H265 = 1,
+    H265TenBit = 2,
+    Av1 = 3,
+    Av1TenBit = 4,
+}
+
+impl Codec {
+    #[must_use]
+    pub fn flag(self) -> CodecSet {
+        CodecSet::from_bits_retain(1 << self as u32)
+    }
+}
+
+impl FieldValue for Codec {
+    fn decode(value: &[u8]) -> Result<Self, DecodeError> {
+        match u8::decode(value)? {
+            0 => Ok(Self::H264),
+            1 => Ok(Self::H265),
+            2 => Ok(Self::H265TenBit),
+            3 => Ok(Self::Av1),
+            4 => Ok(Self::Av1TenBit),
+            other => Err(DecodeError::InvalidValue {
+                what: "codec",
+                value: other.into(),
+            }),
+        }
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.put_u8(*self as u8);
+    }
+}
+
+/// What one side supports. Bits this version does not know are kept, so
+/// they survive [`Capabilities::intersection`] and re-encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Capabilities {
+    pub codecs: CodecSet,
+    pub fec: FecSet,
+    pub tracking: TrackingSet,
+}
+
+impl Capabilities {
+    const CODECS: u16 = 2;
+    const FEC: u16 = 3;
+    const TRACKING: u16 = 4;
+
+    #[must_use]
+    pub fn intersection(self, other: Self) -> Self {
+        Self {
+            codecs: self.codecs & other.codecs,
+            fec: self.fec & other.fec,
+            tracking: self.tracking & other.tracking,
+        }
+    }
+
+    fn write(&self, fields: &mut FieldWriter<'_>) -> Result<(), EncodeError> {
+        fields.put(Self::CODECS, &self.codecs)?;
+        fields.put(Self::FEC, &self.fec)?;
+        fields.put(Self::TRACKING, &self.tracking)
+    }
+
+    fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            codecs: fields.required(Self::CODECS)?,
+            fec: fields.required(Self::FEC)?,
+            tracking: fields.required(Self::TRACKING)?,
+        })
+    }
+}
+
+/// Client to server, first message on every connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hello {
+    pub version: ProtocolVersion,
+    pub capabilities: Capabilities,
+    /// Shown in the server's device list.
+    pub device_name: Option<String>,
+    /// Recommended per-eye render size.
+    pub view_size: ViewSize,
+    /// Supported display refresh rates in millihertz.
+    pub refresh_rates_millihertz: Vec<u32>,
+}
+
+/// Server to client, accepting a [`Hello`] with the same major version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Welcome {
+    pub version: ProtocolVersion,
+    /// Intersection of both sides' capabilities.
+    pub capabilities: Capabilities,
+    pub server_name: Option<String>,
+}
+
+/// Why a connection is being closed. Values this version does not know can
+/// still be shown to the user as numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CloseReason(pub u16);
+
+impl CloseReason {
+    /// The user ended the session.
+    pub const NORMAL: Self = Self(0);
+    /// Major versions differ. [`Close::version`] carries the sender's.
+    pub const VERSION_MISMATCH: Self = Self(1);
+    /// The pairing code did not match, or the user cancelled.
+    pub const PAIRING_FAILED: Self = Self(2);
+    /// The server does not know the client's key. The client pairs again.
+    pub const AUTH_FAILED: Self = Self(3);
+    /// A message could not be decoded or arrived out of order.
+    pub const PROTOCOL_ERROR: Self = Self(4);
+    /// Another headset is streaming.
+    pub const BUSY: Self = Self(5);
+}
+
+impl FieldValue for CloseReason {
+    fn decode(value: &[u8]) -> Result<Self, DecodeError> {
+        u16::decode(value).map(Self)
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.put_u16(self.0);
+    }
+}
+
+/// Either direction, last message before the sender closes the connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Close {
+    pub reason: CloseReason,
+    pub version: Option<ProtocolVersion>,
+    /// Human-readable detail for logs and the user.
+    pub message: Option<String>,
+}
+
+/// Client to server: starts pairing with the code the headset shows. The
+/// PAKE values are opaque here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairStart {
+    /// PAKE suite identifier.
+    pub suite: u8,
+    pub share: Vec<u8>,
+}
+
+/// Server to client, once the user has entered the code on the PC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairResponse {
+    pub share: Vec<u8>,
+    pub confirm: Vec<u8>,
+}
+
+/// Client to server: key confirmation and the client's sealed static key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairFinish {
+    pub confirm: Vec<u8>,
+    pub sealed_key: Vec<u8>,
+}
+
+/// Server to client: the server's sealed static key. Pairing is complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairComplete {
+    pub sealed_key: Vec<u8>,
+}
+
+/// One Noise IK handshake message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthMessage {
+    pub noise: Vec<u8>,
+}
+
+/// Identifies a session for resume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SessionToken(pub [u8; 16]);
+
+impl FieldValue for SessionToken {
+    fn decode(value: &[u8]) -> Result<Self, DecodeError> {
+        exact(value).map(Self)
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.0);
+    }
+}
+
+/// Client to server after authentication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionRequest {
+    /// Client UDP port for media.
+    pub udp_port: u16,
+    /// Token of the session to resume, if any.
+    pub resume: Option<SessionToken>,
+}
+
+/// Server to client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionAccept {
+    pub token: SessionToken,
+    /// The requested session was resumed rather than a new one started.
+    pub resumed: bool,
+    /// Server UDP port for media.
+    pub udp_port: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BitrateMode {
+    Fixed = 0,
+    Adaptive = 1,
+}
+
+impl FieldValue for BitrateMode {
+    fn decode(value: &[u8]) -> Result<Self, DecodeError> {
+        match u8::decode(value)? {
+            0 => Ok(Self::Fixed),
+            1 => Ok(Self::Adaptive),
+            other => Err(DecodeError::InvalidValue {
+                what: "bitrate mode",
+                value: other.into(),
+            }),
+        }
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.put_u8(*self as u8);
+    }
+}
+
+/// Stream settings. Absent fields are unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Settings {
+    pub codec: Option<Codec>,
+    pub view_size: Option<ViewSize>,
+    pub refresh_millihertz: Option<u32>,
+    /// Fixed bitrate, or the upper bound in adaptive mode.
+    pub bitrate_bps: Option<u64>,
+    pub bitrate_mode: Option<BitrateMode>,
+}
+
+/// Client to server: the next frame on `stream` should be a keyframe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdrRequest {
+    pub stream: StreamId,
+    /// First frame the client could not decode.
+    pub frame_index: Option<u32>,
+}
+
+/// Field layout of one message body.
+trait Body: Sized {
+    fn write(&self, fields: &mut FieldWriter<'_>) -> Result<(), EncodeError>;
+    fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError>;
+}
+
+impl Body for Hello {
+    fn write(&self, fields: &mut FieldWriter<'_>) -> Result<(), EncodeError> {
+        fields.put(1, &self.version)?;
+        self.capabilities.write(fields)?;
+        fields.put_opt(5, self.device_name.as_ref())?;
+        fields.put(6, &self.view_size)?;
+        fields.put(7, &self.refresh_rates_millihertz)
+    }
+
+    fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            version: fields.required(1)?,
+            capabilities: Capabilities::read(fields)?,
+            device_name: fields.optional(5)?,
+            view_size: fields.required(6)?,
+            refresh_rates_millihertz: fields.required(7)?,
+        })
+    }
+}
+
+impl Body for Welcome {
+    fn write(&self, fields: &mut FieldWriter<'_>) -> Result<(), EncodeError> {
+        fields.put(1, &self.version)?;
+        self.capabilities.write(fields)?;
+        fields.put_opt(5, self.server_name.as_ref())
+    }
+
+    fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            version: fields.required(1)?,
+            capabilities: Capabilities::read(fields)?,
+            server_name: fields.optional(5)?,
+        })
+    }
+}
+
+impl Body for Close {
+    fn write(&self, fields: &mut FieldWriter<'_>) -> Result<(), EncodeError> {
+        fields.put(1, &self.reason)?;
+        fields.put_opt(2, self.version.as_ref())?;
+        fields.put_opt(3, self.message.as_ref())
+    }
+
+    fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            reason: fields.required(1)?,
+            version: fields.optional(2)?,
+            message: fields.optional(3)?,
+        })
+    }
+}
+
+impl Body for PairStart {
+    fn write(&self, fields: &mut FieldWriter<'_>) -> Result<(), EncodeError> {
+        fields.put(1, &self.suite)?;
+        fields.put(2, &self.share)
+    }
+
+    fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            suite: fields.required(1)?,
+            share: fields.required(2)?,
+        })
+    }
+}
+
+impl Body for PairResponse {
+    fn write(&self, fields: &mut FieldWriter<'_>) -> Result<(), EncodeError> {
+        fields.put(1, &self.share)?;
+        fields.put(2, &self.confirm)
+    }
+
+    fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            share: fields.required(1)?,
+            confirm: fields.required(2)?,
+        })
+    }
+}
+
+impl Body for PairFinish {
+    fn write(&self, fields: &mut FieldWriter<'_>) -> Result<(), EncodeError> {
+        fields.put(1, &self.confirm)?;
+        fields.put(2, &self.sealed_key)
+    }
+
+    fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            confirm: fields.required(1)?,
+            sealed_key: fields.required(2)?,
+        })
+    }
+}
+
+impl Body for PairComplete {
+    fn write(&self, fields: &mut FieldWriter<'_>) -> Result<(), EncodeError> {
+        fields.put(1, &self.sealed_key)
+    }
+
+    fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            sealed_key: fields.required(1)?,
+        })
+    }
+}
+
+impl Body for AuthMessage {
+    fn write(&self, fields: &mut FieldWriter<'_>) -> Result<(), EncodeError> {
+        fields.put(1, &self.noise)
+    }
+
+    fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            noise: fields.required(1)?,
+        })
+    }
+}
+
+impl Body for SessionRequest {
+    fn write(&self, fields: &mut FieldWriter<'_>) -> Result<(), EncodeError> {
+        fields.put(1, &self.udp_port)?;
+        fields.put_opt(2, self.resume.as_ref())
+    }
+
+    fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            udp_port: fields.required(1)?,
+            resume: fields.optional(2)?,
+        })
+    }
+}
+
+impl Body for SessionAccept {
+    fn write(&self, fields: &mut FieldWriter<'_>) -> Result<(), EncodeError> {
+        fields.put(1, &self.token)?;
+        fields.put(2, &self.resumed)?;
+        fields.put(3, &self.udp_port)
+    }
+
+    fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            token: fields.required(1)?,
+            resumed: fields.required(2)?,
+            udp_port: fields.required(3)?,
+        })
+    }
+}
+
+impl Body for Settings {
+    fn write(&self, fields: &mut FieldWriter<'_>) -> Result<(), EncodeError> {
+        fields.put_opt(1, self.codec.as_ref())?;
+        fields.put_opt(2, self.view_size.as_ref())?;
+        fields.put_opt(3, self.refresh_millihertz.as_ref())?;
+        fields.put_opt(4, self.bitrate_bps.as_ref())?;
+        fields.put_opt(5, self.bitrate_mode.as_ref())
+    }
+
+    fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            codec: fields.optional(1)?,
+            view_size: fields.optional(2)?,
+            refresh_millihertz: fields.optional(3)?,
+            bitrate_bps: fields.optional(4)?,
+            bitrate_mode: fields.optional(5)?,
+        })
+    }
+}
+
+impl Body for IdrRequest {
+    fn write(&self, fields: &mut FieldWriter<'_>) -> Result<(), EncodeError> {
+        fields.put(1, &self.stream.0)?;
+        fields.put_opt(2, self.frame_index.as_ref())
+    }
+
+    fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            stream: StreamId(fields.required(1)?),
+            frame_index: fields.optional(2)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlMessage {
+    Hello(Hello),
+    Welcome(Welcome),
+    Close(Close),
+    PairStart(PairStart),
+    PairResponse(PairResponse),
+    PairFinish(PairFinish),
+    PairComplete(PairComplete),
+    /// Client to server, Noise IK message 1.
+    AuthInit(AuthMessage),
+    /// Server to client, Noise IK message 2.
+    AuthResponse(AuthMessage),
+    SessionRequest(SessionRequest),
+    SessionAccept(SessionAccept),
+    /// Server to client: settings now in effect.
+    Settings(Settings),
+    /// Client to server: settings the user asked for on the headset.
+    SettingsRequest(Settings),
+    /// Either direction, whenever the sender has sent nothing else for
+    /// 500 ms.
+    Heartbeat,
+    IdrRequest(IdrRequest),
+}
+
+/// A frame taken off the control stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Received {
+    Message(ControlMessage),
+    /// A message type from a newer minor version. The receiver ignores it.
+    Unknown(u16),
+}
+
+impl ControlMessage {
+    const HELLO: u16 = 0x0001;
+    const WELCOME: u16 = 0x0002;
+    const CLOSE: u16 = 0x0003;
+    const PAIR_START: u16 = 0x0010;
+    const PAIR_RESPONSE: u16 = 0x0011;
+    const PAIR_FINISH: u16 = 0x0012;
+    const PAIR_COMPLETE: u16 = 0x0013;
+    const AUTH_INIT: u16 = 0x0020;
+    const AUTH_RESPONSE: u16 = 0x0021;
+    const SESSION_REQUEST: u16 = 0x0030;
+    const SESSION_ACCEPT: u16 = 0x0031;
+    const SETTINGS: u16 = 0x0040;
+    const SETTINGS_REQUEST: u16 = 0x0041;
+    const HEARTBEAT: u16 = 0x0050;
+    const IDR_REQUEST: u16 = 0x0060;
+
+    fn message_type(&self) -> u16 {
+        match self {
+            Self::Hello(_) => Self::HELLO,
+            Self::Welcome(_) => Self::WELCOME,
+            Self::Close(_) => Self::CLOSE,
+            Self::PairStart(_) => Self::PAIR_START,
+            Self::PairResponse(_) => Self::PAIR_RESPONSE,
+            Self::PairFinish(_) => Self::PAIR_FINISH,
+            Self::PairComplete(_) => Self::PAIR_COMPLETE,
+            Self::AuthInit(_) => Self::AUTH_INIT,
+            Self::AuthResponse(_) => Self::AUTH_RESPONSE,
+            Self::SessionRequest(_) => Self::SESSION_REQUEST,
+            Self::SessionAccept(_) => Self::SESSION_ACCEPT,
+            Self::Settings(_) => Self::SETTINGS,
+            Self::SettingsRequest(_) => Self::SETTINGS_REQUEST,
+            Self::Heartbeat => Self::HEARTBEAT,
+            Self::IdrRequest(_) => Self::IDR_REQUEST,
+        }
+    }
+
+    fn write_body(&self, fields: &mut FieldWriter<'_>) -> Result<(), EncodeError> {
+        match self {
+            Self::Hello(body) => body.write(fields),
+            Self::Welcome(body) => body.write(fields),
+            Self::Close(body) => body.write(fields),
+            Self::PairStart(body) => body.write(fields),
+            Self::PairResponse(body) => body.write(fields),
+            Self::PairFinish(body) => body.write(fields),
+            Self::PairComplete(body) => body.write(fields),
+            Self::AuthInit(body) | Self::AuthResponse(body) => body.write(fields),
+            Self::SessionRequest(body) => body.write(fields),
+            Self::SessionAccept(body) => body.write(fields),
+            Self::Settings(body) | Self::SettingsRequest(body) => body.write(fields),
+            Self::Heartbeat => Ok(()),
+            Self::IdrRequest(body) => body.write(fields),
+        }
+    }
+
+    fn read_body(message_type: u16, body: &[u8]) -> Result<Received, DecodeError> {
+        let fields = || FieldReader::new(body);
+        let message = match message_type {
+            Self::HELLO => Self::Hello(Hello::read(&fields()?)?),
+            Self::WELCOME => Self::Welcome(Welcome::read(&fields()?)?),
+            Self::CLOSE => Self::Close(Close::read(&fields()?)?),
+            Self::PAIR_START => Self::PairStart(PairStart::read(&fields()?)?),
+            Self::PAIR_RESPONSE => Self::PairResponse(PairResponse::read(&fields()?)?),
+            Self::PAIR_FINISH => Self::PairFinish(PairFinish::read(&fields()?)?),
+            Self::PAIR_COMPLETE => Self::PairComplete(PairComplete::read(&fields()?)?),
+            Self::AUTH_INIT => Self::AuthInit(AuthMessage::read(&fields()?)?),
+            Self::AUTH_RESPONSE => Self::AuthResponse(AuthMessage::read(&fields()?)?),
+            Self::SESSION_REQUEST => Self::SessionRequest(SessionRequest::read(&fields()?)?),
+            Self::SESSION_ACCEPT => Self::SessionAccept(SessionAccept::read(&fields()?)?),
+            Self::SETTINGS => Self::Settings(Settings::read(&fields()?)?),
+            Self::SETTINGS_REQUEST => Self::SettingsRequest(Settings::read(&fields()?)?),
+            Self::HEARTBEAT => {
+                fields()?;
+                Self::Heartbeat
+            }
+            Self::IDR_REQUEST => Self::IdrRequest(IdrRequest::read(&fields()?)?),
+            other => return Ok(Received::Unknown(other)),
+        };
+        Ok(Received::Message(message))
+    }
+
+    /// Appends one length-prefixed frame.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a field exceeds 65 535 bytes or the frame exceeds
+    /// [`MAX_FRAME_LEN`]. Nothing is appended in that case.
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+        let start = out.len();
+        out.put_u32(0);
+        out.put_u16(self.message_type());
+        let written = self.write_body(&mut FieldWriter::new(out));
+        let len = out.len() - start - 4;
+        let frame_len = written.and_then(|()| {
+            u32::try_from(len)
+                .ok()
+                .filter(|&len| len <= MAX_FRAME_LEN)
+                .ok_or(EncodeError::FrameTooLarge { len })
+        });
+        match frame_len {
+            Ok(frame_len) => {
+                out[start..start + 4].copy_from_slice(&frame_len.to_le_bytes());
+                Ok(())
+            }
+            Err(error) => {
+                out.truncate(start);
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Takes one frame off the front of `buf`, returning it and the number of
+/// bytes it occupied, or `None` if `buf` does not hold a whole frame yet.
+///
+/// # Errors
+///
+/// Fails if the length prefix is out of range or a known message is
+/// malformed. The connection cannot continue after either.
+pub fn decode_frame(buf: &[u8]) -> Result<Option<(Received, usize)>, DecodeError> {
+    let Some((len, rest)) = buf.split_first_chunk() else {
+        return Ok(None);
+    };
+    let len = u32::from_le_bytes(*len);
+    if !(2..=MAX_FRAME_LEN).contains(&len) {
+        return Err(DecodeError::FrameLength(len));
+    }
+    let len = usize::try_from(len).map_err(|_| DecodeError::FrameLength(len))?;
+    let Some(frame) = rest.get(..len) else {
+        return Ok(None);
+    };
+    let (message_type, body) = frame.split_first_chunk().ok_or(DecodeError::Truncated)?;
+    let received = ControlMessage::read_body(u16::from_le_bytes(*message_type), body)?;
+    Ok(Some((received, 4 + len)))
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::codec::put_record;
+    use crate::types::strategy::view_size;
+
+    fn version() -> impl Strategy<Value = ProtocolVersion> {
+        (any::<u16>(), any::<u16>()).prop_map(|(major, minor)| ProtocolVersion { major, minor })
+    }
+
+    fn capabilities() -> impl Strategy<Value = Capabilities> {
+        (any::<u32>(), any::<u32>(), any::<u32>()).prop_map(|(codecs, fec, tracking)| {
+            Capabilities {
+                codecs: CodecSet::from_bits_retain(codecs),
+                fec: FecSet::from_bits_retain(fec),
+                tracking: TrackingSet::from_bits_retain(tracking),
+            }
+        })
+    }
+
+    fn bytes() -> impl Strategy<Value = Vec<u8>> {
+        proptest::collection::vec(any::<u8>(), 0..48)
+    }
+
+    fn text() -> impl Strategy<Value = String> {
+        "\\PC{0,24}"
+    }
+
+    fn codec() -> impl Strategy<Value = Codec> {
+        prop_oneof![
+            Just(Codec::H264),
+            Just(Codec::H265),
+            Just(Codec::H265TenBit),
+            Just(Codec::Av1),
+            Just(Codec::Av1TenBit),
+        ]
+    }
+
+    fn settings() -> impl Strategy<Value = Settings> {
+        (
+            proptest::option::of(codec()),
+            proptest::option::of(view_size()),
+            any::<Option<u32>>(),
+            any::<Option<u64>>(),
+            proptest::option::of(prop_oneof![
+                Just(BitrateMode::Fixed),
+                Just(BitrateMode::Adaptive)
+            ]),
+        )
+            .prop_map(
+                |(codec, view_size, refresh_millihertz, bitrate_bps, bitrate_mode)| Settings {
+                    codec,
+                    view_size,
+                    refresh_millihertz,
+                    bitrate_bps,
+                    bitrate_mode,
+                },
+            )
+    }
+
+    fn token() -> impl Strategy<Value = SessionToken> {
+        any::<[u8; 16]>().prop_map(SessionToken)
+    }
+
+    fn message() -> impl Strategy<Value = ControlMessage> {
+        prop_oneof![
+            (
+                version(),
+                capabilities(),
+                proptest::option::of(text()),
+                view_size(),
+                proptest::collection::vec(any::<u32>(), 0..8),
+            )
+                .prop_map(
+                    |(version, capabilities, device_name, view_size, refresh)| {
+                        ControlMessage::Hello(Hello {
+                            version,
+                            capabilities,
+                            device_name,
+                            view_size,
+                            refresh_rates_millihertz: refresh,
+                        })
+                    }
+                ),
+            (version(), capabilities(), proptest::option::of(text())).prop_map(
+                |(version, capabilities, server_name)| ControlMessage::Welcome(Welcome {
+                    version,
+                    capabilities,
+                    server_name,
+                })
+            ),
+            (
+                any::<u16>(),
+                proptest::option::of(version()),
+                proptest::option::of(text())
+            )
+                .prop_map(|(reason, version, message)| ControlMessage::Close(Close {
+                    reason: CloseReason(reason),
+                    version,
+                    message,
+                })),
+            (any::<u8>(), bytes())
+                .prop_map(|(suite, share)| ControlMessage::PairStart(PairStart { suite, share })),
+            (bytes(), bytes()).prop_map(|(share, confirm)| ControlMessage::PairResponse(
+                PairResponse { share, confirm }
+            )),
+            (bytes(), bytes()).prop_map(|(confirm, sealed_key)| ControlMessage::PairFinish(
+                PairFinish {
+                    confirm,
+                    sealed_key
+                }
+            )),
+            bytes()
+                .prop_map(|sealed_key| ControlMessage::PairComplete(PairComplete { sealed_key })),
+            bytes().prop_map(|noise| ControlMessage::AuthInit(AuthMessage { noise })),
+            bytes().prop_map(|noise| ControlMessage::AuthResponse(AuthMessage { noise })),
+            (any::<u16>(), proptest::option::of(token())).prop_map(|(udp_port, resume)| {
+                ControlMessage::SessionRequest(SessionRequest { udp_port, resume })
+            }),
+            (token(), any::<bool>(), any::<u16>()).prop_map(|(token, resumed, udp_port)| {
+                ControlMessage::SessionAccept(SessionAccept {
+                    token,
+                    resumed,
+                    udp_port,
+                })
+            }),
+            settings().prop_map(ControlMessage::Settings),
+            settings().prop_map(ControlMessage::SettingsRequest),
+            Just(ControlMessage::Heartbeat),
+            (any::<u8>(), any::<Option<u32>>()).prop_map(|(stream, frame_index)| {
+                ControlMessage::IdrRequest(IdrRequest {
+                    stream: StreamId(stream),
+                    frame_index,
+                })
+            }),
+        ]
+    }
+
+    fn encode(message: &ControlMessage) -> Vec<u8> {
+        let mut out = Vec::new();
+        message.encode(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn hello_layout() {
+        let hello = ControlMessage::Hello(Hello {
+            version: ProtocolVersion { major: 0, minor: 3 },
+            capabilities: Capabilities {
+                codecs: CodecSet::H264 | CodecSet::H265,
+                fec: FecSet::empty(),
+                tracking: TrackingSet::HAPTICS,
+            },
+            device_name: None,
+            view_size: ViewSize {
+                width: 2160,
+                height: 2160,
+            },
+            refresh_rates_millihertz: vec![90_000],
+        });
+        #[rustfmt::skip]
+        let expected = [
+            50, 0, 0, 0, 1, 0,
+            1, 0, 4, 0, 0, 0, 3, 0,
+            2, 0, 4, 0, 3, 0, 0, 0,
+            3, 0, 4, 0, 0, 0, 0, 0,
+            4, 0, 4, 0, 4, 0, 0, 0,
+            6, 0, 4, 0, 0x70, 0x08, 0x70, 0x08,
+            7, 0, 4, 0, 0x90, 0x5f, 0x01, 0x00,
+        ];
+        assert_eq!(encode(&hello), expected);
+    }
+
+    #[test]
+    fn close_from_any_major_is_readable() {
+        let close = ControlMessage::Close(Close {
+            reason: CloseReason::VERSION_MISMATCH,
+            version: Some(ProtocolVersion { major: 9, minor: 1 }),
+            message: Some("update the headset app".into()),
+        });
+        let mut frame = encode(&close);
+        put_record(&mut frame, 900, |out| out.extend_from_slice(b"newer field")).unwrap();
+        let len = u32::try_from(frame.len() - 4).unwrap();
+        frame[..4].copy_from_slice(&len.to_le_bytes());
+        assert_eq!(
+            decode_frame(&frame),
+            Ok(Some((Received::Message(close), frame.len())))
+        );
+    }
+
+    #[test]
+    fn missing_required_field_is_rejected() {
+        let session_accept_without_fields = [2, 0, 0, 0, 0x31, 0];
+        assert_eq!(
+            decode_frame(&session_accept_without_fields),
+            Err(DecodeError::MissingField(1))
+        );
+    }
+
+    #[test]
+    fn oversized_frame_is_rejected() {
+        let mut out = vec![7];
+        let message = ControlMessage::PairFinish(PairFinish {
+            confirm: vec![0; 40_000],
+            sealed_key: vec![0; 40_000],
+        });
+        assert!(matches!(
+            message.encode(&mut out),
+            Err(EncodeError::FrameTooLarge { len: 80_010 })
+        ));
+        assert_eq!(out, [7]);
+        assert_eq!(
+            decode_frame(&[1, 0, 1, 0]),
+            Err(DecodeError::FrameLength(65_537))
+        );
+        assert_eq!(
+            decode_frame(&[1, 0, 0, 0, 0]),
+            Err(DecodeError::FrameLength(1))
+        );
+    }
+
+    #[test]
+    fn codec_flags_match_codec_values() {
+        assert_eq!(Codec::H265TenBit.flag(), CodecSet::H265_10BIT);
+        assert_eq!(Codec::Av1TenBit.flag(), CodecSet::AV1_10BIT);
+    }
+
+    proptest! {
+        #[test]
+        fn round_trip(message in message(), tail in bytes()) {
+            let mut stream = encode(&message);
+            let frame_len = stream.len();
+            stream.extend_from_slice(&tail);
+            prop_assert_eq!(
+                decode_frame(&stream),
+                Ok(Some((Received::Message(message), frame_len)))
+            );
+        }
+
+        #[test]
+        fn partial_frame_waits_for_more(message in message(), cut in 0usize..512) {
+            let frame = encode(&message);
+            prop_assert_eq!(decode_frame(&frame[..cut.min(frame.len() - 1)]), Ok(None));
+        }
+
+        #[test]
+        fn unknown_fields_are_skipped(
+            message in message(),
+            tag in 100u16..,
+            value in bytes(),
+        ) {
+            let mut frame = encode(&message);
+            put_record(&mut frame, tag, |out| out.extend_from_slice(&value)).unwrap();
+            let len = u32::try_from(frame.len() - 4).unwrap();
+            frame[..4].copy_from_slice(&len.to_le_bytes());
+            prop_assert_eq!(
+                decode_frame(&frame),
+                Ok(Some((Received::Message(message), frame.len())))
+            );
+        }
+
+        #[test]
+        fn unknown_message_type_is_reported(message_type in 0x1000u16.., body in bytes()) {
+            let mut frame = Vec::new();
+            frame.put_u32(u32::try_from(body.len() + 2).unwrap());
+            frame.put_u16(message_type);
+            frame.extend_from_slice(&body);
+            prop_assert_eq!(
+                decode_frame(&frame),
+                Ok(Some((Received::Unknown(message_type), frame.len())))
+            );
+        }
+
+        #[test]
+        fn garbage_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..96)) {
+            let _ = decode_frame(&bytes);
+        }
+
+        #[test]
+        fn garbage_body_never_panics(
+            message_type in prop_oneof![1u16..=3, 0x10u16..=0x13, 0x20u16..=0x21, 0x30u16..=0x31, 0x40u16..=0x41, Just(0x50u16), Just(0x60u16)],
+            body in proptest::collection::vec(any::<u8>(), 0..96),
+        ) {
+            let mut frame = Vec::new();
+            frame.put_u32(u32::try_from(body.len() + 2).unwrap());
+            frame.put_u16(message_type);
+            frame.extend_from_slice(&body);
+            let _ = decode_frame(&frame);
+        }
+    }
+}
