@@ -296,8 +296,8 @@ impl Client {
     /// Converts headset `XrTime` to server monotonic time, or `None` before
     /// the first clock query of this connection.
     ///
-    /// Protocol v0 gives the client only the server's send time of each
-    /// query, so the result trails the server clock by the smallest
+    /// Clock sync (protocol.md section 8) gives the client only the
+    /// server's send time of each query, so the result trails the server clock by the smallest
     /// server-to-client delay, about half the round trip on a symmetric
     /// link. The server's own estimate,
     /// [`ServerSession::clock_offset`](crate::ServerSession::clock_offset),

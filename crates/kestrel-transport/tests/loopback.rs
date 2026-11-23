@@ -575,8 +575,8 @@ fn clock_sync_converges_through_a_delayed_link() {
     let now = monotonic_ns();
     assert_eq!(offset.to_server_ns(offset.to_xr_time(now)), now);
 
-    // The client's estimate trails by the one-way delay (protocol.md v0
-    // sends it no round trip).
+    // The client's estimate trails by the one-way delay (protocol.md
+    // section 8 sends it no round trip).
     let xr_now = monotonic_ns().cast_signed() + AHEAD_NS;
     let true_server = monotonic_ns();
     let estimate = client.to_server_ns(xr_now).expect("queries arrived");
