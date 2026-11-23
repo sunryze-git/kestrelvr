@@ -1,0 +1,847 @@
+{
+  "probe_version": "0.1.0",
+  "arch": "aarch64",
+  "kernel": "7.2.0-g04c7e99cb73a",
+  "openxr": {
+    "runtime_name": "SteamVR/OpenXR",
+    "runtime_version": "2.19.4",
+    "extensions": [
+      "XR_EXT_active_action_set_priority",
+      "XR_EXT_debug_utils",
+      "XR_EXT_dpad_binding",
+      "XR_EXT_eye_gaze_interaction",
+      "XR_EXT_frame_composition_report",
+      "XR_EXT_frame_synthesis",
+      "XR_EXT_hand_interaction",
+      "XR_EXT_hand_joints_motion_range",
+      "XR_EXT_hand_tracking",
+      "XR_EXT_hand_tracking_data_source",
+      "XR_EXT_hp_mixed_reality_controller",
+      "XR_EXT_interaction_profile_battery_state_display",
+      "XR_EXT_interaction_render_model",
+      "XR_EXT_local_floor",
+      "XR_EXT_palm_pose",
+      "XR_EXT_render_model",
+      "XR_EXT_stationary_reference_space",
+      "XR_EXT_user_presence",
+      "XR_EXT_uuid",
+      "XR_EXT_view_configuration_views_change",
+      "XR_FB_composition_layer_image_layout",
+      "XR_FB_display_refresh_rate",
+      "XR_FB_foveation",
+      "XR_FB_foveation_configuration",
+      "XR_FB_foveation_vulkan",
+      "XR_FB_space_warp",
+      "XR_FB_swapchain_update_state",
+      "XR_HTCX_vive_tracker_interaction",
+      "XR_HTC_vive_cosmos_controller_interaction",
+      "XR_HTC_vive_focus3_controller_interaction",
+      "XR_HTC_vive_wrist_tracker_interaction",
+      "XR_KHR_binding_modification",
+      "XR_KHR_composition_layer_cylinder",
+      "XR_KHR_composition_layer_depth",
+      "XR_KHR_convert_timespec_time",
+      "XR_KHR_generic_controller",
+      "XR_KHR_locate_spaces",
+      "XR_KHR_opengl_enable",
+      "XR_KHR_opengl_es_enable",
+      "XR_KHR_visibility_mask",
+      "XR_KHR_vulkan_enable",
+      "XR_KHR_vulkan_enable2",
+      "XR_META_foveation_eye_tracked",
+      "XR_META_performance_metrics",
+      "XR_META_recommended_layer_resolution",
+      "XR_META_vulkan_swapchain_create_info",
+      "XR_MNDX_egl_enable",
+      "XR_MND_headless",
+      "XR_VALVE_analog_threshold",
+      "XR_VALVE_app_space_delta_pose",
+      "XR_VALVE_frame_controller_interaction",
+      "XR_VALVE_timing_utils"
+    ],
+    "system": {
+      "name": "SteamVR/OpenXR : cv",
+      "vendor_id": 10462,
+      "max_layer_count": 16,
+      "max_swapchain_width": 8192,
+      "max_swapchain_height": 8192,
+      "orientation_tracking": true,
+      "position_tracking": true,
+      "view_configurations": [
+        "PRIMARY_STEREO"
+      ],
+      "stereo": {
+        "fov_mutable": true,
+        "views": [
+          {
+            "recommended_width": 1728,
+            "recommended_height": 1728,
+            "max_width": 8192,
+            "max_height": 8192,
+            "recommended_samples": 1,
+            "max_samples": 1
+          },
+          {
+            "recommended_width": 1728,
+            "recommended_height": 1728,
+            "max_width": 8192,
+            "max_height": 8192,
+            "recommended_samples": 1,
+            "max_samples": 1
+          }
+        ]
+      },
+      "blend_modes": [
+        "OPAQUE",
+        "ALPHA_BLEND"
+      ],
+      "refresh_rates": {
+        "current": 72.0,
+        "supported": [
+          72.0
+        ]
+      }
+    }
+  },
+  "vulkan": {
+    "loader_version": "1.4.363",
+    "devices": [
+      {
+        "name": "Turnip Adreno (TM) 750",
+        "device_type": "INTEGRATED_GPU",
+        "vendor_id": 20803,
+        "device_id": 1124406273,
+        "api_version": "1.4.363",
+        "driver": {
+          "id": "MESA_TURNIP",
+          "name": "turnip Mesa driver",
+          "info": "Mesa 27.0.0-devel (git-4e819fcaa2)"
+        },
+        "client_extensions": [
+          {
+            "name": "VK_KHR_external_memory_fd",
+            "supported": true
+          },
+          {
+            "name": "VK_EXT_external_memory_dma_buf",
+            "supported": true
+          },
+          {
+            "name": "VK_EXT_image_drm_format_modifier",
+            "supported": true
+          },
+          {
+            "name": "VK_EXT_queue_family_foreign",
+            "supported": true
+          },
+          {
+            "name": "VK_KHR_sampler_ycbcr_conversion",
+            "supported": true
+          }
+        ],
+        "sampler_ycbcr_conversion": true,
+        "video_decode_queues": {
+          "unavailable": "device lacks VK_KHR_video_queue"
+        }
+      }
+    ]
+  },
+  "v4l2": {
+    "devices": [
+      {
+        "path": "/dev/video0",
+        "device": {
+          "driver": "qcom-camss",
+          "card": "Qualcomm Camera Subsystem",
+          "bus_info": "platform:acb8000.isp",
+          "kind": "other",
+          "output_formats": []
+        }
+      },
+      {
+        "path": "/dev/video1",
+        "device": {
+          "driver": "qcom-camss",
+          "card": "Qualcomm Camera Subsystem",
+          "bus_info": "platform:acb8000.isp",
+          "kind": "other",
+          "output_formats": []
+        }
+      },
+      {
+        "path": "/dev/video2",
+        "device": {
+          "driver": "qcom-camss",
+          "card": "Qualcomm Camera Subsystem",
+          "bus_info": "platform:acb8000.isp",
+          "kind": "other",
+          "output_formats": []
+        }
+      },
+      {
+        "path": "/dev/video3",
+        "device": {
+          "driver": "qcom-camss",
+          "card": "Qualcomm Camera Subsystem",
+          "bus_info": "platform:acb8000.isp",
+          "kind": "other",
+          "output_formats": []
+        }
+      },
+      {
+        "path": "/dev/video4",
+        "device": {
+          "driver": "qcom-camss",
+          "card": "Qualcomm Camera Subsystem",
+          "bus_info": "platform:acb8000.isp",
+          "kind": "other",
+          "output_formats": []
+        }
+      },
+      {
+        "path": "/dev/video5",
+        "device": {
+          "driver": "qcom-camss",
+          "card": "Qualcomm Camera Subsystem",
+          "bus_info": "platform:acb8000.isp",
+          "kind": "other",
+          "output_formats": []
+        }
+      },
+      {
+        "path": "/dev/video6",
+        "device": {
+          "driver": "qcom-camss",
+          "card": "Qualcomm Camera Subsystem",
+          "bus_info": "platform:acb8000.isp",
+          "kind": "other",
+          "output_formats": []
+        }
+      },
+      {
+        "path": "/dev/video7",
+        "device": {
+          "driver": "qcom-camss",
+          "card": "Qualcomm Camera Subsystem",
+          "bus_info": "platform:acb8000.isp",
+          "kind": "other",
+          "output_formats": []
+        }
+      },
+      {
+        "path": "/dev/video8",
+        "device": {
+          "driver": "qcom-camss",
+          "card": "Qualcomm Camera Subsystem",
+          "bus_info": "platform:acb8000.isp",
+          "kind": "other",
+          "output_formats": []
+        }
+      },
+      {
+        "path": "/dev/video9",
+        "device": {
+          "driver": "qcom-camss",
+          "card": "Qualcomm Camera Subsystem",
+          "bus_info": "platform:acb8000.isp",
+          "kind": "other",
+          "output_formats": []
+        }
+      },
+      {
+        "path": "/dev/video10",
+        "device": {
+          "driver": "qcom-camss",
+          "card": "Qualcomm Camera Subsystem",
+          "bus_info": "platform:acb8000.isp",
+          "kind": "other",
+          "output_formats": []
+        }
+      },
+      {
+        "path": "/dev/video11",
+        "device": {
+          "driver": "qcom-camss",
+          "card": "Qualcomm Camera Subsystem",
+          "bus_info": "platform:acb8000.isp",
+          "kind": "other",
+          "output_formats": []
+        }
+      },
+      {
+        "path": "/dev/video12",
+        "device": {
+          "driver": "qcom-camss",
+          "card": "Qualcomm Camera Subsystem",
+          "bus_info": "platform:acb8000.isp",
+          "kind": "other",
+          "output_formats": []
+        }
+      },
+      {
+        "path": "/dev/video13",
+        "device": {
+          "driver": "qcom-camss",
+          "card": "Qualcomm Camera Subsystem",
+          "bus_info": "platform:acb8000.isp",
+          "kind": "other",
+          "output_formats": []
+        }
+      },
+      {
+        "path": "/dev/video14",
+        "device": {
+          "driver": "qcom-camss",
+          "card": "Qualcomm Camera Subsystem",
+          "bus_info": "platform:acb8000.isp",
+          "kind": "other",
+          "output_formats": []
+        }
+      },
+      {
+        "path": "/dev/video15",
+        "device": {
+          "driver": "qcom-camss",
+          "card": "Qualcomm Camera Subsystem",
+          "bus_info": "platform:acb8000.isp",
+          "kind": "other",
+          "output_formats": []
+        }
+      },
+      {
+        "path": "/dev/video16",
+        "device": {
+          "driver": "qcom-camss",
+          "card": "Qualcomm Camera Subsystem",
+          "bus_info": "platform:acb8000.isp",
+          "kind": "other",
+          "output_formats": []
+        }
+      },
+      {
+        "path": "/dev/video17",
+        "device": {
+          "driver": "qcom-camss",
+          "card": "Qualcomm Camera Subsystem",
+          "bus_info": "platform:acb8000.isp",
+          "kind": "other",
+          "output_formats": []
+        }
+      },
+      {
+        "path": "/dev/video18",
+        "device": {
+          "driver": "qcom-camss",
+          "card": "Qualcomm Camera Subsystem",
+          "bus_info": "platform:acb8000.isp",
+          "kind": "other",
+          "output_formats": []
+        }
+      },
+      {
+        "path": "/dev/video19",
+        "device": {
+          "driver": "qcom-camss",
+          "card": "Qualcomm Camera Subsystem",
+          "bus_info": "platform:acb8000.isp",
+          "kind": "other",
+          "output_formats": []
+        }
+      },
+      {
+        "path": "/dev/video20",
+        "device": {
+          "driver": "qcom-camss",
+          "card": "Qualcomm Camera Subsystem",
+          "bus_info": "platform:acb8000.isp",
+          "kind": "other",
+          "output_formats": []
+        }
+      },
+      {
+        "path": "/dev/video21",
+        "device": {
+          "driver": "qcom-camss",
+          "card": "Qualcomm Camera Subsystem",
+          "bus_info": "platform:acb8000.isp",
+          "kind": "other",
+          "output_formats": []
+        }
+      },
+      {
+        "path": "/dev/video22",
+        "device": {
+          "driver": "iris_driver",
+          "card": "iris_decoder",
+          "bus_info": "platform:aa00000.video-codec",
+          "kind": "m2m-multiplanar",
+          "output_formats": [
+            {
+              "fourcc": "H264",
+              "description": "H.264",
+              "compressed": true,
+              "frame_sizes": [
+                {
+                  "type": "range",
+                  "min_width": 96,
+                  "max_width": 8192,
+                  "step_width": 1,
+                  "min_height": 96,
+                  "max_height": 8192,
+                  "step_height": 1
+                }
+              ],
+              "capture_formats": [
+                {
+                  "fourcc": "NV12",
+                  "description": "Y/UV 4:2:0"
+                },
+                {
+                  "fourcc": "Q08C",
+                  "description": "QCOM Compressed 8-bit Format"
+                },
+                {
+                  "fourcc": "P010",
+                  "description": "10-bit Y/UV 4:2:0"
+                },
+                {
+                  "fourcc": "Q10C",
+                  "description": "QCOM Compressed 10-bit Format"
+                }
+              ]
+            },
+            {
+              "fourcc": "HEVC",
+              "description": "HEVC",
+              "compressed": true,
+              "frame_sizes": [
+                {
+                  "type": "range",
+                  "min_width": 96,
+                  "max_width": 8192,
+                  "step_width": 1,
+                  "min_height": 96,
+                  "max_height": 8192,
+                  "step_height": 1
+                }
+              ],
+              "capture_formats": [
+                {
+                  "fourcc": "NV12",
+                  "description": "Y/UV 4:2:0"
+                },
+                {
+                  "fourcc": "Q08C",
+                  "description": "QCOM Compressed 8-bit Format"
+                },
+                {
+                  "fourcc": "P010",
+                  "description": "10-bit Y/UV 4:2:0"
+                },
+                {
+                  "fourcc": "Q10C",
+                  "description": "QCOM Compressed 10-bit Format"
+                }
+              ]
+            },
+            {
+              "fourcc": "VP90",
+              "description": "VP9",
+              "compressed": true,
+              "frame_sizes": [
+                {
+                  "type": "range",
+                  "min_width": 96,
+                  "max_width": 8192,
+                  "step_width": 1,
+                  "min_height": 96,
+                  "max_height": 8192,
+                  "step_height": 1
+                }
+              ],
+              "capture_formats": [
+                {
+                  "fourcc": "NV12",
+                  "description": "Y/UV 4:2:0"
+                },
+                {
+                  "fourcc": "Q08C",
+                  "description": "QCOM Compressed 8-bit Format"
+                },
+                {
+                  "fourcc": "P010",
+                  "description": "10-bit Y/UV 4:2:0"
+                },
+                {
+                  "fourcc": "Q10C",
+                  "description": "QCOM Compressed 10-bit Format"
+                }
+              ]
+            },
+            {
+              "fourcc": "AV01",
+              "description": "AV1 OBU Stream",
+              "compressed": true,
+              "frame_sizes": [
+                {
+                  "type": "range",
+                  "min_width": 96,
+                  "max_width": 8192,
+                  "step_width": 1,
+                  "min_height": 96,
+                  "max_height": 8192,
+                  "step_height": 1
+                }
+              ],
+              "capture_formats": [
+                {
+                  "fourcc": "NV12",
+                  "description": "Y/UV 4:2:0"
+                },
+                {
+                  "fourcc": "Q08C",
+                  "description": "QCOM Compressed 8-bit Format"
+                },
+                {
+                  "fourcc": "P010",
+                  "description": "10-bit Y/UV 4:2:0"
+                },
+                {
+                  "fourcc": "Q10C",
+                  "description": "QCOM Compressed 10-bit Format"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "path": "/dev/video23",
+        "device": {
+          "driver": "iris_driver",
+          "card": "iris_encoder",
+          "bus_info": "platform:aa00000.video-codec",
+          "kind": "m2m-multiplanar",
+          "output_formats": [
+            {
+              "fourcc": "NV12",
+              "description": "Y/UV 4:2:0",
+              "compressed": false,
+              "frame_sizes": [
+                {
+                  "type": "range",
+                  "min_width": 96,
+                  "max_width": 8192,
+                  "step_width": 1,
+                  "min_height": 96,
+                  "max_height": 8192,
+                  "step_height": 1
+                }
+              ],
+              "capture_formats": [
+                {
+                  "fourcc": "H264",
+                  "description": "H.264"
+                },
+                {
+                  "fourcc": "HEVC",
+                  "description": "HEVC"
+                }
+              ]
+            },
+            {
+              "fourcc": "Q08C",
+              "description": "QCOM Compressed 8-bit Format",
+              "compressed": true,
+              "frame_sizes": [
+                {
+                  "type": "range",
+                  "min_width": 96,
+                  "max_width": 8192,
+                  "step_width": 1,
+                  "min_height": 96,
+                  "max_height": 8192,
+                  "step_height": 1
+                }
+              ],
+              "capture_formats": [
+                {
+                  "fourcc": "H264",
+                  "description": "H.264"
+                },
+                {
+                  "fourcc": "HEVC",
+                  "description": "HEVC"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "path": "/dev/video99",
+        "device": {
+          "driver": "v4l2 loopback",
+          "card": "SteamVR",
+          "bus_info": "platform:v4l2loopback-099",
+          "kind": "other",
+          "output_formats": []
+        }
+      },
+      {
+        "path": "/dev/video-dec0",
+        "device": {
+          "driver": "iris_driver",
+          "card": "iris_decoder",
+          "bus_info": "platform:aa00000.video-codec",
+          "kind": "m2m-multiplanar",
+          "output_formats": [
+            {
+              "fourcc": "H264",
+              "description": "H.264",
+              "compressed": true,
+              "frame_sizes": [
+                {
+                  "type": "range",
+                  "min_width": 96,
+                  "max_width": 8192,
+                  "step_width": 1,
+                  "min_height": 96,
+                  "max_height": 8192,
+                  "step_height": 1
+                }
+              ],
+              "capture_formats": [
+                {
+                  "fourcc": "NV12",
+                  "description": "Y/UV 4:2:0"
+                },
+                {
+                  "fourcc": "Q08C",
+                  "description": "QCOM Compressed 8-bit Format"
+                },
+                {
+                  "fourcc": "P010",
+                  "description": "10-bit Y/UV 4:2:0"
+                },
+                {
+                  "fourcc": "Q10C",
+                  "description": "QCOM Compressed 10-bit Format"
+                }
+              ]
+            },
+            {
+              "fourcc": "HEVC",
+              "description": "HEVC",
+              "compressed": true,
+              "frame_sizes": [
+                {
+                  "type": "range",
+                  "min_width": 96,
+                  "max_width": 8192,
+                  "step_width": 1,
+                  "min_height": 96,
+                  "max_height": 8192,
+                  "step_height": 1
+                }
+              ],
+              "capture_formats": [
+                {
+                  "fourcc": "NV12",
+                  "description": "Y/UV 4:2:0"
+                },
+                {
+                  "fourcc": "Q08C",
+                  "description": "QCOM Compressed 8-bit Format"
+                },
+                {
+                  "fourcc": "P010",
+                  "description": "10-bit Y/UV 4:2:0"
+                },
+                {
+                  "fourcc": "Q10C",
+                  "description": "QCOM Compressed 10-bit Format"
+                }
+              ]
+            },
+            {
+              "fourcc": "VP90",
+              "description": "VP9",
+              "compressed": true,
+              "frame_sizes": [
+                {
+                  "type": "range",
+                  "min_width": 96,
+                  "max_width": 8192,
+                  "step_width": 1,
+                  "min_height": 96,
+                  "max_height": 8192,
+                  "step_height": 1
+                }
+              ],
+              "capture_formats": [
+                {
+                  "fourcc": "NV12",
+                  "description": "Y/UV 4:2:0"
+                },
+                {
+                  "fourcc": "Q08C",
+                  "description": "QCOM Compressed 8-bit Format"
+                },
+                {
+                  "fourcc": "P010",
+                  "description": "10-bit Y/UV 4:2:0"
+                },
+                {
+                  "fourcc": "Q10C",
+                  "description": "QCOM Compressed 10-bit Format"
+                }
+              ]
+            },
+            {
+              "fourcc": "AV01",
+              "description": "AV1 OBU Stream",
+              "compressed": true,
+              "frame_sizes": [
+                {
+                  "type": "range",
+                  "min_width": 96,
+                  "max_width": 8192,
+                  "step_width": 1,
+                  "min_height": 96,
+                  "max_height": 8192,
+                  "step_height": 1
+                }
+              ],
+              "capture_formats": [
+                {
+                  "fourcc": "NV12",
+                  "description": "Y/UV 4:2:0"
+                },
+                {
+                  "fourcc": "Q08C",
+                  "description": "QCOM Compressed 8-bit Format"
+                },
+                {
+                  "fourcc": "P010",
+                  "description": "10-bit Y/UV 4:2:0"
+                },
+                {
+                  "fourcc": "Q10C",
+                  "description": "QCOM Compressed 10-bit Format"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "path": "/dev/video-enc0",
+        "device": {
+          "driver": "iris_driver",
+          "card": "iris_encoder",
+          "bus_info": "platform:aa00000.video-codec",
+          "kind": "m2m-multiplanar",
+          "output_formats": [
+            {
+              "fourcc": "NV12",
+              "description": "Y/UV 4:2:0",
+              "compressed": false,
+              "frame_sizes": [
+                {
+                  "type": "range",
+                  "min_width": 96,
+                  "max_width": 8192,
+                  "step_width": 1,
+                  "min_height": 96,
+                  "max_height": 8192,
+                  "step_height": 1
+                }
+              ],
+              "capture_formats": [
+                {
+                  "fourcc": "H264",
+                  "description": "H.264"
+                },
+                {
+                  "fourcc": "HEVC",
+                  "description": "HEVC"
+                }
+              ]
+            },
+            {
+              "fourcc": "Q08C",
+              "description": "QCOM Compressed 8-bit Format",
+              "compressed": true,
+              "frame_sizes": [
+                {
+                  "type": "range",
+                  "min_width": 96,
+                  "max_width": 8192,
+                  "step_width": 1,
+                  "min_height": 96,
+                  "max_height": 8192,
+                  "step_height": 1
+                }
+              ],
+              "capture_formats": [
+                {
+                  "fourcc": "H264",
+                  "description": "H.264"
+                },
+                {
+                  "fourcc": "HEVC",
+                  "description": "HEVC"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "decode": {
+    "device": "/dev/video22",
+    "driver": "iris_driver",
+    "card": "iris_decoder",
+    "clip": "H.265 Main, 2160x2160, 60 frames, keyframe every 30",
+    "pictures": 60,
+    "access_units": 60,
+    "first_picture_ms": 14.494264999999999,
+    "decode_ms": {
+      "median": 1.829946,
+      "p95": 1.9658280000000001,
+      "max": 14.488588
+    },
+    "layout": {
+      "fourcc": "NV12",
+      "modifier": 0,
+      "width": 2160,
+      "height": 2160,
+      "planes": [
+        [
+          0,
+          2176
+        ],
+        [
+          4734976,
+          2176
+        ]
+      ]
+    },
+    "pictures_match": {
+      "matched": 60,
+      "mismatched": []
+    },
+    "resume_after_flush": {
+      "drained": 0,
+      "first_picture": 30,
+      "pictures": 30
+    },
+    "corrupt_input": {
+      "keyframe_requested_at": 1,
+      "pictures_before_keyframe": 0,
+      "recovered_at": 30
+    }
+  }
+}

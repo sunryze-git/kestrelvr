@@ -234,12 +234,12 @@ One Rust client for both target headsets, built for the Steam Frame first. Platf
 | | Steam Frame | Quest 2 |
 |---|---|---|
 | OS and packaging | SteamOS, native Linux ARM64 binary built in the Steam Linux Runtime 4 ARM64 SDK, run as a non-Steam game | Horizon OS (Android), APK with NativeActivity via `android-activity` |
-| OpenXR loader | SLR4 arm64 ships only the shared `libopenxr_loader.so.1` (1.1.47), so load it at run time (`openxr` crate `loaded` feature) or build the loader, as WiVRn does ([PR #1130](https://github.com/WiVRn/WiVRn/pull/1130)). It works only inside SLR4 | Khronos loader, `XR_KHR_loader_init_android` |
+| OpenXR loader | SLR4 arm64 ships only the shared `libopenxr_loader.so.1` (1.1.47), so load it at run time (`openxr` crate `loaded` feature) or build the loader, as WiVRn does ([PR #1130](https://github.com/WiVRn/WiVRn/pull/1130)). It works only inside SLR4; the probe finds SteamVR's runtime there without `PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES` | Khronos loader, `XR_KHR_loader_init_android` |
 | Decode | Stateful V4L2 M2M (`qcom-iris-decoder`), `VIDIOC_EXPBUF` to dmabuf, imported into Vulkan as NV12 (WiVRn's path) | `ndk::media::MediaCodec` to `ImageReader` to `AHardwareBuffer`, imported into Vulkan (ALVR's Rust path, no JNI) |
-| Codecs | H.264, H.265 8-bit. 10-bit and AV1 not supported by the current SteamOS kernel (WiVRn #1130) | H.264, H.265. No AV1 hardware decode (Meta). 10-bit unverified |
-| Display | 2160x2160 per eye, 72 to 120 Hz, 144 Hz experimental | 1832x1920 per eye, 60 to 120 Hz |
-| Eye tracking | Yes (`XR_EXT_eye_gaze_interaction`), for foveation later | None |
-| Hands | Controller finger curls only (WiVRn #1130) | Optical hand tracking (later) |
+| Codecs | H.264, H.265 8-bit decoded and verified (H.265). The decoder on SteamOS 0.5.10 (kernel 7.2.0) also lists VP9, AV1 and P010 and Q10C output, not yet exercised ([results](results/frame-probe.md)) | H.264, H.265. No AV1 hardware decode (Meta). 10-bit unverified |
+| Display | 2160x2160 per eye, 72 to 120 Hz, 144 Hz experimental. SteamVR 2.19.4 recommends 1728x1728 per eye and reports 72 Hz only | 1832x1920 per eye, 60 to 120 Hz |
+| Eye tracking | `XR_EXT_eye_gaze_interaction`, `XR_META_foveation_eye_tracked` and `XR_FB_foveation` are present; gaze data not read yet | None |
+| Hands | `XR_EXT_hand_tracking` and `XR_EXT_hand_tracking_data_source` are present. Controller finger curls only (WiVRn #1130), data source not read | Optical hand tracking (later) |
 | Status | New platform, active development | Final OS 2.13 in early 2027, critical fixes until end of 2027 |
 
 Shared design:
@@ -253,7 +253,7 @@ Shared design:
 - Rendering: defoveation pass into the swapchain, submitted as a projection layer carrying the pose the frame was rendered with, so the headset runtime reprojects to the latest pose.
 - Depth submission and `FB_space_warp` / `EXT_frame_synthesis` are later research items: they need depth and motion vectors from the server, which neither existing project sends.
 - The same `kestrel-client-linux` binary runs on an x86_64 desktop with the `ffmpeg` backend (software decode; VAAPI later) for development and CI without a headset. The Frame build is that binary cross-compiled for ARM64. It has no decoder yet, because `kestrel-client-linux` has no `v4l2` feature; the `v4l2` backend runs only in `kestrel-probe --decode`.
-- `kestrel-probe` reports the OpenXR runtime, extensions, views, blend modes and refresh rates, Vulkan external-memory and video-decode support, and V4L2 decoder formats. Running it on each headset replaces the unverified rows in the table above; see [frame.md](frame.md) for the Frame.
+- `kestrel-probe` reports the OpenXR runtime, extensions, views, blend modes and refresh rates, Vulkan external-memory and video-decode support, and V4L2 decoder formats. Running it on each headset replaces the unverified rows in the table above; see [frame.md](frame.md) for the Frame and [results/frame-probe.md](results/frame-probe.md) for its report.
 
 ## 8. Latency budget
 
@@ -407,12 +407,8 @@ Done:
 - Cargo workspace with the standards from section 11, CI (fmt, clippy, test, deny), `AGENTS.md`, `CONTRIBUTING.md`, Nix dev shell.
 - Monado spike: `kestrel-session` builds the pinned Monado with a C++ layer and a Rust core over `cxx`, and `hello_xr` runs against it ([spikes/monado.md](spikes/monado.md)).
 - Protocol spec 1.0 ([protocol.md](protocol.md)) and `kestrel-proto`; `kestrel-fec`.
-- `kestrel-probe` and the Frame build pipeline ([frame.md](frame.md)).
+- `kestrel-probe` and the Frame build pipeline ([frame.md](frame.md)), and the probe's run on a Steam Frame with its hardware decode test ([results/frame-probe.md](results/frame-probe.md)).
 - Loopback harness: the server streams to the desktop client on the same machine through `kestrel-netsim` relays, which inject loss, burst loss, delay and jitter without root ([results/phase1-loopback.md](results/phase1-loopback.md)).
-
-Remaining:
-
-- Run `kestrel-probe` on the Steam Frame and record the results.
 
 ### Phase 1: MVP on the Steam Frame
 

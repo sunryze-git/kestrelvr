@@ -38,9 +38,11 @@ As a non-Steam game:
 From a terminal, with the SLR4 arm64 runtime unpacked (`SteamLinuxRuntime_4-arm64.tar.xz` from `https://repo.steampowered.com/steamrt4/images/`, or the copy Steam installs):
 
 ```sh
-PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1 \
-  /path/to/SteamLinuxRuntime_4-arm64/run -- ./kestrel-probe --json --output kestrel-probe.json
+~/.local/share/Steam/steamapps/common/SteamLinuxRuntime_4-arm64/run -- \
+  ./kestrel-probe --json --output kestrel-probe.json
 ```
+
+On SteamOS 0.5.10 with SteamVR running, this finds the OpenXR runtime without any `PRESSURE_VESSEL_*` variable, over SSH as well. Steam installs the runtime at the path above.
 
 Run outside SLR4, the probe still reports Vulkan and V4L2, and reports OpenXR as unavailable because the loader is missing.
 
@@ -64,6 +66,8 @@ The decode test does not need SLR4. Its section of the report holds:
 | resume after flush | 0 drained (1 or more if the decoder holds pictures back), first picture frame 30, 30 pictures |
 | corrupt frame 1 | a keyframe request at frame 1, 0 pictures before the keyframe, recovered at frame 30. No request means the decoder does not report damaged input. |
 
+On the Frame all of these held ([results/frame-probe.md](results/frame-probe.md)).
+
 A different first picture after the flush, pictures that differ, or a missing keyframe request each point at a part of [decode.md](decode.md) that the Frame does not behave as assumed.
 
-Not yet tested on a Frame: the compatibility tool's name in the Steam UI, where Steam installs the runtime, whether `PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES` is needed with the `run` script on SteamOS, whether a relative `--output` path lands in the shortcut's start-in directory, whether the OpenXR session reports all supported refresh rates (the Frame may report one), and everything the decode test checks.
+Not yet tested on a Frame: the compatibility tool's name in the Steam UI, whether a relative `--output` path lands in the shortcut's start-in directory (from a shell it lands in the working directory), the probe without SteamVR running, and an OpenXR session that renders frames. The OpenXR session reports 72 Hz as the only refresh rate.
