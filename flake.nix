@@ -36,8 +36,23 @@
             ninja
             pkg-config
             clang
+            lld
           ];
-          env.LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
+          env = {
+            LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
+            # The Nix clang wrapper adds host glibc paths, which breaks linking against the
+            # Steam Runtime sysroot in `cargo xtask frame-build`.
+            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER = "${pkgs.llvmPackages.clang-unwrapped}/bin/clang";
+          };
+          # The probe and the desktop client load these with dlopen.
+          shellHook = ''
+            export LD_LIBRARY_PATH=${
+              pkgs.lib.makeLibraryPath [
+                pkgs.openxr-loader
+                pkgs.vulkan-loader
+              ]
+            }''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+          '';
         };
       });
 
