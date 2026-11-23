@@ -181,6 +181,69 @@ Direct connection with no relay, `hello_xr` running, client started with `--fram
 3. Defect 5 (leftover `kestrel_comp_ipc` when SIGTERM arrives during shutdown) was not retested. The sessions here exited on their own or on the first SIGTERM, and no socket remained.
 4. The stage tables and counters come from one run per scenario with one seed. The difference between the two sections' bursts is unexplained.
 
+## Third results, 2026-11-23: encryption and pacing on
+
+Run on `main` at `a12ac90`, the merge of the pacing, security and controller branches. Every connection was paired and encrypted (protocol 1.0), and the session paced frames to the client's display timing. Hardware, toolchain and stream settings are as in the first section. The session was built with `cmake --build build/session` and the workspace with `cargo build --release --workspace --examples`, both inside `nix develop`.
+
+Setup differences from the earlier sections:
+
+- `XDG_RUNTIME_DIR` was `/tmp/kvr-verify` and `KESTREL_CONFIG_DIR` was `/tmp/kvr-verify-cfg`, shared by session and client. The session listened on 127.0.0.1:9990 with UDP 9991.
+- Pairing ran once, with `kestrel-session --pair` and `kestrel-client --pair`, the code piped to the session's standard input. For the relay runs the client's `servers.json` got a copy of the server's entry under the relay's TCP address, because the client looks up the server key by the address it was given.
+- The relay chooses its own ports, so those were not in the 9990 to 9999 range. Every relay ran with `--both-directions --seed 1 --seconds 48`.
+- Clients ran `--headless --motion --frames 2700`. Counts below cover the first 2700 frames of each eye, except the reassembly counters, which run to the client's exit.
+
+### Runs 1 to 3: 2700 frames per eye, relays in both directions
+
+Session columns are the median across the 5 s windows at 80 fps or more of each window's p50 and p99, without the first window, as before. The loss runs exit with status 1 because `--frames` requires every frame.
+
+| | Clean | 1% loss | 2% loss, 5-datagram bursts |
+|---|---|---|---|
+| Session fps per eye | 90.0 | 90.0 | 90.0 |
+| Session Mbit/s, both eyes | 8.1 | 8.0 | 8.6 |
+| Frames presented, left/right | 2700/2700 | 2684/2692 | 2528/2528 |
+| Frames superseded, left/right | 0/0 | 2/4 | 6/4 |
+| Frames lost (gap), left/right | 0/0 | 14/4 | 166/168 |
+| Missing frames in the client's last line, left/right | 0/0 | 14/4 | 166/169 |
+| Keyframes in the stream, left/right | 1/1 | 8/3 | 61/61 |
+| Reassembly complete, left/right | 2700/2700 | 2558/2560 | 2608/2611 |
+| Reassembly recovered from parity, left/right | 0/0 | 136/139 | 24/25 |
+| Reassembly lost, left/right | 0/0 | 7/2 | 81/77 |
+| Datagrams dropped, server to client | 0 (34982 forwarded) | 346 (34562) | 672 (36369) |
+| Datagrams dropped, client to server | 0 (16586) | 179 (16410) | 284 (16018) |
+| Client exit status | 0 | 1 | 1 |
+
+| Stage, p50 / p99 ms | Clean | 1% loss | Bursts |
+|---|---|---|---|
+| `submit_frame` to client decode end (commit to decode) | 4.72 / 5.82 | 4.89 / 5.90 | 4.99 / 6.01 |
+| `submit_frame` to client composition (commit to present) | 6.84 / 7.24 | 7.15 / 7.45 | 7.20 / 7.61 |
+
+The largest single-window p99 was 6.01, 6.33 and 6.07 ms for commit to decode and 7.42, 7.67 and 7.96 ms for commit to present. No window in any run fell under 80 fps, apart from the first.
+
+- Commit to present is 2.1 to 2.3 ms above commit to decode at p50.
+- At 1% loss parity rebuilt 275 frames and 9 were lost in reassembly. At bursts parity rebuilt 49 and 158 were lost, since a burst of 5 datagrams exceeds the 10% parity.
+- Superseded frames were 0 clean and 0.3% or less per eye in both loss runs. [phase1-pacing.md](phase1-pacing.md) reports 0.04 to 0.52% for ten paced runs.
+
+### Run 4: link drop
+
+Direct connection with no relay, `hello_xr` running, client started with `--frames 2700` (restarted client: `--frames 1350`). The runs stopped at the end by the client's own `Close`, which ends the session and `hello_xr` as designed.
+
+| Case | Result |
+|---|---|
+| `kill -9` the client at 15 s, start a new client process 3 s later | The session logs `link lost`, then 3.0 s later `a new headset replaced the one that lost its link`. The new client streamed 1350 frames per eye, 1349 presented and 1 superseded, 0 missing, exit status 0. Session and `hello_xr` kept running until the new client ended the session. |
+| `SIGSTOP` the client for 4 s, then `SIGCONT` | The session logs `link lost` (`Silent`), then `headset resumed` 2.2 s later. The client logs `resumed session`. Frames 1339 to 1497 were lost in both eyes (159 each, 1.8 s). The 1203 frames after that were all decoded in both eyes, and the reassembly counters show 0 lost. The client exits 1 because `--frames` requires every frame. The window containing the stop shows 49.8 fps at the session, and `hello_xr` kept running. |
+
+No socket remained in `/tmp/kvr-verify` after any of the five runs, which the sessions ended on their own or on the SIGTERM sent after the client exited.
+
+### Defects
+
+None in the stream, the pairing or the resume paths. Still open from the earlier sections:
+
+1. The session log at default level shows no keyframe request events.
+2. The recovered counter does not say whether parity was needed because a datagram was dropped or only because it arrived late. These runs had no jitter scenario.
+3. Defect 5 (leftover `kestrel_comp_ipc` when SIGTERM arrives during shutdown) was not reproduced, and no run sent a second SIGTERM on purpose.
+
+Each scenario ran once with seed 1. The bursts run's right-eye gap count (168 in the first 2700 records) and the client's last line (169) differ by one; this run did not look into it.
+
 ## Not covered
 
 - The client's NV12 conversion and window drawing were not timed separately.
