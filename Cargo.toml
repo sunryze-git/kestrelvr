@@ -13,9 +13,9 @@ anyhow = "1.0"
 ash = { git = "https://github.com/ash-rs/ash", rev = "80e5856982af6651d56337f9a10e46308145c2d2" }
 bitflags = "2.13"
 clap = { version = "4.6", features = ["derive"] }
-ffmpeg-next = { version = "9.1", default-features = false, features = ["format"] }
 criterion = { version = "0.8", default-features = false }
 cxx = "1.0"
+ffmpeg-next = { version = "9.1", default-features = false, features = ["format"] }
 nix = "0.32"
 openxr = { version = "0.22", default-features = false, features = ["loaded"] }
 proptest = "1.12"
