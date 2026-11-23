@@ -671,6 +671,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "kestrel-test-server"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "ash",
+ "clap",
+ "kestrel-encode",
+ "kestrel-proto",
+ "kestrel-transport",
+ "thiserror",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "kestrel-transport"
 version = "0.1.0"
 dependencies = [

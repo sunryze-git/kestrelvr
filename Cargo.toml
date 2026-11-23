@@ -20,9 +20,11 @@ ffmpeg-next = { version = "9.1", default-features = false, features = ["format"]
 getrandom = "0.4"
 kestrel-client = { path = "crates/kestrel-client" }
 kestrel-decode = { path = "crates/kestrel-decode" }
+kestrel-encode = { path = "crates/kestrel-encode" }
 kestrel-fec = { path = "crates/kestrel-fec" }
 kestrel-netsim = { path = "crates/kestrel-netsim" }
 kestrel-proto = { path = "crates/kestrel-proto" }
+kestrel-test-server = { path = "crates/kestrel-test-server" }
 kestrel-transport = { path = "crates/kestrel-transport" }
 nix = "0.32"
 openxr = { version = "0.22", default-features = false, features = ["loaded"] }
