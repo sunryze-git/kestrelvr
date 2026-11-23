@@ -46,6 +46,9 @@ pub struct Client {
     eyes: [EyeState; 2],
     state: State,
     generation: u64,
+    /// The failure of the current decoders, returned by every `run_frame`
+    /// until they restart.
+    decoder_failure: Option<(Eye, DecodeError)>,
     records: Vec<FrameRecord>,
     input: Vec<InputRecord>,
 }
@@ -90,6 +93,7 @@ impl Client {
             eyes: [eye(receivers.left), eye(receivers.right)],
             state: State::Connecting,
             generation: 0,
+            decoder_failure: None,
             records: Vec::new(),
             input: Vec::new(),
         })
@@ -123,7 +127,8 @@ impl Client {
     ///
     /// Returns [`Error::Closed`] once the session has ended for good, on
     /// this call and every later one. Also fails if a decoder fails in a way
-    /// a keyframe does not fix, the session uses a codec no decoder handles,
+    /// a keyframe does not fix, on this call and every later one until the
+    /// decoders restart, the session uses a codec no decoder handles,
     /// or the sink fails.
     pub fn run_frame(
         &mut self,
@@ -245,6 +250,9 @@ impl Client {
             bitrate_mode: settings.bitrate_mode.or(current.bitrate_mode),
         };
         if codec_changed {
+            for eye in &mut self.eyes {
+                eye.shown = None;
+            }
             self.start_decoders(settings.codec)?;
         }
         Ok(())
@@ -259,8 +267,15 @@ impl Client {
             None => return Ok(()),
         };
         self.stop_decoders();
+        self.decoder_failure = None;
         self.generation += 1;
         for (eye, state) in Eye::BOTH.into_iter().zip(&mut self.eyes) {
+            // A frame decoded by the previous workers must not be presented.
+            state
+                .slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
             state.worker = Some(Worker::spawn(
                 eye,
                 codec,
@@ -282,10 +297,19 @@ impl Client {
     }
 
     fn handle_reports(&mut self) -> Result<(), Error> {
+        if let Some((eye, source)) = &self.decoder_failure {
+            return Err(Error::Decoder {
+                eye: *eye,
+                source: source.clone(),
+            });
+        }
         while let Ok(report) = self.reports.try_recv() {
             match report {
                 Report::Record(record) => self.records.push(record),
-                Report::Failed(eye, source) => return Err(Error::Decoder { eye, source }),
+                Report::Failed(eye, source) => {
+                    self.decoder_failure = Some((eye, source.clone()));
+                    return Err(Error::Decoder { eye, source });
+                }
             }
         }
         Ok(())
