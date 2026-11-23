@@ -1,19 +1,15 @@
 //! Runs the client without a window, for CI and loopback tests.
 
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail};
-use kestrel_client::{Client, EyeView, FrameSink, FrameTiming, SinkError, State};
+use kestrel_client::{Client, EyeView, FrameSink, FrameTiming, SinkError};
 use kestrel_transport::XrClock;
 
+use crate::console::{self, Snapshot};
 use crate::pacer::Pacer;
 use crate::poses::DesktopPoses;
 use crate::snapshot;
-use crate::telemetry::{Interval, Telemetry};
-
-/// With `--frames`, give up after this long without a finished frame.
-const STALL_TIMEOUT: Duration = Duration::from_secs(10);
+use crate::telemetry::Telemetry;
 
 /// Presents nothing; frames count as shown at each tick.
 #[derive(Debug)]
@@ -51,95 +47,24 @@ impl FrameSink for HeadlessSink {
     }
 }
 
+impl Snapshot for HeadlessSink {
+    fn snapshot_next(&mut self, dir: PathBuf) {
+        self.snapshot = Some(dir);
+    }
+}
+
 /// Streams until the session ends or, with a frame check, until it is done.
-/// Prints a summary every second. With `snapshot`, saves the eye images
-/// shown when the check is done.
 pub fn run(
-    mut client: Client,
+    client: Client,
     clock: XrClock,
     mut poses: DesktopPoses,
-    mut telemetry: Telemetry,
-    mut snapshot: Option<PathBuf>,
+    telemetry: Telemetry,
+    snapshot: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     let mut sink = HeadlessSink {
         pacer: Pacer::new(90_000),
         clock,
         snapshot: None,
     };
-    let started = Instant::now();
-    let mut last_record = Instant::now();
-    let result = loop {
-        if let Err(error) = client.run_frame(&mut sink, &mut poses) {
-            break Err(error.into());
-        }
-        let records = client.take_records();
-        if !records.is_empty() {
-            last_record = Instant::now();
-        }
-        telemetry.add(&records)?;
-        if let Some(interval) = telemetry.summary_due(client.reassembly_stats())? {
-            println!(
-                "{}",
-                summary_line(started.elapsed(), client.state(), &interval)
-            );
-        }
-        let Some(check) = &telemetry.check else {
-            continue;
-        };
-        if check.is_done() {
-            let missing = check.missing();
-            sink.snapshot = snapshot.take();
-            if sink.snapshot.is_some()
-                && let Err(error) = client.run_frame(&mut sink, &mut poses)
-            {
-                break Err(error.into());
-            }
-            break Ok(missing);
-        }
-        if last_record.elapsed() > STALL_TIMEOUT {
-            break Err(anyhow!("no frames for {} s", STALL_TIMEOUT.as_secs()));
-        }
-    };
-    telemetry.flush(client.reassembly_stats())?;
-    let [left, right] = result?;
-    println!("missing frames: {left} left, {right} right");
-    if left + right > 0 {
-        bail!("{} frames were not decoded", left + right);
-    }
-    Ok(())
-}
-
-fn summary_line(elapsed: Duration, state: &State, interval: &Interval) -> String {
-    let summary = &interval.frames;
-    let [left, right] = interval.reassembly;
-    let state = match state {
-        State::Connecting => "connecting",
-        State::Streaming(_) => "streaming",
-        State::Reconnecting => "reconnecting",
-        State::Closed(_) => "closed",
-    };
-    let millis = |time: Option<Duration>| {
-        time.map_or_else(
-            || "-".to_owned(),
-            |time| format!("{:.1} ms", time.as_secs_f64() * 1e3),
-        )
-    };
-    format!(
-        "{:>4} s  {state:<12} {:>5.1} fps  decode {:>8}  latency {:>8}  client {:>8}  \
-         presented {}  superseded {}  missing {}  complete {}/{}  recovered {}/{}  lost {}/{}",
-        elapsed.as_secs(),
-        summary.fps,
-        millis(summary.decode),
-        millis(summary.latency),
-        millis(summary.client),
-        summary.presented,
-        summary.superseded,
-        summary.missing,
-        left.complete,
-        right.complete,
-        left.recovered,
-        right.recovered,
-        left.lost,
-        right.lost
-    )
+    console::run(client, &mut sink, &mut poses, telemetry, snapshot)
 }

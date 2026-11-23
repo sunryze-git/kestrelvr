@@ -20,7 +20,11 @@ const SYSROOT_ARCHIVE: &str = "com.valvesoftware.SteamRuntime.Sdk-arm64-steamrt4
 const SYSROOT_SHA256: &str = "3062a5a92c920e37bdcba9817a2b23a25d7da3f711a3e05ecbb51da091912657";
 const TARGET: &str = "aarch64-unknown-linux-gnu";
 const LINKER_VAR: &str = "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER";
-const PACKAGES: [&str; 1] = ["kestrel-probe"];
+/// Packages and the binaries they build.
+const PACKAGES: [(&str, &str); 2] = [
+    ("kestrel-probe", "kestrel-probe"),
+    ("kestrel-client-linux", "kestrel-client"),
+];
 
 pub fn build() -> Result<()> {
     let target_dir = target_dir();
@@ -41,24 +45,32 @@ pub fn build() -> Result<()> {
         .join("\x1f");
 
     let mut cargo = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    // The default features include the client's FFmpeg decoder, and the Steam Linux Runtime
+    // has no FFmpeg.
     cargo
-        .args(["build", "--release", "--target", TARGET])
+        .args([
+            "build",
+            "--release",
+            "--no-default-features",
+            "--target",
+            TARGET,
+        ])
         .env("CARGO_ENCODED_RUSTFLAGS", rustflags);
     if env::var_os(LINKER_VAR).is_none() {
         cargo.env(LINKER_VAR, "clang");
     }
-    for package in PACKAGES {
+    for (package, _) in PACKAGES {
         cargo.args(["--package", package]);
     }
     run(&mut cargo)?;
 
-    for package in PACKAGES {
+    for (_, binary) in PACKAGES {
         println!(
             "{}",
             target_dir
                 .join(TARGET)
                 .join("release")
-                .join(package)
+                .join(binary)
                 .display()
         );
     }

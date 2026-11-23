@@ -1006,10 +1006,12 @@ dependencies = [
 name = "kestrel-client"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "kestrel-decode",
  "kestrel-netsim",
  "kestrel-proto",
  "kestrel-transport",
+ "openxr",
  "thiserror 2.0.21",
  "tracing",
 ]

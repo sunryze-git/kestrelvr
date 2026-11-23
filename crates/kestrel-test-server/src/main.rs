@@ -59,11 +59,14 @@ fn main() -> anyhow::Result<()> {
     loop {
         let report = server.serve().context("the session failed")?;
         tracing::info!(
-            "sent {} left and {} right frames, {} keyframes; {} keyframe requests",
+            "sent {} left and {} right frames, {} keyframes; {} keyframe requests; received {} \
+             head poses and {} controller poses",
             report.frames_sent[0],
             report.frames_sent[1],
             report.keyframes.len(),
-            report.idr_requests.len()
+            report.idr_requests.len(),
+            report.head_poses,
+            report.controller_poses
         );
     }
 }

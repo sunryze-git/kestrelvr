@@ -1,0 +1,337 @@
+//! OpenXR instance, Vulkan session, swapchains and actions.
+
+use ash::vk::{self, Handle as _};
+use kestrel_proto::ViewSize;
+use kestrel_proto::control::TrackingSet;
+use kestrel_transport::XrClock;
+use openxr as xr;
+
+use super::gpu::Gpu;
+use super::input::XrPoses;
+use super::renderer::{Renderer, TARGET_FORMATS, Target, color_range};
+use super::sink::{EyeSwapchain, SinkParts, VIEW_CONFIGURATION, XrSink};
+use super::{Call as _, Error};
+
+/// How the headset is set up.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HeadsetOptions {
+    /// Create swapchains the GPU can copy from, so that
+    /// [`XrSink::capture_next_frame`] works.
+    pub capture: bool,
+}
+
+/// An OpenXR session on the headset, split into the frame sink and the pose
+/// source the [`Client`](crate::Client) drives.
+pub struct Headset {
+    pub sink: XrSink,
+    pub poses: XrPoses,
+    instance: xr::Instance,
+    system_name: String,
+    view_size: ViewSize,
+    refresh_rates_millihertz: Vec<u32>,
+    /// Declared last: the session and everything drawn with the device must
+    /// be gone before the device is destroyed.
+    _gpu: Gpu,
+}
+
+impl Headset {
+    /// Loads the OpenXR loader, checks the runtime's extensions and creates
+    /// an instance, a Vulkan session on the runtime's GPU, one swapchain per
+    /// eye and the controller actions. The session begins when the runtime
+    /// reports it ready, inside [`XrSink`]'s `wait_frame`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the loader cannot be loaded, the runtime lacks
+    /// `XR_KHR_vulkan_enable2` or `XR_KHR_convert_timespec_time`, there is no
+    /// stereo headset, or the GPU lacks what the renderer needs.
+    pub fn new(options: HeadsetOptions) -> Result<Self, Error> {
+        let instance = create_instance()?;
+        let system = instance
+            .system(xr::FormFactor::HEAD_MOUNTED_DISPLAY)
+            .call("xrGetSystem")?;
+        let system_name = instance
+            .system_properties(system)
+            .call("xrGetSystemProperties")?
+            .system_name;
+        let view_sizes = recommended_view_sizes(&instance, system)?;
+        let blend_mode = blend_mode(&instance, system)?;
+
+        let gpu = Gpu::through_openxr(&instance, system)?;
+        // SAFETY: the handles are valid, and `Headset` keeps `gpu` until the session and
+        // everything made from it are gone. Locals declared below `gpu` are dropped before it.
+        let (session, waiter, stream) =
+            unsafe { instance.create_session::<xr::Vulkan>(system, &gpu.session_create_info()) }
+                .call("xrCreateSession")?;
+
+        let format = swapchain_format(&session)?;
+        let mut usage = xr::SwapchainUsageFlags::COLOR_ATTACHMENT;
+        if options.capture {
+            usage |= xr::SwapchainUsageFlags::TRANSFER_SRC;
+        }
+        let swapchains = [
+            create_swapchain(&gpu, &session, format, usage, view_sizes[0])?,
+            create_swapchain(&gpu, &session, format, usage, view_sizes[1])?,
+        ];
+        let renderer = Renderer::new(&gpu, format)?;
+        let refresh_rates = if instance.exts().fb_display_refresh_rate.is_some() {
+            session
+                .enumerate_display_refresh_rates()
+                .call("xrEnumerateDisplayRefreshRatesFB")?
+        } else {
+            Vec::new()
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "display refresh rates are small positive numbers"
+        )]
+        let refresh_rates_millihertz = refresh_rates
+            .iter()
+            .map(|hz| (hz * 1000.0).round() as u32)
+            .collect();
+
+        let space_type = reference_space_type(&session)?;
+        let space = || {
+            session
+                .create_reference_space(space_type, xr::Posef::IDENTITY)
+                .call("xrCreateReferenceSpace")
+        };
+        let poses = XrPoses::new(&instance, &session, space()?)?;
+        let sink_space = space()?;
+        let sink = XrSink::new(SinkParts {
+            instance: instance.clone(),
+            session,
+            waiter,
+            stream,
+            space: sink_space,
+            blend_mode,
+            swapchains,
+            renderer,
+            refresh_rates,
+            capture: options.capture,
+        });
+        let (width, height) = view_sizes[0];
+        Ok(Self {
+            sink,
+            poses,
+            instance,
+            system_name,
+            view_size: ViewSize {
+                width: u16::try_from(width).unwrap_or(u16::MAX),
+                height: u16::try_from(height).unwrap_or(u16::MAX),
+            },
+            refresh_rates_millihertz,
+            _gpu: gpu,
+        })
+    }
+
+    /// The runtime's `XrTime`, through `XR_KHR_convert_timespec_time`.
+    #[must_use]
+    pub fn clock(&self) -> XrClock {
+        let instance = self.instance.clone();
+        XrClock::new(move || super::now(&instance))
+    }
+
+    /// The headset's name as the runtime reports it.
+    #[must_use]
+    pub fn system_name(&self) -> &str {
+        &self.system_name
+    }
+
+    /// The runtime's recommended render size per eye, for the server.
+    #[must_use]
+    pub fn view_size(&self) -> ViewSize {
+        self.view_size
+    }
+
+    /// The display refresh rates the runtime reports, in millihertz. Empty
+    /// without `XR_FB_display_refresh_rate`.
+    #[must_use]
+    pub fn refresh_rates_millihertz(&self) -> &[u32] {
+        &self.refresh_rates_millihertz
+    }
+
+    /// What [`XrPoses`] sends besides the head pose.
+    #[must_use]
+    pub fn tracking(&self) -> TrackingSet {
+        TrackingSet::CONTROLLER_POSE | TrackingSet::CONTROLLER_INPUT
+    }
+}
+
+impl std::fmt::Debug for Headset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Headset")
+            .field("sink", &self.sink)
+            .field("view_size", &self.view_size)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Loads the loader and creates an instance with the required extensions and
+/// the optional ones the runtime has.
+fn create_instance() -> Result<xr::Instance, Error> {
+    // SAFETY: the library found as libopenxr_loader.so.1 is the Khronos loader or a conformant
+    // replacement for it.
+    let entry =
+        unsafe { xr::Entry::load(&()) }.map_err(|error| Error::Loader(error.to_string()))?;
+    let available = entry.enumerate_extensions().map_err(|result| {
+        if result == xr::sys::Result::ERROR_RUNTIME_UNAVAILABLE {
+            Error::NoRuntime
+        } else {
+            Error::OpenXr {
+                call: "xrEnumerateInstanceExtensionProperties",
+                result,
+            }
+        }
+    })?;
+    let mut enabled = xr::ExtensionSet::default();
+    for (supported, wanted, name) in [
+        (
+            available.khr_vulkan_enable2,
+            &mut enabled.khr_vulkan_enable2,
+            "XR_KHR_vulkan_enable2",
+        ),
+        (
+            available.khr_convert_timespec_time,
+            &mut enabled.khr_convert_timespec_time,
+            "XR_KHR_convert_timespec_time",
+        ),
+    ] {
+        if !supported {
+            return Err(Error::MissingExtension(name));
+        }
+        *wanted = true;
+    }
+    enabled.fb_display_refresh_rate = available.fb_display_refresh_rate;
+    let app_info = xr::ApplicationInfo {
+        application_name: "KestrelVR",
+        engine_name: "kestrel-client",
+        api_version: xr::Version::new(1, 0, 0),
+        ..Default::default()
+    };
+    let instance = entry
+        .create_instance(&app_info, &enabled, &[], &())
+        .call("xrCreateInstance")?;
+    let properties = instance.properties().call("xrGetInstanceProperties")?;
+    tracing::info!(
+        "OpenXR runtime {} {}",
+        properties.runtime_name,
+        properties.runtime_version
+    );
+    Ok(instance)
+}
+
+/// The recommended image size of the left and right view.
+fn recommended_view_sizes(
+    instance: &xr::Instance,
+    system: xr::SystemId,
+) -> Result<[(u32, u32); 2], Error> {
+    let views = instance
+        .enumerate_view_configuration_views(system, VIEW_CONFIGURATION)
+        .call("xrEnumerateViewConfigurationViews")?;
+    let [left, right] = views.as_slice() else {
+        return Err(Error::Unsupported(format!(
+            "the headset has {} views; the client needs two",
+            views.len()
+        )));
+    };
+    Ok([left, right].map(|view| {
+        (
+            view.recommended_image_rect_width,
+            view.recommended_image_rect_height,
+        )
+    }))
+}
+
+fn blend_mode(
+    instance: &xr::Instance,
+    system: xr::SystemId,
+) -> Result<xr::EnvironmentBlendMode, Error> {
+    let modes = instance
+        .enumerate_environment_blend_modes(system, VIEW_CONFIGURATION)
+        .call("xrEnumerateEnvironmentBlendModes")?;
+    if modes.contains(&xr::EnvironmentBlendMode::OPAQUE) {
+        return Ok(xr::EnvironmentBlendMode::OPAQUE);
+    }
+    modes
+        .first()
+        .copied()
+        .ok_or_else(|| Error::Unsupported("the headset reports no blend modes".to_owned()))
+}
+
+/// `STAGE` where the runtime has one, else `LOCAL`.
+fn reference_space_type(
+    session: &xr::Session<xr::Vulkan>,
+) -> Result<xr::ReferenceSpaceType, Error> {
+    let spaces = session
+        .enumerate_reference_spaces()
+        .call("xrEnumerateReferenceSpaces")?;
+    if spaces.contains(&xr::ReferenceSpaceType::STAGE) {
+        return Ok(xr::ReferenceSpaceType::STAGE);
+    }
+    tracing::warn!("the OpenXR runtime has no STAGE space; tracking uses LOCAL");
+    Ok(xr::ReferenceSpaceType::LOCAL)
+}
+
+fn swapchain_format(session: &xr::Session<xr::Vulkan>) -> Result<vk::Format, Error> {
+    let formats = session
+        .enumerate_swapchain_formats()
+        .call("xrEnumerateSwapchainFormats")?;
+    TARGET_FORMATS
+        .into_iter()
+        .find(|format| u32::try_from(format.as_raw()).is_ok_and(|format| formats.contains(&format)))
+        .ok_or_else(|| {
+            Error::Unsupported(
+                "the OpenXR runtime offers no 8-bit RGBA or BGRA swapchain format".to_owned(),
+            )
+        })
+}
+
+fn create_swapchain(
+    gpu: &Gpu,
+    session: &xr::Session<xr::Vulkan>,
+    format: vk::Format,
+    usage: xr::SwapchainUsageFlags,
+    (width, height): (u32, u32),
+) -> Result<EyeSwapchain, Error> {
+    let swapchain = session
+        .create_swapchain(&xr::SwapchainCreateInfo {
+            create_flags: xr::SwapchainCreateFlags::EMPTY,
+            usage_flags: usage,
+            format: u32::try_from(format.as_raw()).expect("swapchain formats are positive"),
+            sample_count: 1,
+            width,
+            height,
+            face_count: 1,
+            array_size: 1,
+            mip_count: 1,
+        })
+        .call("xrCreateSwapchain")?;
+    let images = swapchain
+        .enumerate_images()
+        .call("xrEnumerateSwapchainImages")?;
+    let mut eye = EyeSwapchain {
+        swapchain,
+        targets: Vec::with_capacity(images.len()),
+        device: gpu.device.clone(),
+    };
+    for image in images {
+        let image = vk::Image::from_raw(image);
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(color_range());
+        // SAFETY: the runtime created the image on `gpu.device` with `format`. On failure,
+        // dropping `eye` destroys the views made so far.
+        let view =
+            unsafe { gpu.device.create_image_view(&view_info, None) }.call("vkCreateImageView")?;
+        eye.targets.push(Target {
+            image,
+            view,
+            extent: vk::Extent2D { width, height },
+        });
+    }
+    Ok(eye)
+}

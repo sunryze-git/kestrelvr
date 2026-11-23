@@ -1,0 +1,118 @@
+//! OpenXR mode: presents the stream in the headset through the OpenXR
+//! runtime, as on the Steam Frame, and sends its head and controller poses.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use anyhow::Context;
+use kestrel_client::xr::{self, Headset, HeadsetOptions, XrSink};
+use kestrel_client::{Client, DecoderFactory, EyeView, FrameSink, FrameTiming, SinkError};
+use kestrel_proto::control::{Capabilities, CodecSet, FecSet};
+use kestrel_transport::Eye;
+
+use crate::console::{self, Snapshot};
+use crate::snapshot;
+use crate::telemetry::Telemetry;
+use crate::{Args, client_config};
+
+/// Saves the images the sink drew into its swapchains.
+struct CapturingSink<'a> {
+    sink: &'a mut XrSink,
+    snapshot: Option<PathBuf>,
+}
+
+impl FrameSink for CapturingSink<'_> {
+    fn set_refresh_rate(&mut self, millihertz: u32) {
+        self.sink.set_refresh_rate(millihertz);
+    }
+
+    fn wait_frame(&mut self) -> Result<FrameTiming, SinkError> {
+        self.sink.wait_frame()
+    }
+
+    fn present(
+        &mut self,
+        timing: &FrameTiming,
+        eyes: [Option<EyeView<'_>>; 2],
+    ) -> Result<i64, SinkError> {
+        let composited = self.sink.present(timing, eyes)?;
+        if let Some(dir) = &self.snapshot
+            && let Some(images) = self.sink.take_capture()
+        {
+            for (eye, image) in Eye::BOTH.into_iter().zip(images) {
+                let path = snapshot::save_rgb(dir, eye, image.width, image.height, &image.rgb)?;
+                println!("saved {}", path.display());
+            }
+            self.snapshot = None;
+        }
+        Ok(composited)
+    }
+}
+
+impl Snapshot for CapturingSink<'_> {
+    fn snapshot_next(&mut self, dir: PathBuf) {
+        self.sink.capture_next_frame();
+        self.snapshot = Some(dir);
+    }
+}
+
+/// Starts the OpenXR session, then streams until the session ends or, with
+/// a frame check, until it is done. Without a frame check, the runtime ending
+/// the session is a normal exit; with one, it is an error, since the check
+/// did not finish.
+pub fn run(
+    args: &Args,
+    server: SocketAddr,
+    codecs: CodecSet,
+    decoders: DecoderFactory,
+    telemetry: Telemetry,
+) -> anyhow::Result<()> {
+    let mut headset = Headset::new(HeadsetOptions {
+        capture: args.snapshot.is_some(),
+    })
+    .context("cannot start the OpenXR session")?;
+    let mut config = client_config(
+        args,
+        server,
+        Capabilities {
+            codecs,
+            fec: FecSet::REED_SOLOMON_GF8,
+            tracking: headset.tracking(),
+        },
+        headset.view_size(),
+        headset.refresh_rates_millihertz().to_vec(),
+    );
+    config.device_name = Some(headset.system_name().to_owned());
+    config.clock = headset.clock();
+    let client = Client::connect(config, decoders).context("cannot start the client")?;
+
+    let mut sink = CapturingSink {
+        sink: &mut headset.sink,
+        snapshot: None,
+    };
+    let result = console::run(
+        client,
+        &mut sink,
+        &mut headset.poses,
+        telemetry,
+        args.snapshot.clone(),
+    );
+    tracing::info!("OpenXR frames: {}", headset.sink.counts());
+    match result {
+        Err(error) if args.frames.is_none() && session_ended(&error) => {
+            tracing::info!("the OpenXR runtime ended the session");
+            Ok(())
+        }
+        other => other,
+    }
+}
+
+/// Whether the client stopped because the runtime ended the session, which
+/// is how a user quits from the headset.
+fn session_ended(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<kestrel_client::Error>(),
+        Some(kestrel_client::Error::Sink(sink))
+            if matches!(sink.downcast_ref::<xr::Error>(), Some(xr::Error::SessionEnded))
+    )
+}

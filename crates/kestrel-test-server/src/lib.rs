@@ -108,6 +108,8 @@ pub struct Report {
     pub corrupted: Option<u32>,
     /// Head poses received.
     pub head_poses: u32,
+    /// Controller pose records received, for either hand.
+    pub controller_poses: u32,
     pub end: CloseCause,
 }
 
@@ -225,6 +227,7 @@ impl TestServer {
                 idr_requests: Vec::new(),
                 corrupted: None,
                 head_poses: 0,
+                controller_poses: 0,
                 end: CloseCause::LinkLost,
             },
         };
@@ -282,6 +285,9 @@ impl Stream<'_> {
                 ServerEvent::Input(InputRecord::HeadPose(head)) => {
                     self.head = head.pose;
                     self.report.head_poses += 1;
+                }
+                ServerEvent::Input(InputRecord::ControllerPose(_)) => {
+                    self.report.controller_poses += 1;
                 }
                 ServerEvent::IdrRequested { eye, frame_index } => {
                     tracing::info!("{eye:?} eye asked for a keyframe after frame {frame_index:?}");

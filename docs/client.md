@@ -1,6 +1,6 @@
 # Client
 
-The client is split as [architecture.md](architecture.md) section 7 describes. `kestrel-client` is the platform-independent core. `kestrel-client-linux` builds the `kestrel-client` binary, which shows the stream in a desktop window or runs headless for CI. `kestrel-test-server` streams without Monado or an OpenXR app: it encodes moving test content with `kestrel-encode` and sends it with `kestrel-transport`. The client works the same against `kestrel-session` ([session.md](session.md)).
+The client is split as [architecture.md](architecture.md) section 7 describes. `kestrel-client` is the platform-independent core. `kestrel-client-linux` builds the `kestrel-client` binary, which presents the stream in a headset through OpenXR (the Steam Frame client), shows it in a desktop window, or runs headless for CI. `kestrel-test-server` streams without Monado or an OpenXR app: it encodes moving test content with `kestrel-encode` and sends it with `kestrel-transport`. The client works the same against `kestrel-session` ([session.md](session.md)).
 
 ## Usage
 
@@ -16,8 +16,9 @@ cargo run --release -p kestrel-client-linux -- 127.0.0.1:9870 --motion
 | Flag | Effect |
 |---|---|
 | `--headless` | No window. Prints a summary line every second, with the reassembly counts of that second as left/right pairs. |
-| `--frames N` | With `--headless`: exit after the first N frames of each eye. The exit status is nonzero if any of them was not decoded. Gives up after 10 s without frames. |
-| `--snapshot DIR` | With `--frames`: save the last decoded image of each eye as `left.ppm` and `right.ppm` in `DIR`. |
+| `--openxr` | Present in the headset through the OpenXR runtime, with head and controller tracking, and print a summary line every second like `--headless`. Conflicts with `--headless` and `--motion`. |
+| `--frames N` | With `--headless` or `--openxr`: exit after the first N frames of each eye. The exit status is nonzero if any of them was not decoded. Gives up after 10 s without frames. |
+| `--snapshot DIR` | With `--frames`: save the last decoded image of each eye as `left.ppm` and `right.ppm` in `DIR`. With `--openxr`, the images are read back from the swapchains. |
 | `--stats-json FILE` | One JSON object per frame and eye (JSON Lines): outcome, keyframe flag, the server's display time and the client stage times, all as `XrTime` nanoseconds. Readers must skip lines without an `"eye"` key. Every second and at exit, one such line holds the reassembly counts so far: `{"reassembly":{"left":{"complete":…,"lost":…,"recovered":…},"right":{…}}}`. |
 | `--motion` | Turn the head 0.35 rad to each side over 8 s instead of holding it still. |
 | `--udp-port PORT` | Bind this local UDP port instead of a free one. |
@@ -49,6 +50,25 @@ Every frame index of each eye gets one `FrameRecord`, which the application take
 `Client::reassembly_stats` returns the transport's counts per eye since the client started: frames rebuilt from data shards alone (`complete`), frames rebuilt with at least one block recovered from parity (`recovered`), and frames never rebuilt (`lost`: still incomplete at the 100 ms frame deadline, overtaken by a newer frame that completed first, or not a single shard received). A frame counts when it is rebuilt, even if the transport then drops it while the eye waits for a keyframe.
 
 Latency is the display time of the presentation minus the display time the server put in the frame metadata. The test server stamps frames with the time it captured them, so with it this is capture to display. A server that predicts the display time ahead of capture lowers the number, to the prediction error in the ideal case.
+
+## OpenXR
+
+The `openxr` feature of `kestrel-client` adds the `xr` module, which `kestrel-client --openxr` uses. The OpenXR loader and Vulkan are loaded at run time, so building needs no native libraries.
+
+`xr::Headset::new` loads `libopenxr_loader.so.1`, creates an instance and a Vulkan session on the runtime's GPU and reports what the client sends in `Hello`: the recommended view size, the display refresh rates from `XR_FB_display_refresh_rate` (empty where the runtime lacks it), the tracking it supports and the runtime's clock. It requires `XR_KHR_vulkan_enable2` and `XR_KHR_convert_timespec_time`. Tracking uses the `STAGE` reference space where the runtime has one, else `LOCAL`.
+
+- `XrSink` is the `FrameSink`. `wait_frame` handles session events, calls `xrWaitFrame` and `xrBeginFrame`, and returns the predicted display time. `present` uploads each eye's decoded picture, draws it into that eye's swapchain and calls `xrEndFrame` with a projection layer that carries the pose and field of view from the frame metadata, so the runtime reprojects to the latest head pose. It ends the frame without layers when the runtime asks not to render, when an eye has no picture yet, or when the metadata's pose or field of view is not usable (a non-finite position, an orientation whose length is not within 0.01 of 1, or field of view angles that are out of range or not ordered). The session ending, from the runtime or a lost instance, makes `wait_frame` return `xr::Error::SessionEnded`; with `--openxr` and no `--frames`, the client exits normally then.
+- `XrPoses` is the `PoseSource`. It locates the head, and the grip and aim poses of both controllers, with their velocities and the Oculus Touch buttons, triggers and thumbsticks, at the predicted display time.
+
+Only 8-bit RGBA and BGRA swapchain formats are supported.
+
+`kestrel-client-linux` has an `ffmpeg` feature, on by default, for the libavcodec software decoder. Without it, the binary has no video decoder and exits with an error at start. `cargo xtask frame-build` builds `kestrel-client` without it for the Steam Frame ([frame.md](frame.md)).
+
+`crates/kestrel-client-linux/tests/openxr.rs` runs `kestrel-client --openxr --frames 60` against `kestrel-test-server` with Monado's service, a simulated headset and the null compositor as the runtime. It checks that head and controller poses reach the server and that the left and right eye images read back from the swapchains differ in tint as the test server's do. It needs a GPU with Vulkan Video H.265 encode and `monado-service`, so it is ignored by default:
+
+```sh
+nix develop --command cargo nextest run -p kestrel-client-linux --run-ignored only -E 'binary(openxr)'
+```
 
 ## Desktop window
 
@@ -85,7 +105,7 @@ Headless against the test server on loopback, release build: 90 presented frames
 
 ## Not done
 
-- OpenXR sink and pose source, and the Android and Frame binaries.
+- The Android binary, and a run of the Frame binary on a Frame.
 - Controller poses and input on the desktop; haptics are received and ignored.
 - `SettingsRequest` from the client.
 - Zero-copy GPU presentation of dmabuf and `AHardwareBuffer` frames; the window shows only CPU frames.
