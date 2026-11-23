@@ -1,7 +1,7 @@
 [package]
 name = "kestrel-client-linux"
 version = "0.1.0"
-description = "KestrelVR client for Linux: a desktop window or headless runner for development and CI"
+description = "KestrelVR client for Linux: an OpenXR client for the Steam Frame, and a desktop window or headless runner for development and CI"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -11,12 +11,18 @@ publish.workspace = true
 name = "kestrel-client"
 path = "src/main.rs"
 
+[features]
+default = ["ffmpeg"]
+# Software decoding with libavcodec, for the desktop. The Steam Frame build
+# leaves it out, since the Steam Linux Runtime has no FFmpeg.
+ffmpeg = ["kestrel-decode/ffmpeg"]
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
 font8x8.workspace = true
-kestrel-client.workspace = true
-kestrel-decode = { workspace = true, features = ["ffmpeg"] }
+kestrel-client = { workspace = true, features = ["openxr"] }
+kestrel-decode.workspace = true
 kestrel-proto.workspace = true
 kestrel-transport.workspace = true
 rayon.workspace = true

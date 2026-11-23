@@ -8,7 +8,7 @@ The Frame runs native Linux arm64 programs inside Steam Linux Runtime 4 (SLR4). 
 nix develop --command cargo xtask frame-build
 ```
 
-The first run downloads the pinned SDK sysroot (775 MB, 2.5 GB unpacked) from `repo.steampowered.com` into `target/steamrt4-sdk-arm64/`, checks its SHA-256 and unpacks it. Later runs reuse it. The command prints the path of each binary, currently `target/aarch64-unknown-linux-gnu/release/kestrel-probe`.
+The first run downloads the pinned SDK sysroot (775 MB, 2.5 GB unpacked) from `repo.steampowered.com` into `target/steamrt4-sdk-arm64/`, checks its SHA-256 and unpacks it. Later runs reuse it. The command builds with `--no-default-features`, which leaves out the client's FFmpeg decoder, since the SLR4 has no FFmpeg. It prints the path of each binary, currently `target/aarch64-unknown-linux-gnu/release/kestrel-probe` and `target/aarch64-unknown-linux-gnu/release/kestrel-client`.
 
 Outside the Nix shell, the build needs `curl`, `sha256sum`, `tar`, an unwrapped `clang`, `ld.lld` and the `aarch64-unknown-linux-gnu` Rust target. Set `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER` if `clang` on `PATH` is a wrapper that adds host library paths, as the Nix one does.
 
@@ -19,6 +19,10 @@ WiVRn builds its Frame client inside the `registry.gitlab.steamos.cloud/steamrt/
 ### OpenXR loader
 
 The SLR4 arm64 SDK and Platform runtime ship only the shared Khronos loader, `libopenxr_loader.so.1` (Debian package `libopenxr-loader1` 1.1.47), and no static `libopenxr_loader.a`. SteamOS outside the container has no loader on the library path ([WiVRn #1130](https://github.com/WiVRn/WiVRn/pull/1130)). Binaries therefore load `libopenxr_loader.so.1` at run time (the `openxr` crate's `loaded` feature) and get OpenXR only when started inside SLR4. Vulkan is loaded the same way from `libvulkan.so.1`.
+
+## Run the client on the Frame
+
+`kestrel-client` is the client of [client.md](client.md). Start it inside SLR4 like the probe, with `--openxr` and the server's address as launch options, for example `%command% --openxr 192.168.1.20:9870`. It has no video decoder in this build, so it cannot show a stream yet; it has not been run on a Frame.
 
 ## Run the probe on the Frame
 
