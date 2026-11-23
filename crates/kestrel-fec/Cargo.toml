@@ -1,0 +1,23 @@
+[package]
+name = "kestrel-fec"
+version = "0.0.0"
+description = "Systematic Reed-Solomon FEC over video frames"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+reed-solomon-simd.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+
+[[bench]]
+name = "throughput"
+harness = false
+
+[lints]
+workspace = true
