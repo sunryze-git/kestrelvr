@@ -1,7 +1,6 @@
 //! The network side: the transport session of the headset being streamed to
 //! and the thread that applies its events.
 
-use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroI64;
 use std::ops::ControlFlow;
@@ -21,7 +20,7 @@ use kestrel_proto::input::InputRecord;
 use kestrel_proto::{DEFAULT_PORT, ViewSize};
 use kestrel_transport::{
     ClockOffset, CloseCause, Error, Eye, Incoming, Server, ServerConfig, ServerEvent, ServerKeys,
-    ServerSession, keys, monotonic_ns, pair_in_terminal,
+    ServerSession, keys, monotonic_ns, spawn_terminal_pairing,
 };
 use tracing::{info, warn};
 
@@ -93,14 +92,7 @@ fn bind_with(args: &Args, keys: ServerKeys) -> Result<Server> {
     }
     if args.pair {
         let requests = server.accept_pairing();
-        thread::Builder::new()
-            .name("kestrel-pairing".into())
-            .spawn(move || {
-                if let Err(error) = pair_in_terminal(&requests, io::stdin().lock(), io::stdout()) {
-                    warn!("pairing stopped: {error}");
-                }
-            })
-            .context("cannot start the pairing thread")?;
+        spawn_terminal_pairing(requests).context("cannot start the pairing thread")?;
         info!("pairing is on; the code is read from standard input");
     }
     Ok(server)

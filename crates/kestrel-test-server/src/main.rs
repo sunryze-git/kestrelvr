@@ -1,14 +1,12 @@
 //! `kestrel-test-server`: streams moving test content to KestrelVR clients,
 //! one at a time, until interrupted.
 
-use std::io;
 use std::net::SocketAddr;
-use std::thread;
 
 use anyhow::Context;
 use clap::Parser;
 use kestrel_test_server::{Config, TestServer};
-use kestrel_transport::{ServerKeys, keys, pair_in_terminal};
+use kestrel_transport::{ServerKeys, keys, spawn_terminal_pairing};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -60,14 +58,7 @@ fn main() -> anyhow::Result<()> {
     let mut server = TestServer::bind(config).context("cannot start the test server")?;
     if args.pair {
         let requests = server.accept_pairing();
-        thread::Builder::new()
-            .name("kestrel-pairing".into())
-            .spawn(move || {
-                if let Err(error) = pair_in_terminal(&requests, io::stdin().lock(), io::stdout()) {
-                    tracing::warn!("pairing stopped: {error}");
-                }
-            })
-            .context("cannot start the pairing thread")?;
+        spawn_terminal_pairing(requests).context("cannot start the pairing thread")?;
     }
     tracing::info!(
         "listening on {} (UDP {})",

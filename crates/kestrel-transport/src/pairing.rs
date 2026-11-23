@@ -6,6 +6,7 @@ use std::io::{self, BufRead, Write};
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::mpsc::{Receiver, SyncSender};
+use std::thread;
 
 use chacha20poly1305::aead::AeadInOut;
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce, Tag};
@@ -302,6 +303,23 @@ impl PairingRequest {
             .recv()
             .unwrap_or(Err(PairingError::Disconnected))
     }
+}
+
+/// Runs [`pair_in_terminal`] on a thread that reads standard input and
+/// writes to standard output. A failure is logged.
+///
+/// # Errors
+///
+/// Fails if the thread cannot start.
+pub fn spawn_terminal_pairing(requests: Receiver<PairingRequest>) -> io::Result<()> {
+    thread::Builder::new()
+        .name("kestrel-pairing".into())
+        .spawn(move || {
+            if let Err(error) = pair_in_terminal(&requests, io::stdin().lock(), io::stdout()) {
+                tracing::warn!("pairing stopped: {error}");
+            }
+        })
+        .map(drop)
 }
 
 /// Answers pairing requests in a terminal: for each request, writes a

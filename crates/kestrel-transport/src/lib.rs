@@ -46,7 +46,10 @@ pub use client::{Client, ClientConfig, ClientEvent, ClientReceivers, SessionInfo
 pub use clock::ClockOffset;
 pub use error::{CloseCause, Error};
 pub use keys::{ClientKeys, PublicKey, ServerKeys};
-pub use pairing::{InvalidCode, PairingCode, PairingError, PairingRequest, pair_in_terminal};
+pub use pairing::{
+    InvalidCode, PairingCode, PairingError, PairingRequest, pair_in_terminal,
+    spawn_terminal_pairing,
+};
 pub use reassembly::{ReassemblyStats, ReceivedFrame};
 pub use server::{Incoming, Server, ServerConfig, ServerEvent, ServerSession};
 pub use time::{XrClock, monotonic_ns};
