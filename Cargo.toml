@@ -18,9 +18,13 @@ cxx = "1.0"
 fastrand = "2.5"
 ffmpeg-next = { version = "9.1", default-features = false, features = ["format"] }
 getrandom = "0.4"
+glam = "0.34"
+kestrel-encode = { path = "crates/kestrel-encode" }
 kestrel-fec = { path = "crates/kestrel-fec" }
 kestrel-netsim = { path = "crates/kestrel-netsim" }
 kestrel-proto = { path = "crates/kestrel-proto" }
+kestrel-transport = { path = "crates/kestrel-transport" }
+libc = "0.2"
 nix = "0.32"
 openxr = { version = "0.22", default-features = false, features = ["loaded"] }
 proptest = "1.12"

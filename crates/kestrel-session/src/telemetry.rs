@@ -1,0 +1,250 @@
+//! Per-frame stage timestamps and a periodic latency summary in the log.
+
+use std::fmt;
+use std::time::Duration;
+
+use kestrel_transport::Eye;
+use tracing::info;
+
+/// How often the summary is logged.
+const REPORT_INTERVAL_NS: u64 = 5_000_000_000;
+
+/// Sent frames remembered per eye, to match client feedback by frame index.
+/// Feedback arrives within a few frames, so this covers well over a second.
+const SENT_FRAMES: usize = 256;
+
+/// Samples per series that fit a window without growing: both eyes at 120 Hz.
+const WINDOW_SAMPLES: usize = 2 * 120 * 5;
+
+/// When one eye of one frame passed each server stage, on the monotonic
+/// clock in nanoseconds.
+#[derive(Debug, Clone, Copy)]
+pub struct EyeFrame {
+    pub eye: Eye,
+    pub frame_index: u32,
+    /// Monado handed the frame to the session.
+    pub commit_ns: u64,
+    pub encode_start_ns: u64,
+    pub encode_end_ns: u64,
+    /// The last datagram of the frame was sent.
+    pub send_done_ns: u64,
+    /// GPU time of the encode, if the queue has timestamps.
+    pub gpu_encode: Option<Duration>,
+    pub bytes: usize,
+}
+
+/// Collects stage times and logs their percentiles every five seconds.
+#[derive(Debug)]
+pub struct Telemetry {
+    window_start_ns: u64,
+    frames: u32,
+    bytes: u64,
+    commit_to_encode: Vec<u64>,
+    encode: [Vec<u64>; 2],
+    gpu_encode: Vec<u64>,
+    send: Vec<u64>,
+    commit_to_sent: Vec<u64>,
+    commit_to_received: Vec<u64>,
+    commit_to_decoded: Vec<u64>,
+    /// Frame index and commit time of recently sent frames, a ring per eye.
+    sent: [[Option<(u32, u64)>; SENT_FRAMES]; 2],
+}
+
+impl Telemetry {
+    #[must_use]
+    pub fn new(now_ns: u64) -> Self {
+        let samples = || Vec::with_capacity(WINDOW_SAMPLES);
+        Self {
+            window_start_ns: now_ns,
+            frames: 0,
+            bytes: 0,
+            commit_to_encode: samples(),
+            encode: [samples(), samples()],
+            gpu_encode: samples(),
+            send: samples(),
+            commit_to_sent: samples(),
+            commit_to_received: samples(),
+            commit_to_decoded: samples(),
+            sent: [[None; SENT_FRAMES]; 2],
+        }
+    }
+
+    pub fn record(&mut self, frame: &EyeFrame) {
+        let eye = frame.eye as usize;
+        if frame.eye == Eye::Left {
+            self.frames += 1;
+        }
+        self.bytes += frame.bytes as u64;
+        self.commit_to_encode
+            .push(frame.encode_start_ns.saturating_sub(frame.commit_ns));
+        self.encode[eye].push(frame.encode_end_ns.saturating_sub(frame.encode_start_ns));
+        if let Some(gpu) = frame.gpu_encode {
+            self.gpu_encode
+                .push(u64::try_from(gpu.as_nanos()).unwrap_or(u64::MAX));
+        }
+        self.send
+            .push(frame.send_done_ns.saturating_sub(frame.encode_end_ns));
+        self.commit_to_sent
+            .push(frame.send_done_ns.saturating_sub(frame.commit_ns));
+
+        self.sent[eye][frame.frame_index as usize % SENT_FRAMES] =
+            Some((frame.frame_index, frame.commit_ns));
+    }
+
+    /// Records when the client reassembled a frame, from its feedback,
+    /// converted to server time.
+    pub fn record_received(&mut self, eye: Eye, frame_index: u32, at_ns: u64) {
+        if let Some(commit_ns) = self.commit_ns(eye, frame_index) {
+            self.commit_to_received
+                .push(at_ns.saturating_sub(commit_ns));
+        }
+    }
+
+    /// Records when the client finished decoding a frame, in server time.
+    pub fn record_decoded(&mut self, eye: Eye, frame_index: u32, at_ns: u64) {
+        if let Some(commit_ns) = self.commit_ns(eye, frame_index) {
+            self.commit_to_decoded.push(at_ns.saturating_sub(commit_ns));
+        }
+    }
+
+    fn commit_ns(&self, eye: Eye, frame_index: u32) -> Option<u64> {
+        self.sent[eye as usize][frame_index as usize % SENT_FRAMES]
+            .filter(|(index, _)| *index == frame_index)
+            .map(|(_, commit_ns)| commit_ns)
+    }
+
+    /// Logs the summary and starts a new window once five seconds have
+    /// passed since the last one.
+    pub fn report_if_due(&mut self, now_ns: u64) {
+        let elapsed_ns = now_ns.saturating_sub(self.window_start_ns);
+        if elapsed_ns < REPORT_INTERVAL_NS {
+            return;
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "frame counts and byte totals over five seconds fit an f64"
+        )]
+        let (fps, mbps) = {
+            let seconds = elapsed_ns as f64 / 1e9;
+            (
+                f64::from(self.frames) / seconds,
+                self.bytes as f64 * 8.0 / seconds / 1e6,
+            )
+        };
+        info!(
+            fps = format_args!("{fps:.1}"),
+            mbit_per_s = format_args!("{mbps:.2}"),
+            commit_to_encode = %Percentiles::of(&mut self.commit_to_encode),
+            encode_left = %Percentiles::of(&mut self.encode[0]),
+            encode_right = %Percentiles::of(&mut self.encode[1]),
+            gpu_encode = %Percentiles::of(&mut self.gpu_encode),
+            send = %Percentiles::of(&mut self.send),
+            commit_to_sent = %Percentiles::of(&mut self.commit_to_sent),
+            commit_to_received = %Percentiles::of(&mut self.commit_to_received),
+            commit_to_decoded = %Percentiles::of(&mut self.commit_to_decoded),
+            "stream timing, p50/p99 in ms"
+        );
+        self.window_start_ns = now_ns;
+        self.frames = 0;
+        self.bytes = 0;
+        let [left, right] = &mut self.encode;
+        for series in [
+            &mut self.commit_to_encode,
+            left,
+            right,
+            &mut self.gpu_encode,
+            &mut self.send,
+            &mut self.commit_to_sent,
+            &mut self.commit_to_received,
+            &mut self.commit_to_decoded,
+        ] {
+            series.clear();
+        }
+    }
+}
+
+/// p50 and p99 of a set of nanosecond durations.
+#[derive(Debug, PartialEq)]
+struct Percentiles(Option<(u64, u64)>);
+
+impl Percentiles {
+    fn of(samples: &mut [u64]) -> Self {
+        samples.sort_unstable();
+        let at = |percent: usize| samples[(samples.len() - 1) * percent / 100];
+        Self((!samples.is_empty()).then(|| (at(50), at(99))))
+    }
+}
+
+impl fmt::Display for Percentiles {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "durations below an hour are exact enough in an f64"
+    )]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some((p50, p99)) => write!(f, "{:.2}/{:.2}", p50 as f64 / 1e6, p99 as f64 / 1e6),
+            None => f.write_str("-"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(eye: Eye, frame_index: u32, commit_ns: u64) -> EyeFrame {
+        EyeFrame {
+            eye,
+            frame_index,
+            commit_ns,
+            encode_start_ns: commit_ns + 100_000,
+            encode_end_ns: commit_ns + 2_000_000,
+            send_done_ns: commit_ns + 2_500_000,
+            gpu_encode: Some(Duration::from_micros(1500)),
+            bytes: 10_000,
+        }
+    }
+
+    #[test]
+    fn percentiles_pick_the_nearest_rank_below() {
+        let mut samples: Vec<u64> = (1..=100).rev().collect();
+        assert_eq!(Percentiles::of(&mut samples), Percentiles(Some((50, 99))));
+        assert_eq!(Percentiles::of(&mut [7]), Percentiles(Some((7, 7))));
+        assert_eq!(Percentiles::of(&mut []).to_string(), "-");
+        assert_eq!(
+            Percentiles(Some((1_500_000, 12_250_000))).to_string(),
+            "1.50/12.25"
+        );
+    }
+
+    #[test]
+    fn feedback_is_matched_to_the_commit_of_its_frame_and_eye() {
+        let mut telemetry = Telemetry::new(0);
+        telemetry.record(&frame(Eye::Left, 7, 1_000_000));
+        telemetry.record(&frame(Eye::Right, 7, 1_200_000));
+        telemetry.record_decoded(Eye::Right, 7, 9_200_000);
+        telemetry.record_received(Eye::Left, 7, 4_000_000);
+        // Unknown and overwritten frame indexes are ignored.
+        telemetry.record_decoded(Eye::Left, 8, 9_000_000);
+        let wrapped = 7 + u32::try_from(SENT_FRAMES).unwrap();
+        telemetry.record(&frame(Eye::Left, wrapped, 2_000_000));
+        telemetry.record_decoded(Eye::Left, 7, 9_000_000);
+
+        assert_eq!(telemetry.commit_to_decoded, [8_000_000]);
+        assert_eq!(telemetry.commit_to_received, [3_000_000]);
+        assert_eq!(telemetry.frames, 2);
+    }
+
+    #[test]
+    fn report_starts_a_new_window_but_keeps_sent_frames() {
+        let mut telemetry = Telemetry::new(0);
+        telemetry.record(&frame(Eye::Left, 1, 1_000_000));
+        telemetry.report_if_due(REPORT_INTERVAL_NS - 1);
+        assert_eq!(telemetry.frames, 1);
+        telemetry.report_if_due(REPORT_INTERVAL_NS);
+        assert_eq!(telemetry.frames, 0);
+        assert_eq!(telemetry.commit_to_sent, Vec::<u64>::new());
+        telemetry.record_decoded(Eye::Left, 1, 5_000_000);
+        assert_eq!(telemetry.commit_to_decoded, [4_000_000]);
+    }
+}

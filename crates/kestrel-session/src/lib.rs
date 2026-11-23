@@ -4,18 +4,40 @@
 //! library and calls it through the `cxx` bridge below.
 
 use std::io::{self, IsTerminal};
+use std::sync::{Mutex, PoisonError};
 
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::EnvFilter;
 
+pub mod pose;
+pub mod telemetry;
+pub mod vulkan;
+
+use pose::PoseHistory;
+
 #[cxx::bridge(namespace = "kestrel")]
-mod ffi {
+pub(crate) mod ffi {
     /// A pose in Monado's tracking space: Y up, -Z forward, meters.
     #[derive(Debug, PartialEq)]
     struct Pose {
         /// Unit quaternion as `[x, y, z, w]`.
         orientation: [f32; 4],
         position: [f32; 3],
+    }
+
+    /// The Vulkan handles Monado's `vk_init_from_given` takes. Handles are
+    /// the raw 64-bit values.
+    #[derive(Debug)]
+    struct VulkanDevice {
+        get_instance_proc_addr: usize,
+        instance: u64,
+        physical_device: u64,
+        device: u64,
+        api_version: u32,
+        main_queue_family: u32,
+        external_fence_fd: bool,
+        external_semaphore_fd: bool,
+        device_uuid: [u8; 16],
     }
 
     extern "Rust" {
@@ -30,9 +52,8 @@ mod ffi {
     }
 }
 
-/// Eye height above the stage origin of the stationary head.
-/// `server/monado/instance.cpp` uses the same value for the LOCAL space offset.
-const STANDING_EYE_HEIGHT_M: f32 = 1.6;
+/// Head poses the headset reported, behind the lock Monado's threads share.
+static HEAD_POSES: Mutex<PoseHistory> = Mutex::new(PoseHistory::new());
 
 fn start_session() {
     let filter = EnvFilter::builder()
@@ -49,24 +70,12 @@ fn start_session() {
 }
 
 fn predicted_head_pose(at_timestamp_ns: i64) -> ffi::Pose {
-    tracing::trace!(at_timestamp_ns, "head pose query");
+    let pose = HEAD_POSES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .predict(at_timestamp_ns);
     ffi::Pose {
-        orientation: [0.0, 0.0, 0.0, 1.0],
-        position: [0.0, STANDING_EYE_HEIGHT_M, 0.0],
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn head_is_stationary_at_standing_height() {
-        let first = predicted_head_pose(0);
-        let later = predicted_head_pose(1_000_000_000);
-        assert_eq!(first, later);
-        assert!((first.position[1] - STANDING_EYE_HEIGHT_M).abs() < f32::EPSILON);
-        let norm: f32 = first.orientation.iter().map(|c| c * c).sum();
-        assert!((norm - 1.0).abs() < f32::EPSILON);
+        orientation: pose.orientation,
+        position: pose.position,
     }
 }
