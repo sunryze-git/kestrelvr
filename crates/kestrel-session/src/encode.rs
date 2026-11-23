@@ -2,8 +2,8 @@
 //! reports when the GPU is done with the swapchain image, and then sends the
 //! bitstream.
 
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
 
 use anyhow::{Context, Result, bail};
@@ -11,7 +11,7 @@ use ash::vk::{self, Handle as _};
 use kestrel_encode::{Device, Encoder, FrameType, InputImage};
 use kestrel_proto::frame::{FrameFlags, FrameMetadata};
 use kestrel_proto::{Fov, Pose};
-use kestrel_transport::{Eye, monotonic_ns};
+use kestrel_transport::{Eye, ServerSession, monotonic_ns};
 use tracing::warn;
 
 use crate::ffi;
@@ -64,6 +64,7 @@ impl EyeEncoders {
                 eye,
                 encoder,
                 stream: Arc::clone(stream),
+                sent_to: Weak::new(),
                 gpu_done: gpu_done_sender,
             };
             let handle = thread::Builder::new()
@@ -161,15 +162,20 @@ struct Worker {
     eye: Eye,
     encoder: Encoder,
     stream: Arc<Stream>,
+    /// The session of the last frame. A new session starts with a keyframe.
+    sent_to: Weak<ServerSession>,
     gpu_done: SyncSender<()>,
 }
 
 impl Worker {
     fn run(mut self, jobs: &Receiver<Job>) {
         for job in jobs {
-            if self.stream.take_keyframe_request(self.eye) {
+            let session = self.stream.session();
+            let new_session = !Weak::ptr_eq(&self.sent_to, &Arc::downgrade(&session));
+            if self.stream.take_keyframe_request(self.eye) || new_session {
                 self.encoder.request_idr();
             }
+            self.sent_to = Arc::downgrade(&session);
             let encode_start_ns = monotonic_ns();
             // SAFETY: the compositor passes a live swapchain image of the
             // session's device, created with SAMPLED usage, in the layout it
@@ -181,7 +187,7 @@ impl Worker {
             let encode_end_ns = monotonic_ns();
             let _ = self.gpu_done.send(());
             match result {
-                Ok(frame) => self.send(&job, &frame, encode_start_ns, encode_end_ns),
+                Ok(frame) => self.send(&session, &job, &frame, encode_start_ns, encode_end_ns),
                 Err(error) => warn!("cannot encode the {:?} eye: {error}", self.eye),
             }
         }
@@ -189,13 +195,18 @@ impl Worker {
 
     fn send(
         &self,
+        session: &ServerSession,
         job: &Job,
         frame: &kestrel_encode::EncodedFrame,
         encode_start_ns: u64,
         encode_end_ns: u64,
     ) {
         let metadata = FrameMetadata {
-            display_time: self.stream.to_xr_time(job.display_time_ns),
+            display_time: session
+                .clock_offset()
+                .map_or(job.display_time_ns.cast_signed(), |clock| {
+                    clock.to_xr_time(job.display_time_ns)
+                }),
             view_pose: job.pose,
             fov: job.fov,
             flags: if frame.frame_type == FrameType::Idr {
@@ -204,11 +215,7 @@ impl Worker {
                 FrameFlags::empty()
             },
         };
-        match self
-            .stream
-            .session()
-            .send_frame(self.eye, &metadata, &frame.data)
-        {
+        match session.send_frame(self.eye, &metadata, &frame.data) {
             Ok(frame_index) => self.stream.telemetry().record(&EyeFrame {
                 eye: self.eye,
                 frame_index,

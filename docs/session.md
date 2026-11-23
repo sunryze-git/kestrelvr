@@ -45,7 +45,8 @@ A `hello_xr` run with the Khronos validation layer and synchronization validatio
 - `IdrRequested` makes that eye's next frame an IDR picture; `Resumed` does so for both eyes.
 - `LinkLost` pauses encoding: `submit_frame` returns at once until `Resumed`.
 - `FrameTimes` feedback goes into the telemetry.
-- `Closed` sends SIGTERM to the process. Monado's main loop exits and destroys the compositor, which calls `end_session`: the encoder threads stop, the Vulkan device is destroyed, and the stream closes. When Monado stops first, on SIGTERM or SIGINT, `end_session` closes the stream and the headset receives `Close`.
+- `Closed(Replaced)` means a headset without the session's token connected during the grace period ([protocol.md](protocol.md) section 4.8), for example a restarted client process. The session accepts it with the first headset's settings, since Monado's HMD keeps that eye size and refresh rate, and streams to it; Monado and the apps keep running. Each encoder makes its first frame for the new headset an IDR picture.
+- Any other `Closed` sends SIGTERM to the process. Monado's main loop exits and destroys the compositor, which calls `end_session`: the encoder threads stop, the Vulkan device is destroyed, and the stream closes. When Monado stops first, on SIGTERM or SIGINT, `end_session` closes the stream and the headset receives `Close`.
 
 Every bridge function catches panics and returns them as errors. The C++ layer catches `rust::Error` and logs it; `submit_frame` errors are logged once.
 
@@ -105,5 +106,5 @@ RADV exposes one encode queue, so the eyes share it and encode one after the oth
 - Controllers and input, haptics, `SettingsRequested`, and bitrate changes while streaming.
 - After `Error::Timeout` the encoder's GPU work may still read the image, but `layer_commit` releases it anyway.
 - The process blocks in `xrt_instance_create` until a headset connects. Monado installs its signal handlers after that, so SIGTERM during the wait ends the process without cleanup.
-- A session serves one connection: when the stream closes, the whole process stops. `kestrel-server` spawning sessions and owning the listening sockets is not done.
+- A session serves one headset at a time and stops when the headset sends `Close` or the grace period runs out. `kestrel-server` spawning sessions and owning the listening sockets is not done.
 - Pausing the desktop client with SIGSTOP for 4 s and resuming it brings the session back (`Resumed`, keyframes sent), but the client then counts every frame as missing. `kestrel-test-server` shows the same, so the fault is on the client or transport side. A TCP cut, as in the client's loopback test, recovers.

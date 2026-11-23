@@ -10,8 +10,10 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result, anyhow};
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
 use tracing::level_filters::LevelFilter;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 mod encode;
@@ -21,7 +23,6 @@ pub mod telemetry;
 pub mod vulkan;
 
 use encode::EyeEncoders;
-use kestrel_transport::Server;
 use pose::PoseHistory;
 use stream::Stream;
 use vulkan::{MonadoQueueLock, Vulkan};
@@ -143,25 +144,23 @@ static HEAD_POSES: Mutex<PoseHistory> = Mutex::new(PoseHistory::new());
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
 /// Everything the session owns. Fields drop in order: the encoders before
-/// the device they run on, and the stream before its server.
+/// the device they run on.
 #[derive(Debug)]
 struct Session {
     encoders: Option<EyeEncoders>,
     vulkan: Option<Vulkan>,
     stream: Arc<Stream>,
-    _server: Server,
 }
 
 fn start_session() -> Result<ffi::StreamConfig> {
     init_logging();
     guarded(|| {
-        let (stream, server) = Stream::start()?;
+        let stream = Stream::start(stream::bind()?, stop_monado)?;
         let config = stream.config();
         *session() = Some(Session {
             encoders: None,
             vulkan: None,
             stream: Arc::new(stream),
-            _server: server,
         });
         Ok(config)
     })
@@ -236,6 +235,14 @@ fn end_session() {
     });
     if let Err(error) = ended {
         error!("{error:#}");
+    }
+}
+
+/// Asks Monado's IPC main loop to stop: its SIGTERM handler sets a flag that
+/// the loop polls.
+fn stop_monado() {
+    if let Err(error) = kill(Pid::this(), Signal::SIGTERM) {
+        warn!("cannot stop the session with SIGTERM: {error}");
     }
 }
 

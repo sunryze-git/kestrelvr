@@ -1106,6 +1106,7 @@ dependencies = [
  "cxx",
  "glam",
  "kestrel-encode",
+ "kestrel-netsim",
  "kestrel-proto",
  "kestrel-transport",
  "libc",
