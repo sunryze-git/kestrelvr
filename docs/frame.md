@@ -1,0 +1,43 @@
+# Steam Frame builds
+
+The Frame runs native Linux arm64 programs inside Steam Linux Runtime 4 (SLR4). KestrelVR builds them on an x86_64 Linux host by cross-compiling against the SLR4 arm64 SDK sysroot.
+
+## Build
+
+```sh
+nix develop --command cargo xtask frame-build
+```
+
+The first run downloads the pinned SDK sysroot (775 MB, 2.5 GB unpacked) from `repo.steampowered.com` into `target/steamrt4-sdk-arm64/`, checks its SHA-256 and unpacks it. Later runs reuse it. The command prints the path of each binary, currently `target/aarch64-unknown-linux-gnu/release/kestrel-probe`.
+
+Outside the Nix shell, the build needs `curl`, `sha256sum`, `tar`, an unwrapped `clang`, `ld.lld` and the `aarch64-unknown-linux-gnu` Rust target. Set `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER` if `clang` on `PATH` is a wrapper that adds host library paths, as the Nix one does.
+
+### Why a sysroot instead of the SDK container
+
+WiVRn builds its Frame client inside the `registry.gitlab.steamos.cloud/steamrt/steamrt4/sdk/arm64` image on an arm64 CI runner. That image is the same sysroot tarball plus a sudoers file (see the image's `.Dockerfile` next to the tarball). On an x86_64 host that container needs qemu-user registered with binfmt_misc, which needs root, and runs the whole compiler under emulation. Linking against the unpacked sysroot gives the same glibc (2.41) and libraries without either.
+
+### OpenXR loader
+
+The SLR4 arm64 SDK and Platform runtime ship only the shared Khronos loader, `libopenxr_loader.so.1` (Debian package `libopenxr-loader1` 1.1.47), and no static `libopenxr_loader.a`. SteamOS outside the container has no loader on the library path ([WiVRn #1130](https://github.com/WiVRn/WiVRn/pull/1130)). Binaries therefore load `libopenxr_loader.so.1` at run time (the `openxr` crate's `loaded` feature) and get OpenXR only when started inside SLR4. Vulkan is loaded the same way from `libvulkan.so.1`.
+
+## Run the probe on the Frame
+
+Copy `kestrel-probe` to the Frame, for example with `scp` from desktop mode if SSH is enabled, and make it executable.
+
+As a non-Steam game:
+
+1. In Steam, add `kestrel-probe` as a non-Steam game.
+2. In its properties, under Compatibility, force the Steam Linux Runtime 4 compatibility tool.
+3. Set the launch options to `%command% --output kestrel-probe.txt`. The report is written to the shortcut's start-in directory, which defaults to the directory holding the binary. Add `--json` for JSON.
+4. Start it from the library and read the report back.
+
+From a terminal, with the SLR4 arm64 runtime unpacked (`SteamLinuxRuntime_4-arm64.tar.xz` from `https://repo.steampowered.com/steamrt4/images/`, or the copy Steam installs):
+
+```sh
+PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1 \
+  /path/to/SteamLinuxRuntime_4-arm64/run -- ./kestrel-probe --json --output kestrel-probe.json
+```
+
+Run outside SLR4, the probe still reports Vulkan and V4L2, and reports OpenXR as unavailable because the loader is missing.
+
+Not yet tested on a Frame: the compatibility tool's name in the Steam UI, where Steam installs the runtime, whether `PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES` is needed with the `run` script on SteamOS, whether a relative `--output` path lands in the shortcut's start-in directory, and whether the OpenXR session reports all supported refresh rates (the Frame may report one).

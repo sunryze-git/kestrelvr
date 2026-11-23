@@ -233,7 +233,7 @@ One Rust client for both target headsets, built for the Steam Frame first. Platf
 | | Steam Frame | Quest 2 |
 |---|---|---|
 | OS and packaging | SteamOS, native Linux ARM64 binary built in the Steam Linux Runtime 4 ARM64 SDK, run as a non-Steam game | Horizon OS (Android), APK with NativeActivity via `android-activity` |
-| OpenXR loader | SteamOS ships a static `libopenxr_loader.a`, so link the loader statically (`openxr` crate `static` feature) | Khronos loader, `XR_KHR_loader_init_android` |
+| OpenXR loader | SLR4 arm64 ships only the shared `libopenxr_loader.so.1` (1.1.47), so load it at run time (`openxr` crate `loaded` feature) or build the loader, as WiVRn does ([PR #1130](https://github.com/WiVRn/WiVRn/pull/1130)). It works only inside SLR4 | Khronos loader, `XR_KHR_loader_init_android` |
 | Decode | Stateful V4L2 M2M (`qcom-iris-decoder`), `VIDIOC_EXPBUF` to dmabuf, imported into Vulkan as NV12 (WiVRn's path) | `ndk::media::MediaCodec` to `ImageReader` to `AHardwareBuffer`, imported into Vulkan (ALVR's Rust path, no JNI) |
 | Codecs | H.264, H.265 8-bit. 10-bit and AV1 not supported by the current SteamOS kernel (WiVRn #1130) | H.264, H.265. No AV1 hardware decode (Meta). 10-bit unverified |
 | Display | 2160x2160 per eye, 72 to 120 Hz, 144 Hz experimental | 1832x1920 per eye, 60 to 120 Hz |
