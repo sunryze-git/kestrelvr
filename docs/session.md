@@ -1,0 +1,109 @@
+# Session
+
+`kestrel-session` is the per-headset process of [architecture.md](architecture.md) section 4. It is Monado's IPC service with KestrelVR's instance, HMD and compositor from `server/monado/`, linked with the Rust core in `crates/kestrel-session`, which encodes committed frames with `kestrel-encode` and sends them with `kestrel-transport`.
+
+## Startup
+
+1. Monado's `ipc_server_main` calls `xrt_instance_create`, which calls `start_session`. The Rust core listens on `--listen` or `KESTREL_LISTEN` (default `0.0.0.0:9770`, `kestrel_proto::DEFAULT_PORT`) and blocks until a headset starts a session. The stream is H.265 at the eye size from the headset's `Hello` rounded down to even numbers (1832x1920 if it reports none), 90 Hz and a fixed 50 Mbit/s per eye.
+2. `create_system` builds the HMD with that eye size and refresh rate, and the system compositor: Monado's `comp_multi` on top of `kestrel::create_system_compositor` (`compositor.cpp`), a `comp_base` target.
+3. The compositor calls `create_vulkan_device`. Rust creates a Vulkan 1.3 instance and device with `ash` (`vulkan.rs`) on a GPU with a graphics and compute family and an H.265 encode family, with the extensions Monado's compositor helpers load by their KHR names. C++ passes the handles to `vk_init_from_given` and calls `start_encoders` with the main queue's mutex, which becomes the encoders' `QueueLock`.
+4. Monado creates its IPC socket, `$XDG_RUNTIME_DIR/kestrel_comp_ipc`, and apps can connect. The socket path must stay under 108 bytes.
+
+The compositor offers apps only the colour formats the encoder reads (8-bit RGBA and BGRA, UNORM or sRGB) and the depth formats.
+
+## Threads
+
+| Thread | Created by | Work |
+|---|---|---|
+| Main | Monado | IPC accept loop; stops on SIGTERM or SIGINT |
+| One per app | Monado IPC | App requests, swapchain creation, head pose queries through `predicted_head_pose` |
+| Multi Client Module | `comp_multi` | `predict_frame` and `layer_commit` of the target, which calls `submit_frame` |
+| Waiter, one per app | `comp_multi` | Waits for the app's GPU work before its layers reach `layer_commit` |
+| `kestrel-encode-left`, `kestrel-encode-right` | Rust core | Encode one eye, report that the GPU is done with the image, send the frame |
+| `kestrel-events` | Rust core | Applies transport events |
+| Accept, UDP receive, timer, control | `kestrel-transport` | The network session |
+
+## Frame path
+
+1. The app renders and calls `xrEndFrame`. `comp_multi`'s waiter thread waits on the app's timeline semaphore or fence on the CPU, then hands the layers to the multi thread, which calls `layer_commit` without a sync handle. The app's writes have completed at this point.
+2. `layer_commit` takes the first projection layer. Each view must cover a whole swapchain image of the stream's eye size. It raises the use count of both images with `xrt_swapchain_inc_image_use` and calls `submit_frame` with each eye's `VkImage`, array layer, format, extent, layout, view pose and FOV, and the predicted display time.
+3. `submit_frame` hands each eye to its encoder thread and blocks until both `Encoder::encode` calls have returned. Each call submits the colour conversion to Monado's main queue under Monado's queue mutex and the encode to an encode queue, then waits for the GPU, so the images are no longer read when `submit_frame` returns.
+4. `layer_commit` lowers the use counts. `xrWaitSwapchainImage` reaches `comp_swapchain`'s `wait_image`, which blocks while an image's use count is above zero, so an app that waits on an image the encoder is reading blocks until the encode is done.
+5. The encoder threads send the bitstreams. The frame metadata holds the display time converted to the headset's clock with the clock sync offset, the eye pose and FOV the app rendered with, and the keyframe flag.
+
+Synchronization relies on three things:
+
+- The waiter thread's CPU wait, so the encoder needs no semaphore from the app.
+- Apps release images in `SHADER_READ_ONLY_OPTIMAL` to `VK_QUEUE_FAMILY_EXTERNAL` (`comp_vk_client.c`). The encoder reads them in that layout without an acquire barrier, as Monado's own compositor does.
+- The use count is raised in `layer_commit`, after the app released the image. `comp_swapchain` hands images out in release order and `xrWaitFrame` keeps the app about a frame ahead of the compositor, so the app does not wait on the same image before the count is raised. Nothing enforces this for an app that runs further ahead.
+
+A `hello_xr` run with the Khronos validation layer and synchronization validation on the session reported no errors.
+
+## Events
+
+- Head poses are converted to server time with the clock sync offset and go into the pose history; samples before the first clock sync are dropped. `predicted_head_pose` interpolates within the history and extrapolates past it for at most 50 ms. Before any sample the head stands still at 1.6 m.
+- `IdrRequested` makes that eye's next frame an IDR picture; `Resumed` does so for both eyes.
+- `LinkLost` pauses encoding: `submit_frame` returns at once until `Resumed`.
+- `FrameTimes` feedback goes into the telemetry.
+- `Closed` sends SIGTERM to the process. Monado's main loop exits and destroys the compositor, which calls `end_session`: the encoder threads stop, the Vulkan device is destroyed, and the stream closes. When Monado stops first, on SIGTERM or SIGINT, `end_session` closes the stream and the headset receives `Close`.
+
+Every bridge function catches panics and returns them as errors. The C++ layer catches `rust::Error` and logs it; `submit_frame` errors are logged once.
+
+## Running
+
+Build as in [spikes/monado.md](spikes/monado.md), then start the session, a client and an app, in that order:
+
+```sh
+nix develop --command build/session/kestrel-session
+nix develop --command cargo run --release -p kestrel-client-linux -- 127.0.0.1:9770 --headless --frames 900 --snapshot /tmp
+nix develop --command env XR_RUNTIME_JSON=$PWD/build/session/openxr_kestrel-dev.json hello_xr -g Vulkan2 -ff Hmd -vc Stereo
+```
+
+The session refuses to start while another one holds `$XDG_RUNTIME_DIR/kestrel.pid`. `--snapshot` saves the last decoded image of each eye as `left.ppm` and `right.ppm`. `hello_xr` quits on any input or EOF on stdin, so a scripted run keeps its stdin open, as in [spikes/monado.md](spikes/monado.md). Without `--frames`, the client streams until it is stopped.
+
+## Telemetry
+
+Every 5 s the session logs p50 and p99 in milliseconds of each stage, frames per second and the bitrate of both eyes:
+
+| Field | From | To |
+|---|---|---|
+| `commit_to_encode` | `submit_frame` called | Encoder thread starts the eye |
+| `encode_left`, `encode_right` | Encode start | Bitstream ready |
+| `gpu_encode` | GPU timestamps of the encode | |
+| `send` | Bitstream ready | Last datagram sent |
+| `commit_to_sent` | `submit_frame` called | Last datagram sent |
+| `commit_to_received` | `submit_frame` called | Client reassembled the frame |
+| `decode` | Client decode start | Client decode end |
+| `commit_to_decoded` | `submit_frame` called | Client decode end |
+
+Client times are converted with the clock sync offset. Windows without frames are not logged.
+
+## Measurements
+
+One run on an RX 9070 XT (RADV, Mesa 26.3.1): `hello_xr` against the session, and `kestrel-client --headless --motion --frames 900` on the same machine, which turns the head so that every frame changes. Both eyes decoded all 900 frames; 1798 of 1802 were presented and 4 superseded at startup. The snapshots show `hello_xr`'s cubes on its grey-blue background in both eyes. The session's second 5 s window:
+
+| Stage | p50 | p99 |
+|---|---|---|
+| `submit_frame` to encode start | 0.01 ms | 0.01 ms |
+| Encode, first eye on the queue | 1.59 ms | 3.09 ms |
+| Encode, second eye on the queue | 3.05 ms | 3.09 ms |
+| GPU encode | 1.45 ms | 1.45 ms |
+| Send | 0.03 ms | 0.06 ms |
+| `submit_frame` to client reassembled | 1.69 ms | 3.14 ms |
+| Client decode (libavcodec, software) | 2.11 ms | 3.00 ms |
+| `submit_frame` to client decode end | 4.91 ms | 6.07 ms |
+
+90.2 frames per second per eye, 8 Mbit/s for both eyes. From the client's records of all 900 frames, decode end to present took 2.96 ms at p50 and 4.51 ms at p99; the headless client presents at its own 90 Hz tick.
+
+RADV exposes one encode queue, so the eyes share it and encode one after the other: whichever eye reaches the queue second waits for the first. The left and right rows swap from window to window.
+
+## Not done
+
+- A second encode queue where the hardware has one is used, but on RADV both eyes share one, which costs about 1.5 ms per frame.
+- Only the first projection layer is streamed. Other layers, views that do not fill their swapchain image, and swapchains of another size are dropped with a warning logged once. There is no layer squashing, foveation or compute pass of KestrelVR's own.
+- Pacing uses Monado's fake pacer (`u_pc_fake`) at the stream's refresh rate. Predicted display times do not account for encode, network and decode time, and the headset's display timing is not fed back.
+- Controllers and input, haptics, `SettingsRequested`, and bitrate changes while streaming.
+- After `Error::Timeout` the encoder's GPU work may still read the image, but `layer_commit` releases it anyway.
+- The process blocks in `xrt_instance_create` until a headset connects. Monado installs its signal handlers after that, so SIGTERM during the wait ends the process without cleanup.
+- A session serves one connection: when the stream closes, the whole process stops. `kestrel-server` spawning sessions and owning the listening sockets is not done.
+- Pausing the desktop client with SIGSTOP for 4 s and resuming it brings the session back (`Resumed`, keyframes sent), but the client then counts every frame as missing. `kestrel-test-server` shows the same, so the fault is on the client or transport side. A TCP cut, as in the client's loopback test, recovers.

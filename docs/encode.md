@@ -1,6 +1,6 @@
 # H.265 encoder
 
-`kestrel-encode` turns the compositor's RGB eye images into H.265 with Vulkan Video ([architecture.md](architecture.md) sections 5 and 11). The session is to create one `Encoder` per eye on a shared `Device`, which wraps Monado's instance, device and queues (`Device::from_raw`) and takes the caller's lock around every queue submission. `RawDevice` lists the encode queues, and `Encoder::new` takes the index of the queue to run on, so each eye can have its own where the hardware has several. `from_raw` also takes the `apiVersion` the instance was created with and rejects anything below 1.3. `Device::new` creates a device of its own for tests and tools.
+`kestrel-encode` turns the compositor's RGB eye images into H.265 with Vulkan Video ([architecture.md](architecture.md) sections 5 and 11). The session creates one `Encoder` per eye on a shared `Device`, which wraps Monado's instance, device and queues (`Device::from_raw`) and takes the caller's lock around every queue submission. `RawDevice` lists the encode queues, and `Encoder::new` takes the index of the queue to run on, so each eye can have its own where the hardware has several. `from_raw` also takes the `apiVersion` the instance was created with and rejects anything below 1.3. `Device::new` creates a device of its own for tests and tools.
 
 ## Pipeline
 

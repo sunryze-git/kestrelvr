@@ -16,7 +16,7 @@ Sources below are paths in Monado at commit `8b259763fdd23c46592fd4cdd30b4eea997
 
 The spike needs no Monado patches. The IPC socket, pid file and runtime library get KestrelVR names (`kestrel_comp_ipc`, `kestrel.pid`, `openxr_kestrel`) so the session does not collide with an installed Monado or WiVRn.
 
-The compositor is Monado's null compositor (`src/xrt/compositor/null/null_compositor.c`). It is itself a `comp_base` target: it creates a `VkDevice`, accepts swapchains and frames from `comp_multi`, and drops them in `layer_commit`. A KestrelVR compositor replaces it with the same structure plus the compute pass and encoder hand-off.
+The compositor is Monado's null compositor (`src/xrt/compositor/null/null_compositor.c`). It is itself a `comp_base` target: it creates a `VkDevice`, accepts swapchains and frames from `comp_multi`, and drops them in `layer_commit`. The session has since replaced it with a target of the same structure that hands frames to the encoders ([session.md](../session.md)); Monado's build still needs the null compositor module enabled for `XRT_FEATURE_OPENXR`.
 
 ## Build and run
 
@@ -130,8 +130,7 @@ Estimate for KestrelVR's layer at phase 1: instance and session main about 150 l
 
 ## Open items
 
-- A `comp_base` target of KestrelVR's own replaces the null compositor.
-- The bridge exposes only the two spike functions. Frame submission, input and timing come with the real compositor and devices.
+- Input and controllers. The compositor and frame submission that replaced the spike's null compositor are described in [session.md](../session.md).
 - `openxr_kestrel-dev.json` points at `libmonado.so`, which is not built because nothing needs it yet.
 - The IPC server creates its own listening socket and refuses to start while another service holds `kestrel.pid` in the runtime directory (`u_process_create_if_not_running`, `ipc_server_process.c:331`). When `kestrel-server` spawns sessions it will want to own the socket. WiVRn patches Monado to accept a listening socket from its parent (`patches/monado/0002-Use-extern-socket-fd.patch`); Monado's alternative is systemd socket activation, which needs `XRT_HAVE_SYSTEMD` (`get_systemd_socket` in `ipc_server_mainloop_linux.c`).
 - No `clang-tidy` config yet; the C++ is formatted with the repository `.clang-format` and built with `-Wall -Wextra -Werror`. The `monado` CI job checks the format and builds it.

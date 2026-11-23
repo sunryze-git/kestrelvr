@@ -42,7 +42,7 @@ Records are read in one of two ways:
 
 ## 4. Control channel
 
-The client opens one TCP connection to the server. It carries everything that needs reliable, ordered delivery.
+The client opens one TCP connection to the server, on port 9770 unless the user configured another. It carries everything that needs reliable, ordered delivery.
 
 ### 4.1 Framing
 
