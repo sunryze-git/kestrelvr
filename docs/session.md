@@ -56,8 +56,8 @@ Every bridge function catches panics and returns them as errors. The C++ layer c
 `comp_multi`'s thread asks the target for each frame's wake-up and display time, sleeps until the wake-up time and commits the app's layers. The target's `predict_frame` asks the Rust core's pacer (`pacing.rs`), which places frames so that both eyes are decoded just before the headset takes them:
 
 - The client sends a display timing record for every frame it composes ([protocol.md](protocol.md) section 7): the predicted display time, the display period and the latch time, when it takes the newest decoded frames. The pacer converts the times with the clock sync offset. The display times form its grid. Of the last 90 records it keeps the earliest latch relative to its display time, so a late wake-up of the client's render loop does not move the deadline.
-- For each frame whose eyes were both decoded, the pacer measures `submit_frame` to the later eye's decode end. That covers both encodes, which wait for each other on RADV's single encode queue, sending, the network, reassembly and decoding. The estimate is the 99th percentile of the last 180 frames, and 8 ms before the first.
-- The next frame is the first display time on the grid whose latch is at least the estimate plus a 1 ms margin away, and at least half a period after the previous frame. The compositor wakes that long before the latch. Apps render for the display time, so head poses are predicted for when the headset shows the frame, and the frame metadata carries that time.
+- For each frame whose eyes were both decoded, the pacer measures `submit_frame` to the later eye's decode end. That time covers both encodes (on RADV they share one encode queue and run one after the other), sending, the network, reassembly and decoding. The estimate is the 99th percentile of the last 180 measured frames, or 8 ms until the first is measured.
+- The next frame is the first display time on the grid whose latch is at least the estimate plus a 1 ms margin away, and at least half a period after the previous frame. The compositor wakes the estimate plus the margin before that latch. Apps render for the display time, so head poses are predicted for when the headset shows the frame, and the frame metadata carries that time.
 
 Frames decoded more than half a period before their display time wait in the client ([client.md](client.md#core-loop)), so an estimate that is too high costs latency, not frames. The latch and decode end are both headset times converted with the same offset, so a clock sync error cancels out. Until the client reports its timing, for example a client of protocol 0.0, frames follow a grid at the stream's refresh rate that starts at the first prediction, with the latch at the display time.
 
@@ -132,6 +132,8 @@ One run on an RX 9070 XT (RADV, Mesa 26.3.1): `hello_xr` against the session, an
 90.2 frames per second per eye, 8 Mbit/s for both eyes. From the client's records of all 900 frames, decode end to present took 2.96 ms at p50 and 4.51 ms at p99; the headless client presents at its own 90 Hz tick.
 
 RADV exposes one encode queue, so the eyes share it and encode one after the other: whichever eye reaches the queue second waits for the first. The left and right rows swap from window to window.
+
+With pacing, in ten 30 s runs through the netsim relay with and without 1% loss ([results/phase1-pacing.md](results/phase1-pacing.md)), 0.04 to 0.52% of each eye's frames were superseded per run. `submit_frame` to client composition took 8.55 to 10.34 ms at p50, and the client showed all but 0.07 to 0.8% of presented frames at the display time they were rendered for.
 
 ## Not done
 
