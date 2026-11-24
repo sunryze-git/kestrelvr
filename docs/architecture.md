@@ -16,7 +16,7 @@ Status: draft for maintainer review. The decisions taken so far are listed in se
 | VBV | The encoder's rate buffer; a small one keeps each frame near the target size |
 | P2 power state | A lower NVIDIA clock state that CUDA forces, which can cost GPU performance |
 | `adb reverse` | Android debugging tool feature that tunnels a port over USB |
-| MVP, phase 0 to 6 | The roadmap stages in section 14 |
+| MVP, phase 0 to 5 | The roadmap stages in section 14 |
 
 ## 1. Goals and non-goals
 
@@ -74,9 +74,9 @@ flowchart LR
     Daemon["kestrel-server daemon<br/>discovery, pairing, config, runtime switching,<br/>PipeWire devices, CLI/D-Bus"]
     PW["PipeWire"]
   end
-  subgraph HMD["Headset (Quest: Android; Steam Frame: SteamOS ARM64)"]
+  subgraph HMD["Headset (Steam Frame: SteamOS ARM64; later headsets: Android)"]
     Net["Transport + FEC decode<br/>reassembly, feedback"]
-    Dec["Hardware decode<br/>MediaCodec (Quest) / V4L2 (Frame)"]
+    Dec["Hardware decode<br/>V4L2 (Frame) / MediaCodec (Android, later)"]
     Render["Vulkan renderer<br/>defoveation, projection layer"]
     XR["OpenXR runtime<br/>(vendor)"]
     Input["Tracking and input sampling"]
@@ -229,26 +229,33 @@ NTP-style query/response over UDP, filtered (minimum-RTT sample over a window), 
 
 ## 7. Client design
 
-One Rust client for both target headsets, built for the Steam Frame first. Platform differences sit behind traits; everything else is shared.
+One Rust client, built for the Steam Frame. Platform differences sit behind traits so that Android headsets can follow; everything else is shared.
 
-| | Steam Frame | Quest 2 |
-|---|---|---|
-| OS and packaging | SteamOS, native Linux ARM64 binary built in the Steam Linux Runtime 4 ARM64 SDK, run as a non-Steam game | Horizon OS (Android), APK with NativeActivity via `android-activity` |
-| OpenXR loader | SLR4 arm64 ships only the shared `libopenxr_loader.so.1` (1.1.47), so load it at run time (`openxr` crate `loaded` feature) or build the loader, as WiVRn does ([PR #1130](https://github.com/WiVRn/WiVRn/pull/1130)). It works only inside SLR4; the probe finds SteamVR's runtime there without `PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES` | Khronos loader, `XR_KHR_loader_init_android` |
-| Decode | Stateful V4L2 M2M (`qcom-iris-decoder`), `VIDIOC_EXPBUF` to dmabuf, imported into Vulkan as NV12 (WiVRn's path). Built and run on a Frame: 1.2 ms median per eye at 1728x1728, and Turnip samples the imported dmabufs the same as a CPU copy ([results](results/frame-client.md)) | `ndk::media::MediaCodec` to `ImageReader` to `AHardwareBuffer`, imported into Vulkan (ALVR's Rust path, no JNI) |
-| Codecs | H.264, H.265 8-bit decoded and verified (H.265). The decoder on SteamOS 0.5.10 (kernel 7.2.0) also lists VP9, AV1 and P010 and Q10C output, not yet exercised ([results](results/frame-probe.md)) | H.264, H.265. No AV1 hardware decode (Meta). 10-bit unverified |
-| Display | 2160x2160 per eye, 72 to 120 Hz, 144 Hz experimental. SteamVR 2.19.4 recommends 1728x1728 per eye and reports 72 Hz only | 1832x1920 per eye, 60 to 120 Hz |
-| Eye tracking | `XR_EXT_eye_gaze_interaction`, `XR_META_foveation_eye_tracked` and `XR_FB_foveation` are present; gaze data not read yet | None |
-| Hands | `XR_EXT_hand_tracking` and `XR_EXT_hand_tracking_data_source` are present. Controller finger curls only (WiVRn #1130), data source not read | Optical hand tracking (later) |
-| Status | New platform, active development | Final OS 2.13 in early 2027, critical fixes until end of 2027 |
+|  | Steam Frame |
+|---|---|
+| OS and packaging | SteamOS, native Linux ARM64 binary built in the Steam Linux Runtime 4 ARM64 SDK, run as a non-Steam game |
+| OpenXR loader | SLR4 arm64 ships only the shared `libopenxr_loader.so.1` (1.1.47), so load it at run time (`openxr` crate `loaded` feature) or build the loader, as WiVRn does ([PR #1130](https://github.com/WiVRn/WiVRn/pull/1130)). It works only inside SLR4; the probe finds SteamVR's runtime there without `PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES` |
+| Decode | Stateful V4L2 M2M (`qcom-iris-decoder`), `VIDIOC_EXPBUF` to dmabuf, imported into Vulkan as NV12 (WiVRn's path). Built and run on a Frame: 1.2 ms median per eye at 1728x1728, and Turnip samples the imported dmabufs the same as a CPU copy ([results](results/frame-client.md)) |
+| Codecs | H.264, H.265 8-bit decoded and verified (H.265). The decoder on SteamOS 0.5.10 (kernel 7.2.0) also lists VP9, AV1 and P010 and Q10C output, not yet exercised ([results](results/frame-probe.md)) |
+| Display | 2160x2160 per eye, 72 to 120 Hz, 144 Hz experimental. SteamVR 2.19.4 recommends 1728x1728 per eye and reports 72 Hz only |
+| Eye tracking | `XR_EXT_eye_gaze_interaction`, `XR_META_foveation_eye_tracked` and `XR_FB_foveation` are present; gaze data not read yet |
+| Hands | `XR_EXT_hand_tracking` and `XR_EXT_hand_tracking_data_source` are present. Controller finger curls only (WiVRn #1130), data source not read |
+| Status | New platform, active development |
+
+The Quest 2 joins with the other Android headsets in phase 4. Its differences from the Frame:
+
+- Horizon OS (Android), packaged as an APK with NativeActivity via `android-activity`. Khronos OpenXR loader with `XR_KHR_loader_init_android`.
+- Decode through `ndk::media::MediaCodec` to `ImageReader` to `AHardwareBuffer`, imported into Vulkan (ALVR's Rust path, no JNI). H.264 and H.265; no AV1 hardware decode (Meta); 10-bit unverified.
+- Decoder setup probes `FEATURE_LowLatency`, `KEY_LOW_LATENCY` and the Qualcomm vendor key, logs which were accepted, and reports measured decode time in feedback. Hold `WIFI_MODE_FULL_LOW_LATENCY` on API 29 and later.
+- 1832x1920 per eye, 60 to 120 Hz. No eye tracking; optical hand tracking later.
+- Final OS 2.13 in early 2027, critical fixes until the end of 2027.
 
 Shared design:
 
-- Crate split: `kestrel-client` holds the OpenXR session, renderer, transport, clock sync and telemetry. `kestrel-decode` defines a `Decoder` trait with `mediacodec`, `v4l2` and `ffmpeg` (desktop development) backends behind cargo features. Thin binary crates per platform (`kestrel-client-android`, `kestrel-client-linux`) only wire them together.
+- Crate split: `kestrel-client` holds the OpenXR session, renderer, transport, clock sync and telemetry. `kestrel-decode` defines a `Decoder` trait with `mediacodec`, `v4l2` and `ffmpeg` (desktop development) backends behind cargo features; `mediacodec` arrives with the Android headsets. Thin binary crates per platform (`kestrel-client-linux`, later `kestrel-client-android`) only wire them together.
 - Vulkan only. Decoded frames are imported as external memory and sampled with `VkSamplerYcbcrConversion`, as WiVRn does on both platforms.
 - Required OpenXR extensions are checked at instance creation, and a missing one fails with a clear message naming it. Optional extensions are enabled only when the runtime reports them.
 - The Frame's Android runtime (Lepton) is not used. It lacks `XR_KHR_convert_timespec_time`, which is why ALVR's client shows a blank screen there, and it exposes only software decoders.
-- Quest decoder setup probes `FEATURE_LowLatency`, `KEY_LOW_LATENCY` and the Qualcomm vendor key, logs which were accepted, and reports measured decode time in feedback. Hold `WIFI_MODE_FULL_LOW_LATENCY` on API 29 and later.
 - Decoded frames wait in a short queue per eye until their display time, and the render loop presents the newest one that is due ([client.md](client.md#core-loop)).
 - Rendering: defoveation pass into the swapchain, submitted as a projection layer carrying the pose the frame was rendered with, so the headset runtime reprojects to the latest pose.
 - Depth submission and `FB_space_warp` / `EXT_frame_synthesis` are later research items: they need depth and motion vectors from the server, which neither existing project sends.
@@ -300,8 +307,8 @@ Rust is the default. A part is written in C++ only when C++ is clearly the bette
 - **Everything else on the server: Rust.** Transport, FEC, congestion control, clock sync, pose prediction, telemetry, protocol, audio, encoder control, the daemon and the CLI. Network parsing is the main attack surface, and memory safety there is worth the boundary.
 - **Boundary:** the `cxx` crate generates a typed, checked bridge between the C++ layer and the Rust core. The bridge stays narrow: submit frame, get predicted pose, push input, report timing.
 - **Compositor stage and encoding:** in Rust with `ash` on the session's `VkDevice`, taking Monado's queue mutex for every submission to its queue. The Rust core creates the Vulkan 1.3 instance and device, with an encode queue per eye where the hardware has two, and the C++ layer passes them to Monado with `vk_init_from_given`, as WiVRn does ([session.md](session.md)). `kestrel-encode` implements the conversion and H.265 encoding behind a caller-supplied queue lock ([encode.md](encode.md)). The compute pass of section 5 is not written yet.
-- **Client: Rust** on both headsets. ALVR shows that MediaCodec decoding works in pure Rust. The non-Rust pieces are the Android manifest, possibly a minimal Gradle project for packaging, and the vendor OpenXR loader.
-- **Build:** the `kestrel-session` binary has a CMake top level that builds the pinned Monado and the C++ layer and links the Rust core through Corrosion. Every other crate builds with plain Cargo. `cargo xtask` wraps multi-step jobs (APK packaging, the Frame cross-build in the Steam Runtime container, the loopback harness).
+- **Client: Rust.** For the Android headsets of phase 4, ALVR shows that MediaCodec decoding works in pure Rust. The non-Rust pieces there would be the Android manifest, possibly a minimal Gradle project for packaging, and the vendor OpenXR loader.
+- **Build:** the `kestrel-session` binary has a CMake top level that builds the pinned Monado and the C++ layer and links the Rust core through Corrosion. Every other crate builds with plain Cargo. `cargo xtask` wraps multi-step jobs (the Frame cross-build in the Steam Runtime container, the loopback harness and, later, APK packaging).
 
 ### Crate layout
 
@@ -392,13 +399,13 @@ Codec patents: Mesa's default `all_free` build excludes H.264 and H.265 encode, 
 ## 13. Packaging
 
 - **Server:** Nix flake (first, since it is the development environment), AUR, then Flatpak. The Flatpak must document which features it cannot provide (`uinput` forwarding, as WiVRn found). A systemd user unit runs `kestrel-server`.
-- **Quest client:** signed APK on GitHub releases from phase 2, now that encryption and authenticated pairing are in. A Meta Horizon Store listing is optional, since Meta stops accepting new Quest 2 app submissions after December 2027.
 - **Steam Frame client:** an ARM64 build cross-compiled against the pinned Steam Linux Runtime 4 SDK sysroot (`cargo xtask frame-build`, see [frame.md](frame.md)), shipped as an archive the user adds as a non-Steam game. A Steam store listing later; WiVRn's experience shows it needs a store video and release automation.
+- **Android clients:** from phase 4, a signed APK on GitHub releases. A Meta Horizon Store listing is optional, since Meta stops accepting new Quest 2 app submissions after December 2027.
 - **`kestrel doctor`:** checks Vulkan ICDs and video encode capabilities per GPU, codec availability in Mesa, NVIDIA driver version and power-state profile, firewall ports, mDNS reachability, PipeWire, active runtime JSON, pressure-vessel variables, and xrizer/OpenComposite presence. Most of ALVR's Linux troubleshooting page is detectable this way.
 
 ## 14. Roadmap
 
-Each phase ends with a tagged release; phase 1 is a development preview only. Phase exit criteria are measured with the built-in telemetry. Wireless comes first; wired modes are a later item.
+Each phase ends with a tagged release. Phase exit criteria are measured with the built-in telemetry. Wireless comes first; wired modes are a later item.
 
 ### Phase 0: groundwork
 
@@ -418,38 +425,33 @@ Status: the server and a desktop client stream `hello_xr` end to end on one mach
 - Monado layer with head and controller tracking, single projection layer fast path, fixed foveation.
 - Vulkan Video H.265 encode, one session per eye, fixed bitrate.
 - UDP media plus TCP control, manual address entry, pairing code, authentication and encryption (protocol 1.0).
-- Loss handling: the client requests an IDR when a frame fails to reassemble. This is the baseline phase 3 is measured against.
+- Loss handling: the client requests an IDR when a frame fails to reassemble. This is the baseline phase 2 is measured against.
 - Session lifecycle: keepalives, grace period and resume (section 6).
 - Client: `v4l2` decode to Vulkan, OpenXR loader from the Steam Linux Runtime, projection layer, per-frame timestamps. Audio output, Opus.
 - `kestrel` CLI for pairing, status and settings.
-- Exit: `hello_xr` and one OpenVR game through xrizer run for 30 minutes without a stall, with a measured latency breakdown published in the release notes and compared against WiVRn on the same Frame and network.
+- Exit: `hello_xr` and one OpenVR game through xrizer run for 30 minutes without a stall, with a measured latency breakdown published in the release notes and compared against WiVRn on the same Frame and network. The first public release is tagged at the end of this phase, since encryption and authenticated pairing are in.
 
-### Phase 2: Quest 2 and first public release
-
-- Quest client: `mediacodec` decode backend, APK packaging.
-- Exit: the phase 1 test passes on both headsets.
-
-### Phase 3: transport
+### Phase 2: transport
 
 - FEC, pacing, delay-gradient congestion control, reference-frame recovery and intra refresh.
 - Exit: on a scripted loss profile (for example 1% random loss plus bursts), fewer visibly corrupted frames than the IDR-request baseline, measured on the same harness.
 
-### Phase 4: usability
+### Phase 3: usability
 
 - `kestrel-dashboard` desktop GUI on the same D-Bus API as the CLI.
 - Opt-in latency reports (section 15).
 - Microphone, `kestrel doctor`, Flatpak and AUR packages, mDNS discovery.
 - Intel Arc as best-effort through ANV's experimental Vulkan Video encode.
 
-### Phase 5: features and headsets
+### Phase 4: features and headsets
 
 - Eye-tracked foveation on the Frame.
 - Hand tracking on Quest.
 - NVIDIA (Vulkan Video and NVENC) once hardware or a regular tester is available.
-- More headsets as testers appear: Quest 3/3S, Pico 4, Galaxy XR.
+- More headsets as testers appear: Quest 2, Quest 3/3S, Pico 4, Galaxy XR. This brings the Android client with its `mediacodec` decoder and APK packaging.
 - Steam store listing for the Frame client.
 
-### Phase 6: wired and research
+### Phase 5: wired and research
 
 - Wired mode: `adb reverse` TCP for Quest, then native USB without developer mode; the Frame's options are unresearched.
 - Depth and space warp / frame synthesis.
@@ -471,6 +473,6 @@ Status: the server and a desktop client stream `hello_xr` end to end on one mach
 
 ## 16. Open questions for the maintainer
 
-Decided: Rust by default and C++ where it fits better (section 11); Steam Frame first, then Quest 2 (sections 7 and 14); wireless first (section 14); AMD only until NVIDIA hardware or testers are available; a desktop dashboard plus a CLI over one D-Bus API (section 4); opt-in latency reports (section 15); GPL-3.0-or-later (section 12); AI-assisted contributions allowed, contributor responsible, no sign-off (section 11).
+Decided: Rust by default and C++ where it fits better (section 11); the Steam Frame as the only current target, with Quest 2 among the later headsets (sections 7 and 14); wireless first (section 14); AMD only until NVIDIA hardware or testers are available; a desktop dashboard plus a CLI over one D-Bus API (section 4); opt-in latency reports (section 15); GPL-3.0-or-later (section 12); AI-assisted contributions allowed, contributor responsible, no sign-off (section 11).
 
-1. **Dashboard toolkit:** decided in phase 4. Candidates: GTK 4 with libadwaita (`gtk4-rs`), Qt through `cxx-qt` (native look on KDE, which SteamOS desktop mode uses), `egui` (used by ALVR, simplest, not native-looking) or Slint.
+1. **Dashboard toolkit:** decided in phase 3. Candidates: GTK 4 with libadwaita (`gtk4-rs`), Qt through `cxx-qt` (native look on KDE, which SteamOS desktop mode uses), `egui` (used by ALVR, simplest, not native-looking) or Slint.

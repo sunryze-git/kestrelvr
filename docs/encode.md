@@ -14,7 +14,7 @@ Each call waits for its own frame, so one encoder holds one frame in flight. `En
 
 ## Colour
 
-NV12 is BT.709, full range. WiVRn uses full range on every encoder (`video_full_range_flag` in `server/encoder/video_encoder_vulkan_h265.cpp`, `AVCOL_RANGE_JPEG` for VA-API) and samples decoded frames with `VK_SAMPLER_YCBCR_RANGE_ITU_FULL` in both its MediaCodec and V4L2 decoders, on the same headsets KestrelVR targets. Full range also keeps all 256 luma codes.
+NV12 is BT.709, full range. WiVRn uses full range on every encoder (`video_full_range_flag` in `server/encoder/video_encoder_vulkan_h265.cpp`, `AVCOL_RANGE_JPEG` for VA-API) and samples decoded frames with `VK_SAMPLER_YCBCR_RANGE_ITU_FULL` in both its MediaCodec and V4L2 decoders. Full range also keeps all 256 luma codes.
 
 The SPS signals BT.709 primaries and matrix, the sRGB transfer function (13), full range, and chroma sample location 1: each chroma sample is the mean of a 2x2 luma block, so it sits at the block centre. The client's `VkSamplerYcbcrConversion` should use `VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709`, `VK_SAMPLER_YCBCR_RANGE_ITU_FULL` and `VK_CHROMA_LOCATION_MIDPOINT` in both directions.
 
@@ -80,4 +80,4 @@ Each encoding test encodes moving content, checks the frame types and Annex B fr
 - GPUs whose drivers do not allow storage writes to the encode input picture need an intermediate image and a plane copy. WiVRn's code takes that path on NVIDIA. `Encoder::new` returns `Error::Unsupported` when the image format query rejects storage use; this is untested on other drivers.
 - Clamping the bitrate to the driver maximum is not tested: on RADV the maximum (1 Gbit/s) is above what any H.265 level allows, so `Encoder::new` fails with `Unsupported` before encoding.
 - Changing the bitrate while streaming, for congestion control (architecture.md section 6).
-- Reference-frame recovery and intra refresh (phase 3).
+- Reference-frame recovery and intra refresh (phase 2).
