@@ -53,8 +53,10 @@ pub struct LobbyFrame {
     pub acquire: Duration,
     /// Copying meshes and texture changes into buffers the GPU reads.
     pub prepare: Duration,
-    /// Recording the command buffer, submitting it and waiting for it.
-    pub submit_and_wait: Duration,
+    /// Recording the command buffer and `vkQueueSubmit2`.
+    pub submit: Duration,
+    /// `vkWaitForFences` on the submission.
+    pub wait: Duration,
     /// GPU time from before the texture copies to after the draw, from
     /// timestamp queries. `None` where the queue has no timestamps.
     pub gpu: Option<Duration>,
@@ -384,8 +386,11 @@ impl Lobby {
             .then_some(self.read_back.as_ref())
             .flatten();
         self.record(target, read_back.map(HostBuffer::buffer))?;
-        self.submit_and_wait()?;
-        frame.submit_and_wait = started.elapsed();
+        self.submit()?;
+        frame.submit = started.elapsed();
+        let started = Instant::now();
+        self.wait()?;
+        frame.wait = started.elapsed();
         frame.gpu = self.gpu_time()?;
         if let Some(buffer) = read_back {
             self.capture = Capture::Done(LobbyImage {
@@ -435,7 +440,7 @@ impl Lobby {
         }
     }
 
-    fn submit_and_wait(&self) -> Result<(), Error> {
+    fn submit(&self) -> Result<(), Error> {
         let device = &self.device;
         let command_buffers =
             [vk::CommandBufferSubmitInfo::default().command_buffer(self.command_buffer)];
@@ -446,11 +451,14 @@ impl Lobby {
             device.reset_fences(&[self.fence]).call("vkResetFences")?;
             device
                 .queue_submit2(self.queue, &[submit], self.fence)
-                .call("vkQueueSubmit2")?;
+                .call("vkQueueSubmit2")
         }
+    }
+
+    fn wait(&self) -> Result<(), Error> {
         let timeout = u64::try_from(GPU_TIMEOUT.as_nanos()).unwrap_or(u64::MAX);
-        // SAFETY: the fence was submitted above.
-        match unsafe { device.wait_for_fences(&[self.fence], true, timeout) } {
+        // SAFETY: the fence belongs to the device, and `submit` submitted it.
+        match unsafe { self.device.wait_for_fences(&[self.fence], true, timeout) } {
             Err(vk::Result::TIMEOUT) => Err(Error::Unsupported(format!(
                 "drawing the lobby took longer than {GPU_TIMEOUT:?}; the GPU may be hung"
             ))),

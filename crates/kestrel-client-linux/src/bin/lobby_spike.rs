@@ -9,7 +9,7 @@
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use clap::{Parser, ValueEnum};
@@ -112,11 +112,14 @@ fn main() -> anyhow::Result<()> {
     let mut records = Vec::new();
     let mut placed = false;
     let mut tracked_controller_frames = 0u32;
+    let mut display_period_ns = 0;
+    let started = Instant::now();
     for index in 0..args.frames {
         let timing = headset
             .sink
             .wait_frame()
             .map_err(|error| anyhow::anyhow!(error))?;
+        display_period_ns = timing.predicted_display_period_ns;
         records.clear();
         headset
             .poses
@@ -150,8 +153,15 @@ fn main() -> anyhow::Result<()> {
             println!("saved {}", path.display());
         }
     }
+    let elapsed = started.elapsed();
     drop(lobby);
 
+    println!(
+        "{} frames in {:.1} s, display period {:.2} ms",
+        frames.len(),
+        elapsed.as_secs_f64(),
+        Duration::from_nanos(display_period_ns.unsigned_abs()).as_secs_f64() * 1000.0,
+    );
     println!(
         "{} frames, {} with should_render, right controller tracked in {}, Pair clicked {} times",
         frames.len(),
@@ -416,7 +426,7 @@ fn print_summary(frames: &[LobbyFrame]) {
     let Some((first, rest)) = frames.split_first() else {
         return;
     };
-    let stages: [(&str, Stage); 7] = [
+    let stages: [(&str, Stage); 8] = [
         ("run_ui", |frame| Some(frame.run_ui)),
         ("tessellate", |frame| Some(frame.tessellate)),
         ("cpu total", |frame| {
@@ -424,7 +434,8 @@ fn print_summary(frames: &[LobbyFrame]) {
         }),
         ("acquire", |frame| Some(frame.acquire)),
         ("prepare", |frame| Some(frame.prepare)),
-        ("submit+wait", |frame| Some(frame.submit_and_wait)),
+        ("submit", |frame| Some(frame.submit)),
+        ("fence wait", |frame| Some(frame.wait)),
         ("gpu", |frame| frame.gpu),
     ];
     println!(
