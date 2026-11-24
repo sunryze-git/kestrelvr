@@ -174,8 +174,10 @@ impl SessionLink {
     ///
     /// # Errors
     ///
-    /// Fails if a variable does not name a suitable open descriptor, or on a
-    /// second call.
+    /// Fails if a variable does not name a suitable open descriptor. Once a
+    /// call gets past the variable checks, every later call fails with
+    /// [`LinkError::Taken`], because a failed call may already have closed
+    /// the descriptors.
     pub fn from_env() -> Result<Option<(TcpListener, Arc<Self>)>, LinkError> {
         let var = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
         let (Some(listen), Some(link)) = (var(LISTEN_FD_VAR), var(LINK_FD_VAR)) else {
