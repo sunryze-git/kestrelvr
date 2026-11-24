@@ -297,8 +297,8 @@ fn start_session() -> Result<ffi::StreamConfig> {
         let audio = AudioOutput::start()
             .inspect_err(|error| warn!("audio output is off: {error:#}"))
             .ok();
-        let server = stream::bind(AudioOutput::capabilities(audio.as_ref()))?;
-        let stream = Stream::start(server, &START_CANCELLED, stop_monado)?;
+        let (server, options) = stream::bind(AudioOutput::capabilities(audio.as_ref()))?;
+        let stream = Stream::start(server, options, &START_CANCELLED, stop_monado)?;
         let config = stream.config();
         let stream = Arc::new(stream);
         *STREAM.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&stream);

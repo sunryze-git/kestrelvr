@@ -116,6 +116,7 @@ libpipewire finds the PipeWire socket in `$XDG_RUNTIME_DIR`. A session started w
 | `--udp-port PORT` | `KESTREL_UDP_PORT` | UDP port to bind instead of a free one. |
 | `--advertise-udp-port PORT` | `KESTREL_ADVERTISE_UDP_PORT` | Name this UDP port to headsets instead of the bound one, for port forwarding or relays. |
 | `--pair` | | Accept one pairing request and read its code from standard input. |
+| `--pad-frames` | `KESTREL_PAD_FRAMES` | Pad every frame with a filler data NAL unit to the bitrate's share of one frame, 69,444 bytes at 50 Mbit/s and 90 Hz, as RADV's CBR does before `kestrel-encode` removes it ([encode.md](encode.md)). `hello_xr` frames are about 6 KB at 2160x2160, while Beat Saber's averaged up to 79 KB over 5 s ([results/phase1-beatsaber.md](results/phase1-beatsaber.md)), and the number of shards per frame decides what loss and FEC do to it. Frames already larger, such as keyframes, are left as they are. |
 | | `KESTREL_CONFIG_DIR` | Key store directory instead of `$XDG_CONFIG_HOME/kestrelvr`. Session and client may share one, since their files differ. |
 
 ### Impaired links

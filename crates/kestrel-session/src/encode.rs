@@ -215,7 +215,15 @@ impl Worker {
                 FrameFlags::empty()
             },
         };
-        match session.send_frame(self.eye, &metadata, &frame.data) {
+        let padded;
+        let data = match self.stream.padded_frame_size() {
+            Some(size) if frame.data.len() < size => {
+                padded = padded_to(&frame.data, size);
+                &padded
+            }
+            _ => &frame.data,
+        };
+        match session.send_frame(self.eye, &metadata, data) {
             Ok(frame_index) => self.stream.telemetry().record(&EyeFrame {
                 eye: self.eye,
                 frame_index,
@@ -226,9 +234,52 @@ impl Worker {
                 encode_end_ns,
                 send_done_ns: monotonic_ns(),
                 gpu_encode: frame.timing.gpu_encode,
-                bytes: frame.data.len(),
+                bytes: data.len(),
             }),
             Err(error) => warn!("cannot send the {:?} eye: {error}", self.eye),
         }
+    }
+}
+
+/// NAL unit header of H.265 filler data (type 38, layer 0, temporal id 0).
+const FILLER_NAL_HEADER: [u8; 2] = [38 << 1, 1];
+
+/// `frame` followed by a filler data NAL unit that brings it to `size`
+/// bytes, or `frame` alone if the shortfall is too small for one. Decoders
+/// skip filler data, as they skip RADV's own CBR filler.
+fn padded_to(frame: &[u8], size: usize) -> Vec<u8> {
+    // Start code, header and the RBSP trailing byte.
+    const OVERHEAD: usize = 3 + FILLER_NAL_HEADER.len() + 1;
+    let mut padded = frame.to_vec();
+    if let Some(payload) = size.checked_sub(frame.len() + OVERHEAD) {
+        padded.extend_from_slice(&[0, 0, 1]);
+        padded.extend_from_slice(&FILLER_NAL_HEADER);
+        padded.resize(padded.len() + payload, 0xff);
+        padded.push(0x80);
+    }
+    padded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pads_to_the_size_with_one_filler_unit() {
+        let frame = [0, 0, 1, 2, 1, 0xaf, 0x10];
+        let padded = padded_to(&frame, 100);
+        assert_eq!(padded.len(), 100);
+        assert_eq!(&padded[..frame.len()], frame);
+        assert_eq!(&padded[frame.len()..frame.len() + 5], [0, 0, 1, 0x4c, 1]);
+        assert!(padded[frame.len() + 5..99].iter().all(|&byte| byte == 0xff));
+        assert_eq!(padded[99], 0x80);
+    }
+
+    #[test]
+    fn leaves_frames_too_close_to_the_size() {
+        let frame = [7; 96];
+        assert_eq!(padded_to(&frame, 100), frame);
+        assert_eq!(padded_to(&frame, 90), frame);
+        assert_eq!(padded_to(&frame, 102).len(), 102);
     }
 }

@@ -70,6 +70,17 @@ struct Args {
     /// Pairing turns off once a headset has paired.
     #[arg(long)]
     pair: bool,
+    /// Pad every frame with filler data to the size the bitrate allows, as
+    /// game content fills it, for transport tests with light content.
+    #[arg(long, env = "KESTREL_PAD_FRAMES")]
+    pad_frames: bool,
+}
+
+/// Command line settings the stream uses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StreamOptions {
+    /// See `--pad-frames`.
+    pub pad_frames: bool,
 }
 
 /// Binds the server headsets connect to, as the command line or the
@@ -78,9 +89,16 @@ struct Args {
 /// # Errors
 ///
 /// Fails if the sockets cannot be bound.
-pub fn bind(audio: AudioSet) -> Result<Server> {
+pub fn bind(audio: AudioSet) -> Result<(Server, StreamOptions)> {
     let keys = ServerKeys::open(&keys::default_dir()?)?;
-    bind_with(&Args::parse(), keys, audio)
+    let args = Args::parse();
+    let server = bind_with(&args, keys, audio)?;
+    Ok((
+        server,
+        StreamOptions {
+            pad_frames: args.pad_frames,
+        },
+    ))
 }
 
 fn bind_with(args: &Args, keys: ServerKeys, audio: AudioSet) -> Result<Server> {
@@ -138,6 +156,7 @@ struct StreamState {
     /// resume until the stream ends.
     server: Mutex<Server>,
     config: StreamConfig,
+    options: StreamOptions,
     /// The first headset's, like `config`.
     identity: HeadsetIdentity,
     /// The headset is reachable. Frames are not encoded while it is away.
@@ -159,7 +178,12 @@ impl Stream {
     ///
     /// Fails if `cancel` is set before a headset arrives, the server stops,
     /// or the session cannot start.
-    pub fn start(server: Server, cancel: &AtomicBool, stop: fn()) -> Result<Self> {
+    pub fn start(
+        server: Server,
+        options: StreamOptions,
+        cancel: &AtomicBool,
+        stop: fn(),
+    ) -> Result<Self> {
         info!(
             "waiting for a headset on {} (UDP {})",
             server.local_addr(),
@@ -174,6 +198,7 @@ impl Stream {
             session: RwLock::new(Arc::new(session)),
             server: Mutex::new(server),
             config,
+            options,
             identity,
             link_up: AtomicBool::new(true),
             keyframe_wanted: [AtomicBool::new(false), AtomicBool::new(false)],
@@ -210,6 +235,16 @@ impl Stream {
             frame_rate: self.state.config.refresh_millihertz.div_ceil(1000),
             bitrate: BITRATE_BPS,
         }
+    }
+
+    /// The size every frame is padded to, with `--pad-frames`: the bitrate's
+    /// share of one frame.
+    pub fn padded_frame_size(&self) -> Option<usize> {
+        let frame_rate = u64::from(self.encoder_config().frame_rate.max(1));
+        self.state
+            .options
+            .pad_frames
+            .then(|| usize::try_from(BITRATE_BPS / 8 / frame_rate).unwrap_or(usize::MAX))
     }
 
     /// The current headset's session. The first frame of each eye sent to
@@ -604,9 +639,14 @@ mod tests {
         first_config.advertised_udp_port = Some(udp.server_side().port());
         let (first, _first_receivers) = Client::connect(first_config).expect("client starts");
         udp.set_client(first.local_udp_addr());
-        let stream = Stream::start(server, &AtomicBool::new(false), || {
-            REPLACED_STOPPED.store(true, Ordering::Relaxed);
-        })
+        let stream = Stream::start(
+            server,
+            StreamOptions::default(),
+            &AtomicBool::new(false),
+            || {
+                REPLACED_STOPPED.store(true, Ordering::Relaxed);
+            },
+        )
         .expect("stream starts");
         let first_session = stream.session();
 
@@ -658,7 +698,13 @@ mod tests {
         let (client, _receivers) =
             Client::connect(client_config(server.local_addr(), &keys)).expect("client starts");
         udp.set_client(client.local_udp_addr());
-        let stream = Stream::start(server, &AtomicBool::new(false), || {}).expect("stream starts");
+        let stream = Stream::start(
+            server,
+            StreamOptions::default(),
+            &AtomicBool::new(false),
+            || {},
+        )
+        .expect("stream starts");
         // Clock sync answers are the client's first datagrams.
         wait_until("a clock sync through the relay", || {
             stream.session().clock_offset().is_some()
@@ -678,7 +724,8 @@ mod tests {
                 thread::sleep(Duration::from_millis(100));
                 cancel.store(true, Ordering::Relaxed);
             });
-            Stream::start(server, &cancel, || {}).expect_err("no headset connects")
+            Stream::start(server, StreamOptions::default(), &cancel, || {})
+                .expect_err("no headset connects")
         });
         assert_eq!(error.to_string(), "stopped while waiting for a headset");
         assert!(waited.elapsed() < Duration::from_secs(2));
@@ -693,9 +740,14 @@ mod tests {
             Server::bind(server_config(loopback(), keys.server.clone())).expect("server binds");
         let (client, receivers) =
             Client::connect(client_config(server.local_addr(), &keys)).expect("client starts");
-        let _stream = Stream::start(server, &AtomicBool::new(false), || {
-            CLOSED_STOPPED.store(true, Ordering::Relaxed);
-        })
+        let _stream = Stream::start(
+            server,
+            StreamOptions::default(),
+            &AtomicBool::new(false),
+            || {
+                CLOSED_STOPPED.store(true, Ordering::Relaxed);
+            },
+        )
         .expect("stream starts");
         wait_for_connected(&receivers);
         client.close();
@@ -712,7 +764,13 @@ mod tests {
         let mut config = client_config(server.local_addr(), &keys);
         config.capabilities.tracking = TrackingSet::all();
         let (client, receivers) = Client::connect(config).expect("client starts");
-        let stream = Stream::start(server, &AtomicBool::new(false), || {}).expect("stream starts");
+        let stream = Stream::start(
+            server,
+            StreamOptions::default(),
+            &AtomicBool::new(false),
+            || {},
+        )
+        .expect("stream starts");
         wait_for_connected(&receivers);
         wait_until("a clock sync", || stream.session().clock_offset().is_some());
 
