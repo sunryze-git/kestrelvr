@@ -215,7 +215,7 @@ impl Playout {
             return false;
         }
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let behind = (self.target_frames / PACKET_FRAMES as f64).ceil() as u64;
+        let behind = (self.target_frames / f64::from(PACKET_STEP)).ceil() as u64;
         let start = next.max((newest + 1).saturating_sub(behind));
         let kept = self.packets.split_off(&start);
         self.stats.skipped += self.packets.len() as u64;
