@@ -231,8 +231,14 @@ impl Window {
                 self.pairing_tab.set_badge_number(waiting);
                 self.pairing_tab.set_needs_attention(waiting > 0);
                 for request in &snapshot.requests {
-                    self.request_names
-                        .insert(request.id, format::device_name(&request.name).to_owned());
+                    let name = format::device_name(&request.name);
+                    if !self.request_names.contains_key(&request.id) {
+                        self.context.toasts.upcast_ref::<gtk::Widget>().announce(
+                            &format!("{name} asks to pair"),
+                            gtk::AccessibleAnnouncementPriority::Medium,
+                        );
+                    }
+                    self.request_names.insert(request.id, name.to_owned());
                 }
                 self.views.set_visible_child_name("main");
             }
