@@ -27,6 +27,7 @@ pub struct Headset {
     pub poses: XrPoses,
     instance: xr::Instance,
     system_name: String,
+    vendor_id: u32,
     view_size: ViewSize,
     refresh_rates_millihertz: Vec<u32>,
     /// Declared last: the session and everything drawn with the device must
@@ -50,10 +51,14 @@ impl Headset {
         let system = instance
             .system(xr::FormFactor::HEAD_MOUNTED_DISPLAY)
             .call("xrGetSystem")?;
-        let system_name = instance
+        let properties = instance
             .system_properties(system)
-            .call("xrGetSystemProperties")?
-            .system_name;
+            .call("xrGetSystemProperties")?;
+        tracing::info!(
+            "OpenXR system {:?}, vendor id {:#06x}",
+            properties.system_name,
+            properties.vendor_id
+        );
         let view_sizes = recommended_view_sizes(&instance, system)?;
         let blend_mode = blend_mode(&instance, system)?;
 
@@ -116,7 +121,8 @@ impl Headset {
             sink,
             poses,
             instance,
-            system_name,
+            system_name: properties.system_name,
+            vendor_id: properties.vendor_id,
             view_size: ViewSize {
                 width: u16::try_from(width).unwrap_or(u16::MAX),
                 height: u16::try_from(height).unwrap_or(u16::MAX),
@@ -137,6 +143,12 @@ impl Headset {
     #[must_use]
     pub fn system_name(&self) -> &str {
         &self.system_name
+    }
+
+    /// The headset's vendor id as the runtime reports it.
+    #[must_use]
+    pub fn vendor_id(&self) -> u32 {
+        self.vendor_id
     }
 
     /// The runtime's recommended render size per eye, for the server.

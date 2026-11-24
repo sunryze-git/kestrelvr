@@ -24,7 +24,7 @@ use kestrel_transport::{
 };
 use tracing::{debug, info, warn};
 
-use crate::ffi::StreamConfig;
+use crate::ffi::{HeadsetIdentity, StreamConfig};
 use crate::pacing::HeadsetTiming;
 use crate::pose::Motion;
 use crate::telemetry::{ClientTimes, Telemetry};
@@ -37,6 +37,10 @@ const DEFAULT_EYE_SIZE: ViewSize = ViewSize {
 };
 
 const REFRESH_MILLIHERTZ: u32 = 90_000;
+
+/// Longest headset name Monado's system and device names hold, in bytes,
+/// leaving room for the terminating NUL.
+const MAX_HEADSET_NAME_BYTES: usize = 255;
 
 /// Fixed bitrate of each eye's stream.
 const BITRATE_BPS: u64 = 50_000_000;
@@ -132,6 +136,8 @@ struct StreamState {
     /// resume until the stream ends.
     server: Mutex<Server>,
     config: StreamConfig,
+    /// The first headset's, like `config`.
+    identity: HeadsetIdentity,
     /// The headset is reachable. Frames are not encoded while it is away.
     link_up: AtomicBool,
     /// Make the next frame of each eye a keyframe.
@@ -160,11 +166,13 @@ impl Stream {
         let incoming =
             accept_headset(&server, cancel)?.context("stopped while waiting for a headset")?;
         let config = stream_config(incoming.hello());
+        let identity = headset_identity(incoming.hello());
         let (session, events) = start_streaming(incoming, &config)?;
         let state = Arc::new(StreamState {
             session: RwLock::new(Arc::new(session)),
             server: Mutex::new(server),
             config,
+            identity,
             link_up: AtomicBool::new(true),
             keyframe_wanted: [AtomicBool::new(false), AtomicBool::new(false)],
             ending: AtomicBool::new(false),
@@ -186,6 +194,10 @@ impl Stream {
 
     pub fn config(&self) -> StreamConfig {
         self.state.config
+    }
+
+    pub fn identity(&self) -> HeadsetIdentity {
+        self.state.identity.clone()
     }
 
     /// Encoder settings for each eye.
@@ -325,6 +337,21 @@ fn stream_config(hello: &Hello) -> StreamConfig {
         eye_width: u32::from(size.width & !1),
         eye_height: u32::from(size.height & !1),
         refresh_millihertz: REFRESH_MILLIHERTZ,
+    }
+}
+
+/// The name and vendor id the headset's runtime reports, as `Hello` carries
+/// them, with the name cut to what Monado holds.
+fn headset_identity(hello: &Hello) -> HeadsetIdentity {
+    let mut name = hello.device_name.clone().unwrap_or_default();
+    if name.len() > MAX_HEADSET_NAME_BYTES {
+        let end = name.floor_char_boundary(MAX_HEADSET_NAME_BYTES);
+        name.truncate(end);
+    }
+    HeadsetIdentity {
+        name,
+        vendor_id: hello.vendor_id.unwrap_or_default(),
+        has_vendor_id: hello.vendor_id.is_some(),
     }
 }
 
@@ -781,6 +808,37 @@ mod tests {
                 bitrate_mode: Some(BitrateMode::Fixed),
             }
         );
+    }
+
+    #[test]
+    fn identity_comes_from_hello_and_fits_monado() {
+        let frame = Hello {
+            device_name: Some("SteamVR/OpenXR : cv".into()),
+            vendor_id: Some(0x28de),
+            ..hello(2160, 2160)
+        };
+        assert_eq!(
+            headset_identity(&frame),
+            HeadsetIdentity {
+                name: "SteamVR/OpenXR : cv".into(),
+                vendor_id: 0x28de,
+                has_vendor_id: true,
+            }
+        );
+        assert_eq!(
+            headset_identity(&hello(2160, 2160)),
+            HeadsetIdentity {
+                name: String::new(),
+                vendor_id: 0,
+                has_vendor_id: false,
+            }
+        );
+        let long = Hello {
+            device_name: Some("é".repeat(200)),
+            ..hello(2160, 2160)
+        };
+        let name = headset_identity(&long).name;
+        assert_eq!(name.len(), 254, "cut before the two-byte character at 254");
     }
 
     #[test]

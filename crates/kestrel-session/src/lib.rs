@@ -125,6 +125,17 @@ mod ffi {
         refresh_millihertz: u32,
     }
 
+    /// What the headset's own runtime calls it, from `Hello`, so that apps
+    /// see the same name and vendor id (protocol.md section 4.5).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct HeadsetIdentity {
+        /// The device name, at most 255 bytes. Empty if the headset sent
+        /// none.
+        name: String,
+        vendor_id: u32,
+        has_vendor_id: bool,
+    }
+
     /// The Vulkan handles Monado's `vk_init_from_given` takes. Handles are
     /// the raw 64-bit values.
     #[derive(Debug)]
@@ -187,6 +198,10 @@ mod ffi {
         /// Sets up logging, listens for a headset and waits until one starts
         /// a session. Monado calls this once, when it creates the instance.
         fn start_session() -> Result<StreamConfig>;
+
+        /// The streamed headset's name and vendor id. Valid after
+        /// `start_session` returned.
+        fn headset_identity() -> Result<HeadsetIdentity>;
 
         /// Makes a running or later `start_session` fail instead of waiting
         /// for a headset. Safe to call from any thread.
@@ -286,6 +301,14 @@ fn start_session() -> Result<ffi::StreamConfig> {
             stream,
         });
         Ok(config)
+    })
+}
+
+fn headset_identity() -> Result<ffi::HeadsetIdentity> {
+    guarded(|| {
+        let session = session();
+        let session = session.as_ref().context("the session has not started")?;
+        Ok(session.stream.identity())
     })
 }
 

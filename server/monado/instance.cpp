@@ -22,7 +22,23 @@ namespace {
 struct Instance {
     xrt_instance base;
     kestrel::StreamConfig config;
+    kestrel::HeadsetIdentity headset;
 };
+
+// Apps see the headset's own name and vendor id through xrGetSystemProperties, without the
+// "Monado: " prefix b_system_fill_properties adds.
+void fill_system_properties(b_system &bsys, const xrt_device &head,
+                            const kestrel::HeadsetIdentity &headset) {
+    b_system_fill_properties(&bsys, head.str);
+    xrt_system_properties &properties = bsys.base.properties;
+    if (!headset.name.empty()) {
+        std::snprintf(properties.name, XRT_MAX_SYSTEM_NAME_SIZE, "%.*s",
+                      static_cast<int>(headset.name.size()), headset.name.data());
+    }
+    if (headset.has_vendor_id) {
+        properties.vendor_id = headset.vendor_id;
+    }
+}
 
 Instance &instance(xrt_instance *xinst) { return *reinterpret_cast<Instance *>(xinst); }
 
@@ -50,8 +66,9 @@ xrt_result_t create_system(xrt_instance *xinst, xrt_system **out_xsys,
     origin.type = XRT_TRACKING_TYPE_OTHER;
     origin.initial_offset = XRT_POSE_IDENTITY;
     std::snprintf(origin.name, XRT_TRACKING_NAME_LEN, "KestrelVR");
-    const kestrel::StreamConfig &config = instance(xinst).config;
-    xrt_device *head = kestrel::create_hmd(&origin, config);
+    const Instance &inst = instance(xinst);
+    const kestrel::StreamConfig &config = inst.config;
+    xrt_device *head = kestrel::create_hmd(&origin, config, inst.headset);
     if (head == nullptr) {
         return fail(XRT_ERROR_DEVICE_CREATION_FAILED);
     }
@@ -76,7 +93,7 @@ xrt_result_t create_system(xrt_instance *xinst, xrt_system **out_xsys,
 
     // Callers that only want devices pass no compositor out-parameter.
     if (out_xsysc != nullptr) {
-        b_system_fill_properties(bsys, head->str);
+        fill_system_properties(*bsys, *head, inst.headset);
         xrt_system_compositor *xsysc = nullptr;
         xret = kestrel::create_system_compositor(head, config, &xsysc);
         if (xret != XRT_SUCCESS) {
@@ -121,6 +138,7 @@ extern "C" xrt_result_t xrt_instance_create(xrt_instance_info * /*ii*/, xrt_inst
     auto *inst = new Instance{};
     try {
         inst->config = kestrel::start_session();
+        inst->headset = kestrel::headset_identity();
     } catch (const rust::Error &error) {
         U_LOG_E("Cannot start the session: %s", error.what());
         delete inst;
