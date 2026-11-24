@@ -15,7 +15,7 @@
 
 Nobody wore the headset. In every run SteamVR kept the OpenXR session `SYNCHRONIZED`, so the client's frame loop ran at about 10 Hz, every frame ended without layers and nothing was drawn. The client still decoded every frame it received. The corrupted-refresh share of the exit criterion needs a display that refreshes, so this file counts missing frames instead: frames of either eye that were not decoded, because they were lost in reassembly or because the frame they reference was missing. This is the "missing frames" column of [phase2-recovery.md](phase2-recovery.md).
 
-Another agent's test loop ran on the PC throughout. The 1-minute load average at the start of each run was 21.9 to 47.1 on 16 threads, except two runs at 4.5 and 5.5. The session still sent 82.2 fps or more in every 5 s window after the first.
+Another agent's test loop ran on the PC throughout. In the compared runs, the 1-minute load average at start was 21.9 to 47.1 on 16 threads, except two runs at 4.5 and 5.5, and the session sent 82.2 fps or more in every 5 s window after the first. The `recovery-natural-1728` runs, paced at 72 fps, started at 25.7 to 52.3 and sent 69.2 fps or more.
 
 ## Recovery frames on the Iris decoder
 
