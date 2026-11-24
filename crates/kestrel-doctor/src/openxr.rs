@@ -1,49 +1,30 @@
 //! The active OpenXR runtime, found as the OpenXR loader finds it, and
 //! whether it is KestrelVR's. Read only: the runtime is never changed here.
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use serde::Deserialize;
+use kestrel_runtime::{ConfigDirs, Manifest};
 
 use crate::{Check, Environment};
 
 const ID: &str = "openxr-runtime";
 const TITLE: &str = "OpenXR runtime";
 
-/// The file name of KestrelVR's runtime library (server/monado).
-const KESTREL_LIBRARY: &str = "libopenxr_kestrel.so";
+const USE_KESTREL: &str = "Run kestrel runtime make-default, or start OpenXR apps with \
+                           XR_RUNTIME_JSON set to KestrelVR's manifest.";
 
-const USE_KESTREL: &str = "Start OpenXR apps with XR_RUNTIME_JSON set to KestrelVR's manifest, \
-                           such as build/session/openxr_kestrel-dev.json; kestrel-server does not \
-                           switch the runtime yet.";
-
-#[derive(Debug, Deserialize)]
-struct Manifest {
-    runtime: Runtime,
-}
-
-#[derive(Debug, Deserialize)]
-struct Runtime {
-    name: Option<String>,
-    library_path: PathBuf,
-}
-
-/// The manifest the loader uses: `XR_RUNTIME_JSON`, else
-/// `openxr/1/active_runtime.json` in the XDG config directories, then in
-/// `/etc`.
+/// The manifest the loader uses: `XR_RUNTIME_JSON`, else the active
+/// runtime in the XDG config directories and `/etc`.
 fn active_manifest(environment: &Environment) -> Option<PathBuf> {
     if let Some(path) = &environment.xr_runtime_json {
         return Some(path.clone());
     }
-    let relative = Path::new("openxr/1/active_runtime.json");
-    environment
-        .config_home()
-        .into_iter()
-        .chain(environment.config_dirs())
-        .chain([PathBuf::from("/etc")])
-        .map(|dir| dir.join(relative))
-        .find(|path| path.exists())
+    ConfigDirs::new(
+        environment.home.as_deref(),
+        environment.xdg_config_home.clone(),
+        environment.xdg_config_dirs.as_deref(),
+    )
+    .active_manifest()
 }
 
 pub fn check(environment: &Environment) -> Check {
@@ -56,10 +37,7 @@ pub fn check(environment: &Environment) -> Check {
         );
     };
     let shown = path.display();
-    let manifest: Manifest = match fs::read(&path)
-        .map_err(|error| error.to_string())
-        .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|error| error.to_string()))
-    {
+    let manifest = match Manifest::read(&path) {
         Ok(manifest) => manifest,
         Err(error) => {
             return Check::fail(
@@ -70,27 +48,22 @@ pub fn check(environment: &Environment) -> Check {
             );
         }
     };
-    let library = match path.parent() {
-        Some(dir) if manifest.runtime.library_path.is_relative() => {
-            dir.join(&manifest.runtime.library_path)
-        }
-        _ => manifest.runtime.library_path.clone(),
-    };
-    let name = manifest.runtime.name.unwrap_or_else(|| "unnamed".into());
-    if !library.exists() {
+    // A bare file name is found on the dynamic linker's search path.
+    if manifest.library.is_absolute() && !manifest.library.exists() {
         return Check::fail(
             ID,
             TITLE,
-            format!("{shown} names {}, which does not exist", library.display()),
+            format!(
+                "{shown} names {}, which does not exist",
+                manifest.library.display()
+            ),
             "Reinstall that runtime, or select another.",
         );
     }
-    let is_kestrel = library
-        .file_name()
-        .is_some_and(|file| file == KESTREL_LIBRARY);
-    if is_kestrel {
+    if manifest.is_kestrel() {
         Check::pass(ID, TITLE, format!("KestrelVR, from {shown}"))
     } else {
+        let name = manifest.name.as_deref().unwrap_or("unnamed");
         Check::warn(
             ID,
             TITLE,
@@ -102,6 +75,11 @@ pub fn check(environment: &Environment) -> Check {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use kestrel_runtime::KESTREL_LIBRARY;
+
     use super::*;
     use crate::Status;
 

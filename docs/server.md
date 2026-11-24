@@ -9,6 +9,7 @@
 | `kestrel-dbus` | The API: bus names, the types of arguments and properties, error names, and `ServerProxy` for clients |
 | `kestrel-session-link` | The private channel between the daemon and the session it starts |
 | `kestrel-doctor` | The checks of `kestrel doctor` |
+| `kestrel-runtime` | Finds the active OpenXR runtime as the loader does, and makes KestrelVR's the user's default |
 
 ## Running
 
@@ -245,7 +246,7 @@ commit to presented      9.55     14.00
 | `firewall` | With firewalld running, `firewall-cmd --query-port` for the TCP port of `listen`, the `udp-port` and UDP 5353. ufw and other firewalls need root to read, so they get a warning that names the ports to open. With `udp-port` at 0 the fix asks for a fixed port. |
 | `mdns` | That `kestrel-server` runs, listens and has `advertise` on, then browses for 3 s for an advertisement with the daemon's `Fingerprint`. Seen from the PC itself, this does not show that the headset's network gets it. |
 | `pipewire` | A connection to PipeWire's socket, `PIPEWIRE_REMOTE` (default `pipewire-0`) in `PIPEWIRE_RUNTIME_DIR` or `XDG_RUNTIME_DIR` |
-| `openxr-runtime` | The manifest the OpenXR loader would use (`XR_RUNTIME_JSON`, else `openxr/1/active_runtime.json` in `XDG_CONFIG_HOME`, `XDG_CONFIG_DIRS` and `/etc`), that its library exists, and whether it is `libopenxr_kestrel.so` |
+| `openxr-runtime` | The manifest the OpenXR loader would use (`XR_RUNTIME_JSON`, else `openxr/1/active_runtime.x86_64.json` or `openxr/1/active_runtime.json` in `XDG_CONFIG_HOME`, `XDG_CONFIG_DIRS` and `/etc`, as [Runtime switching](#runtime-switching) describes), that its library exists, and whether it is `libopenxr_kestrel.so` |
 | `openvr-runtime` | The first `runtime` in `~/.config/openvr/openvrpaths.vrpath`: that it has `bin/linux64/vrclient.so`, and whether its path names xrizer or OpenComposite |
 
 The checks run in the `kestrel` process, in the `kestrel-doctor` crate, so they work while the daemon is down; only the mDNS and firewall checks read the daemon's settings, and without the daemon the firewall check uses the defaults. They are not on the D-Bus API: the daemon keeps Vulkan out of its process (architecture.md section 4), and the Vulkan checks load it; the dashboard can link `kestrel-doctor` the same way. `KESTREL_MDNS_PORT` changes the port the mDNS check browses on, as it does for the daemon.
