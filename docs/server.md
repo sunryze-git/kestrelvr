@@ -178,13 +178,16 @@ The daemon keeps the settings that were set in `settings.json` in the key direct
 
 | Command | Effect |
 |---|---|
-| `kestrel status [--json]` | Session state, listening address, pairing and the number of paired headsets |
+| `kestrel status [--json] [--watch]` | Session state, listening address, pairing with each waiting request, the number of paired headsets and, while a headset streams, its statistics. `--watch` prints it again on each change, about once a second while a headset streams; with `--json`, one object per line |
 | `kestrel pair [--timeout SECONDS]` | Turns pairing on (5 minutes by default), prompts for the code of each request and exits once a headset has paired |
+| `kestrel pair stop` | Turns pairing off and turns away the waiting requests |
+| `kestrel pair reject ID` | Turns away a request, by the number `kestrel status` shows |
 | `kestrel devices [--json]` | Lists paired headsets with their pairing time and key |
 | `kestrel devices revoke DEVICE` | Unpairs a headset named by its name, its key or at least 8 leading digits of its key |
 | `kestrel config get [KEY] [--json]` | Prints every setting, or one value |
 | `kestrel config set KEY VALUE` | Changes a setting |
 | `kestrel config reset KEY` | Returns a setting to its default |
+| `kestrel disconnect` | Ends the session; a streaming headset disconnects |
 
 The exit status is 0 on success, 1 when the command failed, 2 for a usage error and 3 when the session bus or `kestrel-server` cannot be reached. Errors go to standard error as `kestrel: ` and the daemon's message. A pairing session looks like this:
 
@@ -196,6 +199,24 @@ Paired with Steam Frame.
 ```
 
 `kestrel pair` reads codes from standard input, so a script can pipe one in. A malformed code prompts again; a wrong code ends that request and waits for the next.
+
+While a headset streams, `kestrel status` adds its statistics:
+
+```
+$ kestrel status
+Session:   streaming to Steam Frame at 10.26.0.80:41000
+Listening: 0.0.0.0:9770
+Pairing:   off
+Paired:    1 headset
+
+Video:    90.0 fps per eye, 41.2 Mbit/s
+Network:  43.0 Mbit/s received, 0.50% loss, parity 0.10, rate lowered once
+Recovery: 3 requests, 1 recovery frame, 2 keyframes
+
+Latency                p50 ms    p99 ms
+encode                   1.60      3.10
+commit to presented      9.55     14.00
+```
 
 ## Tests
 

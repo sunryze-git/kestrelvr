@@ -4,11 +4,14 @@
 mod output;
 mod pair;
 
+use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use kestrel_dbus::{Device, ServerProxy};
+use futures_util::StreamExt;
+use kestrel_dbus::{BUS_NAME, Device, OBJECT_PATH, ServerProxy};
 use zbus::Connection;
+use zbus::fdo::PropertiesProxy;
 use zbus::proxy::CacheProperties;
 
 #[derive(Debug, Parser)]
@@ -26,11 +29,16 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Show the session, the listening address and pairing.
+    /// Show the session, the listening address, pairing and the stream's
+    /// statistics.
     Status {
         /// Print JSON instead of text.
         #[arg(long)]
         json: bool,
+        /// Print the status again each time it changes, about once a second
+        /// while a headset streams. With --json, one line per change.
+        #[arg(long)]
+        watch: bool,
     },
     /// Turn pairing on and enter the code a headset shows. The code is read
     /// from standard input.
@@ -38,6 +46,8 @@ enum Command {
         /// Seconds to wait for a headset.
         #[arg(long, default_value_t = 300, value_name = "SECONDS")]
         timeout: u32,
+        #[command(subcommand)]
+        action: Option<PairCommand>,
     },
     /// List paired headsets, or unpair one.
     Devices {
@@ -51,6 +61,20 @@ enum Command {
     Config {
         #[command(subcommand)]
         action: ConfigCommand,
+    },
+    /// End the session. A streaming headset disconnects, and a new session
+    /// starts when a headset connects again.
+    Disconnect,
+}
+
+#[derive(Debug, Subcommand)]
+enum PairCommand {
+    /// Turn pairing off and turn away the requests waiting for a code.
+    Stop,
+    /// Turn away one pairing request.
+    Reject {
+        /// The request's number, as kestrel status lists it.
+        id: u64,
     },
 }
 
@@ -78,6 +102,12 @@ enum ConfigCommand {
     /// Return a setting to its default.
     Reset { key: String },
 }
+
+const NOT_RUNNING: &str =
+    "kestrel-server is not running. Start it with: systemctl --user start kestrel-server";
+
+/// Moves the cursor home and clears the terminal.
+const CLEAR_SCREEN: &str = "\x1b[H\x1b[2J";
 
 /// Why a command failed, with the message for the user.
 #[derive(Debug)]
@@ -109,10 +139,7 @@ impl From<kestrel_dbus::Error> for Failure {
         };
         match zbus::fdo::Error::from(error) {
             zbus::fdo::Error::ServiceUnknown(_) | zbus::fdo::Error::NameHasNoOwner(_) => {
-                Self::Unreachable(
-                    "kestrel-server is not running. Start it with: systemctl --user start kestrel-server"
-                        .into(),
-                )
+                Self::Unreachable(NOT_RUNNING.into())
             }
             error => Self::Failed(format!("The call to kestrel-server failed: {error}")),
         }
@@ -151,27 +178,22 @@ async fn run(command: Command) -> Result<(), Failure> {
         .build()
         .await?;
     match command {
-        Command::Status { json } => {
-            let status = output::Status {
-                version: server.version().await?,
-                address: server.address().await?,
-                state: server.state().await?,
-                headset: server.headset().await?,
-                last_error: server.last_error().await?,
-                pairing: server.pairing().await?,
-                pairing_requests: server.pairing_requests().await?,
-                paired_devices: server.devices().await?.len(),
-            };
-            print!(
-                "{}",
-                if json {
-                    output::status_json(&status)
-                } else {
-                    output::status_text(&status)
-                }
-            );
+        Command::Status { json, watch: false } => {
+            print!("{}", output::status(&read_status(&server).await?, json));
         }
-        Command::Pair { timeout } => pair::run(&server, timeout).await?,
+        Command::Status { json, watch: true } => watch_status(&connection, &server, json).await?,
+        Command::Pair {
+            timeout,
+            action: None,
+        } => pair::run(&server, timeout).await?,
+        Command::Pair {
+            action: Some(PairCommand::Stop),
+            ..
+        } => server.stop_pairing().await?,
+        Command::Pair {
+            action: Some(PairCommand::Reject { id }),
+            ..
+        } => server.reject_pairing_request(id).await?,
         Command::Devices { json, action: None } => {
             let devices = server.devices().await?;
             print!(
@@ -193,8 +215,62 @@ async fn run(command: Command) -> Result<(), Failure> {
             println!("Unpaired {}.", output::device_name(&found.name));
         }
         Command::Config { action } => config(&server, action).await?,
+        Command::Disconnect => server.stop_session().await?,
     }
     Ok(())
+}
+
+async fn read_status(server: &ServerProxy<'_>) -> Result<output::Status, Failure> {
+    Ok(output::Status {
+        version: server.version().await?,
+        address: server.address().await?,
+        state: server.state().await?,
+        headset: server.headset().await?,
+        last_error: server.last_error().await?,
+        pairing: server.pairing().await?,
+        pairing_requests: server.pairing_requests().await?,
+        paired_devices: server.devices().await?.len(),
+        telemetry: server.telemetry().await?,
+    })
+}
+
+/// Prints the status each time a property changes, until the daemon leaves
+/// the bus.
+async fn watch_status(
+    connection: &Connection,
+    server: &ServerProxy<'_>,
+    json: bool,
+) -> Result<(), Failure> {
+    let properties = PropertiesProxy::builder(connection)
+        .destination(BUS_NAME)
+        .path(OBJECT_PATH)
+        .build()
+        .await?;
+    let mut changes = properties.receive_properties_changed().await?;
+    let mut owners = server.inner().receive_owner_changed().await?;
+    let redraw = !json && std::io::stdout().is_terminal();
+    let mut first = true;
+    loop {
+        let status = read_status(server).await?;
+        let mut text = String::new();
+        if redraw {
+            text.push_str(CLEAR_SCREEN);
+        } else if !json && !first {
+            text.push('\n');
+        }
+        text.push_str(&output::status(&status, json));
+        print!("{text}");
+        let _ = std::io::stdout().flush();
+        first = false;
+        tokio::select! {
+            Some(_) = changes.next() => {}
+            Some(owner) = owners.next() => {
+                if owner.is_none() {
+                    return Err(Failure::Unreachable(NOT_RUNNING.into()));
+                }
+            }
+        }
+    }
 }
 
 async fn config(server: &ServerProxy<'_>, action: ConfigCommand) -> Result<(), Failure> {

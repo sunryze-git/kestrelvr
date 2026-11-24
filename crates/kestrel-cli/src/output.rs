@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 
-use kestrel_dbus::{Device, Headset, PairingRequest, SessionState};
+use kestrel_dbus::{Device, Headset, PairingRequest, SessionState, telemetry};
 use serde_json::{Value, json};
 
 /// What `kestrel status` shows.
@@ -17,11 +17,21 @@ pub struct Status {
     pub pairing: bool,
     pub pairing_requests: Vec<PairingRequest>,
     pub paired_devices: usize,
+    /// The `Telemetry` property.
+    pub telemetry: HashMap<String, f64>,
 }
 
 /// A headset's name for messages.
 pub fn device_name(name: &str) -> &str {
     if name.is_empty() { "a headset" } else { name }
+}
+
+pub fn status(status: &Status, json: bool) -> String {
+    if json {
+        status_json(status)
+    } else {
+        status_text(status)
+    }
 }
 
 pub fn status_text(status: &Status) -> String {
@@ -57,15 +67,102 @@ pub fn status_text(status: &Status) -> String {
         count => format!("{count} headsets"),
     };
     let mut rows = vec![
-        ("Session", session),
-        ("Listening", listening.to_owned()),
-        ("Pairing", pairing),
-        ("Paired", paired),
+        ("Session".to_owned(), session),
+        ("Listening".to_owned(), listening.to_owned()),
+        ("Pairing".to_owned(), pairing),
     ];
-    if !status.last_error.is_empty() {
-        rows.push(("Last error", status.last_error.clone()));
+    for request in &status.pairing_requests {
+        rows.push((
+            format!("Request {}", request.id),
+            format!("{} at {}", device_name(&request.name), request.address),
+        ));
     }
-    table(&rows)
+    rows.push(("Paired".to_owned(), paired));
+    if !status.last_error.is_empty() {
+        rows.push(("Last error".to_owned(), status.last_error.clone()));
+    }
+    let mut text = table(&rows);
+    if !status.telemetry.is_empty() {
+        text.push('\n');
+        text.push_str(&telemetry_text(&status.telemetry));
+    }
+    text
+}
+
+/// The stream's statistics: rates and counts, then a latency table.
+fn telemetry_text(values: &HashMap<String, f64>) -> String {
+    let value = |key: &str| values.get(key).copied();
+    let parts = |parts: &[Option<String>]| parts.iter().flatten().cloned().collect::<Vec<_>>();
+    let video = parts(&[
+        value(telemetry::FRAME_RATE).map(|fps| format!("{fps:.1} fps per eye")),
+        value(telemetry::VIDEO_MBPS).map(|mbps| format!("{mbps:.1} Mbit/s")),
+        value(telemetry::ENCODER_MBPS).map(|mbps| format!("encoder at {mbps:.1} Mbit/s per eye")),
+    ]);
+    let network = parts(&[
+        value(telemetry::RECEIVED_MBPS).map(|mbps| format!("{mbps:.1} Mbit/s received")),
+        value(telemetry::SEND_RATE_MBPS).map(|mbps| format!("{mbps:.1} Mbit/s allowed")),
+        value(telemetry::LOSS_PERCENT).map(|loss| format!("{loss:.2}% loss")),
+        value(telemetry::PARITY).map(|parity| format!("parity {parity:.2}")),
+        value(telemetry::RATE_DECREASES).map(|count| times("rate lowered", count)),
+    ]);
+    let recovery = parts(&[
+        value(telemetry::RECOVERY_REQUESTS).map(|count| plural(count, "request", "requests")),
+        value(telemetry::RECOVERY_FRAMES)
+            .map(|count| plural(count, "recovery frame", "recovery frames")),
+        value(telemetry::KEYFRAMES).map(|count| plural(count, "keyframe", "keyframes")),
+    ]);
+    let rows: Vec<(String, String)> = [
+        ("Video", video),
+        ("Network", network),
+        ("Recovery", recovery),
+    ]
+    .into_iter()
+    .filter(|(_, parts)| !parts.is_empty())
+    .map(|(label, parts)| (label.to_owned(), parts.join(", ")))
+    .collect();
+    let mut text = table(&rows);
+    let latencies: Vec<(String, f64, f64)> = telemetry::STAGES
+        .iter()
+        .filter_map(|stage| {
+            let p50 = value(&telemetry::p50_key(stage))?;
+            let p99 = value(&telemetry::p99_key(stage))?;
+            Some((stage.replace('-', " "), p50, p99))
+        })
+        .collect();
+    if !latencies.is_empty() {
+        let width = latencies
+            .iter()
+            .map(|(stage, ..)| stage.len())
+            .max()
+            .unwrap_or(0)
+            .max("Latency".len());
+        let _ = writeln!(
+            text,
+            "\n{:width$}  {:>8}  {:>8}",
+            "Latency", "p50 ms", "p99 ms"
+        );
+        for (stage, p50, p99) in latencies {
+            let _ = writeln!(text, "{stage:width$}  {p50:>8.2}  {p99:>8.2}");
+        }
+    }
+    text
+}
+
+/// Counts arrive as whole numbers in an `f64`.
+fn plural(count: f64, one: &str, many: &str) -> String {
+    if (count - 1.0).abs() < 0.5 {
+        format!("1 {one}")
+    } else {
+        format!("{count:.0} {many}")
+    }
+}
+
+fn times(what: &str, count: f64) -> String {
+    match count {
+        count if count < 0.5 => format!("{what} never"),
+        count if count < 1.5 => format!("{what} once"),
+        count => format!("{what} {count:.0} times"),
+    }
 }
 
 pub fn status_json(status: &Status) -> String {
@@ -89,6 +186,7 @@ pub fn status_json(status: &Status) -> String {
         "pairing_requests": requests,
         "paired_devices": status.paired_devices,
         "last_error": status.last_error,
+        "telemetry": status.telemetry.iter().collect::<std::collections::BTreeMap<_, _>>(),
     }))
 }
 
@@ -142,9 +240,9 @@ pub fn devices_json(devices: &[Device]) -> String {
 }
 
 pub fn settings_text(settings: &HashMap<String, String>) -> String {
-    let mut rows: Vec<(&str, String)> = settings
+    let mut rows: Vec<(String, String)> = settings
         .iter()
-        .map(|(key, value)| (key.as_str(), value.clone()))
+        .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
     rows.sort_unstable();
     table(&rows)
@@ -156,7 +254,7 @@ pub fn settings_json(settings: &HashMap<String, String>) -> String {
 }
 
 /// Rows of a label and a value, the values aligned.
-fn table(rows: &[(&str, String)]) -> String {
+fn table(rows: &[(String, String)]) -> String {
     let width = rows.iter().map(|(label, _)| label.len()).max().unwrap_or(0) + 2;
     let mut text = String::new();
     for (label, value) in rows {
@@ -191,6 +289,7 @@ mod tests {
                 address: "10.26.0.81:5000".into(),
             }],
             paired_devices: 1,
+            telemetry: HashMap::new(),
         }
     }
 
@@ -201,12 +300,14 @@ mod tests {
             "Session:   streaming to Steam Frame at 10.26.0.80:41000\n\
              Listening: 0.0.0.0:9770\n\
              Pairing:   on, 1 request waits for its code\n\
+             Request 4: a headset at 10.26.0.81:5000\n\
              Paired:    1 headset\n"
         );
         let idle = Status {
             state: "idle".into(),
             address: String::new(),
             pairing: false,
+            pairing_requests: Vec::new(),
             last_error: "kestrel-session exited with status 1".into(),
             ..status()
         };
@@ -218,6 +319,51 @@ mod tests {
              Paired:     1 headset\n\
              Last error: kestrel-session exited with status 1\n"
         );
+    }
+
+    #[test]
+    fn telemetry_follows_the_status_with_what_was_measured() {
+        let telemetry = HashMap::from(
+            [
+                ("frame-rate", 89.96),
+                ("video-mbps", 41.23),
+                ("received-mbps", 43.0),
+                ("loss-percent", 0.5),
+                ("parity", 0.1),
+                ("rate-decreases", 1.0),
+                ("recovery-requests", 3.0),
+                ("recovery-frames", 1.0),
+                ("keyframes", 2.0),
+                ("encode-p50-ms", 1.6),
+                ("encode-p99-ms", 3.1),
+                ("commit-to-presented-p50-ms", 9.55),
+                ("commit-to-presented-p99-ms", 14.0),
+            ]
+            .map(|(key, value)| (key.to_owned(), value)),
+        );
+        let streaming = Status {
+            pairing: false,
+            pairing_requests: Vec::new(),
+            telemetry,
+            ..status()
+        };
+        assert_eq!(
+            status_text(&streaming),
+            "Session:   streaming to Steam Frame at 10.26.0.80:41000\n\
+             Listening: 0.0.0.0:9770\n\
+             Pairing:   off\n\
+             Paired:    1 headset\n\
+             \n\
+             Video:    90.0 fps per eye, 41.2 Mbit/s\n\
+             Network:  43.0 Mbit/s received, 0.50% loss, parity 0.10, rate lowered once\n\
+             Recovery: 3 requests, 1 recovery frame, 2 keyframes\n\
+             \n\
+             Latency                p50 ms    p99 ms\n\
+             encode                   1.60      3.10\n\
+             commit to presented      9.55     14.00\n"
+        );
+        let value: Value = serde_json::from_str(&status_json(&streaming)).unwrap();
+        assert_eq!(value["telemetry"]["keyframes"], 2.0);
     }
 
     #[test]
