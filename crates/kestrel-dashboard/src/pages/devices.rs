@@ -138,6 +138,9 @@ impl DevicesPage {
             .valign(gtk::Align::Center)
             .css_classes(["flat", "destructive-action"])
             .build();
+        // The mnemonic label names the button through a relation, which
+        // GTK prefers to the label property.
+        unpair.reset_relation(gtk::AccessibleRelation::LabelledBy);
         unpair.update_property(&[gtk::accessible::Property::Label(&format!("Unpair {name}"))]);
         unpair.connect_clicked({
             let context = self.context.clone();
