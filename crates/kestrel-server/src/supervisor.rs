@@ -173,6 +173,7 @@ async fn run_session(
     let mut lines = BufReader::new(reader).lines();
     let mut link_open = true;
     let mut kill_at = None;
+    let mut stopping = false;
     let mut ended = Ended::Normally;
     let status = loop {
         tokio::select! {
@@ -195,10 +196,10 @@ async fn run_session(
                         ended = Ended::Rebind;
                     }
                 }
-                Some(Command::StopSession) => terminate(&child, &mut kill_at),
+                Some(Command::StopSession) => stopping |= terminate(&child, &mut kill_at),
                 Some(Command::Shutdown) | None => {
                     ended = Ended::Shutdown;
-                    terminate(&child, &mut kill_at);
+                    stopping |= terminate(&child, &mut kill_at);
                 }
             },
             () = sleep_until(kill_at.unwrap_or_else(Instant::now)), if kill_at.is_some() => {
@@ -208,7 +209,7 @@ async fn run_session(
             }
         }
     };
-    let error = exit_error(session, status);
+    let error = exit_error(session, status, stopping);
     let failed_early = error.is_some() && started.elapsed() < RETRY;
     if error.is_none() {
         info!("the session ended");
@@ -276,28 +277,34 @@ fn turn_away(listener: &TcpListener) {
     let _ = listener.set_nonblocking(false);
 }
 
-/// Sends SIGTERM and gives the session [`STOP_TIMEOUT`] to exit.
-fn terminate(child: &Child, kill_at: &mut Option<Instant>) {
+/// Sends SIGTERM and gives the session [`STOP_TIMEOUT`] to exit. Returns
+/// whether the signal was sent.
+fn terminate(child: &Child, kill_at: &mut Option<Instant>) -> bool {
     if kill_at.is_some() {
-        return;
+        return true;
     }
     let Some(pid) = child.id().and_then(|pid| i32::try_from(pid).ok()) else {
-        return;
+        return false;
     };
     info!("stopping the session");
     if let Err(error) = kill(Pid::from_raw(pid), Signal::SIGTERM) {
         debug!("cannot signal the session: {error}");
+        return false;
     }
     *kill_at = Some(Instant::now() + STOP_TIMEOUT);
+    true
 }
 
-fn exit_error(session: &Path, status: io::Result<ExitStatus>) -> Option<String> {
+/// Why the session ended, or `None` if it ended normally or from the
+/// SIGTERM the daemon sent (`stopped`).
+fn exit_error(session: &Path, status: io::Result<ExitStatus>, stopped: bool) -> Option<String> {
     let name = session.file_name().map_or_else(
         || session.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
     );
     match status {
         Ok(status) if status.success() => None,
+        Ok(status) if stopped && status.signal() == Some(Signal::SIGTERM as i32) => None,
         Ok(status) => Some(match (status.code(), status.signal()) {
             (Some(code), _) => format!("{name} exited with status {code}"),
             (None, Some(signal)) => format!("{name} was ended by signal {signal}"),
