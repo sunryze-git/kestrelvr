@@ -13,6 +13,11 @@
 //! a one-way delay more than [`QUEUE_LIMIT_US`] above the least of the last
 //! 10 s for [`QUEUE_PERSIST_US`] counts as overuse too, as does loss above
 //! 10%.
+//!
+//! When the app gives the server less to send than the rate allows, the
+//! received rate shows only what was sent. It is then scaled up by the share
+//! of the rate the server used, so a light stream is cut from its rate, not
+//! from what it sent, and can grow back to the most.
 
 use std::collections::VecDeque;
 
@@ -187,7 +192,7 @@ impl Congestion {
             };
             let send = self.send_clock.unwrap(datagram.send_us);
             let arrival = self.arrival_clock.unwrap(sample.time_us);
-            self.received.push(arrival, datagram.bytes_through);
+            self.received.push(arrival, send, datagram.bytes_through);
             self.base_delay.push(arrival, arrival - send);
             if let Some(delta) = self.groups.push(send, arrival, datagram.burst) {
                 self.trendline
@@ -208,12 +213,12 @@ impl Congestion {
     /// Moves the send rate on from what the feedback so far shows, within
     /// `bounds` in bit/s, and returns it.
     pub(crate) fn update(&mut self, now_ns: u64, bounds: (f64, f64)) -> f64 {
-        let received = self.received.rate(1.0 - self.loss(now_ns));
+        let throughput = self.received.throughput(1.0 - self.loss(now_ns));
         let overuse = std::mem::take(&mut self.trendline.overuse);
         let delay = self.delay_rate.update(
             self.trendline.verdict.take(),
             overuse,
-            received,
+            throughput,
             now_ns,
             bounds,
         );
@@ -232,7 +237,10 @@ impl Congestion {
         let bps = |rate: f64| rate as u64;
         Some(CongestionState {
             target_bps: bps(self.target_bps()?),
-            received_bps: self.received.rate(1.0 - self.loss(now_ns)).map(bps),
+            received_bps: self
+                .received
+                .throughput(1.0 - self.loss(now_ns))
+                .map(|throughput| bps(throughput.received)),
             loss: self.loss(now_ns),
             decreases: self.delay_rate.decreases,
             causes: CutCauses {
@@ -558,41 +566,82 @@ fn slope(points: &VecDeque<(f64, f64)>) -> Option<f64> {
     (denominator != 0.0).then(|| numerator / denominator)
 }
 
-/// The rate the client receives media at, from the receive samples of the
-/// last [`RECEIVED_WINDOW_US`].
+/// The rates the server sent and the client received media at, from the
+/// receive samples of the last [`RECEIVED_WINDOW_US`].
 #[derive(Debug, Default)]
 struct ReceivedRate {
-    /// Arrival and bytes sent through the sampled datagram.
-    samples: VecDeque<(i64, u64)>,
+    samples: VecDeque<Sample>,
+}
+
+/// A sampled datagram's arrival and send time, and the bytes sent up to and
+/// including it.
+#[derive(Debug, Clone, Copy)]
+struct Sample {
+    arrival: i64,
+    send: i64,
+    bytes_through: u64,
+}
+
+/// What the server sent and the client received over the same datagrams, in
+/// bit/s.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Throughput {
+    sent: f64,
+    received: f64,
+}
+
+impl Throughput {
+    /// The received rate as if the server had sent at `target`. A server
+    /// that sent less than `target` allows, because the app gave it less,
+    /// says nothing of the path above what it sent, so the received rate is
+    /// scaled up by the share of `target` it used.
+    fn at(self, target: f64) -> f64 {
+        let used = (self.sent / target).min(1.0);
+        if used > 0.0 {
+            self.received / used
+        } else {
+            target
+        }
+    }
 }
 
 impl ReceivedRate {
-    fn push(&mut self, arrival: i64, bytes_through: u64) {
-        if self
-            .samples
-            .back()
-            .is_some_and(|(last, bytes)| arrival < *last || bytes_through < *bytes)
-        {
+    fn push(&mut self, arrival: i64, send: i64, bytes_through: u64) {
+        if self.samples.back().is_some_and(|last| {
+            arrival < last.arrival || send < last.send || bytes_through < last.bytes_through
+        }) {
             return;
         }
-        self.samples.push_back((arrival, bytes_through));
+        self.samples.push_back(Sample {
+            arrival,
+            send,
+            bytes_through,
+        });
         while self
             .samples
             .front()
-            .is_some_and(|(first, _)| arrival - first > RECEIVED_WINDOW_US)
+            .is_some_and(|first| arrival - first.arrival > RECEIVED_WINDOW_US)
         {
             self.samples.pop_front();
         }
     }
 
-    /// Bits per second, scaled by the share of datagrams that arrived.
+    /// The received rate is scaled by `delivered`, the share of datagrams
+    /// that arrived.
     #[allow(clippy::cast_precision_loss)]
-    fn rate(&self, delivered: f64) -> Option<f64> {
-        let (first, first_bytes) = self.samples.front()?;
-        let (last, last_bytes) = self.samples.back()?;
-        let span_us = last - first;
-        (span_us >= RECEIVED_WINDOW_US / 5)
-            .then(|| (last_bytes - first_bytes) as f64 * 8.0 * 1e6 / span_us as f64 * delivered)
+    fn throughput(&self, delivered: f64) -> Option<Throughput> {
+        let first = self.samples.front()?;
+        let last = self.samples.back()?;
+        let arrival_us = last.arrival - first.arrival;
+        let send_us = last.send - first.send;
+        if arrival_us < RECEIVED_WINDOW_US / 5 || send_us <= 0 {
+            return None;
+        }
+        let bits = (last.bytes_through - first.bytes_through) as f64 * 8.0;
+        Some(Throughput {
+            sent: bits * 1e6 / send_us as f64,
+            received: bits * 1e6 / arrival_us as f64 * delivered,
+        })
     }
 }
 
@@ -693,7 +742,7 @@ impl DelayRate {
         &mut self,
         usage: Option<Usage>,
         overuse: Overuse,
-        received: Option<f64>,
+        throughput: Option<Throughput>,
         now_ns: u64,
         (least, most): (f64, f64),
     ) -> f64 {
@@ -708,6 +757,7 @@ impl DelayRate {
             .updated_ns
             .map_or(0.0, |at| now_ns.saturating_sub(at) as f64 / 1e9)
             .min(1.0);
+        let received = throughput.map(|throughput| throughput.at(current));
         let next = match (self.state, received) {
             (RateState::Increase, Some(received)) => {
                 let grown = current * INCREASE_PER_SECOND.powf(elapsed_s);
@@ -781,6 +831,18 @@ mod tests {
     const FRAME_US: i64 = 11_111;
     const DATAGRAM: usize = 1242;
     const BOUNDS: (f64, f64) = (20e6, 150e6);
+    const TREND: Overuse = Overuse {
+        trend: true,
+        queue: false,
+    };
+
+    /// A server that sends all the rate allows, of which `received` arrives.
+    fn busy(received: f64) -> Throughput {
+        Throughput {
+            sent: BOUNDS.1,
+            received,
+        }
+    }
 
     /// A server at the controller's rate, both eyes paced over a quarter of
     /// the frame interval, through a drop-tail link to a client that
@@ -981,10 +1043,6 @@ mod tests {
 
     #[test]
     fn overuse_drops_to_85_percent_of_the_received_rate_once_per_interval() {
-        const TREND: Overuse = Overuse {
-            trend: true,
-            queue: false,
-        };
         let mut rate = DelayRate::default();
         // The rate starts at the most and does not fall to 1.5 times what
         // arrives, but grows no further.
@@ -992,25 +1050,37 @@ mod tests {
             rate.update(
                 Some(Usage::Normal),
                 Overuse::default(),
-                Some(90e6),
+                Some(busy(90e6)),
                 0,
                 BOUNDS
             ),
             150e6
         );
-        let decreased = rate.update(Some(Usage::Overusing), TREND, Some(90e6), 1_000_000, BOUNDS);
+        let decreased = rate.update(
+            Some(Usage::Overusing),
+            TREND,
+            Some(busy(90e6)),
+            1_000_000,
+            BOUNDS,
+        );
         assert!((decreased - 76.5e6).abs() < 1.0);
         let again = rate.update(
             Some(Usage::Overusing),
             TREND,
-            Some(70e6),
+            Some(busy(70e6)),
             100_000_000,
             BOUNDS,
         );
         assert_eq!(again, decreased);
         // Without new deltas the overuse is not applied again.
         assert_eq!(
-            rate.update(None, Overuse::default(), Some(60e6), 400_000_000, BOUNDS),
+            rate.update(
+                None,
+                Overuse::default(),
+                Some(busy(60e6)),
+                400_000_000,
+                BOUNDS
+            ),
             decreased
         );
         assert_eq!(rate.decreases, 1);
@@ -1018,7 +1088,7 @@ mod tests {
         let grown = rate.update(
             Some(Usage::Normal),
             Overuse::default(),
-            Some(76e6),
+            Some(busy(76e6)),
             1_400_000_000,
             BOUNDS,
         );
@@ -1026,11 +1096,36 @@ mod tests {
         let capped = rate.update(
             Some(Usage::Normal),
             Overuse::default(),
-            Some(40e6),
+            Some(busy(40e6)),
             2_400_000_000,
             BOUNDS,
         );
         assert_eq!(capped, grown);
+    }
+
+    #[test]
+    fn a_light_stream_is_cut_from_its_rate_and_grows_back_to_the_most() {
+        let light = Some(Throughput {
+            sent: 4e6,
+            received: 4e6,
+        });
+        let mut rate = DelayRate::default();
+        rate.update(Some(Usage::Normal), Overuse::default(), light, 0, BOUNDS);
+        let decreased = rate.update(Some(Usage::Overusing), TREND, light, 1_000_000, BOUNDS);
+        assert!((decreased - 0.85 * BOUNDS.1).abs() < 1.0, "{decreased}");
+        let mut at_ns = 1_000_000;
+        let mut grown = decreased;
+        while at_ns < 4_000_000_000 {
+            at_ns += 100_000_000;
+            grown = rate.update(
+                Some(Usage::Normal),
+                Overuse::default(),
+                light,
+                at_ns,
+                BOUNDS,
+            );
+        }
+        assert_eq!(grown, BOUNDS.1);
     }
 
     #[test]
