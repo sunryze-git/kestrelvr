@@ -15,8 +15,6 @@ const USAGE: &str = "usage: cargo xtask <job>
 jobs:
   frame-build   build the Steam Frame binaries for aarch64 against the Steam Linux Runtime 4 SDK
   frame-tests   build the kestrel-client unit tests the same way, to run on a Steam Frame
-  frame-lobby-spike
-                build the headset lobby spike the same way (docs/spikes/headset-lobby.md)
   loopback      stream on this machine through kestrel-netsim profiles and summarize what the
                 client showed; `cargo xtask loopback --help` lists its options";
 
@@ -24,7 +22,6 @@ fn main() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("frame-build") => frame::build(),
         Some("frame-tests") => frame::build_tests(),
-        Some("frame-lobby-spike") => frame::build_lobby_spike(),
         Some("loopback") => loopback::measure(env::args().skip(2)),
         Some("-h" | "--help") => {
             println!("{USAGE}");

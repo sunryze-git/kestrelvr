@@ -60,36 +60,6 @@ pub fn build() -> Result<()> {
     Ok(())
 }
 
-/// Builds the headset lobby spike (docs/spikes/headset-lobby.md) the same way
-/// as the client and prints the path of its binary.
-pub fn build_lobby_spike() -> Result<()> {
-    let target_dir = target_dir();
-    let mut cargo = cargo(&target_dir)?;
-    cargo.args([
-        "build",
-        "--release",
-        "--no-default-features",
-        "--features",
-        "kestrel-client-linux/v4l2,kestrel-client-linux/lobby",
-        "--target",
-        TARGET,
-        "--package",
-        "kestrel-client-linux",
-        "--bin",
-        "lobby-spike",
-    ]);
-    run(&mut cargo)?;
-    println!(
-        "{}",
-        target_dir
-            .join(TARGET)
-            .join("release")
-            .join("lobby-spike")
-            .display()
-    );
-    Ok(())
-}
-
 /// Builds the unit tests of `kestrel-client` with its OpenXR renderer, whose
 /// ignored tests include one that needs the Frame's decoder. Cargo prints the
 /// path of the test binary.

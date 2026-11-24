@@ -262,61 +262,6 @@ impl XrSink {
     }
 }
 
-/// What the headset lobby spike needs from the frame loop
-/// (docs/spikes/headset-lobby.md).
-#[cfg(feature = "lobby")]
-impl XrSink {
-    pub(crate) fn session(&self) -> &xr::Session<xr::Vulkan> {
-        &self.session
-    }
-
-    /// Whether the runtime asked for the frame `wait_frame` began to be
-    /// rendered.
-    pub(crate) fn should_render(&self) -> bool {
-        self.should_render
-    }
-
-    /// Ends the frame with one quad layer that shows the whole of
-    /// `swapchain`'s released image at `pose`, `size_m` metres wide and high,
-    /// blended with its premultiplied alpha.
-    pub(crate) fn end_with_quad(
-        &mut self,
-        display_time: i64,
-        swapchain: &xr::Swapchain<xr::Vulkan>,
-        extent: ash::vk::Extent2D,
-        pose: &kestrel_proto::Pose,
-        size_m: [f32; 2],
-    ) -> Result<(), Error> {
-        let layer = xr::CompositionLayerQuad::new()
-            .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
-            .space(&self.space)
-            .eye_visibility(xr::EyeVisibility::BOTH)
-            .sub_image(
-                xr::SwapchainSubImage::new()
-                    .swapchain(swapchain)
-                    .image_rect(xr::Rect2Di {
-                        offset: xr::Offset2Di { x: 0, y: 0 },
-                        extent: xr::Extent2Di {
-                            width: i32::try_from(extent.width).unwrap_or(i32::MAX),
-                            height: i32::try_from(extent.height).unwrap_or(i32::MAX),
-                        },
-                    }),
-            )
-            .pose(to_posef(pose))
-            .size(xr::Extent2Df {
-                width: size_m[0],
-                height: size_m[1],
-            });
-        self.stream
-            .end(
-                xr::Time::from_nanos(display_time),
-                self.blend_mode,
-                &[&layer],
-            )
-            .call("xrEndFrame")
-    }
-}
-
 /// Whether the runtime accepts the pose and field of view the server sent
 /// with each eye. It rejects the layer otherwise, which would end the client.
 fn views_are_valid(eyes: &[EyeView<'_>; 2]) -> bool {
@@ -426,7 +371,7 @@ impl Drop for XrSink {
 
 impl EyeSwapchain {
     /// Acquires the next image and waits until it can be drawn into.
-    pub(crate) fn acquire(&mut self) -> Result<Target, Error> {
+    fn acquire(&mut self) -> Result<Target, Error> {
         let index = self
             .swapchain
             .acquire_image()

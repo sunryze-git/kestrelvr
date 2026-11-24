@@ -11,11 +11,6 @@ publish.workspace = true
 name = "kestrel-client"
 path = "src/main.rs"
 
-[[bin]]
-name = "lobby-spike"
-path = "src/bin/lobby_spike.rs"
-required-features = ["lobby"]
-
 [features]
 default = ["ffmpeg"]
 # Software decoding with libavcodec, for the desktop. The Steam Frame build
@@ -25,9 +20,6 @@ ffmpeg = ["kestrel-decode/ffmpeg"]
 # Frame's. With both features, the client falls back to libavcodec where no
 # V4L2 decoder takes the stream.
 v4l2 = ["kestrel-decode/v4l2"]
-# The headset lobby spike (docs/spikes/headset-lobby.md), the `lobby-spike`
-# binary.
-lobby = ["kestrel-client/lobby", "dep:png"]
 
 [dependencies]
 anyhow.workspace = true
@@ -39,7 +31,6 @@ kestrel-client = { workspace = true, features = ["openxr"] }
 kestrel-decode.workspace = true
 kestrel-proto.workspace = true
 kestrel-transport.workspace = true
-png = { workspace = true, optional = true }
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true

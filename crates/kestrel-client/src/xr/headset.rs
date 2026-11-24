@@ -8,8 +8,6 @@ use openxr as xr;
 
 use super::gpu::Gpu;
 use super::input::XrPoses;
-#[cfg(feature = "lobby")]
-use super::lobby::{Lobby, LobbyOptions};
 use super::renderer::{Renderer, TARGET_FORMATS, Target, color_range};
 use super::sink::{EyeSwapchain, SinkParts, VIEW_CONFIGURATION, XrSink};
 use super::{Call as _, Error};
@@ -171,33 +169,6 @@ impl Headset {
     #[must_use]
     pub fn tracking(&self) -> TrackingSet {
         TrackingSet::CONTROLLER_POSE | TrackingSet::CONTROLLER_INPUT | TrackingSet::HAPTICS
-    }
-}
-
-#[cfg(feature = "lobby")]
-impl Headset {
-    /// Creates the headset lobby spike's quad swapchain and egui painter on
-    /// the session's device (docs/spikes/headset-lobby.md). Drop the lobby
-    /// before the headset.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the swapchain or the painter cannot be created.
-    #[expect(
-        clippy::used_underscore_binding,
-        reason = "`_gpu` is otherwise only kept alive"
-    )]
-    pub fn lobby(&self, options: LobbyOptions) -> Result<Lobby, Error> {
-        let session = self.sink.session();
-        let format = swapchain_format(session)?;
-        let mut usage = xr::SwapchainUsageFlags::COLOR_ATTACHMENT;
-        if options.capture {
-            usage |= xr::SwapchainUsageFlags::TRANSFER_SRC;
-        }
-        let [width, height] = options.size_px;
-        tracing::info!("lobby swapchain {format:?}, {width}x{height}");
-        let swapchain = create_swapchain(&self._gpu, session, format, usage, (width, height))?;
-        Lobby::new(&self._gpu, swapchain, format, options)
     }
 }
 

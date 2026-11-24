@@ -12,6 +12,8 @@ egui renders into a Vulkan image on the client's device on the Frame. A lobby-si
 
 ## Spike code
 
+The code is not in the tree. It is in commit `f6f2052` (`git switch --detach f6f2052` to build or run it), at these paths:
+
 | Piece | Where |
 |---|---|
 | egui painter: texture uploads, vertex and index buffers, one pipeline with dynamic rendering, scissor per clip rectangle | `crates/kestrel-client/src/xr/lobby/painter.rs`, `src/xr/shaders/egui.{vert,frag}` |
@@ -20,7 +22,7 @@ egui renders into a Vulkan image on the client's device on the Frame. A lobby-si
 | Quad layer submission | `XrSink::end_with_quad` in `src/xr/sink.rs` |
 | Mock lobby, scripted pointer, PNG output, timing summary | `crates/kestrel-client-linux/src/bin/lobby_spike.rs` |
 
-Everything is behind the `lobby` feature of `kestrel-client` and `kestrel-client-linux`. Default builds, `cargo xtask frame-build` and the `kestrel-client` binary do not contain it.
+There, everything is behind the `lobby` feature of `kestrel-client` and `kestrel-client-linux`, except two changes to `renderer.rs` in every build: its SPIR-V source check became a helper the egui shaders share, and `shader_module` became `pub(crate)`.
 
 The spike uses egui 0.37.0 without default features. The existing ash renderer that was checked, egui-ash-renderer 0.13.0 (MIT), was not used: it depends on egui 0.36 and on ash 0.38 from crates.io, while the workspace pins ash to a git revision (architecture.md section 11), so it would link a second ash. The painter written instead is about 790 lines of code without comments and tests.
 
@@ -29,6 +31,8 @@ Text uses a font loaded at run time, by default `/usr/share/fonts/truetype/dejav
 Colour follows the eye renderer. The quad swapchain takes the client's preferred format, and SteamVR gave `R8G8B8A8_SRGB`. The fragment shader multiplies egui's gamma-encoded, premultiplied vertex colour and texture in gamma-encoded values, as egui expects, then writes linear colour. Blending therefore happens on linear values, as in `egui-wgpu` for sRGB targets. The panel's fill, set to sRGB (28, 30, 34), read back as exactly that, and the rounded corners read back with alpha 0. The quad is submitted with `XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT` and premultiplied alpha.
 
 ## Running it
+
+At commit `f6f2052`:
 
 ```sh
 nix develop --command cargo xtask frame-lobby-spike
@@ -65,7 +69,7 @@ On the PC (Radeon RX 9070 XT, RADV, Mesa 26.3.1) against Monado's null composito
 
 OpenXR: every one of the 900 `xrEndFrame` calls per run with the quad layer succeeded. The runtime set `shouldRender` in 1 of them. Nobody wore the headset, so whether SteamVR shows the quad, and how readable DejaVu Sans is at 2 pixels per point on a 1 m panel 1.2 m away, were not checked.
 
-Pointer: on the Frame the scripted ray clicked the Pair button once, and the image shows the pairing state, the hovered row and the pointer dot. The right controller was not tracked in any frame of any run, so real controller rays were not tried on the Frame. Unit tests in `pointer.rs` cover the mapping: centre and offset hits, rays from behind or pointing away, a quad turned 90 degrees, placement in front of a turned and tilted head, scripted rays hitting their target, one click per trigger pull, and release with `PointerGone` when the ray leaves the quad. Run them with `cargo nextest run -p kestrel-client --features lobby lobby`.
+Pointer: on the Frame the scripted ray clicked the Pair button once, and the image shows the pairing state, the hovered row and the pointer dot. The right controller was not tracked in any frame of any run, so real controller rays were not tried on the Frame. Unit tests in `pointer.rs` cover the mapping: centre and offset hits, rays from behind or pointing away, a quad turned 90 degrees, placement in front of a turned and tilted head, scripted rays hitting their target, one click per trigger pull, and release with `PointerGone` when the ray leaves the quad. Run them at `f6f2052` with `cargo nextest run -p kestrel-client --features lobby lobby`.
 
 ## Binary size
 
@@ -89,7 +93,7 @@ To keep from the spike:
 - `XrSink::end_with_quad`, extended so a frame can carry the quad alone or on top of the projection layer, for a menu during a stream.
 - Swapchain creation in `Headset::lobby`.
 
-Drop the `lobby-spike` binary, the mock lobby, the PNG output, `cargo xtask frame-lobby-spike` and the per-frame timing fields. Keep the read back only for tests.
+Leave out the `lobby-spike` binary, the mock lobby, the PNG output, `cargo xtask frame-lobby-spike` and the per-frame timing fields. Keep the read back only for tests.
 
 For the real lobby:
 
