@@ -2,7 +2,7 @@
 
 This is the wire format between `kestrel-session` on the PC (server) and the headset client (client). The design behind it is in [architecture.md](architecture.md) section 6, and the threat model in [security.md](security.md).
 
-This document is version 1.1, which `kestrel-proto` and `kestrel-transport` implement. The microphone and the TCP-only wired mode are not part of it.
+This document is version 1.2, which `kestrel-proto` and `kestrel-transport` implement. The microphone and the TCP-only wired mode are not part of it.
 
 ## 1. Conventions
 
@@ -24,7 +24,8 @@ The protocol version is a major and a minor number, both `u16`.
 
 | Minor | Adds |
 |---|---|
-| 1 | the headset vendor id in `Hello` and the audio set in `Hello` and `Welcome` (section 4.5), early IDR requests (section 4.11), in-order shard sending (section 5.2), the audio output stream (section 5.4), the audio playback feedback record (section 7) |
+| 1 | the headset vendor id in `Hello` and the audio set in `Hello` and `Welcome` (section 4.5), early recovery requests (section 4.11), in-order shard sending (section 5.2), the audio output stream (section 5.4), the audio playback feedback record (section 7) |
+| 2 | recovery from a reference frame: the reference field in `RecoveryRequest` (section 4.11) and in frame metadata (section 5.3) |
 
 These parts are frozen across all major versions, so any two builds can recognize a mismatch: the control framing (section 4.1), message types `0x0001` to `0x0003`, field 1 of `Hello` and `Welcome`, and fields 1 to 3 of `Close`.
 
@@ -93,7 +94,7 @@ A peer that receives a malformed frame, or a message it does not expect in the c
 | `0x0040` | `Settings` | server to client |
 | `0x0041` | `SettingsRequest` | client to server |
 | `0x0050` | `Heartbeat` | either |
-| `0x0060` | `IdrRequest` | client to server |
+| `0x0060` | `RecoveryRequest` | client to server |
 
 ### 4.4 Connection flow
 
@@ -117,10 +118,10 @@ client                               server
   SessionRequest    ------------->
                     <-------------   SessionAccept, Settings
 
-  streaming: Heartbeat, Settings, SettingsRequest, IdrRequest, Close
+  streaming: Heartbeat, Settings, SettingsRequest, RecoveryRequest, Close
 ```
 
-Before `AuthResponse`, only `Hello`, `Welcome`, `Close`, the pairing messages, `AuthInit` and `Heartbeat` are valid, in plaintext frames. Any other message in that state is a protocol error. After `AuthResponse`, every frame in both directions is `Sealed` and carries `SessionRequest`, `SessionAccept`, `Settings`, `SettingsRequest`, `Heartbeat`, `IdrRequest` or `Close` inside (section 9.5). The server seals every frame it sends after `AuthResponse`. The client seals every frame from its first `Sealed` frame on, which it sends once `AuthResponse` has arrived. Until that frame arrives, the server also accepts plaintext `Heartbeat` frames.
+Before `AuthResponse`, only `Hello`, `Welcome`, `Close`, the pairing messages, `AuthInit` and `Heartbeat` are valid, in plaintext frames. Any other message in that state is a protocol error. After `AuthResponse`, every frame in both directions is `Sealed` and carries `SessionRequest`, `SessionAccept`, `Settings`, `SettingsRequest`, `Heartbeat`, `RecoveryRequest` or `Close` inside (section 9.5). The server seals every frame it sends after `AuthResponse`. The client seals every frame from its first `Sealed` frame on, which it sends once `AuthResponse` has arrived. Until that frame arrives, the server also accepts plaintext `Heartbeat` frames.
 
 `SessionRequest` and `SessionAccept` are each sent once per connection. A second `SessionRequest`, or a second `SessionAccept` on the client, is a protocol error.
 
@@ -261,16 +262,21 @@ The server is authoritative. `Settings` states what is in effect; the codec is a
 
 `Heartbeat` has no fields. Each side sends one whenever it has sent no other frame for 500 ms. A side that receives no frame for 2 s treats the link as lost. More than 2 s without an authenticated datagram from the peer (section 9.6) also marks the link as lost, on both sides. So that the client always has datagrams to watch, the server sends a clock sync query (section 8) at least every 500 ms after `SessionAccept`. A lost link starts the grace period in section 4.8; it does not end the session.
 
-### 4.11 IDR request
+### 4.11 Recovery request
 
 | Tag | Field | Type | Required |
 |---|---|---|---|
 | 1 | stream id | `u8` | yes |
 | 2 | first frame index the client could not decode | `u32` | no |
+| 3 | reference: the frame index the server may predict the next frame from | `u32` | no |
 
-The client sends `IdrRequest` when a frame cannot be reassembled or decoded. The server makes the next frame of that stream a keyframe. Until it arrives, the client drops frames of that stream.
+The client sends `RecoveryRequest` when a frame of a stream cannot be reassembled or decoded, or when the frame it references (section 5.3) is not the last frame the client passed to its decoder. Until the stream recovers, the client drops its frames.
 
-The frame after a lost one is predicted from it and is lost too, unless the request reaches the server before that frame is encoded. So the client sends the request as soon as it knows a frame cannot be reassembled: with a 1.1 server, when a block has lost more shards than it has parity shards (section 5.2), without waiting for a later frame or the frame's deadline.
+Without field 3, the server makes the next frame of that stream a keyframe. From version 1.2, the client sets field 3 to the last frame of the stream it passed to its decoder, provided no frame it passed there since the last keyframe failed to decode. The server may then predict the next frame from that frame alone, if it still holds it, instead of sending a keyframe. The client sets field 3 only for a server of version 1.2 or later.
+
+The frame after a lost one is predicted from it and is lost too, unless the request reaches the server before that frame is encoded. So the client sends the request as soon as it knows a frame cannot be reassembled: with a server of version 1.1 or later, when a block has lost more shards than it has parity shards (section 5.2), without waiting for a later frame or the frame's deadline.
+
+A server of version 1.2 or later ignores a request whose field 2 names a frame sent before the last keyframe of the stream, or, with field 3, before the last frame it sent in answer to a request. Such a request was sent before the answer arrived. So that a lost answer is noticed at once, a client of version 1.2 or later sends a request for every frame it cannot reassemble, and for the first frame after that it cannot decode because its reference is missing. It also repeats a request that has not been answered after the frame deadline, 100 ms in `kestrel-transport`.
 
 ### 4.12 Close
 
@@ -359,6 +365,9 @@ Metadata:
 | 2 | eye pose the frame was rendered with | pose | yes |
 | 3 | field of view | fov | yes |
 | 4 | flags: bit 0 set for a keyframe | `u8` | yes |
+| 5 | reference: index of the frame this frame is predicted from | `u32` | no |
+
+A frame that is not a keyframe references one earlier frame of its stream. From version 1.2, the server sets field 5 on every such frame for a client of version 1.2 or later, and a frame without it references the frame before it. A client passes a frame that is not a keyframe to its decoder only if the frame it references is the last frame of the stream it passed there. The frames in between never reach the decoder, so it sees a stream in which every frame references the frame decoded before it and needs no more picture buffers than an unbroken stream.
 
 A server that paces to the client (section 7) sets the display time to a headset display time, and a client may hold the frame until then.
 
