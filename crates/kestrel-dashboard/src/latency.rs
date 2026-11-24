@@ -8,9 +8,12 @@ use adw::prelude::*;
 
 use crate::format::{self, Breakdown};
 
-/// Opacity of the accent colour for each segment, from first to last. The
-/// legend's swatches use the same values in style.css.
-const SEGMENT_ALPHA: [f64; 4] = [1.0, 0.75, 0.5, 0.3];
+/// How much of the text colour each segment mixes into the accent colour,
+/// from first to last. Mixing toward the text colour keeps every segment at
+/// least 3:1 against the window background in light and dark styles, which
+/// lighter shades of the accent are not. The legend's swatches use the same
+/// values in style.css.
+const SEGMENT_MIX: [f32; 4] = [0.0, 0.25, 0.5, 0.75];
 
 const BAR_HEIGHT: i32 = 14;
 const GAP: f64 = 2.0;
@@ -45,9 +48,10 @@ impl LatencyStrip {
             .build();
         bar.set_draw_func({
             let breakdown = Rc::clone(&breakdown);
-            move |_, cairo, width, height| {
+            move |area, cairo, width, height| {
                 if let Some(breakdown) = &*breakdown.borrow() {
-                    draw(cairo, f64::from(width), f64::from(height), breakdown);
+                    let text = area.color();
+                    draw(cairo, f64::from(width), f64::from(height), &text, breakdown);
                 }
             }
         });
@@ -67,7 +71,7 @@ impl LatencyStrip {
             .can_focus(false)
             .build();
         let mut legend = Vec::new();
-        for index in 0..SEGMENT_ALPHA.len() {
+        for index in 0..SEGMENT_MIX.len() {
             let swatch = gtk::Box::builder()
                 .width_request(10)
                 .height_request(10)
@@ -123,7 +127,13 @@ impl LatencyStrip {
 
 /// Segments in proportion to their time, with a gap between them so they
 /// stay apart without relying on colour.
-fn draw(cairo: &gtk::cairo::Context, width: f64, height: f64, breakdown: &Breakdown) {
+fn draw(
+    cairo: &gtk::cairo::Context,
+    width: f64,
+    height: f64,
+    text: &gtk::gdk::RGBA,
+    breakdown: &Breakdown,
+) {
     let accent = adw::StyleManager::default().accent_color_rgba();
     let sum: f64 = breakdown.segments.iter().map(|(_, ms)| ms).sum();
     if sum <= 0.0 {
@@ -137,16 +147,17 @@ fn draw(cairo: &gtk::cairo::Context, width: f64, height: f64, breakdown: &Breakd
     #[expect(clippy::cast_precision_loss, reason = "at most four segments")]
     let usable = width - GAP * shown.saturating_sub(1) as f64;
     let mut x = 0.0;
-    for ((_, ms), alpha) in breakdown.segments.iter().zip(SEGMENT_ALPHA) {
+    for ((_, ms), mix) in breakdown.segments.iter().zip(SEGMENT_MIX) {
         if *ms <= 0.0 {
             continue;
         }
         let segment = usable * ms / sum;
+        let channel = |accent: f32, text: f32| f64::from(accent + (text - accent) * mix);
         cairo.set_source_rgba(
-            f64::from(accent.red()),
-            f64::from(accent.green()),
-            f64::from(accent.blue()),
-            alpha,
+            channel(accent.red(), text.red()),
+            channel(accent.green(), text.green()),
+            channel(accent.blue(), text.blue()),
+            channel(accent.alpha(), text.alpha()),
         );
         rounded_rect(cairo, x, 0.0, segment, height, 3.0);
         let _ = cairo.fill();

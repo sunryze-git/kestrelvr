@@ -7,15 +7,15 @@
 }
 
 .latency-swatch-1 {
-  background-color: alpha(var(--accent-bg-color), 0.75);
+  background-color: color-mix(in srgb, var(--accent-bg-color), currentColor 25%);
 }
 
 .latency-swatch-2 {
-  background-color: alpha(var(--accent-bg-color), 0.5);
+  background-color: color-mix(in srgb, var(--accent-bg-color), currentColor 50%);
 }
 
 .latency-swatch-3 {
-  background-color: alpha(var(--accent-bg-color), 0.3);
+  background-color: color-mix(in srgb, var(--accent-bg-color), currentColor 75%);
 }
 
 .session-indicator {
