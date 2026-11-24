@@ -14,6 +14,10 @@ use crate::{Eye, MAX_BLOCK_SHARDS};
 /// Partial frames kept per stream. Older ones are given up first.
 const MAX_PENDING: usize = 16;
 
+/// How long a reordering the stream showed keeps counting towards the
+/// tolerance for shards that have not arrived yet.
+const REORDER_MEMORY: Duration = Duration::from_secs(1);
+
 /// One eye's frame, reassembled.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReceivedFrame {
@@ -62,7 +66,8 @@ pub struct ReassemblyStats {
     pub complete: u64,
     /// Rebuilt with at least one block recovered from parity shards.
     pub recovered: u64,
-    /// Never rebuilt: given up at its deadline, overtaken by a newer frame
+    /// Never rebuilt: a block lost more shards than it has parity shards,
+    /// the frame was given up at its deadline or overtaken by a newer frame
     /// that completed first, or not a single shard arrived.
     pub lost: u64,
 }
@@ -89,6 +94,9 @@ pub(crate) struct Reassembler {
     /// How long after its first shard a frame may stay incomplete. Also the
     /// least time between two `IdrRequest`s for one stream.
     deadline: Duration,
+    /// The server sends each frame's shards in order (protocol.md section
+    /// 5.2), so a shard missing before later ones of its frame is lost.
+    shards_in_order: bool,
     streams: [StreamState; 2],
 }
 
@@ -96,13 +104,16 @@ impl Reassembler {
     pub(crate) fn new(deadline: Duration) -> Self {
         Self {
             deadline,
+            shards_in_order: false,
             streams: [StreamState::new(), StreamState::new()],
         }
     }
 
-    /// Forgets every frame, for a new or resumed session. Each stream then
-    /// waits for a keyframe. The counts are kept.
-    pub(crate) fn reset(&mut self) {
+    /// Forgets every frame, for a new or resumed session with a server that
+    /// does or does not send shards in order. Each stream then waits for a
+    /// keyframe. The counts are kept.
+    pub(crate) fn reset(&mut self, shards_in_order: bool) {
+        self.shards_in_order = shards_in_order;
         for stream in &mut self.streams {
             *stream = StreamState {
                 stats: stream.stats,
@@ -133,6 +144,7 @@ impl Reassembler {
         }
         let deadline = self.deadline;
         let stream = &mut self.streams[eye.index()];
+        stream.observe_order(header.counter, at.0);
         let frame_index = header.frame_index;
         if stream
             .last_finished
@@ -156,6 +168,8 @@ impl Reassembler {
                 decoder: Decoder::new(config),
                 first_shard_received: at.1,
                 started: at.0,
+                arrived: Vec::new(),
+                blocks: Vec::new(),
             });
             stream.pending.len() - 1
         };
@@ -166,7 +180,9 @@ impl Reassembler {
             parity_count: header.parity_shards,
             payload: payload.to_vec(),
         };
-        let decoder = &mut stream.pending[position].decoder;
+        let frame = &mut stream.pending[position];
+        frame.note_arrival(header);
+        let decoder = &mut frame.decoder;
         match decoder.push(shard) {
             Ok(Some(bytes)) => {
                 if decoder.used_parity() {
@@ -176,7 +192,14 @@ impl Reassembler {
                 }
                 stream.complete(eye, frame_index, bytes, at, deadline, out);
             }
-            Ok(None) => {}
+            Ok(None) => {
+                let settled = stream.settled;
+                if self.shards_in_order
+                    && let Some(lost) = stream.oldest(|frame| frame.cannot_complete(settled))
+                {
+                    stream.fail(eye, lost, at.0, deadline, out);
+                }
+            }
             Err(DecodeError::Inconsistent(_)) => {
                 stream.fail(eye, frame_index, at.0, deadline, out);
             }
@@ -224,6 +247,23 @@ struct StreamState {
     awaiting_keyframe: bool,
     last_idr_request: Option<Instant>,
     stats: ReassemblyStats,
+    /// Highest packet counter received on the stream.
+    newest_counter: Option<u64>,
+    /// Shards with a counter up to this one have arrived unless they are
+    /// lost: the newest counter less a margin for the reordering the stream
+    /// has shown.
+    settled: u64,
+    reordering: Reordering,
+}
+
+/// How far behind the newest counter shards have arrived recently.
+#[derive(Debug, Clone, Copy)]
+struct Reordering {
+    since: Option<Instant>,
+    /// Deepest reordering since `since`.
+    current: u64,
+    /// Deepest reordering in the interval before.
+    previous: u64,
 }
 
 #[derive(Debug)]
@@ -232,6 +272,56 @@ struct PendingFrame {
     decoder: Decoder,
     first_shard_received: i64,
     started: Instant,
+    /// Block, shard index and packet counter of each shard received.
+    arrived: Vec<(u8, u16, u64)>,
+    /// Shard and parity count of each block, once a shard of it arrived.
+    blocks: Vec<Option<(u16, u16)>>,
+}
+
+impl PendingFrame {
+    fn note_arrival(&mut self, header: &ShardHeader) {
+        let block = usize::from(header.block_index);
+        if self.blocks.len() <= block {
+            self.blocks.resize(block + 1, None);
+        }
+        self.blocks[block] = Some((
+            header.data_shards + header.parity_shards,
+            header.parity_shards,
+        ));
+        self.arrived
+            .push((header.block_index, header.shard_index, header.counter));
+    }
+
+    /// Whether a block has lost more shards than parity can replace,
+    /// counting a shard as lost once a later shard of the frame has arrived
+    /// with a counter up to `settled`.
+    fn cannot_complete(&self, settled: u64) -> bool {
+        let Some(&(last_block, last_index, _)) = self
+            .arrived
+            .iter()
+            .filter(|(.., counter)| *counter <= settled)
+            .max_by_key(|(.., counter)| *counter)
+        else {
+            return false;
+        };
+        (0..=last_block).any(|block| {
+            let Some(Some((shards, parity))) = self.blocks.get(usize::from(block)) else {
+                // No shard of a block before the last one arrived.
+                return true;
+            };
+            let passed = if block == last_block {
+                last_index + 1
+            } else {
+                *shards
+            };
+            let received = self
+                .arrived
+                .iter()
+                .filter(|(arrived_block, index, _)| *arrived_block == block && *index < passed)
+                .count();
+            usize::from(passed).saturating_sub(received) > usize::from(*parity)
+        })
+    }
 }
 
 impl StreamState {
@@ -242,7 +332,36 @@ impl StreamState {
             awaiting_keyframe: true,
             last_idr_request: None,
             stats: ReassemblyStats::default(),
+            newest_counter: None,
+            settled: 0,
+            reordering: Reordering {
+                since: None,
+                current: 0,
+                previous: 0,
+            },
         }
+    }
+
+    /// Tracks the newest counter and how far behind it shards arrive.
+    fn observe_order(&mut self, counter: u64, now: Instant) {
+        let reordering = &mut self.reordering;
+        if reordering
+            .since
+            .is_none_or(|since| now.duration_since(since) >= REORDER_MEMORY)
+        {
+            reordering.since = Some(now);
+            reordering.previous = reordering.current;
+            reordering.current = 0;
+        }
+        match self.newest_counter {
+            Some(newest) if counter < newest => {
+                reordering.current = reordering.current.max(newest - counter);
+            }
+            _ => self.newest_counter = Some(counter),
+        }
+        // Twice the deepest recent reordering, as a margin for deeper ones.
+        let tolerance = 2 * reordering.current.max(reordering.previous);
+        self.settled = self.newest_counter.unwrap_or(0).saturating_sub(tolerance);
     }
 
     fn position(&self, frame_index: u32) -> Option<usize> {
@@ -472,6 +591,8 @@ mod tests {
         reassembler: Reassembler,
         start: Instant,
         out: Vec<Outcome>,
+        /// Packet counters handed out by `send`.
+        sent: u64,
     }
 
     impl Harness {
@@ -480,7 +601,33 @@ mod tests {
                 reassembler: Reassembler::new(DEADLINE),
                 start: Instant::now(),
                 out: Vec::new(),
+                sent: 0,
             }
+        }
+
+        /// A harness for a server that sends shards in order.
+        fn in_order() -> Self {
+            let mut harness = Self::new();
+            harness.reassembler.reset(true);
+            harness
+        }
+
+        /// Gives the shards packet counters in the order the server sends
+        /// them.
+        fn send(&mut self, shards: Vec<(ShardHeader, Vec<u8>)>) -> Vec<(ShardHeader, Vec<u8>)> {
+            shards
+                .into_iter()
+                .map(|(header, payload)| {
+                    self.sent += 1;
+                    (
+                        ShardHeader {
+                            counter: self.sent,
+                            ..header
+                        },
+                        payload,
+                    )
+                })
+                .collect()
         }
 
         fn push_all(
@@ -597,7 +744,7 @@ mod tests {
     fn reset_forgets_frames_and_waits_for_a_keyframe() {
         let mut harness = Harness::new();
         harness.push_all(0, shards(7, true, 500));
-        harness.reassembler.reset();
+        harness.reassembler.reset(false);
         assert_eq!(
             summary(&harness.push_all(10, shards(3, false, 500))),
             ["dropped 3", "idr 3"]
@@ -617,7 +764,7 @@ mod tests {
         partial.truncate(5);
         harness.push_all(20, partial);
         harness.expire(70);
-        harness.reassembler.reset();
+        harness.reassembler.reset(false);
         harness.push_all(80, shards(9, true, 500));
         // Frame 11 completes before frame 10.
         let mut overtaken = shards(10, false, 3000);
@@ -636,5 +783,67 @@ mod tests {
                 ReassemblyStats::default(),
             ]
         );
+    }
+
+    /// Frame 1 of 3000 bytes with one more data shard missing from the
+    /// middle of its block than the block has parity shards, in send order.
+    fn frame_short_of_parity(harness: &mut Harness) -> Vec<(ShardHeader, Vec<u8>)> {
+        let mut frame = harness.send(shards(1, false, 3000));
+        let parity = usize::from(frame[0].0.parity_shards);
+        frame.drain(2..3 + parity);
+        frame
+    }
+
+    #[test]
+    fn a_block_short_of_parity_is_lost_once_later_shards_arrive() {
+        let mut harness = Harness::in_order();
+        let keyframe = harness.send(shards(0, true, 500));
+        harness.push_all(0, keyframe);
+        let mut frame = frame_short_of_parity(&mut harness);
+        let tail = frame.split_off(3);
+        // Shards 0 and 1 and the first after the gap.
+        assert_eq!(
+            summary(&harness.push_all(10, frame)),
+            ["dropped 1", "idr 1"]
+        );
+        assert!(harness.push_all(11, tail).is_empty());
+        let next = harness.send(shards(2, true, 500));
+        assert_eq!(summary(&harness.push_all(20, next)), ["delivered 2"]);
+        assert_eq!(harness.reassembler.stats()[0].lost, 1);
+    }
+
+    #[test]
+    fn without_send_order_the_loss_waits_for_the_next_frame() {
+        let mut harness = Harness::new();
+        let keyframe = harness.send(shards(0, true, 500));
+        harness.push_all(0, keyframe);
+        let frame = frame_short_of_parity(&mut harness);
+        assert!(harness.push_all(10, frame).is_empty());
+        let next = harness.send(shards(2, false, 500));
+        assert_eq!(
+            summary(&harness.push_all(20, next)),
+            ["dropped 1", "dropped 2", "idr 1"]
+        );
+    }
+
+    #[test]
+    fn shards_within_the_reordering_seen_are_waited_for() {
+        let mut harness = Harness::in_order();
+        let keyframe = harness.send(shards(0, true, 500));
+        harness.push_all(0, keyframe);
+        // Frame 1 arrives with shard 5 three places early.
+        let mut frame = harness.send(shards(1, false, 3000));
+        let early = frame.remove(5);
+        frame.insert(2, early);
+        assert_eq!(summary(&harness.push_all(10, frame)), ["delivered 1"]);
+        // Frame 2 arrives with more shards than parity late, but not later
+        // than twice what frame 1 showed.
+        let mut frame = harness.send(shards(2, false, 3000));
+        let parity = usize::from(frame[0].0.parity_shards);
+        let late: Vec<_> = frame.drain(2..3 + parity).collect();
+        let rest = frame.split_off(4);
+        assert!(harness.push_all(20, frame).is_empty());
+        assert!(harness.push_all(21, late).is_empty());
+        assert_eq!(summary(&harness.push_all(22, rest)), ["delivered 2"]);
     }
 }
