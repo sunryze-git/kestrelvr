@@ -693,24 +693,31 @@ mod tests {
             squeeze: 1.0,
             thumbstick: [0.0, -1.0],
         };
+        let flags = PoseFlags::POSITION_VALID | PoseFlags::LINEAR_VELOCITY_VALID;
         wait_until("the controller in Monado's state", || {
             let time = XrClock::monotonic().now();
             let records = [
                 InputRecord::ControllerPose(ControllerPose {
                     time,
                     hand: Hand::Right,
-                    flags: PoseFlags::POSITION_VALID,
+                    flags,
                     grip: pose,
                     aim: pose,
-                    velocity: Velocity::default(),
+                    velocity: Velocity {
+                        linear: [0.0, 0.0, -1.5],
+                        angular: [0.0; 3],
+                    },
                 }),
                 InputRecord::ControllerInput(ControllerInput { time, ..input }),
             ];
             client.send_input(&records).expect("input sent");
             let controllers = controllers();
             controllers.input(Hand::Right).is_some()
-                && controllers.predict(Hand::Right, 0).flags == PoseFlags::POSITION_VALID
+                && controllers.predict(Hand::Right, 0).flags == flags
         });
+        let grip = crate::predicted_controller_poses(crate::ffi::ControllerHand::Right, 0).grip;
+        assert!(grip.linear_velocity_valid && !grip.angular_velocity_valid);
+        assert_eq!(grip.linear_velocity, [0.0, 0.0, -1.5]);
         let state = controllers().input(Hand::Right).expect("buttons arrived");
         assert_eq!(
             (state.buttons, state.squeeze, state.thumbstick),
