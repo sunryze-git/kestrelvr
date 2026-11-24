@@ -228,6 +228,22 @@ impl ServerKeys {
             });
         })
     }
+
+    /// Removes the headset with `key`. Returns whether it was paired. A
+    /// session that already authenticated it keeps running.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the list cannot be read or written.
+    pub fn remove_headset(&self, key: &PublicKey) -> Result<bool, KeyStoreError> {
+        let mut removed = false;
+        self.0.update_list(|headsets: &mut Vec<PairedHeadset>| {
+            let before = headsets.len();
+            headsets.retain(|headset| headset.public_key != *key);
+            removed = headsets.len() != before;
+        })?;
+        Ok(removed)
+    }
 }
 
 /// A client's key and the servers it paired with. Cloning shares the store.
@@ -580,6 +596,19 @@ mod tests {
         assert_eq!(headsets.len(), 2);
         assert_eq!(headsets[1].name.as_deref(), Some("Renamed"));
         assert!(!keys.is_paired(&PublicKey([3; 32])).unwrap());
+    }
+
+    #[test]
+    fn removed_headsets_are_no_longer_paired() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = ServerKeys::open(dir.path()).unwrap();
+        let (first, second) = (PublicKey([1; 32]), PublicKey([2; 32]));
+        keys.add_headset(first, Some("Steam Frame")).unwrap();
+        keys.add_headset(second, None).unwrap();
+        assert!(keys.remove_headset(&first).unwrap());
+        assert!(!keys.remove_headset(&first).unwrap());
+        assert!(!keys.is_paired(&first).unwrap());
+        assert!(keys.is_paired(&second).unwrap());
     }
 
     #[test]
