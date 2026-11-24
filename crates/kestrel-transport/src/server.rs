@@ -74,7 +74,11 @@ pub struct ServerConfig {
     pub shard_payload: usize,
     /// Least parity shards per data shard, from 0.0 to 1.0. Between this
     /// and [`max_parity_ratio`](Self::max_parity_ratio) the parity follows
-    /// the loss the client reports; equal values fix it.
+    /// the loss the client reports; equal values fix it. This and the
+    /// fields up to [`min_bitrate_bps`](Self::min_bitrate_bps) are what
+    /// each session starts with, rounded to thousandths. A client can
+    /// change them during the session
+    /// ([`ServerSession::answer_settings_request`]).
     pub min_parity_ratio: f32,
     /// Most parity shards per data shard, from `min_parity_ratio` to 1.0.
     pub max_parity_ratio: f32,
