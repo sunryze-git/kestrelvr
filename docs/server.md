@@ -1,6 +1,6 @@
 # Server
 
-`kestrel-server` is the long-lived daemon of [architecture.md](architecture.md) section 4. It listens for headsets, starts `kestrel-session` when one connects, owns pairing, the list of paired headsets and the settings, and tracks the session's state. All of it is on a D-Bus API on the session bus. The `kestrel` CLI is a client of that API, and so will be the dashboard. The daemon holds no Vulkan device and links neither Monado nor an encoder.
+`kestrel-server` is the long-lived daemon of [architecture.md](architecture.md) section 4. It listens for headsets, starts `kestrel-session` when one connects, owns pairing, the list of paired headsets and the settings, and tracks the session's state. All of it is on a D-Bus API on the session bus. The `kestrel` CLI and the dashboard ([dashboard.md](dashboard.md)) are clients of that API. The daemon holds no Vulkan device and links neither Monado nor an encoder.
 
 | Crate | Job |
 |---|---|
@@ -228,5 +228,5 @@ commit to presented      9.55     14.00
 
 - Runtime switching: the active OpenXR runtime and `openvrpaths.vrpath` are not set on session start (architecture.md section 4).
 - The PipeWire sink belongs to the session, not the daemon, so it goes away between sessions.
-- mDNS, `kestrel doctor`, a D-Bus activation file and the dashboard.
+- mDNS, `kestrel doctor` and a D-Bus activation file.
 - A session that started for a headset that did not pair keeps waiting for the next headset; the daemon does not stop idle sessions.
