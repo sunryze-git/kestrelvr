@@ -290,7 +290,7 @@ Pose prediction targets the predicted display time computed from measured stage 
 
 ## 10. Audio
 
-- `kestrel-server` creates a PipeWire sink ("KestrelVR headset") and source ("KestrelVR headset microphone") when it starts and keeps them while it runs, so they survive reconnects (ALVR #2615). An optional setting makes them default on connect and restores the previous default on disconnect.
+- `kestrel-session` creates a PipeWire sink ("KestrelVR headset") and source ("KestrelVR headset microphone") and removes them when it ends, so they go away between sessions. Moving them to `kestrel-server`, so they survive reconnects (ALVR #2615), and a setting that makes them default on connect and restores the previous default on disconnect are not done.
 - The microphone is opt-in: the headset records only while the user has turned it on on the PC, because it picks up the room and apps on the PC can record the source without asking ([audio.md](audio.md#microphone)).
 - Opus at 48 kHz stereo, 10 ms frames, low-delay mode, in both directions. This cuts bandwidth compared to PCM and gives loss concealment.
 - The client keeps a small jitter buffer and drifts playback rate slightly to track the server clock rather than dropping or repeating whole frames.
@@ -445,6 +445,8 @@ Status: the harness and the baseline are in. `cargo xtask loopback` streams `hel
 ### Phase 3: usability
 
 Status: `kestrel-dashboard` shows the session, pairs, lists and unpairs headsets and changes settings, with a CLI command for each control ([dashboard.md](dashboard.md)). The session reports its stage latencies, rates, loss, parity and recovery counts to `kestrel-server` every second, which shows them in the `Telemetry` property and `kestrel status` ([server.md](server.md#telemetry)). The dashboard ran against a loopback stream of `hello_xr`. Its keyboard use was driven with `wtype` and its accessibility tree read over AT-SPI; no screen reader has been run against it.
+
+The headset microphone streams to a PipeWire source while the PC's `microphone` setting is on and the client runs with `--microphone` (protocol 1.3, [audio.md](audio.md#microphone)). From capture to the source it took 42.5 ms on one PC and 66.3 to 67.4 ms p50 from the Frame, whose microphone recorded digital silence in that run ([results/phase3-microphone.md](results/phase3-microphone.md)). `kestrel-server` advertises itself over mDNS when the `advertise` setting is on, the Linux client lists PCs with `--discover` and connects by name, and `kestrel doctor` checks GPU encode, the firewall, mDNS, PipeWire and the OpenXR and OpenVR runtimes ([server.md](server.md#discovery)).
 
 - `kestrel-dashboard` desktop GUI on the same D-Bus API as the CLI, in GTK 4 with libadwaita.
 - Headset UI: a lobby the client draws as an OpenXR quad layer outside a stream. It lists PCs found over mDNS or entered by address, shows the pairing code, the connection state and why a connection failed, and holds a few settings such as refresh rate and bitrate. It goes through the same design review as the dashboard. A spike drew an egui panel with the client's Vulkan device as a quad layer on the Frame, at 0.28 ms of CPU and 0.21 ms of GPU time per frame ([spikes/headset-lobby.md](spikes/headset-lobby.md)).

@@ -260,7 +260,8 @@ The checks run in the `kestrel` process, in the `kestrel-doctor` crate, so they 
 ## Not done
 
 - Runtime switching: the active OpenXR runtime and `openvrpaths.vrpath` are not set on session start (architecture.md section 4).
-- The PipeWire sink belongs to the session, not the daemon, so it goes away between sessions.
+- The PipeWire sink and microphone source belong to the session, not the daemon, so they go away between sessions.
 - A D-Bus activation file.
+- A choice of interfaces for the mDNS advertisement. With `listen` on `0.0.0.0` it goes out on every IPv4 interface; `listen` on one address limits it to that interface.
 - `kestrel doctor` does not check Mesa codec builds apart from H.265 encode, the NVIDIA driver version and power profile, or the pressure-vessel variables of architecture.md section 13, and cannot read nftables, iptables or ufw rules without root.
 - A session that started for a headset that did not pair keeps waiting for the next headset; the daemon does not stop idle sessions.
