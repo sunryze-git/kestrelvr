@@ -2,7 +2,7 @@
 //! D-Bus interface and the supervisor change it through [`Daemon`], which
 //! announces each change on the bus.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -625,7 +625,8 @@ impl Daemon {
                     ) {
                         let values = stream_setting_values(&settings);
                         if state.stream_settings != values {
-                            info!("the stream runs with {values:?}");
+                            let sorted: BTreeMap<_, _> = values.iter().collect();
+                            info!("the stream runs with {sorted:?}");
                             state.stream_settings = values;
                             announcements.change(Change::StreamSettings);
                         }
