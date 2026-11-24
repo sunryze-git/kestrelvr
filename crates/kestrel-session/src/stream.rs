@@ -50,6 +50,9 @@ const BITRATE_MBPS: u32 = 50;
 /// telemetry summary is due, and how long a wait for a headset goes before
 /// checking whether to give up.
 const IDLE_POLL: Duration = Duration::from_millis(500);
+/// Recovery requests kept per eye while no frame is encoded. A newer
+/// request names the same or a later reference, so the oldest can go.
+const MAX_PENDING_REQUESTS: usize = 64;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -211,6 +214,15 @@ pub struct Wanted {
     pub keyframe: bool,
     /// Recovery requests, oldest first.
     pub requests: Vec<recovery::Request>,
+}
+
+impl Wanted {
+    fn push_request(&mut self, request: recovery::Request) {
+        if self.requests.len() == MAX_PENDING_REQUESTS {
+            self.requests.remove(0);
+        }
+        self.requests.push(request);
+    }
 }
 
 #[derive(Debug)]
@@ -590,8 +602,7 @@ fn handle_event(event: &ServerEvent, state: &StreamState) {
             state.wanted[*eye as usize]
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .requests
-                .push(recovery::Request {
+                .push_request(recovery::Request {
                     frame_index: *frame_index,
                     reference: *reference,
                 });
@@ -603,10 +614,9 @@ fn handle_event(event: &ServerEvent, state: &StreamState) {
         ServerEvent::Resumed => {
             info!("headset resumed");
             for wanted in &state.wanted {
-                wanted
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .keyframe = true;
+                let mut wanted = wanted.lock().unwrap_or_else(PoisonError::into_inner);
+                wanted.keyframe = true;
+                wanted.requests.clear();
             }
             state.link_up.store(true, Ordering::Relaxed);
         }
@@ -708,6 +718,20 @@ mod tests {
     }
 
     static REPLACED_STOPPED: AtomicBool = AtomicBool::new(false);
+
+    #[test]
+    fn pending_requests_keep_the_newest() {
+        let mut wanted = Wanted::default();
+        for frame_index in 0..100 {
+            wanted.push_request(recovery::Request {
+                frame_index: Some(frame_index),
+                reference: Some(0),
+            });
+        }
+        assert_eq!(wanted.requests.len(), MAX_PENDING_REQUESTS);
+        assert_eq!(wanted.requests[0].frame_index, Some(36));
+        assert_eq!(wanted.requests[63].frame_index, Some(99));
+    }
 
     #[test]
     fn new_headset_takes_over_without_stopping_monado() {
