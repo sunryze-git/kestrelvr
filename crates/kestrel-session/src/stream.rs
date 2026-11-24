@@ -15,12 +15,13 @@ use anyhow::{Context, Result};
 use clap::builder::BoolishValueParser;
 use clap::{ArgAction, Parser, ValueEnum};
 use kestrel_proto::control::{
-    AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, Hello, Settings, TrackingSet,
+    AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, Hello, Settings, Thousandths,
+    TrackingSet,
 };
 use kestrel_proto::feedback::{FeedbackRecord, FrameTimes};
 use kestrel_proto::input::{Haptics, InputRecord};
 use kestrel_proto::{DEFAULT_PORT, ViewSize};
-use kestrel_session_link::{FromSession, Headset, SessionLink, SharedServer};
+use kestrel_session_link::{FromSession, Headset, SessionLink, SharedServer, StreamSettings};
 use kestrel_transport::{
     ClockOffset, CloseCause, Error, Eye, Incoming, Server, ServerConfig, ServerEvent, ServerKeys,
     ServerSession, keys, monotonic_ns,
@@ -472,6 +473,21 @@ impl StreamState {
         Ok(Some(events))
     }
 
+    /// Applies what the headset asked for, answers it and tells
+    /// kestrel-server.
+    fn answer_settings_request(&self, request: Settings) {
+        match self.session().answer_settings_request(request) {
+            Ok(applied) => {
+                info!("the headset asked for {request:?}; now streaming with {applied:?}");
+                report(
+                    self.link.as_deref(),
+                    &FromSession::Settings(stream_settings(&applied)),
+                );
+            }
+            Err(error) => warn!("cannot answer the headset's settings request: {error}"),
+        }
+    }
+
     /// Tells the headset to start or stop its microphone when
     /// kestrel-server has changed the setting.
     fn follow_microphone(&self) {
@@ -567,7 +583,39 @@ fn start_streaming(
         .accept(settings(config, options, microphone))
         .context("cannot start the session")?;
     report(link, &FromSession::Streaming { headset });
+    report(
+        link,
+        &FromSession::Settings(stream_settings(&started.0.settings())),
+    );
     Ok(started)
+}
+
+/// The settings in effect, as kestrel-server shows them. `settings` sets
+/// every field.
+fn stream_settings(settings: &Settings) -> StreamSettings {
+    let (eye_width, eye_height) = settings
+        .view_size
+        .map_or((0, 0), |size| (size.width, size.height));
+    let ratio = |share: Option<Thousandths>| f64::from(share.unwrap_or_default().0) / 1000.0;
+    StreamSettings {
+        codec: match settings.codec {
+            Some(Codec::H264) => "h264",
+            Some(Codec::H265) | None => "h265",
+            Some(Codec::H265TenBit) => "h265-10bit",
+            Some(Codec::Av1) => "av1",
+            Some(Codec::Av1TenBit) => "av1-10bit",
+        }
+        .into(),
+        eye_width,
+        eye_height,
+        refresh_millihertz: settings.refresh_millihertz.unwrap_or_default(),
+        bitrate_bps: settings.bitrate_bps.unwrap_or_default(),
+        adaptive: settings.bitrate_mode == Some(BitrateMode::Adaptive),
+        min_bitrate_bps: settings.min_bitrate_bps.unwrap_or_default(),
+        pacing: ratio(settings.pacing),
+        min_parity: ratio(settings.min_parity),
+        max_parity: ratio(settings.max_parity),
+    }
 }
 
 fn report(link: Option<&SessionLink>, message: &FromSession) {
@@ -765,10 +813,8 @@ fn handle_event(event: &ServerEvent, state: &StreamState) {
             state.link_up.store(true, Ordering::Relaxed);
             report(state.link.as_deref(), &FromSession::LinkUp);
         }
-        ServerEvent::Input(_)
-        | ServerEvent::Feedback(_)
-        | ServerEvent::SettingsRequested(_)
-        | ServerEvent::Closed(_) => {}
+        ServerEvent::SettingsRequested(request) => state.answer_settings_request(*request),
+        ServerEvent::Input(_) | ServerEvent::Feedback(_) | ServerEvent::Closed(_) => {}
     }
 }
 
@@ -1069,11 +1115,103 @@ mod tests {
         };
         assert_eq!(headset.public_key, keys.client.public_key());
         assert_eq!(headset.address.ip(), client.local_udp_addr().ip());
+        let FromSession::Settings(settings) = next() else {
+            panic!("expected the stream's settings");
+        };
+        assert_eq!(
+            settings,
+            StreamSettings {
+                codec: "h265".into(),
+                eye_width: 1832,
+                eye_height: 1920,
+                refresh_millihertz: 90_000,
+                bitrate_bps: 50_000_000,
+                adaptive: true,
+                min_bitrate_bps: 10_000_000,
+                pacing: 0.25,
+                min_parity: 0.1,
+                max_parity: 0.1,
+            }
+        );
         let FromSession::Telemetry(telemetry) = next() else {
             panic!("expected statistics within a second or so");
         };
         assert!(telemetry.frame_rate.abs() < f64::EPSILON, "{telemetry:?}");
         assert_eq!(telemetry.keyframes, 0);
+    }
+
+    #[test]
+    fn the_headset_changes_bitrate_pacing_and_parity_mid_stream() {
+        let keys = paired_keys();
+        let server =
+            Server::bind(server_config(loopback(), keys.server.clone())).expect("server binds");
+        let (client, receivers) =
+            Client::connect(client_config(server.local_addr(), &keys)).expect("client starts");
+        let (daemon, session_end) = UnixStream::pair().expect("socket pair");
+        let listening = Listening {
+            server: Arc::new(Mutex::new(server)),
+            link: Some(SessionLink::new(session_end)),
+        };
+        let stream = Stream::start(
+            listening,
+            StreamOptions::default(),
+            &AtomicBool::new(false),
+            || {},
+        )
+        .expect("stream starts");
+        wait_for_connected(&receivers);
+        assert_eq!(stream.session().video_bitrate(), 50_000_000);
+
+        let request = Settings {
+            bitrate_bps: Some(30_000_000),
+            bitrate_mode: Some(BitrateMode::Fixed),
+            min_bitrate_bps: Some(20_000_000),
+            pacing: Some(Thousandths(500)),
+            min_parity: Some(Thousandths(200)),
+            max_parity: Some(Thousandths(400)),
+            ..Settings::default()
+        };
+        client.request_settings(request).expect("request sent");
+        let deadline = Instant::now() + TIMEOUT;
+        let answer = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match receivers.events.recv_timeout(left) {
+                Ok(ClientEvent::Settings(settings)) => break settings,
+                Ok(_) => {}
+                Err(error) => panic!("no answer: {error}"),
+            }
+        };
+        assert_eq!(answer, stream.session().settings());
+        assert_eq!(
+            answer,
+            settings(&stream.config(), StreamOptions::default(), None).merged(request)
+        );
+        assert_eq!(stream.session().video_bitrate(), 30_000_000);
+        let parity = stream.session().parity_ratio();
+        assert!((0.2..0.25).contains(&parity), "{parity}");
+
+        let reports = BufReader::new(daemon).lines().map(|line| {
+            kestrel_session_link::decode::<FromSession>(&line.expect("readable"))
+                .expect("a message")
+        });
+        let reported = reports
+            .filter_map(|message| match message {
+                FromSession::Settings(settings) => Some(settings),
+                _ => None,
+            })
+            .nth(1)
+            .expect("the changed settings");
+        assert_eq!(
+            (
+                reported.bitrate_bps,
+                reported.adaptive,
+                reported.min_bitrate_bps
+            ),
+            (30_000_000, false, 20_000_000)
+        );
+        assert!((reported.pacing - 0.5).abs() < 1e-9);
+        assert!((reported.min_parity - 0.2).abs() < 1e-9);
+        assert!((reported.max_parity - 0.4).abs() < 1e-9);
     }
 
     #[test]

@@ -86,6 +86,32 @@ pub enum FromSession {
     /// The stream's statistics over the last second, sent about once a
     /// second while a headset streams or its link is lost.
     Telemetry(Telemetry),
+    /// The settings in effect, sent when a headset starts streaming and
+    /// whenever it changes them.
+    Settings(StreamSettings),
+}
+
+/// The settings a stream runs with.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StreamSettings {
+    /// `h264`, `h265`, `h265-10bit`, `av1` or `av1-10bit`.
+    pub codec: String,
+    pub eye_width: u16,
+    pub eye_height: u16,
+    pub refresh_millihertz: u32,
+    /// Each eye's bitrate in bit/s: fixed, or the most in adaptive mode.
+    pub bitrate_bps: u64,
+    /// Whether each eye's bitrate follows the congestion controller.
+    pub adaptive: bool,
+    /// Each eye's least bitrate in bit/s in adaptive mode.
+    pub min_bitrate_bps: u64,
+    /// Share of the frame interval over which a frame of the bitrate's
+    /// per-frame size is sent, 0 to 1.
+    pub pacing: f64,
+    /// Least parity shards per data shard, 0 to 1.
+    pub min_parity: f64,
+    /// Most parity shards per data shard, 0 to 1.
+    pub max_parity: f64,
 }
 
 /// The stream's statistics over about one second. Latencies are in
