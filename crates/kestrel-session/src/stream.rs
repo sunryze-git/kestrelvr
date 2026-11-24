@@ -28,7 +28,7 @@ use tracing::{debug, info, warn};
 use crate::ffi::{HeadsetIdentity, StreamConfig};
 use crate::pacing::HeadsetTiming;
 use crate::pose::Motion;
-use crate::telemetry::{ClientTimes, Telemetry};
+use crate::telemetry::{self, ClientTimes, Telemetry};
 use crate::{HEAD_POSES, audio, controllers, frame_pacer, recovery};
 
 /// Eye size when the headset reports none: the Quest 2's.
@@ -43,8 +43,8 @@ const REFRESH_MILLIHERTZ: u32 = 90_000;
 /// leaving room for the terminating NUL.
 const MAX_HEADSET_NAME_BYTES: usize = 255;
 
-/// Fixed bitrate of each eye's stream.
-const BITRATE_BPS: u64 = 50_000_000;
+/// Each eye's bitrate when the command line names none.
+const BITRATE_MBPS: u32 = 50;
 
 /// How long the event thread waits for an event before checking whether a
 /// telemetry summary is due, and how long a wait for a headset goes before
@@ -75,13 +75,51 @@ struct Args {
     /// game content fills it, for transport tests with light content.
     #[arg(long, env = "KESTREL_PAD_FRAMES")]
     pad_frames: bool,
+    /// Each eye's bitrate in Mbit/s, or with --adaptive-bitrate the most
+    /// the congestion controller allows.
+    #[arg(long, env = "KESTREL_BITRATE", default_value_t = BITRATE_MBPS)]
+    bitrate: u32,
+    /// Follow the congestion controller's bitrate instead of keeping it
+    /// fixed.
+    #[arg(long, env = "KESTREL_ADAPTIVE_BITRATE")]
+    adaptive_bitrate: bool,
+    /// Each eye's least bitrate in Mbit/s with --adaptive-bitrate
+    /// [default: 10].
+    #[arg(long, env = "KESTREL_MIN_BITRATE")]
+    min_bitrate: Option<u32>,
+    /// Share of the frame interval, 0 to 1, over which a frame of the
+    /// bitrate's per-frame size is sent; 0 sends each frame at once
+    /// [default: 0.25].
+    #[arg(long, env = "KESTREL_PACING")]
+    pacing: Option<f32>,
+    /// Least parity shards per data shard, 0 to 1 [default: 0.05].
+    #[arg(long, env = "KESTREL_MIN_PARITY")]
+    min_parity: Option<f32>,
+    /// Most parity shards per data shard, 0 to 1 [default: 0.5]. Parity
+    /// follows the loss the headset reports between the two; equal values
+    /// fix it.
+    #[arg(long, env = "KESTREL_MAX_PARITY")]
+    max_parity: Option<f32>,
 }
 
 /// Command line settings the stream uses.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamOptions {
     /// See `--pad-frames`.
     pub pad_frames: bool,
+    /// Each eye's bitrate: the most in adaptive mode.
+    pub bitrate_bps: u64,
+    pub bitrate_mode: BitrateMode,
+}
+
+impl Default for StreamOptions {
+    fn default() -> Self {
+        Self {
+            pad_frames: false,
+            bitrate_bps: u64::from(BITRATE_MBPS) * 1_000_000,
+            bitrate_mode: BitrateMode::Fixed,
+        }
+    }
 }
 
 /// Binds the server headsets connect to, as the command line or the
@@ -98,6 +136,12 @@ pub fn bind(audio: AudioSet) -> Result<(Server, StreamOptions)> {
         server,
         StreamOptions {
             pad_frames: args.pad_frames,
+            bitrate_bps: u64::from(args.bitrate) * 1_000_000,
+            bitrate_mode: if args.adaptive_bitrate {
+                BitrateMode::Adaptive
+            } else {
+                BitrateMode::Fixed
+            },
         },
     ))
 }
@@ -107,6 +151,18 @@ fn bind_with(args: &Args, keys: ServerKeys, audio: AudioSet) -> Result<Server> {
     config.capabilities.audio = audio;
     config.udp_port = args.udp_port;
     config.advertised_udp_port = args.advertise_udp_port;
+    if let Some(min_bitrate) = args.min_bitrate {
+        config.min_bitrate_bps = u64::from(min_bitrate) * 1_000_000;
+    }
+    if let Some(pacing) = args.pacing {
+        config.pacing = pacing;
+    }
+    if let Some(min_parity) = args.min_parity {
+        config.min_parity_ratio = min_parity;
+    }
+    if let Some(max_parity) = args.max_parity {
+        config.max_parity_ratio = max_parity;
+    }
     let server = Server::bind(config).with_context(|| {
         format!(
             "cannot listen on {} and UDP port {}",
@@ -203,7 +259,7 @@ impl Stream {
             accept_headset(&server, cancel)?.context("stopped while waiting for a headset")?;
         let config = stream_config(incoming.hello());
         let identity = headset_identity(incoming.hello());
-        let (session, events) = start_streaming(incoming, &config)?;
+        let (session, events) = start_streaming(incoming, &config, options)?;
         let state = Arc::new(StreamState {
             session: RwLock::new(Arc::new(session)),
             server: Mutex::new(server),
@@ -237,24 +293,24 @@ impl Stream {
         self.state.identity.clone()
     }
 
-    /// Encoder settings for each eye.
+    /// Encoder settings for each eye, at the most bitrate.
     pub fn encoder_config(&self) -> kestrel_encode::Config {
         kestrel_encode::Config {
             width: self.state.config.eye_width,
             height: self.state.config.eye_height,
             frame_rate: self.state.config.refresh_millihertz.div_ceil(1000),
-            bitrate: BITRATE_BPS,
+            bitrate: self.state.options.bitrate_bps,
         }
     }
 
-    /// The size every frame is padded to, with `--pad-frames`: the bitrate's
-    /// share of one frame.
-    pub fn padded_frame_size(&self) -> Option<usize> {
+    /// The size every frame is padded to with `--pad-frames`: the share of
+    /// one frame of `bitrate`, the encoder's bitrate now.
+    pub fn padded_frame_size(&self, bitrate: u64) -> Option<usize> {
         let frame_rate = u64::from(self.encoder_config().frame_rate.max(1));
         self.state
             .options
             .pad_frames
-            .then(|| usize::try_from(BITRATE_BPS / 8 / frame_rate).unwrap_or(usize::MAX))
+            .then(|| usize::try_from(bitrate / 8 / frame_rate).unwrap_or(usize::MAX))
     }
 
     /// The current headset's session. The first frame of each eye sent to
@@ -325,7 +381,7 @@ impl StreamState {
         let Some(incoming) = accept_headset(&server, &self.ending)? else {
             return Ok(None);
         };
-        let (session, events) = start_streaming(incoming, &self.config)?;
+        let (session, events) = start_streaming(incoming, &self.config, self.options)?;
         *self.session.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(session);
         self.link_up.store(true, Ordering::Relaxed);
         Ok(Some(events))
@@ -357,6 +413,7 @@ fn accept_headset(server: &Server, give_up: &AtomicBool) -> Result<Option<Incomi
 fn start_streaming(
     incoming: Incoming,
     config: &StreamConfig,
+    options: StreamOptions,
 ) -> Result<(ServerSession, Receiver<ServerEvent>)> {
     info!(
         "{} connected from {}; streaming {}x{} per eye at {} Hz",
@@ -371,7 +428,7 @@ fn start_streaming(
         f64::from(config.refresh_millihertz) / 1000.0
     );
     incoming
-        .accept(settings(config))
+        .accept(settings(config, options))
         .context("cannot start the session")
 }
 
@@ -406,8 +463,8 @@ fn headset_identity(hello: &Hello) -> HeadsetIdentity {
     }
 }
 
-/// H.265 at a fixed bitrate.
-fn settings(config: &StreamConfig) -> Settings {
+/// H.265 at the configured bitrate and mode.
+fn settings(config: &StreamConfig, options: StreamOptions) -> Settings {
     Settings {
         codec: Some(Codec::H265),
         view_size: Some(ViewSize {
@@ -415,8 +472,8 @@ fn settings(config: &StreamConfig) -> Settings {
             height: u16::try_from(config.eye_height).unwrap_or(u16::MAX),
         }),
         refresh_millihertz: Some(config.refresh_millihertz),
-        bitrate_bps: Some(BITRATE_BPS),
-        bitrate_mode: Some(BitrateMode::Fixed),
+        bitrate_bps: Some(options.bitrate_bps),
+        bitrate_mode: Some(options.bitrate_mode),
     }
 }
 
@@ -451,7 +508,9 @@ fn handle_events(mut events: Receiver<ServerEvent>, state: &Weak<StreamState>) -
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return ControlFlow::Continue(()),
         }
-        state.telemetry().report_if_due(monotonic_ns());
+        state.telemetry().report_if_due(monotonic_ns(), |bitrate| {
+            telemetry::log_rate(&state.session(), bitrate);
+        });
     }
 }
 
@@ -892,7 +951,7 @@ mod tests {
             }
         );
         assert_eq!(
-            settings(&config),
+            settings(&config, StreamOptions::default()),
             Settings {
                 codec: Some(Codec::H265),
                 view_size: Some(ViewSize {

@@ -194,6 +194,7 @@ impl Worker {
                 }
             }
             self.sent_to = Arc::downgrade(&session);
+            self.follow_bitrate(&session);
             let encode_start_ns = monotonic_ns();
             // SAFETY: the compositor passes a live swapchain image of the
             // session's device, created with SAMPLED usage, in the layout it
@@ -208,6 +209,16 @@ impl Worker {
                 Ok(frame) => self.send(&session, &job, &frame, encode_start_ns, encode_end_ns),
                 Err(error) => warn!("cannot encode the {:?} eye: {error}", self.eye),
             }
+        }
+    }
+
+    /// Sets the encoder to the session's bitrate, unless it is within 1/32
+    /// of it, which saves a rate control command on most frames.
+    fn follow_bitrate(&mut self, session: &ServerSession) {
+        let wanted = session.video_bitrate();
+        let current = self.encoder.config().bitrate;
+        if wanted.abs_diff(current) > current / 32 {
+            self.encoder.set_bitrate(wanted);
         }
     }
 
@@ -237,7 +248,8 @@ impl Worker {
                 .and_then(|number| self.recovery.frame_index(number)),
         };
         let padded;
-        let data = match self.stream.padded_frame_size() {
+        let bitrate_bps = self.encoder.config().bitrate;
+        let data = match self.stream.padded_frame_size(bitrate_bps) {
             Some(size) if frame.data.len() < size => {
                 padded = padded_to(&frame.data, size);
                 &padded
@@ -268,6 +280,7 @@ impl Worker {
                     send_done_ns: monotonic_ns(),
                     gpu_encode: frame.timing.gpu_encode,
                     bytes: data.len(),
+                    bitrate_bps,
                 });
             }
             Err(error) => warn!("cannot send the {:?} eye: {error}", self.eye),
