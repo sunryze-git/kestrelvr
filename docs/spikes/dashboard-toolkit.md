@@ -41,4 +41,4 @@ Runner-up: Qt 6 through `cxx-qt`, if a native look on KDE matters more than the 
 
 egui, Slint and iced are cargo-only but draw their own widgets on every desktop. egui and iced also lack working screen-reader support today, and Slint narrows the dashboard's license to GPL-3.0-only.
 
-Headset lobby: no toolkit covers both. GTK needs a display server and its own `VkDevice`, and Qt would bring C++ and Qt into the client's aarch64 build. The lobby is a small quad layer drawn on the client's own `ash` device, so `egui` with its `epaint` meshes and a small Vulkan renderer is the likeliest fit, with Slint's software renderer as the fallback. Neither was tested on Turnip, so the lobby needs its own spike in phase 3.
+Headset lobby: no toolkit covers both. GTK needs a display server and its own `VkDevice`, and Qt would bring C++ and Qt into the client's aarch64 build. The lobby is a small quad layer drawn on the client's own `ash` device, so `egui` with its `epaint` meshes and a small Vulkan renderer is the likeliest fit, with Slint's software renderer as the fallback. Neither was tested on Turnip here; [headset-lobby.md](headset-lobby.md) tests egui there.

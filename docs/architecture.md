@@ -443,7 +443,7 @@ Status: the harness and the baseline are in. `cargo xtask loopback` streams `hel
 ### Phase 3: usability
 
 - `kestrel-dashboard` desktop GUI on the same D-Bus API as the CLI, in GTK 4 with libadwaita.
-- Headset UI: a lobby the client draws as an OpenXR quad layer outside a stream. It lists PCs found over mDNS or entered by address, shows the pairing code, the connection state and why a connection failed, and holds a few settings such as refresh rate and bitrate. It goes through the same design review as the dashboard.
+- Headset UI: a lobby the client draws as an OpenXR quad layer outside a stream. It lists PCs found over mDNS or entered by address, shows the pairing code, the connection state and why a connection failed, and holds a few settings such as refresh rate and bitrate. It goes through the same design review as the dashboard. A spike drew an egui panel with the client's Vulkan device as a quad layer on the Frame, at 0.28 ms of CPU and 0.21 ms of GPU time per frame ([spikes/headset-lobby.md](spikes/headset-lobby.md)).
 - Opt-in latency reports (section 15).
 - Microphone, `kestrel doctor`, Flatpak and AUR packages, mDNS discovery.
 - Intel Arc as best-effort through ANV's experimental Vulkan Video encode.
