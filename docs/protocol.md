@@ -430,7 +430,7 @@ Haptics, after `XrHapticVibration`:
 | 0 | 1 | hand |
 | 1 | 8 | duration in ns, `i64`; 0 stops any running vibration, and a negative value asks for the shortest vibration the headset supports, as `XR_MIN_HAPTIC_DURATION` (-1) does |
 | 9 | 4 | frequency in Hz, `f32`; 0 lets the headset runtime choose |
-| 13 | 4 | amplitude, 0 to 1, `f32` |
+| 13 | 4 | amplitude, `f32`; the client clamps it to 0 to 1 and treats a value that is not finite as 0 |
 
 A haptics record replaces any vibration running on that hand, as `xrApplyHapticFeedback` does.
 

@@ -398,7 +398,11 @@ impl From<&Haptics> for Vibration {
         Self::Apply(VibrationParameters {
             duration,
             frequency_hz: haptics.frequency_hz.max(0.0),
-            amplitude: haptics.amplitude.clamp(0.0, 1.0),
+            amplitude: if haptics.amplitude.is_finite() {
+                haptics.amplitude.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
         })
     }
 }
@@ -504,6 +508,13 @@ mod tests {
                 amplitude: 1.0,
             })
         );
+        for amplitude in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                record(20_000_000, 160.0, amplitude),
+                record(20_000_000, 160.0, 0.0),
+                "a non-finite amplitude is silent"
+            );
+        }
     }
 
     #[test]
