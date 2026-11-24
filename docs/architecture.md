@@ -44,7 +44,7 @@ WiVRn is the more active of the two and uses the same runtime base this document
 
 | Area | WiVRn / ALVR today | KestrelVR | Pain point |
 |---|---|---|---|
-| Loss recovery | IDR on any loss, no FEC (source grep) | Per-frame FEC, then reference-frame recovery or intra refresh, IDR as last resort | Bad Wi-Fi behavior (4) |
+| Loss recovery | IDR on any loss, no FEC (source grep) | Per-frame FEC, then reference-frame recovery, IDR as last resort | Bad Wi-Fi behavior (4) |
 | Bitrate | Fixed (WiVRn), latency heuristic (ALVR) | Delay-gradient congestion controller using per-packet timestamps, with a fixed-bitrate mode kept | Bad Wi-Fi (4), stutter (1) |
 | Packet pacing | None found | Shards paced across a fraction of the frame interval | Stutter (1) |
 | Audio | PCM (WiVRn, inference); devices vanish between sessions (ALVR) | Opus; PipeWire devices that persist while the server runs | Audio (8), bandwidth |
@@ -156,17 +156,15 @@ On session start, set the active OpenXR runtime and `openvrpaths.vrpath`; restor
 - VAAPI is deliberately not a target: it is the backend with the most distro-specific breakage in both projects (research.md section 7).
 - One encoder session per eye, as WiVRn does, so the two eyes can use separate encode queues where hardware has them. Side-by-side remains an experiment, since no evidence favors either.
 - Rate control: CBR with a VBV of about one frame where the driver supports it. Probe capabilities at startup and keep a quirk table (for example `maxBitrate == 0`). RADV pads every CBR picture with filler data; `kestrel-encode` drops it, so the bitrate is an upper bound ([encode.md](encode.md)).
-- Recovery tools, in order of preference, chosen per loss event by the streaming core:
-  1. Reference-frame recovery: Vulkan Video has the application manage the decoded picture buffer, so the encoder can reference the last frame the client confirmed. This costs much less than an IDR. Decoder behavior on each headset must be tested.
-  2. Intra refresh (`VK_KHR_video_encode_intra_refresh`, exposed by RADV and ANV): spreads the recovery cost over several frames.
-  3. IDR as the last resort.
+- Reference-frame recovery after a lost frame (protocol 1.2): Vulkan Video has the application manage the decoded picture buffer, so the encoder references the last frame the client decoded, which the client names in its recovery request. On RADV the recovery frame is a P frame ([encode.md](encode.md)). The encoder sends an IDR when it no longer holds that frame or the client's decoder failed. Decoder behavior on each headset must be tested; the Frame's has not been.
+- Intra refresh (`VK_KHR_video_encode_intra_refresh`, exposed by RADV and ANV) spreads a keyframe's cost over several frames. It is not used: the client shows no frame whose reference is missing, so a refresh cycle would freeze the eye for longer than one IDR ([encode.md](encode.md#not-implemented)).
 - 10-bit H.265 where both sides support it.
 
 ### Packetize
 
 - Each encoded frame is split into shards that fit a 1200-1400 byte payload (WiVRn uses 1400; the lower bound leaves room for the FEC and crypto headers on links with smaller MTU).
-- Systematic Reed-Solomon FEC: k data shards plus m parity shards per FEC block, with m chosen from the recent loss rate (starting point 10%). If any k of a block's k+m shards arrive, the block decodes without a round trip. The codec is `reed-solomon-simd` (GF(2^16)), which allows up to 65535 shards per block, so most frames fit in one or two blocks; a block index in the shard header covers the rest. The codec needs an even shard payload, which 1200 and 1400 are. If RaptorQ is chosen instead, the guarantee becomes "k plus a small overhead", not exactly k.
-- The pacer spreads a frame's shards over a configurable fraction of the frame interval instead of bursting them, which should reduce Wi-Fi queue buildup. The benefit is a hypothesis to be measured with the telemetry in section 6.
+- Systematic Reed-Solomon FEC: k data shards plus m parity shards per FEC block. m is the fewest parity shards that keep the chance of losing more than m of the block's k+m shards below 10^-4, if each is lost independently at the share of datagrams the client reported lost over the last second, within a least and a most share of k. With bounds of 5% and 50%, a 58-shard block gets 3 parity shards with no loss and 5 at 1% loss, and an 84-shard block gets 15 at 5% loss. The session fixes both bounds at 10% by default until adaptive parity has been measured ([session.md](session.md)). If any k of a block's k+m shards arrive, the block decodes without a round trip. The codec is `reed-solomon-simd` (GF(2^16)), which allows up to 65535 shards per block, so most frames fit in one or two blocks; a block index in the shard header covers the rest. The codec needs an even shard payload, which 1200 and 1400 are. If RaptorQ is chosen instead, the guarantee becomes "k plus a small overhead", not exactly k.
+- The pacer spreads a frame's shards over a configurable fraction of the frame interval instead of bursting them, which should reduce Wi-Fi queue buildup. The benefit is a hypothesis to be measured with the telemetry in section 6; until then the session sends each frame at once by default.
 
 ## 6. Transport protocol
 
@@ -204,15 +202,16 @@ QUIC was considered for control and for datagram media. It was not chosen for th
 | FEC block index, shard index, data count k, parity count m | 1 + 2 + 2 + 2 B | FEC |
 | send timestamp | 4 B (µs, wrapping) | one-way delay variation |
 
-Every frame payload starts with a 7-byte prefix (frame length, FEC block count, metadata length) and per-frame metadata (predicted display time, render pose, FOV, keyframe flag), all in the first data shard of block 0, which FEC protects like any other. The block count tells the receiver when a frame is complete. Byte layouts for every message are in [protocol.md](protocol.md).
+Every frame payload starts with a 7-byte prefix (frame length, FEC block count, metadata length) and per-frame metadata (predicted display time, render pose, FOV, keyframe flag, the frame it references), all in the first data shard of block 0, which FEC protects like any other. The block count tells the receiver when a frame is complete. Byte layouts for every message are in [protocol.md](protocol.md).
 
 ### Feedback and congestion control
 
-- The client returns, at least once per frame: highest received sequence, a loss bitmap, receive timestamps for a sample of packets, the per-frame stage timestamps (received, decode start/end, composited, displayed), modelled on WiVRn's ten-timestamp feedback, and the display timing of each frame it composes (predicted display time, period and latch time).
-- The server runs a delay-gradient controller (in the style of WebRTC's GCC: increase while queuing delay is flat, decrease when it trends up or loss rises) and sets the encoder bitrate per frame within user-set bounds.
+- The client returns, at least once per frame: highest received sequence, a loss bitmap, receive timestamps for a sample of packets (every fourth media datagram), the per-frame stage timestamps (received, decode start/end, composited, displayed), modelled on WiVRn's ten-timestamp feedback, and the display timing of each frame it composes (predicted display time, period and latch time).
+- The server runs a delay-gradient controller after GCC ([draft-ietf-rmcat-gcc-02](https://datatracker.ietf.org/doc/html/draft-ietf-rmcat-gcc-02)). It groups the sampled datagrams by 5 ms of send time and fits a line to the smoothed change in one-way delay from group to group, as WebRTC's trendline estimator does. When the line rises past an adaptive threshold, the send rate drops to 85% of the rate the client received, at most once per 200 ms. While the delay is flat the rate grows by 8% a second, to at most 1.5 times the received rate. Two more signals lower it: a one-way delay more than 15 ms above the least of the last 10 s that is not falling, because a queue that filled faster than the line could show stays full at a flat delay, and loss above 10%. Keyframes and recovery frames are left out of the gradient, with the group after them, since the queue they build says nothing about the path.
+- Each eye's encoder bitrate is half the send rate less headers and parity, between a least bitrate and the bitrate in `Settings`, and the encoder takes a new bitrate without a keyframe ([encode.md](encode.md)).
 - The server paces the compositor to the display timing, so both eyes are decoded before the latch they are meant for ([session.md](session.md#pacing)).
-- Decode time reported by the client is a separate limiter, since the server cannot otherwise see decoder load (the problem WiVRn's maintainer raised in #540).
-- Fixed-bitrate mode is kept and selectable.
+- Decode time reported by the client is to be a separate limiter, since the server cannot otherwise see decoder load (the problem WiVRn's maintainer raised in #540). It is not implemented.
+- Fixed bitrate is the session's default until the controller has been measured on Wi-Fi; `--adaptive-bitrate` turns it on ([session.md](session.md)).
 
 ### Session lifecycle
 
@@ -319,7 +318,7 @@ crates/
   kestrel-proto        wire types, versioning, (de)serialization; no I/O
   kestrel-fec          Reed-Solomon blocks (reed-solomon-simd); no I/O
   kestrel-transport    sockets, pacing, congestion control, clock sync, crypto, session lifecycle
-  kestrel-netsim       dev-only relays that add loss, delay and jitter or cut the link, for loopback tests
+  kestrel-netsim       dev-only relays that add loss, a rate limit, delay and jitter or cut the link, and the named impairment profiles of the loopback harness
   kestrel-telemetry    per-frame stage timestamps, export and opt-in reports
   kestrel-encode       Encoder trait; vulkan-video and nvenc backends behind features
   kestrel-decode       Decoder trait; mediacodec, v4l2 and ffmpeg backends behind features
@@ -415,7 +414,7 @@ Done:
 
 - Cargo workspace with the standards from section 11, CI (fmt, clippy, test, deny), `AGENTS.md`, `CONTRIBUTING.md`, Nix dev shell.
 - Monado spike: `kestrel-session` builds the pinned Monado with a C++ layer and a Rust core over `cxx`, and `hello_xr` runs against it ([spikes/monado.md](spikes/monado.md)).
-- Protocol spec 1.1 ([protocol.md](protocol.md)) and `kestrel-proto`; `kestrel-fec`.
+- Protocol spec ([protocol.md](protocol.md)) and `kestrel-proto`; `kestrel-fec`.
 - `kestrel-probe` and the Frame build pipeline ([frame.md](frame.md)), and the probe's run on a Steam Frame with its hardware decode test ([results/frame-probe.md](results/frame-probe.md)).
 - Loopback harness: the server streams to the desktop client on the same machine through `kestrel-netsim` relays, which inject loss, burst loss, delay and jitter without root ([results/phase1-loopback.md](results/phase1-loopback.md)).
 
@@ -435,7 +434,9 @@ Status: the server and a desktop client stream `hello_xr` end to end on one mach
 
 ### Phase 2: transport
 
-- FEC, pacing, delay-gradient congestion control, reference-frame recovery and intra refresh.
+Status: the harness and the baseline are in. `cargo xtask loopback` streams `hello_xr` from `kestrel-session` to a headless client through each `kestrel-netsim` profile and counts the refreshes the client showed frozen, the visibly corrupted frames of the exit criterion ([client.md](client.md)). [results/phase2-baseline.md](results/phase2-baseline.md) has the IDR-request numbers on each profile. Reference-frame recovery replaced them (protocol 1.2): the client names the last frame it decoded, and the server answers with a P frame that references it. On `loss-1-bursts` it cut corrupted refreshes from 3.00 to 2.40% with `hello_xr`'s frames and from 5.94 to 4.62% with frames padded to the bitrate, against the baseline measured again on the same day ([results/phase2-recovery.md](results/phase2-recovery.md)). The Frame's decoder has not decoded a recovery frame yet. Adaptive parity, pacing and the delay-gradient controller (sections 5 and 6) are in but have not been measured on the harness, so by default the session keeps parity at 10%, sends each frame at once and holds a fixed bitrate; flags turn each on ([session.md](session.md)).
+
+- FEC, pacing, delay-gradient congestion control and reference-frame recovery.
 - Exit: on a scripted loss profile (for example 1% random loss plus bursts), fewer visibly corrupted frames than the IDR-request baseline, measured on the same harness.
 
 ### Phase 3: usability
@@ -462,7 +463,7 @@ Status: the server and a desktop client stream `hello_xr` end to end on one mach
 
 ## 15. Testing
 
-- The loopback harness with `kestrel-netsim` impairment profiles is the regression gate for transport changes.
+- The loopback harness with `kestrel-netsim` impairment profiles (`cargo xtask loopback`) is the regression gate for transport changes.
 - A headset smoke test per supported headset OS version, run before each release, to catch firmware-update breakage (WiVRn #560, #826).
 - Per-vendor GPU runners (self-hosted) for encoder tests, starting with AMD.
 

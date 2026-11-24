@@ -3,7 +3,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use kestrel_transport::Eye;
+use kestrel_transport::{Eye, ServerSession};
 use tracing::info;
 
 use crate::pacing::SentFrame;
@@ -36,6 +36,8 @@ pub struct EyeFrame {
     /// GPU time of the encode, if the queue has timestamps.
     pub gpu_encode: Option<Duration>,
     pub bytes: usize,
+    /// The encoder's bitrate for the frame.
+    pub bitrate_bps: u64,
 }
 
 /// When the client passed its stages for one frame, converted to the
@@ -56,6 +58,9 @@ pub struct Telemetry {
     window_start_ns: u64,
     frames: u32,
     bytes: u64,
+    /// Sum of the encoder bitrate of every eye frame in the window.
+    bitrate_sum: u64,
+    eye_frames: u32,
     commit_to_encode: Vec<u64>,
     encode: [Vec<u64>; 2],
     gpu_encode: Vec<u64>,
@@ -80,6 +85,8 @@ impl Telemetry {
             window_start_ns: now_ns,
             frames: 0,
             bytes: 0,
+            bitrate_sum: 0,
+            eye_frames: 0,
             commit_to_encode: samples(),
             encode: [samples(), samples()],
             gpu_encode: samples(),
@@ -101,6 +108,8 @@ impl Telemetry {
             self.frames += 1;
         }
         self.bytes += frame.bytes as u64;
+        self.bitrate_sum += frame.bitrate_bps;
+        self.eye_frames += 1;
         self.commit_to_encode
             .push(frame.encode_start_ns.saturating_sub(frame.commit_ns));
         self.encode[eye].push(frame.encode_end_ns.saturating_sub(frame.encode_start_ns));
@@ -171,18 +180,22 @@ impl Telemetry {
 
     /// Logs the summary and starts a new window once five seconds have
     /// passed since the last one. Windows without frames or audio are not
-    /// logged.
-    pub fn report_if_due(&mut self, now_ns: u64) {
+    /// logged; for the others `log_rate` gets each eye's mean encoder
+    /// bitrate.
+    pub fn report_if_due(&mut self, now_ns: u64, log_rate: impl FnOnce(Option<u64>)) {
         let elapsed_ns = now_ns.saturating_sub(self.window_start_ns);
         if elapsed_ns < REPORT_INTERVAL_NS {
             return;
         }
         if self.frames > 0 || self.audio_packets > 0 {
             self.log(elapsed_ns);
+            log_rate(self.mean_bitrate_bps());
         }
         self.window_start_ns = now_ns;
         self.frames = 0;
         self.bytes = 0;
+        self.bitrate_sum = 0;
+        self.eye_frames = 0;
         self.audio_packets = 0;
         let [left, right] = &mut self.encode;
         for series in [
@@ -200,6 +213,10 @@ impl Telemetry {
         ] {
             series.clear();
         }
+    }
+
+    fn mean_bitrate_bps(&self) -> Option<u64> {
+        (self.eye_frames > 0).then(|| self.bitrate_sum / u64::from(self.eye_frames))
     }
 
     fn log(&mut self, elapsed_ns: u64) {
@@ -232,6 +249,31 @@ impl Telemetry {
             "stream timing, p50/p99 in ms"
         );
     }
+}
+
+/// Logs the congestion controller's state: `bitrate_bps`, each eye's mean
+/// encoder bitrate over the window, the send rate it allows, the rate the client received,
+/// the loss, the parity ratio, and how often the delay gradient has lowered
+/// the rate.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "bitrates are far below 2^52 bit/s"
+)]
+pub fn log_rate(session: &ServerSession, bitrate_bps: Option<u64>) {
+    let mbit = |bps: u64| format!("{:.2}", bps as f64 / 1e6);
+    let none = || "-".to_owned();
+    let state = session.congestion();
+    info!(
+        bitrate_mbit_per_s = %bitrate_bps.map_or_else(none, mbit),
+        send_mbit_per_s = %state.map_or_else(none, |state| mbit(state.target_bps)),
+        received_mbit_per_s = %state
+            .and_then(|state| state.received_bps)
+            .map_or_else(none, mbit),
+        loss_percent = %state.map_or_else(none, |state| format!("{:.2}", state.loss * 100.0)),
+        parity = format_args!("{:.3}", session.parity_ratio()),
+        decreases = state.map_or(0, |state| state.decreases),
+        "stream rate, each eye's encoder bitrate"
+    );
 }
 
 /// p50 and p99 of a set of nanosecond durations.
@@ -275,6 +317,7 @@ mod tests {
             send_done_ns: commit_ns + 2_500_000,
             gpu_encode: Some(Duration::from_micros(1500)),
             bytes: 10_000,
+            bitrate_bps: 50_000_000,
         }
     }
 
@@ -331,9 +374,9 @@ mod tests {
     fn report_starts_a_new_window_but_keeps_sent_frames() {
         let mut telemetry = Telemetry::new(0);
         telemetry.record(&frame(Eye::Left, 1, 1_000_000));
-        telemetry.report_if_due(REPORT_INTERVAL_NS - 1);
+        telemetry.report_if_due(REPORT_INTERVAL_NS - 1, |_| {});
         assert_eq!(telemetry.frames, 1);
-        telemetry.report_if_due(REPORT_INTERVAL_NS);
+        telemetry.report_if_due(REPORT_INTERVAL_NS, |_| {});
         assert_eq!(telemetry.frames, 0);
         assert_eq!(telemetry.commit_to_sent, Vec::<u64>::new());
         telemetry.record_client(Eye::Left, 1, decoded(4_000_000, 5_000_000));

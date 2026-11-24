@@ -24,6 +24,7 @@ pub mod controller;
 mod encode;
 mod pacing;
 pub mod pose;
+mod recovery;
 mod stream;
 pub mod telemetry;
 pub mod vulkan;
@@ -297,8 +298,8 @@ fn start_session() -> Result<ffi::StreamConfig> {
         let audio = AudioOutput::start()
             .inspect_err(|error| warn!("audio output is off: {error:#}"))
             .ok();
-        let listening = stream::bind(AudioOutput::capabilities(audio.as_ref()))?;
-        let stream = Stream::start(listening, &START_CANCELLED, stop_monado)?;
+        let (listening, options) = stream::bind(AudioOutput::capabilities(audio.as_ref()))?;
+        let stream = Stream::start(listening, options, &START_CANCELLED, stop_monado)?;
         let config = stream.config();
         let stream = Arc::new(stream);
         *STREAM.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&stream);

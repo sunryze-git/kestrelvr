@@ -14,7 +14,9 @@ pub enum FrameOutcome {
     Superseded,
     /// The decoder rejected it, and the client asked for a keyframe.
     Undecodable,
-    /// The decoder dropped it while waiting for a keyframe.
+    /// It was not decoded: the decoder dropped it while waiting for a
+    /// keyframe, or the client held it back because the frame it references
+    /// was not decoded.
     Skipped,
     /// It never reached the decoder: the transport could not reassemble it
     /// in time, or the server dropped it while the link was down.
@@ -39,6 +41,11 @@ pub struct FrameRecord {
     /// Whether the server marked it as a keyframe. Unknown, so `false`, for
     /// lost frames.
     pub keyframe: bool,
+    /// The frame it references, `None` for keyframes and lost frames.
+    pub reference: Option<u32>,
+    /// Held back from the decoder because the frame it references was not
+    /// decoded, so its picture would show errors.
+    pub reference_broken: bool,
     /// The display time the server rendered the frame for, from its
     /// metadata. `None` for lost frames.
     pub display_time: Option<i64>,
@@ -60,6 +67,8 @@ impl FrameRecord {
             frame_index,
             outcome,
             keyframe: metadata.flags.contains(FrameFlags::KEYFRAME),
+            reference: metadata.reference_of(frame_index),
+            reference_broken: false,
             display_time: Some(metadata.display_time),
             times,
         }
@@ -94,6 +103,28 @@ impl FrameRecord {
 fn span(from: Option<i64>, to: Option<i64>) -> Option<Duration> {
     let nanos = to?.checked_sub(from?)?;
     u64::try_from(nanos).ok().map(Duration::from_nanos)
+}
+
+/// What one eye showed at each display refresh, counted from the first
+/// refresh that showed a frame in either eye.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DisplayStats {
+    /// Display refreshes, including those the render loop missed.
+    pub refreshes: u64,
+    /// Refreshes that showed the eye's previous frame again, or nothing,
+    /// because no new one was due, including those the render loop missed.
+    /// The client decodes no frame whose reference is missing, so these are
+    /// the visibly corrupted frames.
+    pub frozen: u64,
+}
+
+impl DisplayStats {
+    /// Counts one present that follows `missed` refreshes the render loop
+    /// skipped. `new` is whether it showed a new frame.
+    pub(crate) fn add_present(&mut self, missed: u64, new: bool) {
+        self.refreshes += missed + 1;
+        self.frozen += missed + u64::from(!new);
+    }
 }
 
 /// Totals over a stretch of [`FrameRecord`]s.
@@ -191,6 +222,8 @@ mod tests {
             frame_index: 7,
             outcome,
             keyframe: false,
+            reference: Some(6),
+            reference_broken: false,
             display_time: Some(display_time),
             times: FrameTimes {
                 stream: Eye::Left.stream(),
@@ -231,6 +264,22 @@ mod tests {
         assert_eq!(summary.decode, Some(Duration::from_nanos(2_043)));
         assert_eq!(summary.latency, Some(Duration::from_nanos(10_000)));
         assert_eq!(summary.client, Some(Duration::from_nanos(9_000)));
+    }
+
+    #[test]
+    fn missed_and_repeated_refreshes_are_frozen() {
+        let mut display = DisplayStats::default();
+        display.add_present(0, true);
+        display.add_present(0, false);
+        display.add_present(2, true);
+        display.add_present(0, true);
+        assert_eq!(
+            display,
+            DisplayStats {
+                refreshes: 6,
+                frozen: 3,
+            }
+        );
     }
 
     #[test]

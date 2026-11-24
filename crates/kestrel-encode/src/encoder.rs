@@ -1,6 +1,7 @@
 use std::{
+    collections::VecDeque,
     ffi::c_void,
-    mem::MaybeUninit,
+    mem::{self, MaybeUninit},
     ptr::{self, NonNull},
     slice,
     sync::Arc,
@@ -21,8 +22,14 @@ use crate::{
 /// How long `encode` waits for the GPU before giving up on a frame.
 const FRAME_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Reference picture slots: the picture being encoded and the one it references.
-const DPB_SLOTS: u32 = 2;
+/// The most reference picture slots an encoder uses: the picture being encoded and the
+/// pictures a later one may reference.
+const MAX_DPB_SLOTS: u32 = 16;
+
+/// A P picture references a picture less than this far back in picture order count: half the
+/// POC LSB range of the SPS, so that a decoder that skipped the pictures in between still
+/// derives the order count.
+const MAX_REFERENCE_DISTANCE: i32 = 1 << (h265::POC_LSB_BITS - 1);
 
 /// Stream settings for one encoder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,7 +40,8 @@ pub struct Config {
     pub height: u32,
     /// Frames per second, used by rate control.
     pub frame_rate: u32,
-    /// Constant bitrate in bits per second. Clamped to the driver's maximum.
+    /// Constant bitrate in bits per second. Clamped to the driver's maximum. It is also the
+    /// most [`Encoder::set_bitrate`] allows, as the stream's level is chosen for it.
     pub bitrate: u64,
 }
 
@@ -72,6 +80,10 @@ pub struct EncodedFrame {
     pub data: Vec<u8>,
     /// Picture type.
     pub frame_type: FrameType,
+    /// The frame's number, counting every frame this encoder returned from 0.
+    pub number: u64,
+    /// The number of the frame this P picture references, `None` for an IDR picture.
+    pub reference: Option<u64>,
     /// Time spent on the frame.
     pub timing: Timing,
 }
@@ -89,8 +101,9 @@ pub struct Timing {
 
 /// An H.265 encode session for one eye.
 ///
-/// Each frame is an IDR picture or a P picture that references the frame before it, with
-/// constant bitrate rate control and a virtual buffer of about one frame.
+/// Each frame is an IDR picture or a P picture that references one earlier frame: the frame
+/// before it, or after [`request_recovery`](Self::request_recovery) an older one the encoder
+/// still holds. Rate control is constant bitrate with a virtual buffer of about one frame.
 pub struct Encoder {
     resources: Resources,
     converter: Converter,
@@ -100,18 +113,104 @@ pub struct Encoder {
     parameter_sets: Vec<u8>,
     result_status: bool,
     timestamp_period: Option<f64>,
-    /// The last reconstructed picture, which the next P picture references.
-    previous: Option<Reference>,
+    references: References,
     idr_requested: bool,
-    /// Rate control has been set on the session.
-    session_initialized: bool,
+    /// The frame the next P picture references instead of the last one.
+    recover_from: Option<u64>,
+    /// The bitrate rate control was last set to on the session, or `None` before the first
+    /// frame.
+    session_bitrate: Option<u64>,
+    /// The bitrate the stream's level was chosen for.
+    max_bitrate: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Reference {
+    number: u64,
     slot: usize,
     frame_type: FrameType,
     poc: i32,
+}
+
+/// Reconstructed pictures a P picture may reference, and the numbering of frames.
+#[derive(Debug)]
+struct References {
+    /// Oldest first. The newest is the last frame encoded.
+    held: VecDeque<Reference>,
+    /// DPB slots of the session; `held` uses at most all but one.
+    slots: usize,
+    next_number: u64,
+    /// Picture order count of the next P picture.
+    next_poc: i32,
+}
+
+impl References {
+    fn new(slots: u32) -> Self {
+        Self {
+            held: VecDeque::new(),
+            slots: slots as usize,
+            next_number: 0,
+            next_poc: 0,
+        }
+    }
+
+    /// The held picture of frame `number`, if the next P picture can reference it.
+    fn get(&self, number: u64) -> Option<Reference> {
+        self.held
+            .iter()
+            .find(|held| held.number == number)
+            .filter(|held| self.next_poc - held.poc < MAX_REFERENCE_DISTANCE)
+            .copied()
+    }
+
+    /// Picks the picture the next frame references, the newest or `wanted`, and the slot it
+    /// is reconstructed into. Drops the held pictures after the reference, which a decoder
+    /// recovering from it never had, or all of them for an IDR picture. Until
+    /// [`push`](Self::push) the encoder holds nothing, as the DPB state is unknown if the
+    /// frame fails.
+    fn plan(&mut self, wanted: Option<u64>, idr: bool) -> (Option<Reference>, usize) {
+        let reference = wanted
+            .or_else(|| self.held.back().map(|newest| newest.number))
+            .filter(|_| !idr && self.next_poc < i32::MAX)
+            .and_then(|number| self.get(number));
+        match reference {
+            Some(reference) => self.held.retain(|frame| frame.number <= reference.number),
+            None => self.held.clear(),
+        }
+        let slot = (0..self.slots)
+            .find(|slot| self.held.iter().all(|frame| frame.slot != *slot))
+            .expect("held pictures leave a slot free");
+        (reference, slot)
+    }
+
+    /// The order count of the frame being planned.
+    fn poc(&self, reference: Option<Reference>) -> i32 {
+        reference.map_or(0, |_| self.next_poc)
+    }
+
+    /// Holds the reconstructed picture of a frame that succeeded and returns its number.
+    fn push(
+        &mut self,
+        mut held: VecDeque<Reference>,
+        slot: usize,
+        frame_type: FrameType,
+        poc: i32,
+    ) -> u64 {
+        let number = self.next_number;
+        held.push_back(Reference {
+            number,
+            slot,
+            frame_type,
+            poc,
+        });
+        if held.len() == self.slots {
+            held.pop_front();
+        }
+        self.held = held;
+        self.next_number += 1;
+        self.next_poc = poc + 1;
+        number
+    }
 }
 
 impl std::fmt::Debug for Encoder {
@@ -196,7 +295,8 @@ impl Encoder {
         })?;
         let sequence = Sequence::new(picture, coded, level, blocks);
 
-        let mut resources = Resources::new(device, queue);
+        let dpb_slots = caps.video.max_dpb_slots.min(MAX_DPB_SLOTS);
+        let mut resources = Resources::new(device, queue, dpb_slots);
         resources.create(&profile, &caps, coded, &sequence)?;
         let parameter_sets = resources.encoded_parameter_sets()?;
         let device = &resources.device;
@@ -230,9 +330,11 @@ impl Encoder {
             parameter_sets,
             result_status: caps.result_status,
             timestamp_period,
-            previous: None,
+            references: References::new(dpb_slots),
             idr_requested: true,
-            session_initialized: false,
+            recover_from: None,
+            session_bitrate: None,
+            max_bitrate: config.bitrate,
         })
     }
 
@@ -242,9 +344,28 @@ impl Encoder {
         self.config
     }
 
+    /// Sets the bitrate from the next frame on, at most the bitrate the encoder was created
+    /// with. Rate control keeps its state, so the stream needs no IDR picture.
+    pub fn set_bitrate(&mut self, bitrate: u64) {
+        self.config.bitrate = bitrate.clamp(1, self.max_bitrate);
+    }
+
     /// Makes the next frame an IDR picture.
     pub fn request_idr(&mut self) {
         self.idr_requested = true;
+    }
+
+    /// Makes the next frame a P picture that references frame `number` alone, or an IDR
+    /// picture if the encoder no longer holds that frame. Frames encoded after `number` cannot
+    /// be referenced afterwards, as a decoder recovering from `number` never had them.
+    pub fn request_recovery(&mut self, number: u64) {
+        self.recover_from = Some(number);
+    }
+
+    /// Whether the next frame can reference frame `number`.
+    #[must_use]
+    pub fn holds(&self, number: u64) -> bool {
+        self.references.get(number).is_some()
     }
 
     /// Converts `input` to NV12 and encodes it, waiting for the result.
@@ -275,15 +396,10 @@ impl Encoder {
         self.resources.wait_idle(FRAME_TIMEOUT)?;
         let srgb = self.check_input(input)?;
 
-        let (frame_type, poc, reference) = match self.previous {
-            Some(previous) if !self.idr_requested && previous.poc < i32::MAX => {
-                (FrameType::P, previous.poc + 1, Some(previous))
-            }
-            _ => (FrameType::Idr, 0, None),
-        };
-        let slot = reference.map_or(0, |reference| 1 - reference.slot);
-        // The DPB holds an unknown state if this frame fails.
-        self.previous = None;
+        let (reference, slot) = self.references.plan(self.recover_from, self.idr_requested);
+        let held = mem::take(&mut self.references.held);
+        let frame_type = reference.map_or(FrameType::Idr, |_| FrameType::P);
+        let poc = self.references.poc(reference);
 
         let (bitstream_offset, bitstream_size) =
             self.encode_picture(input, srgb, frame_type, poc, slot, reference)?;
@@ -298,15 +414,14 @@ impl Encoder {
         );
         let (gpu_convert, gpu_encode) = self.gpu_times()?;
 
-        self.previous = Some(Reference {
-            slot,
-            frame_type,
-            poc,
-        });
+        let number = self.references.push(held, slot, frame_type, poc);
         self.idr_requested = false;
+        self.recover_from = None;
         Ok(EncodedFrame {
             data,
             frame_type,
+            number,
+            reference: reference.map(|reference| reference.number),
             timing: Timing {
                 total: start.elapsed(),
                 gpu_convert,
@@ -367,14 +482,14 @@ impl Encoder {
         let mut picture = Picture::new(
             frame_type,
             poc,
-            reference.map_or(0, |reference| slot_index(reference.slot)),
+            reference.map(|reference| (slot_index(reference.slot), reference.poc)),
         );
         picture.link();
         self.record_encode(&picture, slot, reference)?;
         self.resources.submit(input.wait)?;
         // The control command that sets rate control runs once submitted, even if this frame
         // later fails.
-        self.session_initialized = true;
+        self.session_bitrate = Some(self.config.bitrate);
         self.resources.wait_idle(FRAME_TIMEOUT)?;
         self.feedback()
     }
@@ -457,16 +572,16 @@ impl Encoder {
         let device = &resources.device;
         let cmd = resources.encode_command_buffer;
 
-        let dpb_resources = resources.dpb_views.map(|view| {
-            vk::VideoPictureResourceInfoKHR::default()
-                .coded_extent(self.coded)
-                .image_view_binding(view)
-        });
+        let dpb: Vec<_> = resources
+            .dpb_views
+            .iter()
+            .map(|&view| self.picture_resource(view))
+            .collect();
         let mut setup_h265 =
             vk::VideoEncodeH265DpbSlotInfoKHR::default().std_reference_info(&picture.reference);
         let setup_slot = vk::VideoReferenceSlotInfoKHR::default()
             .slot_index(slot_index(slot).into())
-            .picture_resource(&dpb_resources[slot])
+            .picture_resource(&dpb[slot])
             .push(&mut setup_h265);
         let reference_std =
             reference.map(|reference| h265::reference_info(reference.frame_type, reference.poc));
@@ -478,7 +593,7 @@ impl Encoder {
             .map(|(reference, h265)| {
                 vk::VideoReferenceSlotInfoKHR::default()
                     .slot_index(slot_index(reference.slot).into())
-                    .picture_resource(&dpb_resources[reference.slot])
+                    .picture_resource(&dpb[reference.slot])
                     .push(h265)
             });
 
@@ -489,21 +604,22 @@ impl Encoder {
             .map(|(index, slot)| {
                 vk::VideoReferenceSlotInfoKHR::default()
                     .slot_index(index)
-                    .picture_resource(&dpb_resources[slot])
+                    .picture_resource(&dpb[slot])
             })
             .collect();
 
-        let layers = [self.rate_control_layer()];
-        let mut rate_control = vk::VideoEncodeRateControlInfoKHR::default()
-            .rate_control_mode(vk::VideoEncodeRateControlModeFlagsKHR::CBR)
-            .layers(&layers)
-            .virtual_buffer_size_in_ms(self.virtual_buffer_ms())
-            .initial_virtual_buffer_size_in_ms(self.virtual_buffer_ms());
-        // No reference pattern flag: those require a regular GOP, and IDRs come on request.
-        let mut rate_control_h265 = vk::VideoEncodeH265RateControlInfoKHR::default()
-            .gop_frame_count(u32::MAX)
-            .idr_period(u32::MAX)
-            .sub_layer_count(1);
+        // Begin restates the rate control in effect on the session; a control command sets a
+        // new one.
+        let current_layers = self
+            .session_bitrate
+            .map(|bitrate| [self.rate_control_layer(bitrate)]);
+        let mut current_rate_control = current_layers
+            .as_ref()
+            .map(|layers| self.rate_control(layers));
+        let mut current_rate_control_h265 = rate_control_h265();
+        let new_layers = [self.rate_control_layer(self.config.bitrate)];
+        let mut new_rate_control = self.rate_control(&new_layers);
+        let mut new_rate_control_h265 = rate_control_h265();
 
         let slice_segments = [vk::VideoEncodeH265NaluSliceSegmentInfoKHR::default()
             .std_slice_segment_header(&picture.slice_header)];
@@ -514,11 +630,7 @@ impl Encoder {
             .dst_buffer(resources.bitstream.buffer)
             .dst_buffer_offset(0)
             .dst_buffer_range(resources.bitstream.size)
-            .src_picture_resource(
-                vk::VideoPictureResourceInfoKHR::default()
-                    .coded_extent(self.coded)
-                    .image_view_binding(resources.picture_view),
-            )
+            .src_picture_resource(self.picture_resource(resources.picture_view))
             .setup_reference_slot(&setup_slot)
             .reference_slots(reference_slot.as_slice())
             .push(&mut picture_h265);
@@ -533,22 +645,23 @@ impl Encoder {
                 .video_session(resources.session)
                 .video_session_parameters(resources.parameters)
                 .reference_slots(&bound_slots);
-            // Once rate control is set, every begin must restate it. Only one of the begin and
-            // control chains takes the rate control structures in a frame.
-            if self.session_initialized {
+            if let Some(rate_control) = current_rate_control.as_mut() {
                 begin_info = begin_info
-                    .push(&mut rate_control)
-                    .push(&mut rate_control_h265);
+                    .push(rate_control)
+                    .push(&mut current_rate_control_h265);
             }
             device.video_queue.cmd_begin_video_coding(cmd, &begin_info);
-            if !self.session_initialized {
+            if self.session_bitrate != Some(self.config.bitrate) {
+                let flags = if self.session_bitrate.is_none() {
+                    vk::VideoCodingControlFlagsKHR::RESET
+                        | vk::VideoCodingControlFlagsKHR::ENCODE_RATE_CONTROL
+                } else {
+                    vk::VideoCodingControlFlagsKHR::ENCODE_RATE_CONTROL
+                };
                 let control = vk::VideoCodingControlInfoKHR::default()
-                    .flags(
-                        vk::VideoCodingControlFlagsKHR::RESET
-                            | vk::VideoCodingControlFlagsKHR::ENCODE_RATE_CONTROL,
-                    )
-                    .push(&mut rate_control)
-                    .push(&mut rate_control_h265);
+                    .flags(flags)
+                    .push(&mut new_rate_control)
+                    .push(&mut new_rate_control_h265);
                 device.video_queue.cmd_control_video_coding(cmd, &control);
             }
             vk_device.cmd_begin_query(
@@ -569,12 +682,29 @@ impl Encoder {
         }
     }
 
-    fn rate_control_layer(&self) -> vk::VideoEncodeRateControlLayerInfoKHR<'static> {
+    fn picture_resource(&self, view: vk::ImageView) -> vk::VideoPictureResourceInfoKHR<'static> {
+        vk::VideoPictureResourceInfoKHR::default()
+            .coded_extent(self.coded)
+            .image_view_binding(view)
+    }
+
+    fn rate_control_layer(&self, bitrate: u64) -> vk::VideoEncodeRateControlLayerInfoKHR<'static> {
         vk::VideoEncodeRateControlLayerInfoKHR::default()
-            .average_bitrate(self.config.bitrate)
-            .max_bitrate(self.config.bitrate)
+            .average_bitrate(bitrate)
+            .max_bitrate(bitrate)
             .frame_rate_numerator(self.config.frame_rate)
             .frame_rate_denominator(1)
+    }
+
+    fn rate_control<'a>(
+        &self,
+        layers: &'a [vk::VideoEncodeRateControlLayerInfoKHR<'static>],
+    ) -> vk::VideoEncodeRateControlInfoKHR<'a> {
+        vk::VideoEncodeRateControlInfoKHR::default()
+            .rate_control_mode(vk::VideoEncodeRateControlModeFlagsKHR::CBR)
+            .layers(layers)
+            .virtual_buffer_size_in_ms(self.virtual_buffer_ms())
+            .initial_virtual_buffer_size_in_ms(self.virtual_buffer_ms())
     }
 
     /// The rate control buffer: one frame interval, rounded up to whole milliseconds.
@@ -624,7 +754,7 @@ impl Encoder {
                     .image(resources.picture.image)
                     .subresource_range(color_range(0, 1)),
             ];
-            if !self.session_initialized {
+            if self.session_bitrate.is_none() {
                 image_barriers.push(
                     vk::ImageMemoryBarrier2::default()
                         .dst_stage_mask(vk::PipelineStageFlags2::VIDEO_ENCODE_KHR)
@@ -637,7 +767,7 @@ impl Encoder {
                         .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                         .image(resources.dpb.image)
-                        .subresource_range(color_range(0, DPB_SLOTS)),
+                        .subresource_range(color_range(0, resources.dpb_slots)),
                 );
             }
             vk_device.cmd_pipeline_barrier2(
@@ -765,6 +895,14 @@ impl Drop for Encoder {
     }
 }
 
+/// No reference pattern flag: those require a regular GOP, and IDRs come on request.
+fn rate_control_h265() -> vk::VideoEncodeH265RateControlInfoKHR<'static> {
+    vk::VideoEncodeH265RateControlInfoKHR::default()
+        .gop_frame_count(u32::MAX)
+        .idr_period(u32::MAX)
+        .sub_layer_count(1)
+}
+
 fn check_config(config: &Config) -> Result<(), Error> {
     if config.width == 0
         || config.height == 0
@@ -785,7 +923,7 @@ fn check_config(config: &Config) -> Result<(), Error> {
 }
 
 fn slot_index(slot: usize) -> u8 {
-    u8::try_from(slot).expect("there are only two DPB slots")
+    u8::try_from(slot).expect("there are at most 16 DPB slots")
 }
 
 fn color_range(base_layer: u32, layers: u32) -> vk::ImageSubresourceRange {
@@ -825,7 +963,8 @@ struct Resources {
     luma_view: vk::ImageView,
     chroma_view: vk::ImageView,
     dpb: Image,
-    dpb_views: [vk::ImageView; DPB_SLOTS as usize],
+    dpb_slots: u32,
+    dpb_views: Vec<vk::ImageView>,
     bitstream: Bitstream,
     feedback_pool: vk::QueryPool,
     /// Null when the queues cannot write timestamps.
@@ -847,7 +986,7 @@ struct Resources {
 unsafe impl Send for Resources {}
 
 impl Resources {
-    fn new(device: Arc<Device>, encode_queue: Queue) -> Self {
+    fn new(device: Arc<Device>, encode_queue: Queue, dpb_slots: u32) -> Self {
         Self {
             device,
             encode_queue,
@@ -859,7 +998,8 @@ impl Resources {
             luma_view: vk::ImageView::null(),
             chroma_view: vk::ImageView::null(),
             dpb: Image::default(),
-            dpb_views: [vk::ImageView::null(); DPB_SLOTS as usize],
+            dpb_slots,
+            dpb_views: Vec::new(),
             bitstream: Bitstream {
                 buffer: vk::Buffer::null(),
                 memory: vk::DeviceMemory::null(),
@@ -907,7 +1047,7 @@ impl Resources {
             .picture_format(PICTURE_FORMAT)
             .max_coded_extent(coded)
             .reference_picture_format(caps.dpb_format.format)
-            .max_dpb_slots(DPB_SLOTS)
+            .max_dpb_slots(self.dpb_slots)
             .max_active_reference_pictures(1)
             .std_header_version(&caps.video.std_header_version);
         // SAFETY: `session_info` and what it points to are valid.
@@ -1085,7 +1225,7 @@ impl Resources {
             .format(caps.dpb_format.format)
             .extent(extent)
             .mip_levels(1)
-            .array_layers(DPB_SLOTS)
+            .array_layers(self.dpb_slots)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(caps.dpb_format.image_tiling)
             .usage(vk::ImageUsageFlags::VIDEO_ENCODE_DPB_KHR)
@@ -1093,14 +1233,15 @@ impl Resources {
             .initial_layout(vk::ImageLayout::UNDEFINED)
             .push(&mut profiles);
         self.dpb = self.create_image(&dpb_info)?;
-        for layer in 0..DPB_SLOTS {
-            self.dpb_views[layer as usize] = self.create_view(
+        for layer in 0..self.dpb_slots {
+            let view = self.create_view(
                 self.dpb.image,
                 caps.dpb_format.format,
                 vk::ImageAspectFlags::COLOR,
                 layer,
                 vk::ImageUsageFlags::VIDEO_ENCODE_DPB_KHR,
             )?;
+            self.dpb_views.push(view);
         }
         Ok(())
     }
@@ -1424,8 +1565,8 @@ impl Drop for Resources {
             vk_device.destroy_query_pool(self.feedback_pool, None);
             vk_device.destroy_buffer(self.bitstream.buffer, None);
             vk_device.free_memory(self.bitstream.memory, None);
-            for view in self.dpb_views {
-                vk_device.destroy_image_view(view, None);
+            for view in &self.dpb_views {
+                vk_device.destroy_image_view(*view, None);
             }
             for view in [self.picture_view, self.luma_view, self.chroma_view] {
                 vk_device.destroy_image_view(view, None);

@@ -32,7 +32,7 @@ The compositor offers apps only the colour formats the encoder reads (8-bit RGBA
 2. `layer_commit` takes the first projection layer. Each view must cover a whole swapchain image of the stream's eye size. It raises the use count of both images with `xrt_swapchain_inc_image_use` and calls `submit_frame` with each eye's `VkImage`, array layer, format, extent, layout, view pose and FOV, and the predicted display time.
 3. `submit_frame` hands each eye to its encoder thread and blocks until both `Encoder::encode` calls have returned. Each call submits the colour conversion to Monado's main queue under Monado's queue mutex and the encode to an encode queue, then waits for the GPU, so the images are no longer read when `submit_frame` returns.
 4. `layer_commit` lowers the use counts. `xrWaitSwapchainImage` reaches `comp_swapchain`'s `wait_image`, which blocks while an image's use count is above zero, so an app that waits on an image the encoder is reading blocks until the encode is done.
-5. The encoder threads send the bitstreams. The frame metadata holds the display time converted to the headset's clock with the clock sync offset, the eye pose and FOV the app rendered with, and the keyframe flag.
+5. The encoder threads send the bitstreams. The frame metadata holds the display time converted to the headset's clock with the clock sync offset, the eye pose and FOV the app rendered with, the keyframe flag and, for a client of version 1.2 or later, the index of the frame that each other frame references.
 
 Synchronization relies on three things:
 
@@ -47,7 +47,7 @@ A `hello_xr` run with the Khronos validation layer and synchronization validatio
 - Head poses are converted to server time with the clock sync offset and go into the pose history with the velocities whose valid flags are set; samples before the first clock sync are dropped. `predicted_head_motion` interpolates poses and velocities within the history. Past the newest sample it extrapolates for at most 50 ms with that sample's velocities, and estimates a velocity the headset did not report from the two newest samples. Monado's space relations carry the reported velocities with their valid bits. Before any sample the head stands still at 1.6 m.
 - Controller poses and buttons are converted to server time the same way and kept per hand ([Controllers](#controllers)).
 - Audio playback reports go into the telemetry as `audio_latency` ([Audio](#audio)).
-- `IdrRequested` makes that eye's next frame an IDR picture; `Resumed` does so for both eyes.
+- `RecoveryRequested` queues the request for that eye's encoder thread, which answers it before the next frame: with a frame that references the frame the client names, if the encoder still holds it, otherwise with an IDR picture. The thread ignores a request whose first undecodable frame was sent before its last answer, or for a request that names no frame before its last IDR picture ([protocol.md](protocol.md) section 4.11). Each request is logged as `asked to recover`, and each answer that references a frame other than the one before it as `recovers from frame`. `Resumed` makes the next frame of both eyes an IDR picture.
 - `LinkLost` pauses encoding: `submit_frame` returns at once until `Resumed`.
 - `FrameTimes` feedback goes into the telemetry and, with the frame's commit time, into the pacer. `DisplayTiming` feedback goes into the pacer.
 - `Closed(Replaced)` means a headset without the session's token connected during the grace period ([protocol.md](protocol.md) section 4.8), for example a restarted client process. The session accepts it with the first headset's settings, since Monado's HMD keeps that eye size and refresh rate, and streams to it; Monado and the apps keep running. Each encoder makes its first frame for the new headset an IDR picture.
@@ -116,6 +116,12 @@ libpipewire finds the PipeWire socket in `$XDG_RUNTIME_DIR`. A session started w
 | `--udp-port PORT` | `KESTREL_UDP_PORT` | UDP port to bind instead of a free one. |
 | `--advertise-udp-port PORT` | `KESTREL_ADVERTISE_UDP_PORT` | Name this UDP port to headsets instead of the bound one, for port forwarding or relays. |
 | `--name NAME` | `KESTREL_NAME` | Server name shown on the headset (default `kestrel-session`). |
+| `--bitrate MBIT` | `KESTREL_BITRATE` | Each eye's bitrate in Mbit/s (default 50), or with `--adaptive-bitrate` the most the congestion controller allows. |
+| `--adaptive-bitrate` | `KESTREL_ADAPTIVE_BITRATE` | Set each eye's encoder to the bitrate the congestion controller allows, between `--min-bitrate` and `--bitrate` ([architecture.md](architecture.md) section 6). Off by default until the controller has been measured on Wi-Fi. |
+| `--min-bitrate MBIT` | `KESTREL_MIN_BITRATE` | Each eye's least bitrate in Mbit/s with `--adaptive-bitrate` (default 10). |
+| `--pacing SHARE` | `KESTREL_PACING` | Share of the frame interval, 0 to 1, over which a frame of the bitrate's per-frame size is sent. A smaller frame takes proportionally less time and a larger one, such as a keyframe, the same time. 0, the default until pacing has been measured, sends each frame at once. The encoder thread sends its eye's frame, so its encode time plus the spread must stay under the frame interval, or the next frame starts late. |
+| `--min-parity RATIO`, `--max-parity RATIO` | `KESTREL_MIN_PARITY`, `KESTREL_MAX_PARITY` | Least and most parity shards per data shard. Between them each block gets the parity the loss the headset reports calls for; equal values fix it. Both are 0.1 by default until adaptive parity has been measured. |
+| `--pad-frames` | `KESTREL_PAD_FRAMES` | Pad every frame with a filler data NAL unit to the encoder bitrate's share of one frame, 69,444 bytes at 50 Mbit/s and 90 Hz, as RADV's CBR does before `kestrel-encode` removes it ([encode.md](encode.md)). `hello_xr` frames are about 6 KB at 2160x2160, while Beat Saber's averaged up to 79 KB over 5 s ([results/phase1-beatsaber.md](results/phase1-beatsaber.md)), and the number of shards per frame decides what loss and FEC do to it. Frames already larger, such as keyframes, are left as they are. |
 | | `KESTREL_CONFIG_DIR` | Key store directory instead of `$XDG_CONFIG_HOME/kestrelvr`. Session and client may share one, since their files differ. |
 
 ### Impaired links
@@ -129,7 +135,7 @@ nix develop --command build/session/kestrel-session --listen 127.0.0.1:9770 --ud
 nix develop --command target/release/kestrel-client <arguments the relay printed> --headless
 ```
 
-The session names the relay's UDP port to the client, and the client names the relay's other UDP port to the session, so datagrams in both directions pass through the relay. `--both-directions` impairs both; without it, only datagrams from the session are impaired. The relay prints how many datagrams it forwarded and dropped in each direction. `--stall-ms 170 --stall-period-ms 270` holds every datagram for the first 170 ms of each 270 ms and then releases them at once, like the Wi-Fi stalls in [results/phase1-frame.md](results/phase1-frame.md).
+The session names the relay's UDP port to the client, and the client names the relay's other UDP port to the session, so datagrams in both directions pass through the relay. `--both-directions` impairs both; without it, only datagrams from the session are impaired. `--profile NAME` impairs both directions as one of the named `kestrel-netsim` profiles does instead ([results/phase2-baseline.md](results/phase2-baseline.md)). The relay prints how many datagrams it forwarded and dropped in each direction. `--stall-ms 170 --stall-period-ms 270` holds every datagram for the first 170 ms of each 270 ms and then releases them at once, like the Wi-Fi stalls in [results/phase1-frame.md](results/phase1-frame.md).
 
 ## Telemetry
 
@@ -149,6 +155,8 @@ Every 5 s the session logs p50 and p99 in milliseconds of each stage, frames per
 | `audio_latency` | The sink received a sample | The headset played it, from its playback reports, about one a second |
 
 `audio_packets` counts the audio packets sent in the window. Client times are converted with the clock sync offset. Windows without frames or audio are not logged.
+
+A second line, `stream rate`, follows each window: `bitrate_mbit_per_s`, each eye's encoder bitrate averaged over the window's frames; `send_mbit_per_s`, the send rate the congestion controller allows, headers and parity included; `received_mbit_per_s`, the rate the client received over the last 0.5 s; `loss_percent`, the share of the server's datagrams lost over the last second; `parity`, the parity ratio of a frame of the bitrate's size at that loss; and `decreases`, how often the delay gradient has lowered the send rate in this connection. The controller runs in fixed bitrate mode too, but only `--adaptive-bitrate` applies its rate.
 
 ## Measurements
 
@@ -179,7 +187,7 @@ One 30 s run: `hello_xr` against the session, and `kestrel-client --headless --m
 
 - A second encode queue where the hardware has one is used, but on RADV both eyes share one, which costs about 1.5 ms per frame.
 - Only the first projection layer is streamed. Other layers, views that do not fill their swapchain image, and swapchains of another size are dropped with a warning logged once. There is no layer squashing, foveation or compute pass of KestrelVR's own.
-- `SettingsRequested` and bitrate changes while streaming.
+- `SettingsRequested`.
 - The controllers have no `XR_EXT_palm_pose` or grip surface pose.
 - After `Error::Timeout` the encoder's GPU work may still read the image, but `layer_commit` releases it anyway.
 - The sink is not made the default output while a headset streams ([audio.md](audio.md#pipewire)), and there is no microphone source.

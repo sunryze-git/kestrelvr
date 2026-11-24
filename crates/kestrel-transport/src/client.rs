@@ -12,15 +12,15 @@ use std::time::{Duration, Instant};
 
 use kestrel_proto::clock::ClockSync;
 use kestrel_proto::control::{
-    AuthMessage, Capabilities, Close, CloseReason, ControlMessage, Hello, IdrRequest,
-    ProtocolVersion, SessionAccept, SessionRequest, SessionToken, Settings, Welcome,
+    AuthMessage, Capabilities, Close, CloseReason, ControlMessage, Hello, ProtocolVersion,
+    RecoveryRequest, SessionAccept, SessionRequest, SessionToken, Settings, Welcome,
 };
 use kestrel_proto::datagram::{Header, StreamId};
 use kestrel_proto::feedback::{
     AudioPlayback, DisplayTiming, FeedbackRecord, FrameTimes, ReceiveSample,
 };
 use kestrel_proto::input::{self, Haptics, InputRecord};
-use kestrel_proto::{PROTOCOL_MAJOR, ViewSize};
+use kestrel_proto::{PROTOCOL_MAJOR, PROTOCOL_MINOR, ViewSize};
 
 use crate::clock::MinWindow;
 use crate::control::{self, ControlLink, Interrupted, LinkEvent, LinkLoss, Role};
@@ -56,8 +56,10 @@ const EVENT_QUEUE: usize = 1024;
 /// while the queue is full.
 const AUDIO_QUEUE: usize = 64;
 
-/// Every this many media datagrams one gets its receive time reported.
-const SAMPLE_EVERY: u64 = 8;
+/// Every this many media datagrams one gets its receive time reported, for
+/// the server's congestion control. A padded 50 Mbit/s eye sends about 64
+/// datagrams per frame, `hello_xr` about 6.
+const SAMPLE_EVERY: u64 = 4;
 
 /// Most receive time samples in one feedback datagram.
 const MAX_SAMPLES: usize = 32;
@@ -240,6 +242,7 @@ impl Client {
             events,
             stopping: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            keyframe_requested: [AtomicBool::new(false), AtomicBool::new(false)],
         });
         let (wake, woken) = mpsc::channel();
         spawn("kestrel-client-control", {
@@ -320,17 +323,20 @@ impl Client {
         })
     }
 
-    /// Asks for a keyframe on `eye`, for example after a decoder error.
-    /// The client does this on its own when a frame cannot be reassembled.
+    /// Asks for a keyframe on `eye`, for example after a decoder error, and
+    /// drops the eye's frames until it arrives. The client asks for
+    /// recovery on its own when a frame cannot be reassembled.
     ///
     /// # Errors
     ///
     /// Fails if the client has stopped.
-    pub fn request_idr(&self, eye: Eye, frame_index: Option<u32>) -> Result<(), Error> {
+    pub fn request_keyframe(&self, eye: Eye, frame_index: Option<u32>) -> Result<(), Error> {
+        self.core.keyframe_requested[eye.index()].store(true, Ordering::Relaxed);
         self.core
-            .send_control(ControlMessage::IdrRequest(IdrRequest {
+            .send_control(ControlMessage::RecoveryRequest(RecoveryRequest {
                 stream: eye.stream(),
                 frame_index,
+                reference: None,
             }))
     }
 
@@ -405,6 +411,9 @@ struct ClientCore {
     events: SyncSender<ClientEvent>,
     stopping: AtomicBool,
     closed: AtomicBool,
+    /// Set per eye when the app asks for a keyframe, until the datagram
+    /// receiver has seen it.
+    keyframe_requested: [AtomicBool; 2],
 }
 
 #[derive(Debug)]
@@ -415,8 +424,8 @@ struct ActiveLink {
     sealer: Arc<DatagramSealer>,
     /// The first datagram key of the server's direction.
     datagram_s2c: Key,
-    /// The server sends each frame's shards in order (protocol 1.1).
-    shards_in_order: bool,
+    /// The minor version both sides use.
+    minor: u16,
 }
 
 /// A connection that reached `SessionAccept`.
@@ -739,7 +748,7 @@ impl ClientCore {
                 keys.datagram_c2s.clone(),
             )),
             datagram_s2c: keys.datagram_s2c.clone(),
-            shards_in_order: welcome.version.minor >= 1,
+            minor: welcome.version.minor.min(PROTOCOL_MINOR),
         });
         let settings = match self.next_message(&link_events, deadline) {
             Ok(ControlMessage::Settings(settings)) if is_complete(&settings) => settings,
@@ -838,8 +847,9 @@ impl ClientCore {
             }
             match self.udp.recv_from(&mut buf) {
                 Ok((len, from)) => {
+                    let received_us = monotonic_us();
                     let at = (Instant::now(), self.config.clock.now());
-                    receiver.receive(&mut buf[..len], from, at);
+                    receiver.receive(&mut buf[..len], from, at, received_us);
                 }
                 Err(error)
                     if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
@@ -869,18 +879,24 @@ struct DatagramReceiver<'a> {
 }
 
 impl DatagramReceiver<'_> {
-    fn receive(&mut self, datagram: &mut [u8], from: SocketAddr, at: (Instant, i64)) {
+    fn receive(
+        &mut self,
+        datagram: &mut [u8],
+        from: SocketAddr,
+        at: (Instant, i64),
+        received_us: u32,
+    ) {
         let Some((server_udp, epoch, new_link)) = self.core.link().as_ref().map(|active| {
-            let new_link = (active.epoch != self.epoch)
-                .then(|| (active.datagram_s2c.clone(), active.shards_in_order));
+            let new_link =
+                (active.epoch != self.epoch).then(|| (active.datagram_s2c.clone(), active.minor));
             (active.server_udp, active.epoch, new_link)
         }) else {
             return;
         };
-        if let Some((key, shards_in_order)) = new_link {
+        if let Some((key, minor)) = new_link {
             self.epoch = epoch;
             self.opener = Some(DatagramOpener::new(Direction::ServerToClient, key));
-            self.reassembler.reset(shards_in_order);
+            self.reassembler.reset(minor);
             self.loss = LossTracker::new();
             self.samples.clear();
         }
@@ -912,6 +928,11 @@ impl DatagramReceiver<'_> {
             .store(monotonic_ns(), Ordering::Relaxed);
         match header {
             Header::Media(header) => {
+                if let Some(eye) = Eye::from_stream(header.stream)
+                    && self.core.keyframe_requested[eye.index()].swap(false, Ordering::Relaxed)
+                {
+                    self.reassembler.keyframe_requested(eye, at.0);
+                }
                 self.loss.record(header.counter);
                 self.media_received += 1;
                 if self.media_received.is_multiple_of(SAMPLE_EVERY)
@@ -919,7 +940,7 @@ impl DatagramReceiver<'_> {
                 {
                     self.samples.push(ReceiveSample {
                         counter: header.counter,
-                        time_us: monotonic_us(),
+                        time_us: received_us,
                     });
                 }
                 self.reassembler
@@ -996,6 +1017,7 @@ impl DatagramReceiver<'_> {
                             self.reassembler.not_taken(
                                 eye,
                                 frame.frame_index,
+                                frame.metadata.reference_of(frame.frame_index),
                                 Instant::now(),
                                 &mut self.outcomes,
                             );
@@ -1016,13 +1038,18 @@ impl DatagramReceiver<'_> {
                         composited: None,
                         displayed: None,
                     }),
-                    Outcome::RequestIdr { eye, frame_index } => {
-                        let _ = self
-                            .core
-                            .send_control(ControlMessage::IdrRequest(IdrRequest {
+                    Outcome::RequestRecovery {
+                        eye,
+                        frame_index,
+                        reference,
+                    } => {
+                        let _ = self.core.send_control(ControlMessage::RecoveryRequest(
+                            RecoveryRequest {
                                 stream: eye.stream(),
                                 frame_index: Some(frame_index),
-                            }));
+                                reference,
+                            },
+                        ));
                     }
                 }
             }

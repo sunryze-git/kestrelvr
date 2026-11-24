@@ -9,6 +9,11 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+clap.workspace = true
+kestrel-netsim.workspace = true
+kestrel-transport.workspace = true
+nix = { workspace = true, features = ["signal"] }
+serde_json.workspace = true
 
 [lints]
 workspace = true

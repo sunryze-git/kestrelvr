@@ -15,8 +15,9 @@ use std::time::{Duration, Instant};
 use kestrel_fec::Encoder;
 use kestrel_proto::clock::ClockSync;
 use kestrel_proto::control::{
-    AudioSet, AuthMessage, Capabilities, CloseReason, CodecSet, ControlMessage, FecSet, Hello,
-    PairStart, ProtocolVersion, SessionAccept, SessionRequest, SessionToken, Settings, Welcome,
+    AudioSet, AuthMessage, BitrateMode, Capabilities, CloseReason, CodecSet, ControlMessage,
+    FecSet, Hello, PairStart, ProtocolVersion, SessionAccept, SessionRequest, SessionToken,
+    Settings, Welcome,
 };
 use kestrel_proto::datagram::{AudioHeader, Header, ShardHeader, StreamId, TAG_LEN};
 use kestrel_proto::feedback::{self, FeedbackRecord};
@@ -25,10 +26,12 @@ use kestrel_proto::input::{self, Haptics, InputRecord};
 use kestrel_proto::{Fov, PROTOCOL_MAJOR, Pose};
 
 use crate::clock::{self, ClockOffset, MinWindow};
+use crate::congestion::{Congestion, CongestionState};
 use crate::control::{self, ControlLink, Interrupted, LinkEvent, LinkLoss, Role};
 use crate::keys::{PublicKey, ServerKeys};
 use crate::noise::{self, ConnectionKeys, Responder, Transcript};
 use crate::pairing::{PairingCode, PairingError, PairingRequest, RunFailure, ServerRun};
+use crate::parity::ParityBounds;
 use crate::seal::{DatagramOpener, DatagramSealer, Direction, Dropped};
 use crate::time::{monotonic_ns, monotonic_us};
 use crate::udp;
@@ -65,8 +68,20 @@ pub struct ServerConfig {
     /// Bytes of frame payload per datagram. Even, and at most 1400 so that a
     /// datagram fits a 1500-byte MTU.
     pub shard_payload: usize,
-    /// Parity shards per data shard, from 0.0 to 1.0.
-    pub parity_ratio: f32,
+    /// Least parity shards per data shard, from 0.0 to 1.0. Between this
+    /// and [`max_parity_ratio`](Self::max_parity_ratio) the parity follows
+    /// the loss the client reports; equal values fix it.
+    pub min_parity_ratio: f32,
+    /// Most parity shards per data shard, from `min_parity_ratio` to 1.0.
+    pub max_parity_ratio: f32,
+    /// Share of the frame interval, from 0.0 to 1.0, over which a frame of
+    /// the bitrate's per-frame size is sent. A smaller frame takes a
+    /// proportionally shorter time, a larger one the same time. 0.0 sends
+    /// each frame at once.
+    pub pacing: f32,
+    /// Least bitrate of each eye in adaptive bitrate mode, in bit/s. The
+    /// settings' bitrate is the most.
+    pub min_bitrate_bps: u64,
     /// How long a session waits for its client to come back after the link
     /// is lost.
     pub grace_period: Duration,
@@ -86,7 +101,10 @@ impl ServerConfig {
             name: None,
             capabilities,
             shard_payload: 1200,
-            parity_ratio: 0.1,
+            min_parity_ratio: 0.1,
+            max_parity_ratio: 0.1,
+            pacing: 0.0,
+            min_bitrate_bps: 10_000_000,
             grace_period: Duration::from_secs(30),
             keys,
             pairing_off_detail: "Pairing is off on this PC.".into(),
@@ -94,8 +112,18 @@ impl ServerConfig {
     }
 
     fn fec(&self) -> Result<kestrel_fec::Config, Error> {
-        if !(0.0..=1.0).contains(&self.parity_ratio) {
-            return Err(Error::Config("parity ratio must be within 0.0 and 1.0"));
+        if !(0.0..=1.0).contains(&self.min_parity_ratio)
+            || !(self.min_parity_ratio..=1.0).contains(&self.max_parity_ratio)
+        {
+            return Err(Error::Config(
+                "parity ratios must be within 0.0 and 1.0, the least first",
+            ));
+        }
+        if !(0.0..=1.0).contains(&self.pacing) {
+            return Err(Error::Config("pacing must be within 0.0 and 1.0"));
+        }
+        if self.min_bitrate_bps == 0 {
+            return Err(Error::Config("the least bitrate must be above 0"));
         }
         let smallest_frame = FramePayload {
             block_count: 1,
@@ -104,6 +132,7 @@ impl ServerConfig {
                 view_pose: Pose::default(),
                 fov: Fov::default(),
                 flags: FrameFlags::empty(),
+                reference: Some(0),
             },
             bitstream: &[],
         };
@@ -111,14 +140,14 @@ impl ServerConfig {
         // section 5.3).
         if !(smallest_frame.encoded_len()..=1400).contains(&self.shard_payload) {
             return Err(Error::Config(
-                "shard payload must be within 76 and 1400 bytes",
+                "shard payload must be within 84 and 1400 bytes",
             ));
         }
         // Keeps k + ceil(k * ratio) below MAX_BLOCK_SHARDS, with one shard to
         // spare for rounding.
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let max_data_shards =
-            (f32::from(MAX_BLOCK_SHARDS - 1) / (1.0 + self.parity_ratio)).floor() as u16;
+            (f32::from(MAX_BLOCK_SHARDS - 1) / (1.0 + self.max_parity_ratio)).floor() as u16;
         kestrel_fec::Config::new(self.shard_payload, max_data_shards)
             .map_err(|_| Error::Config("shard payload must be even"))
     }
@@ -339,6 +368,7 @@ impl Incoming {
             last_datagram_ns: AtomicU64::new(0),
             settings: Mutex::new(settings),
             generations: AtomicU64::new(0),
+            congestion: Mutex::new(Congestion::new()),
         });
         let generation = session
             .connect(link, &self.keys, self.client_udp, false)
@@ -374,10 +404,14 @@ pub enum ServerEvent {
     Input(InputRecord),
     Feedback(FeedbackRecord),
     /// The client could not decode a frame of `eye` and drops that eye's
-    /// frames until a keyframe. Make the eye's next frame one.
-    IdrRequested {
+    /// frames until a keyframe or, if `reference` is set, a frame that
+    /// references `reference` alone (protocol.md section 4.11).
+    RecoveryRequested {
         eye: Eye,
+        /// The first frame the client could not decode.
         frame_index: Option<u32>,
+        /// The last frame the client passed to its decoder.
+        reference: Option<u32>,
     },
     /// The user changed a setting on the headset. Answer with
     /// [`ServerSession::send_settings`].
@@ -412,9 +446,10 @@ impl ServerSession {
     }
 
     /// Sends one eye's encoded frame and returns its frame index, which
-    /// feedback and IDR requests refer to. The frame is split into shards
-    /// with parity as configured. While the link is lost the frame is
-    /// dropped.
+    /// feedback and recovery requests refer to. The frame is split into
+    /// shards with parity as configured. The metadata's reference is left
+    /// out for a client older than protocol 1.2. While the link is lost the
+    /// frame is dropped.
     ///
     /// # Errors
     ///
@@ -437,39 +472,46 @@ impl ServerSession {
             metadata: *metadata,
             bitstream,
         };
+        if session.hello.version.minor < 2 {
+            payload.metadata.reference = None;
+        }
         let len = payload.encoded_len();
         payload.block_count =
             u8::try_from(server.fec.block_count(len)).map_err(|_| Error::FrameTooLarge { len })?;
         let mut bytes = Vec::with_capacity(len);
         payload.encode(&mut bytes)?;
-        let ratio = if session.capabilities.fec.contains(FecSet::REED_SOLOMON_GF16) {
-            server.config.parity_ratio
-        } else {
-            0.0
-        };
+        let model = session.rate_model();
         let shards = Encoder::new(server.fec)
-            .encode(&bytes, ratio)
+            .encode_with(&bytes, |data| model.parity_count(data))
             .map_err(|_| Error::FrameTooLarge { len })?;
+        // Keyframes and recovery frames are larger than the frames around
+        // them, so the queue they build says nothing about the path.
+        let burst = metadata.reference_of(frame_index) != Some(frame_index.wrapping_sub(1));
+        let pacer = Pacer::new(model.spread(len), shards.len());
         let mut datagram = Vec::with_capacity(
             usize::from(ShardHeader::LEN) + server.fec.shard_payload() + TAG_LEN,
         );
         let mut first_error = None;
-        for shard in shards {
+        for (position, shard) in shards.into_iter().enumerate() {
+            pacer.wait(position);
             let reserved = sealer.reserve().map_err(|_| Error::CountersExhausted)?;
+            let counter = reserved.counter;
             datagram.clear();
+            let send_time_us = monotonic_us();
             ShardHeader {
                 stream: eye.stream(),
-                counter: reserved.counter,
+                counter,
                 frame_index,
                 block_index: shard.block,
                 shard_index: shard.index,
                 data_shards: shard.data_count,
                 parity_shards: shard.parity_count,
-                send_time_us: monotonic_us(),
+                send_time_us,
             }
             .encode(&mut datagram);
             datagram.extend_from_slice(&shard.payload);
             reserved.seal(&mut datagram, usize::from(ShardHeader::LEN));
+            lock(&session.congestion).sent(counter, send_time_us, datagram.len(), burst);
             if let Err(error) = server.udp.send_to(&datagram, to) {
                 first_error.get_or_insert(error);
             }
@@ -478,6 +520,32 @@ impl ServerSession {
             Some(error) => Err(error.into()),
             None => Ok(frame_index),
         }
+    }
+
+    /// The bitrate each eye's encoder should use now, in bit/s: the
+    /// settings' bitrate in fixed mode, or in adaptive mode the congestion
+    /// controller's send rate less headers and parity, shared by both eyes,
+    /// within [`ServerConfig::min_bitrate_bps`] and the settings' bitrate.
+    #[must_use]
+    pub fn video_bitrate(&self) -> u64 {
+        self.core.rate_model().video_bps
+    }
+
+    /// The congestion controller's state, or `None` before the client's
+    /// first feedback.
+    #[must_use]
+    pub fn congestion(&self) -> Option<CongestionState> {
+        lock(&self.core.congestion).state(monotonic_ns())
+    }
+
+    /// Parity shards per data shard for a frame of the bitrate's per-frame
+    /// size, at the loss measured now.
+    #[must_use]
+    pub fn parity_ratio(&self) -> f32 {
+        let model = self.core.rate_model();
+        #[allow(clippy::cast_possible_truncation)]
+        let ratio = model.parity_ratio(model.video_bps) as f32;
+        ratio
     }
 
     /// Sends haptics records on the input stream. Dropped while the link is
@@ -678,6 +746,8 @@ struct SessionCore {
     /// Numbers control connections, so a late report from a replaced one
     /// is ignored.
     generations: AtomicU64,
+    /// The current connection's send history and rate.
+    congestion: Mutex<Congestion>,
 }
 
 #[derive(Debug)]
@@ -762,6 +832,7 @@ impl SessionCore {
         self.last_datagram_ns
             .store(monotonic_ns(), Ordering::Relaxed);
         lock(&self.clock).clear();
+        *lock(&self.congestion) = Congestion::new();
         link.send(ControlMessage::SessionAccept(SessionAccept {
             token: self.token,
             resumed,
@@ -791,15 +862,15 @@ impl SessionCore {
                 .unwrap_or(LinkEvent::Lost(LinkLoss::Closed));
             match event {
                 LinkEvent::Message(ControlMessage::Heartbeat) => {}
-                LinkEvent::Message(ControlMessage::IdrRequest(request)) => {
-                    match Eye::from_stream(request.stream) {
-                        Some(eye) => self.send_event(ServerEvent::IdrRequested {
+                LinkEvent::Message(ControlMessage::RecoveryRequest(request)) => {
+                    if let Some(eye) = Eye::from_stream(request.stream) {
+                        self.send_event(ServerEvent::RecoveryRequested {
                             eye,
                             frame_index: request.frame_index,
-                        }),
-                        None => {
-                            tracing::debug!("IDR request for unknown stream {}", request.stream);
-                        }
+                            reference: request.reference,
+                        });
+                    } else {
+                        tracing::debug!("recovery request for unknown stream {}", request.stream);
                     }
                 }
                 LinkEvent::Message(ControlMessage::SettingsRequest(settings)) => {
@@ -994,10 +1065,179 @@ impl SessionCore {
             StreamId::INPUT => input::decode(payload)
                 .map_while(Result::ok)
                 .for_each(|record| self.send_event(ServerEvent::Input(record))),
-            StreamId::FEEDBACK => feedback::decode(payload)
-                .map_while(Result::ok)
-                .for_each(|record| self.send_event(ServerEvent::Feedback(record))),
+            StreamId::FEEDBACK => {
+                let mut rate_feedback = false;
+                for record in feedback::decode(payload).map_while(Result::ok) {
+                    match &record {
+                        FeedbackRecord::ReceiveTimes(samples) => {
+                            lock(&self.congestion).received(samples);
+                            rate_feedback = true;
+                        }
+                        FeedbackRecord::Loss(report) => {
+                            lock(&self.congestion).lost(report, received_ns);
+                            rate_feedback = true;
+                        }
+                        _ => {}
+                    }
+                    self.send_event(ServerEvent::Feedback(record));
+                }
+                if rate_feedback {
+                    let bounds = self.rate_model().send_bounds();
+                    lock(&self.congestion).update(received_ns, bounds);
+                }
+            }
             _ => {}
+        }
+    }
+
+    /// What the current settings, loss and send rate make of a frame.
+    fn rate_model(&self) -> RateModel {
+        let settings = *lock(&self.settings);
+        let config = &self.server.config;
+        let congestion = lock(&self.congestion);
+        let loss = congestion.loss(monotonic_ns());
+        let fec = self.capabilities.fec.contains(FecSet::REED_SOLOMON_GF16);
+        let mut model = RateModel {
+            frame_rate: settings
+                .refresh_millihertz
+                .map_or(90.0, |millihertz| f64::from(millihertz.max(1)) / 1000.0),
+            shard_payload: self.server.fec.shard_payload(),
+            max_data_shards: self.server.fec.max_data_shards(),
+            parity: if fec {
+                ParityBounds {
+                    least: config.min_parity_ratio,
+                    most: config.max_parity_ratio,
+                }
+            } else {
+                ParityBounds {
+                    least: 0.0,
+                    most: 0.0,
+                }
+            },
+            loss,
+            pacing: config.pacing,
+            min_bps: config.min_bitrate_bps,
+            max_bps: settings.bitrate_bps.unwrap_or(config.min_bitrate_bps),
+            video_bps: 0,
+        };
+        model.video_bps = match (settings.bitrate_mode, congestion.target_bps()) {
+            (Some(BitrateMode::Adaptive), Some(send_bps)) => model.video_bps_for(send_bps),
+            _ => model.max_bps,
+        };
+        model
+    }
+}
+
+/// How a frame is split, protected and paced at the current settings and
+/// loss, and how the send rate relates to each eye's bitrate.
+#[derive(Debug, Clone, Copy)]
+struct RateModel {
+    frame_rate: f64,
+    shard_payload: usize,
+    max_data_shards: u16,
+    parity: ParityBounds,
+    loss: f64,
+    pacing: f32,
+    min_bps: u64,
+    max_bps: u64,
+    /// Each eye's bitrate now.
+    video_bps: u64,
+}
+
+impl RateModel {
+    fn parity_count(&self, data: u16) -> u16 {
+        self.parity.parity_count(data, self.loss)
+    }
+
+    /// Data shards of a frame of the per-frame size of `video_bps`.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn share_shards(&self, video_bps: u64) -> u16 {
+        let share = self.share_bytes(video_bps) as usize;
+        u16::try_from(share.div_ceil(self.shard_payload))
+            .unwrap_or(u16::MAX)
+            .clamp(1, self.max_data_shards)
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn share_bytes(&self, video_bps: u64) -> f64 {
+        video_bps as f64 / 8.0 / self.frame_rate
+    }
+
+    /// Bytes on the wire per byte of frame payload, for a frame of the
+    /// per-frame size of `video_bps`.
+    #[allow(clippy::cast_precision_loss)]
+    fn overhead(&self, video_bps: u64) -> f64 {
+        let datagram = self.shard_payload + usize::from(ShardHeader::LEN) + TAG_LEN;
+        (1.0 + self.parity_ratio(video_bps)) * datagram as f64 / self.shard_payload as f64
+    }
+
+    /// Parity shards per data shard of a frame of the per-frame size of
+    /// `video_bps`.
+    fn parity_ratio(&self, video_bps: u64) -> f64 {
+        let data = self.share_shards(video_bps);
+        f64::from(self.parity_count(data)) / f64::from(data)
+    }
+
+    /// The send rate of both eyes at `video_bps` each.
+    #[allow(clippy::cast_precision_loss)]
+    fn send_bps(&self, video_bps: u64) -> f64 {
+        2.0 * video_bps as f64 * self.overhead(video_bps)
+    }
+
+    /// Each eye's bitrate at a send rate of `send_bps`, within the bounds.
+    /// The overhead depends on the bitrate through the parity of a frame,
+    /// so it is taken at the most bitrate first and then at the result.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn video_bps_for(&self, send_bps: f64) -> u64 {
+        let at = |video_bps| {
+            ((send_bps / 2.0 / self.overhead(video_bps)) as u64)
+                .clamp(self.min_bps.min(self.max_bps), self.max_bps)
+        };
+        at(at(self.max_bps))
+    }
+
+    /// The send rates of each eye's least and most bitrate.
+    fn send_bounds(&self) -> (f64, f64) {
+        let most = self.send_bps(self.max_bps);
+        (self.send_bps(self.min_bps).min(most), most)
+    }
+
+    /// How long to spread a frame of `len` bytes over.
+    #[allow(clippy::cast_precision_loss)]
+    fn spread(&self, len: usize) -> Duration {
+        let share = self.share_bytes(self.video_bps).max(1.0);
+        let fraction = f64::from(self.pacing) * (len as f64 / share).min(1.0);
+        Duration::from_secs_f64(fraction / self.frame_rate)
+    }
+}
+
+/// Spreads a frame's datagrams evenly over a time from the first one.
+struct Pacer {
+    start: Instant,
+    spread: Duration,
+    count: usize,
+}
+
+impl Pacer {
+    fn new(spread: Duration, count: usize) -> Self {
+        Self {
+            start: Instant::now(),
+            spread,
+            count: count.max(1),
+        }
+    }
+
+    /// Sleeps until datagram `position` is due. One that is late goes at
+    /// once, so oversleeping does not add up.
+    fn wait(&self, position: usize) {
+        if self.spread.is_zero() {
+            return;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let due = self.start + self.spread.mul_f64(position as f64 / self.count as f64);
+        let now = Instant::now();
+        if due > now {
+            thread::sleep(due - now);
         }
     }
 }
@@ -1476,5 +1716,64 @@ fn receive_loop(core: &ServerCore) {
         if let Some(session) = core.active() {
             session.receive(&mut buf[..len], from, received_ns);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(loss: f64) -> RateModel {
+        RateModel {
+            frame_rate: 90.0,
+            shard_payload: 1200,
+            max_data_shards: 169,
+            parity: ParityBounds {
+                least: 0.05,
+                most: 0.5,
+            },
+            loss,
+            pacing: 0.25,
+            min_bps: 10_000_000,
+            max_bps: 50_000_000,
+            video_bps: 50_000_000,
+        }
+    }
+
+    #[test]
+    fn send_rate_and_bitrate_convert_both_ways() {
+        // Parity comes in whole shards, so the frame size the overhead is
+        // taken at shifts it by a few percent.
+        for loss in [0.0, 0.01, 0.1] {
+            let model = model(loss);
+            for video_bps in [10_000_000, 25_000_000, 50_000_000] {
+                let back = model.video_bps_for(model.send_bps(video_bps));
+                assert!(
+                    back.abs_diff(video_bps) <= video_bps / 20,
+                    "{video_bps} came back as {back} at {loss} loss"
+                );
+            }
+        }
+        let model = model(0.0);
+        // A 69,444 byte frame is 58 data and 3 parity shards; each datagram
+        // carries 1200 of its 1242 bytes.
+        let send = model.send_bps(50_000_000);
+        assert!(
+            (send / 100e6 - 61.0 / 58.0 * 1242.0 / 1200.0).abs() < 1e-6,
+            "{send}"
+        );
+        assert_eq!(model.video_bps_for(1e9), 50_000_000);
+        assert_eq!(model.video_bps_for(1.0), 10_000_000);
+    }
+
+    #[test]
+    fn frames_below_the_share_are_spread_over_less_time() {
+        let model = model(0.0);
+        let share = 69_444;
+        let interval = Duration::from_secs(1) / 90;
+        let full = model.spread(share);
+        assert!(full.abs_diff(interval / 4) < Duration::from_micros(1));
+        assert!(model.spread(share / 2).abs_diff(interval / 8) < Duration::from_micros(1));
+        assert!(model.spread(share * 5).abs_diff(interval / 4) < Duration::from_micros(1));
     }
 }

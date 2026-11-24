@@ -23,7 +23,7 @@ use winit::window::{Window, WindowId};
 
 use crate::controls::{Control, Held};
 use crate::poses::{DesktopPoses, Look};
-use crate::telemetry::Telemetry;
+use crate::telemetry::{Counts, Telemetry};
 use sink::{Connection, WindowSink};
 
 /// Head rotation per pixel of mouse drag, in radians.
@@ -227,7 +227,7 @@ fn render(
             match client.run_frame(&mut sink, &mut poses) {
                 Ok(()) => {
                     telemetry.add(&client.take_records())?;
-                    if let Some(interval) = telemetry.summary_due(client.reassembly_stats())? {
+                    if let Some(interval) = telemetry.summary_due(Counts::of(&client))? {
                         sink.hud.summary = Some(interval.frames);
                     }
                     crate::announce_pairing(client.state(), &mut code_announced);
@@ -255,7 +255,7 @@ fn render(
                 .map_err(|error| anyhow!("cannot draw to the window: {error}"))?;
         }
     }
-    telemetry.flush(client.reassembly_stats())
+    telemetry.flush(Counts::of(&client))
 }
 
 /// The controller control a key presses: Q and E for the left trigger and

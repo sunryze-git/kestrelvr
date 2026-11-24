@@ -12,9 +12,10 @@ use kestrel_encode::{Device, Encoder, FrameType, InputImage};
 use kestrel_proto::frame::{FrameFlags, FrameMetadata};
 use kestrel_proto::{Fov, Pose};
 use kestrel_transport::{Eye, ServerSession, monotonic_ns};
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::ffi;
+use crate::recovery::{Answer, Recovery};
 use crate::stream::Stream;
 use crate::telemetry::EyeFrame;
 
@@ -65,6 +66,7 @@ impl EyeEncoders {
                 encoder,
                 stream: Arc::clone(stream),
                 sent_to: Weak::new(),
+                recovery: Recovery::default(),
                 gpu_done: gpu_done_sender,
             };
             let handle = thread::Builder::new()
@@ -164,6 +166,8 @@ struct Worker {
     stream: Arc<Stream>,
     /// The session of the last frame. A new session starts with a keyframe.
     sent_to: Weak<ServerSession>,
+    /// The frames sent to `sent_to`, for answering recovery requests.
+    recovery: Recovery,
     gpu_done: SyncSender<()>,
 }
 
@@ -172,10 +176,25 @@ impl Worker {
         for job in jobs {
             let session = self.stream.session();
             let new_session = !Weak::ptr_eq(&self.sent_to, &Arc::downgrade(&session));
-            if self.stream.take_keyframe_request(self.eye) || new_session {
+            if new_session {
+                self.recovery = Recovery::default();
+            }
+            let wanted = self.stream.take_wanted(self.eye);
+            let encoder = &self.encoder;
+            let answer = self
+                .recovery
+                .answer(&wanted.requests, |number| encoder.holds(number));
+            if wanted.keyframe || new_session {
                 self.encoder.request_idr();
+            } else {
+                match answer {
+                    Some(Answer::Keyframe) => self.encoder.request_idr(),
+                    Some(Answer::Recover(number)) => self.encoder.request_recovery(number),
+                    None => {}
+                }
             }
             self.sent_to = Arc::downgrade(&session);
+            self.follow_bitrate(&session);
             let encode_start_ns = monotonic_ns();
             // SAFETY: the compositor passes a live swapchain image of the
             // session's device, created with SAMPLED usage, in the layout it
@@ -193,8 +212,18 @@ impl Worker {
         }
     }
 
+    /// Sets the encoder to the session's bitrate, unless it is within 1/32
+    /// of it, which saves a rate control command on most frames.
+    fn follow_bitrate(&mut self, session: &ServerSession) {
+        let wanted = session.video_bitrate();
+        let current = self.encoder.config().bitrate;
+        if wanted.abs_diff(current) > current / 32 {
+            self.encoder.set_bitrate(wanted);
+        }
+    }
+
     fn send(
-        &self,
+        &mut self,
         session: &ServerSession,
         job: &Job,
         frame: &kestrel_encode::EncodedFrame,
@@ -214,21 +243,90 @@ impl Worker {
             } else {
                 FrameFlags::empty()
             },
+            reference: frame
+                .reference
+                .and_then(|number| self.recovery.frame_index(number)),
         };
-        match session.send_frame(self.eye, &metadata, &frame.data) {
-            Ok(frame_index) => self.stream.telemetry().record(&EyeFrame {
-                eye: self.eye,
-                frame_index,
-                commit_ns: job.commit_ns,
-                display_ns: job.display_time_ns,
-                keyframe: frame.frame_type == FrameType::Idr,
-                encode_start_ns,
-                encode_end_ns,
-                send_done_ns: monotonic_ns(),
-                gpu_encode: frame.timing.gpu_encode,
-                bytes: frame.data.len(),
-            }),
+        let padded;
+        let bitrate_bps = self.encoder.config().bitrate;
+        let data = match self.stream.padded_frame_size(bitrate_bps) {
+            Some(size) if frame.data.len() < size => {
+                padded = padded_to(&frame.data, size);
+                &padded
+            }
+            _ => &frame.data,
+        };
+        let keyframe = frame.frame_type == FrameType::Idr;
+        let recovers = frame
+            .reference
+            .is_some_and(|reference| reference + 1 != frame.number);
+        match session.send_frame(self.eye, &metadata, data) {
+            Ok(frame_index) => {
+                self.recovery.sent(frame_index, frame.number, keyframe);
+                if recovers {
+                    info!(
+                        "{:?} eye frame {frame_index} recovers from frame {:?}",
+                        self.eye, metadata.reference
+                    );
+                }
+                self.stream.telemetry().record(&EyeFrame {
+                    eye: self.eye,
+                    frame_index,
+                    commit_ns: job.commit_ns,
+                    display_ns: job.display_time_ns,
+                    keyframe,
+                    encode_start_ns,
+                    encode_end_ns,
+                    send_done_ns: monotonic_ns(),
+                    gpu_encode: frame.timing.gpu_encode,
+                    bytes: data.len(),
+                    bitrate_bps,
+                });
+            }
             Err(error) => warn!("cannot send the {:?} eye: {error}", self.eye),
         }
+    }
+}
+
+/// NAL unit header of H.265 filler data (type 38, layer 0, temporal id 0).
+const FILLER_NAL_HEADER: [u8; 2] = [38 << 1, 1];
+
+/// `frame` followed by a filler data NAL unit that brings it to `size`
+/// bytes, or `frame` alone if the shortfall is too small for one. Decoders
+/// skip filler data, as they skip RADV's own CBR filler.
+fn padded_to(frame: &[u8], size: usize) -> Vec<u8> {
+    // Start code, header and the RBSP trailing byte.
+    const OVERHEAD: usize = 3 + FILLER_NAL_HEADER.len() + 1;
+    let mut padded = frame.to_vec();
+    if let Some(payload) = size.checked_sub(frame.len() + OVERHEAD) {
+        padded.extend_from_slice(&[0, 0, 1]);
+        padded.extend_from_slice(&FILLER_NAL_HEADER);
+        padded.resize(padded.len() + payload, 0xff);
+        padded.push(0x80);
+    }
+    padded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pads_to_the_size_with_one_filler_unit() {
+        let frame = [0, 0, 1, 2, 1, 0xaf, 0x10];
+        let padded = padded_to(&frame, 100);
+        assert_eq!(padded.len(), 100);
+        assert_eq!(&padded[..frame.len()], frame);
+        assert_eq!(&padded[frame.len()..frame.len() + 5], [0, 0, 1, 0x4c, 1]);
+        assert!(padded[frame.len() + 5..99].iter().all(|&byte| byte == 0xff));
+        assert_eq!(padded[99], 0x80);
+    }
+
+    #[test]
+    fn leaves_frames_too_close_to_the_size() {
+        let frame = [7; 96];
+        assert_eq!(padded_to(&frame, 100), frame);
+        assert_eq!(padded_to(&frame, 90), frame);
+        assert_eq!(padded_to(&frame, 102).len(), 102);
     }
 }

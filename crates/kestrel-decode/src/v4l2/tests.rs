@@ -103,6 +103,16 @@ fn each_access_unit_returns_its_own_frame() {
     }
 }
 
+#[test]
+fn frames_skipped_before_a_recovery_frame_are_not_missing_pictures() {
+    let mut machine = machine(FakeDevice::default());
+    assert_eq!(decode(&mut machine, 1, &IDR), [1]);
+    assert_eq!(decode(&mut machine, 2, &TRAIL), [2]);
+    // Frames 3 to 5 never reach the decoder, and frame 6 references frame 2.
+    assert_eq!(decode(&mut machine, 6, &TRAIL), [6]);
+    assert_eq!(decode(&mut machine, 7, &TRAIL), [7]);
+}
+
 fn held_buffers(machine: &Machine<FakeDevice>) -> usize {
     machine
         .capture

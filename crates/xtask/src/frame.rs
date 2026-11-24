@@ -13,7 +13,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 
-use crate::run;
+use crate::{run, target_dir};
 
 const SDK_VERSION: &str = "4.0.20261110.268882";
 const SYSROOT_ARCHIVE: &str = "com.valvesoftware.SteamRuntime.Sdk-arm64-steamrt4-sysroot.tar.gz";
@@ -132,19 +132,6 @@ fn cargo(target_dir: &Path) -> Result<Command> {
             &pkg_config_dirs,
         );
     Ok(cargo)
-}
-
-fn target_dir() -> PathBuf {
-    env::var_os("CARGO_TARGET_DIR").map_or_else(
-        || {
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .ancestors()
-                .nth(2)
-                .expect("xtask lives in crates/xtask under the workspace root")
-                .join("target")
-        },
-        PathBuf::from,
-    )
 }
 
 /// Downloads and unpacks the pinned SDK sysroot once per target directory.

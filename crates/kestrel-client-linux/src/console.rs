@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail};
 use kestrel_client::{Client, FrameSink, PoseSource, State};
 
-use crate::telemetry::{Interval, Telemetry};
+use crate::telemetry::{Counts, Interval, Telemetry};
 
 /// With `--frames`, give up after this long without a finished frame.
 const STALL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -45,7 +45,7 @@ pub fn run(
             last_record = Instant::now();
         }
         telemetry.add(&records)?;
-        if let Some(interval) = telemetry.summary_due(client.reassembly_stats())? {
+        if let Some(interval) = telemetry.summary_due(Counts::of(&client))? {
             println!(
                 "{}",
                 summary_line(started.elapsed(), client.state(), &interval)
@@ -68,7 +68,7 @@ pub fn run(
             break Err(anyhow!("no frames for {} s", STALL_TIMEOUT.as_secs()));
         }
     };
-    telemetry.flush(client.reassembly_stats())?;
+    telemetry.flush(Counts::of(&client))?;
     let [left, right] = result?;
     println!("missing frames: {left} left, {right} right");
     if left + right > 0 {
@@ -79,7 +79,8 @@ pub fn run(
 
 fn summary_line(elapsed: Duration, state: &State, interval: &Interval) -> String {
     let summary = &interval.frames;
-    let [left, right] = interval.reassembly;
+    let [left, right] = interval.counts.reassembly;
+    let [left_display, right_display] = interval.counts.display;
     let state = match state {
         State::Connecting => "connecting",
         State::Pairing(_) => "pairing",
@@ -95,7 +96,8 @@ fn summary_line(elapsed: Duration, state: &State, interval: &Interval) -> String
     };
     format!(
         "{:>4} s  {state:<12} {:>5.1} fps  decode {:>8}  latency {:>8}  client {:>8}  \
-         presented {}  superseded {}  missing {}  complete {}/{}  recovered {}/{}  lost {}/{}",
+         presented {}  superseded {}  missing {}  frozen {}/{}  complete {}/{}  \
+         recovered {}/{}  lost {}/{}",
         elapsed.as_secs(),
         summary.fps,
         millis(summary.decode),
@@ -104,6 +106,8 @@ fn summary_line(elapsed: Duration, state: &State, interval: &Interval) -> String
         summary.presented,
         summary.superseded,
         summary.missing,
+        left_display.frozen,
+        right_display.frozen,
         left.complete,
         right.complete,
         left.recovered,

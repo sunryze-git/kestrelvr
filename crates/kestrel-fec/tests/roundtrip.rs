@@ -494,3 +494,20 @@ fn blocks_beyond_the_length_prefix_are_inconsistent() {
         .find(Result::is_err);
     assert!(matches!(result, Some(Err(DecodeError::Inconsistent(_)))));
 }
+
+#[test]
+fn parity_count_per_block_comes_from_the_function_capped_at_k() {
+    let config = config(12, 4);
+    let encoder = Encoder::new(config);
+    let original = frame(12 * 7);
+    let shards = encoder
+        .encode_with(&original, |data_count| data_count * 2 - 1)
+        .expect("encodes");
+    let shapes: Vec<_> = blocks_of(&shards)
+        .values()
+        .map(|block| (block[0].data_count, block[0].parity_count, block.len()))
+        .collect();
+    assert_eq!(shapes, [(4, 4, 8), (3, 3, 6)]);
+    let parity_only = shards.into_iter().filter(|s| s.index >= s.data_count);
+    assert_eq!(decode_all(config, parity_only), Some(original));
+}

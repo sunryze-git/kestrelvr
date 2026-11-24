@@ -32,8 +32,11 @@ nix develop --command glslangValidator --target-env vulkan1.3 \
 ## Stream
 
 - H.265 Main, 8-bit 4:2:0, high tier. The level is the lowest from 5 up that allows the coded size, frame rate and bitrate.
-- The first frame and any frame after `request_idr` or an error is an IDR picture. Every other frame is a P picture that references the one before it. The GOP is infinite.
-- CBR at the configured bitrate, with a virtual buffer of one frame interval rounded up to whole milliseconds (12 ms at 90 Hz).
+- The first frame and any frame after `request_idr` or an error is an IDR picture. Every other frame is a P picture that references one earlier frame: the frame before it or, after `request_recovery(n)`, frame `n` if the encoder still holds it. If it does not, the frame is an IDR picture. The GOP is infinite.
+- `EncodedFrame` carries the frame's number, counted from 0 for each encoder, and the number of the frame it references.
+- The encoder keeps the reconstructed pictures of the last 15 frames in a DPB of 16 slots (the driver's `maxDpbSlots`, at most 16). A recovery frame drops the pictures after its reference, because a decoder that recovers from that reference never had them. A frame references a picture less than 128 frames back, half the range of the 8-bit POC LSB, so that a decoder that skipped the frames in between still derives the picture order count.
+- The reference picture set of each P picture holds its reference alone, and the SPS declares a DPB of two pictures. A decoder that skips the frames between a reference and the recovery frame, as the client does ([client.md](client.md)), sees a stream in which every P picture references the picture decoded before it.
+- CBR at the configured bitrate, with a virtual buffer of one frame interval rounded up to whole milliseconds (12 ms at 90 Hz). `set_bitrate` changes it from the next frame on, up to the bitrate the encoder was created with, which sets the stream's level. The next frame records a rate control command with the new bitrate, without a reset, so the stream continues with P pictures.
 - VPS, SPS and PPS come from `vkGetEncodedVideoSessionParametersKHR` and precede every IDR picture.
 - Filler data NAL units are removed from the output (see below).
 
@@ -45,6 +48,8 @@ Measured on an RX 9070 XT with Mesa 26.3.1:
 - 64x64 CTBs only, transform blocks 4 to 32, level 6.1 at most, maximum bitrate 1 Gbit/s, one active reference picture, one encode queue. Both eyes share that queue.
 - CBR pads every picture to the bitrate with filler data NAL units: `radv_video_enc.c` sets `enabled_filler_data` for all pictures. In the 1832x1920 test at 50 Mbit/s the stream was exactly 50.0 Mbit/s, and 89% of it was filler. The encoder drops filler, so the configured bitrate is an upper bound and frames are as small as the content allows.
 - `VkQueueFamilyQueryResultStatusPropertiesKHR::queryResultStatusSupport` is reported as 64 rather than `VK_TRUE`, so the encoder tests it for nonzero.
+- `maxDpbSlots` is 17, and `maxActiveReferencePictures` and `maxPPictureL0ReferenceCount` are 1 (`vulkaninfo --show-video-props`). RADV takes the reference picture from the DPB slot in `RefPicList0[0]` (`radv_enc_params_hevc` in Mesa's `src/amd/vulkan/radv_video_enc.c`, tag `mesa-26.3.1`) and writes the slice header's short-term reference picture set from the application's `pShortTermRefPicSet` (`radv_enc_hevc_st_ref_pic_set`). The application therefore chooses which held picture a frame references, with short-term references only.
+- `VK_KHR_video_encode_intra_refresh` is exposed with block, block-row and block-column modes, cycles of up to 256 frames and one active reference picture. For each frame RADV passes the firmware only the offset and size of the refresh region (`radv_enc_intra_refresh`). It does not read `VkVideoReferenceIntraRefreshInfoKHR`, which tells the implementation which regions of a reference picture are not refreshed yet, and Mesa's source does not show whether the VCN firmware keeps motion vectors in refreshed regions from pointing into unrefreshed ones.
 - `VK_VALVE_video_encode_rgb_conversion` is exposed. It is not used yet: the encoder would read the compositor's RGB image directly, which then has to be created with the video profile and `VIDEO_ENCODE_SRC` usage. That belongs with the compositor's output image design.
 
 ## Measurements
@@ -60,6 +65,10 @@ From `cargo nextest run --release -p kestrel-encode --run-ignored only --no-capt
 | PSNR, mean of all frames (lowest frame) | 52.6 dB (48.3 dB) | 52.4 dB (45.1 dB) |
 
 The test content needs far less than 50 Mbit/s. At a 2 Mbit/s target the 1832x1920 stream came out at 1.99 Mbit/s with a mean PSNR of 35.3 dB, and no P frame exceeded 1.6 times the per-frame budget.
+
+`recovers_from_an_older_frame` encodes 90 frames at 2160x2160. Before frame 20 it asks to recover from frame 17, as after losing frames 18 and 19, and before frame 60 from frame 2, which the encoder no longer holds. Frame 20 references frame 17 and frame 60 is an IDR picture. ffmpeg decodes the stream without frames 18 and 19 with no error, at a mean PSNR of 52.2 dB, 48.0 dB for the lowest frame. The recovery frame is 11,749 bytes, the frame it references 4,924 and the two IDR frames 59,415 and 81,707; the content pans by 4 pixels per frame, so the recovery frame codes three frames of motion. With a reference picture set that names the previous frame instead of frame 17, the test fails: ffmpeg reports `Could not find ref with POC 19`.
+
+`follows_a_bitrate_change_without_a_keyframe` encodes 270 frames at 1832x1920 and 50 Mbit/s, lowers the bitrate to 2 Mbit/s at frame 90 and raises it back at frame 180. Leaving out the first 10 frames after each change, the stream ran at 4.02, 1.33 and 3.94 Mbit/s, every frame after the first was a P picture, and ffmpeg decoded it without error at a mean PSNR of 52.8 dB. With `set_bitrate` doing nothing, the middle part ran at 3.83 Mbit/s and the test failed.
 
 The conversion reads an image that was uploaded just before, so it is probably served from the GPU's cache; a compositor output written just before encoding should behave the same.
 
@@ -79,5 +88,4 @@ Each encoding test encodes moving content, checks the frame types and Annex B fr
 
 - GPUs whose drivers do not allow storage writes to the encode input picture need an intermediate image and a plane copy. WiVRn's code takes that path on NVIDIA. `Encoder::new` returns `Error::Unsupported` when the image format query rejects storage use; this is untested on other drivers.
 - Clamping the bitrate to the driver maximum is not tested: on RADV the maximum (1 Gbit/s) is above what any H.265 level allows, so `Encoder::new` fails with `Unsupported` before encoding.
-- Changing the bitrate while streaming, for congestion control (architecture.md section 6).
-- Reference-frame recovery and intra refresh (phase 2).
+- Intra refresh. It spreads the cost of a keyframe over a cycle of frames. The client decodes no frame whose reference is missing ([client.md](client.md)), so after a loss it would show nothing new until a cycle ends, which is longer than waiting for one IDR picture. Whether RADV's refreshed regions avoid unrefreshed ones is not known (see [RADV](#radv)).

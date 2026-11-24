@@ -2,7 +2,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
-use kestrel_netsim::{BurstLoss, Impairment, Stall, TcpProxy, UdpProxy};
+use kestrel_netsim::{BurstLoss, Impairment, Profile, RateLimit, Stall, TcpProxy, UdpProxy};
 
 const TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -113,6 +113,62 @@ fn burst_loss_drops_runs_of_datagrams() {
     // The link spends enter / (enter + exit) of the time in a burst.
     assert!((250..=750).contains(&lost), "{lost} of 5000 lost");
     assert!(longest_run >= 5, "longest loss run is {longest_run}");
+}
+
+#[test]
+fn the_same_seed_drops_the_same_datagrams() {
+    let impairment = Profile::LOSS_AND_BURSTS.upstream;
+    let arrivals = [7, 7, 8].map(|seed| {
+        let pair = pair(seed);
+        pair.proxy.set_upstream(impairment);
+        upstream_arrivals(&pair, 3000)
+    });
+    assert_eq!(arrivals[0], arrivals[1]);
+    assert_ne!(arrivals[0], arrivals[2]);
+}
+
+#[test]
+fn a_rate_limit_spaces_datagrams_and_drops_what_overflows_its_queue() {
+    let pair = pair(9);
+    // 1000-byte datagrams take 1 ms each at 8 Mbit/s.
+    pair.proxy.set_downstream(Impairment {
+        rate_limit: Some(RateLimit {
+            bits_per_second: 8_000_000,
+            queue: Duration::from_millis(10),
+        }),
+        ..Impairment::default()
+    });
+    let sent = Instant::now();
+    for _ in 0..40 {
+        pair.server
+            .send_to(&[0; 1000], pair.proxy.server_side())
+            .expect("send");
+    }
+    pair.client
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .expect("timeout");
+    let mut buf = [0; 1000];
+    let mut arrivals = Vec::new();
+    while pair.client.recv(&mut buf).is_ok() {
+        arrivals.push(sent.elapsed());
+    }
+    let stats = pair.proxy.downstream_stats();
+    assert!((10..=13).contains(&arrivals.len()), "{arrivals:?}");
+    assert_eq!(
+        stats.queue_full,
+        40 - u64::try_from(arrivals.len()).expect("fits")
+    );
+    assert_eq!(stats.dropped, stats.queue_full);
+    let spread = arrivals[arrivals.len() - 1].saturating_sub(arrivals[0]);
+    assert!(spread >= Duration::from_millis(8), "{arrivals:?}");
+}
+
+#[test]
+fn profiles_are_found_by_name() {
+    for profile in Profile::ALL {
+        assert_eq!(Profile::named(profile.name), Some(profile));
+    }
+    assert_eq!(Profile::named("lossy"), None);
 }
 
 #[test]
