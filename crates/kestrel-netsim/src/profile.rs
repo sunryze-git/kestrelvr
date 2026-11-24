@@ -59,11 +59,11 @@ impl Profile {
 
     pub const BOTTLENECK: Self = Self {
         name: "bottleneck",
-        description: "40 Mbit/s from server to client with a 20 ms drop-tail queue, 2 ms \
+        description: "100 Mbit/s from server to client with a 20 ms drop-tail queue, 2 ms \
                       delay in both directions",
         downstream: Impairment {
             rate_limit: Some(RateLimit {
-                bits_per_second: 40_000_000,
+                bits_per_second: 100_000_000,
                 queue: Duration::from_millis(20),
             }),
             delay: BOTTLENECK_DELAY,
