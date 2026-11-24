@@ -684,6 +684,7 @@ fn handle_event(event: &ServerEvent, state: &StreamState) {
         }
         ServerEvent::Input(_)
         | ServerEvent::Feedback(_)
+        | ServerEvent::Microphone(_)
         | ServerEvent::SettingsRequested(_)
         | ServerEvent::Closed(_) => {}
     }

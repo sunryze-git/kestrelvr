@@ -15,16 +15,16 @@ use std::time::{Duration, Instant};
 use kestrel_fec::Encoder;
 use kestrel_proto::clock::ClockSync;
 use kestrel_proto::control::{
-    AudioSet, AuthMessage, BitrateMode, Capabilities, CloseReason, CodecSet, ControlMessage,
-    FecSet, Hello, PairStart, ProtocolVersion, SessionAccept, SessionRequest, SessionToken,
-    Settings, Welcome,
+    AudioSet, AuthMessage, BitrateMode, Capabilities, CloseReason, ControlMessage, FecSet, Hello,
+    PairStart, ProtocolVersion, SessionAccept, SessionRequest, SessionToken, Settings, Welcome,
 };
-use kestrel_proto::datagram::{AudioHeader, Header, ShardHeader, StreamId, TAG_LEN};
+use kestrel_proto::datagram::{Header, ShardHeader, StreamId, TAG_LEN};
 use kestrel_proto::feedback::{self, FeedbackRecord};
 use kestrel_proto::frame::{FrameFlags, FrameMetadata, FramePayload};
 use kestrel_proto::input::{self, Haptics, InputRecord};
 use kestrel_proto::{Fov, PROTOCOL_MAJOR, Pose};
 
+use crate::client::AudioPacket;
 use crate::clock::{self, ClockOffset, MinWindow};
 use crate::congestion::{Congestion, CongestionState};
 use crate::control::{self, ControlLink, Interrupted, LinkEvent, LinkLoss, Role};
@@ -330,7 +330,9 @@ impl Incoming {
     }
 
     /// Starts the session with `settings`, which must set every field and
-    /// name a codec from [`capabilities`](Self::capabilities). Returns the
+    /// name a codec from [`capabilities`](Self::capabilities). The
+    /// microphone field is set only, and should be, when the audio set has
+    /// [`AudioSet::MICROPHONE`]. Returns the
     /// session and the channel of its events, which disconnects after the
     /// session ends.
     ///
@@ -342,7 +344,7 @@ impl Incoming {
         mut self,
         settings: Settings,
     ) -> Result<(ServerSession, Receiver<ServerEvent>), Error> {
-        check_settings(&settings, self.capabilities.codecs)?;
+        check_settings(&settings, &self.capabilities)?;
         if !is_complete(&settings) {
             return Err(Error::Settings("the first settings must set every field"));
         }
@@ -413,6 +415,10 @@ pub enum ServerEvent {
         /// The last frame the client passed to its decoder.
         reference: Option<u32>,
     },
+    /// A packet of the microphone stream, in the order it arrived. Only a
+    /// session whose audio set has [`AudioSet::MICROPHONE`] and whose
+    /// settings turn the microphone on passes them.
+    Microphone(AudioPacket),
     /// The user changed a setting on the headset. Answer with
     /// [`ServerSession::send_settings`].
     SettingsRequested(Settings),
@@ -582,19 +588,15 @@ impl ServerSession {
         let Some((to, sealer)) = session.client_udp()? else {
             return Ok(());
         };
-        let reserved = sealer.reserve().map_err(|_| Error::CountersExhausted)?;
-        let mut datagram = Vec::with_capacity(usize::from(AudioHeader::LEN) + opus.len() + TAG_LEN);
-        AudioHeader {
-            stream: StreamId::AUDIO_OUTPUT,
-            counter: reserved.counter,
+        udp::send_audio(
+            &session.server.udp,
+            to,
+            &sealer,
+            StreamId::AUDIO_OUTPUT,
             sequence,
             timestamp,
-        }
-        .encode(&mut datagram);
-        datagram.extend_from_slice(opus);
-        reserved.seal(&mut datagram, usize::from(AudioHeader::LEN));
-        session.server.udp.send_to(&datagram, to)?;
-        Ok(())
+            opus,
+        )
     }
 
     /// Tells the client which settings are now in effect. Fields left out
@@ -602,11 +604,11 @@ impl ServerSession {
     ///
     /// # Errors
     ///
-    /// Fails if the codec is not in the session's codec set or the session
-    /// has ended.
+    /// Fails if the codec is not in the session's codec set, the microphone
+    /// is set without being agreed, or the session has ended.
     pub fn send_settings(&self, settings: Settings) -> Result<(), Error> {
         let session = &self.core;
-        check_settings(&settings, session.capabilities.codecs)?;
+        check_settings(&settings, &session.capabilities)?;
         let state = session.state();
         let mut current = lock(&session.settings);
         match &*state {
@@ -773,6 +775,12 @@ impl SessionCore {
         if let Err(TrySendError::Full(event)) = self.events.try_send(event) {
             tracing::debug!("event queue full, dropped {event:?}");
         }
+    }
+
+    /// The microphone is agreed and the settings last sent turned it on.
+    fn microphone_on(&self) -> bool {
+        self.capabilities.audio.contains(AudioSet::MICROPHONE)
+            && lock(&self.settings).microphone == Some(true)
     }
 
     fn is_link_lost(&self) -> bool {
@@ -1027,7 +1035,18 @@ impl SessionCore {
         };
         let (header, payload) = match opened {
             Ok((Header::Message(header), payload)) => (header, payload),
-            Ok((Header::Media(_) | Header::Audio(_), _)) => return,
+            Ok((Header::Audio(header), payload)) => {
+                self.last_datagram_ns.store(received_ns, Ordering::Relaxed);
+                if header.stream == StreamId::MICROPHONE && self.microphone_on() {
+                    self.send_event(ServerEvent::Microphone(AudioPacket {
+                        sequence: header.sequence,
+                        timestamp: header.timestamp,
+                        opus: payload.to_vec(),
+                    }));
+                }
+                return;
+            }
+            Ok((Header::Media(_), _)) => return,
             Err(Dropped::TooManyFailures) => {
                 tracing::warn!("too many datagrams from the client failed to decrypt");
                 if let LinkState::Connected { link, .. } = &*self.state() {
@@ -1245,13 +1264,18 @@ impl Pacer {
     }
 }
 
-fn check_settings(settings: &Settings, codecs: CodecSet) -> Result<(), Error> {
-    match settings.codec {
-        Some(codec) if !codecs.contains(codec.flag()) => {
-            Err(Error::Settings("the codec is not one both sides support"))
-        }
-        _ => Ok(()),
+fn check_settings(settings: &Settings, capabilities: &Capabilities) -> Result<(), Error> {
+    if let Some(codec) = settings.codec
+        && !capabilities.codecs.contains(codec.flag())
+    {
+        return Err(Error::Settings("the codec is not one both sides support"));
     }
+    if settings.microphone.is_some() && !capabilities.audio.contains(AudioSet::MICROPHONE) {
+        return Err(Error::Settings(
+            "the headset did not agree to the microphone",
+        ));
+    }
+    Ok(())
 }
 
 fn merge(current: Settings, update: Settings) -> Settings {

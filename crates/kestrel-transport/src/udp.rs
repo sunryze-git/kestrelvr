@@ -4,7 +4,7 @@ use std::io;
 use std::net::{SocketAddr, UdpSocket};
 
 use kestrel_proto::EncodeError;
-use kestrel_proto::datagram::{PacketHeader, StreamId};
+use kestrel_proto::datagram::{AudioHeader, PacketHeader, StreamId, TAG_LEN};
 use nix::sys::socket::{setsockopt, sockopt};
 
 use crate::Error;
@@ -40,6 +40,32 @@ pub(crate) fn send_message(
     .encode(&mut datagram);
     write_body(&mut datagram)?;
     reserved.seal(&mut datagram, usize::from(PacketHeader::LEN));
+    socket.send_to(&datagram, to)?;
+    Ok(())
+}
+
+/// Sends one sealed Opus packet on an audio stream (protocol.md section
+/// 5.4).
+pub(crate) fn send_audio(
+    socket: &UdpSocket,
+    to: SocketAddr,
+    sealer: &DatagramSealer,
+    stream: StreamId,
+    sequence: u32,
+    timestamp: u32,
+    opus: &[u8],
+) -> Result<(), Error> {
+    let reserved = sealer.reserve().map_err(|_| Error::CountersExhausted)?;
+    let mut datagram = Vec::with_capacity(usize::from(AudioHeader::LEN) + opus.len() + TAG_LEN);
+    AudioHeader {
+        stream,
+        counter: reserved.counter,
+        sequence,
+        timestamp,
+    }
+    .encode(&mut datagram);
+    datagram.extend_from_slice(opus);
+    reserved.seal(&mut datagram, usize::from(AudioHeader::LEN));
     socket.send_to(&datagram, to)?;
     Ok(())
 }

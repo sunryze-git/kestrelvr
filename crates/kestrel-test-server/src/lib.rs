@@ -358,6 +358,7 @@ impl Stream<'_> {
                 }
                 ServerEvent::Input(_)
                 | ServerEvent::Feedback(_)
+                | ServerEvent::Microphone(_)
                 | ServerEvent::SettingsRequested(_) => {}
             }
         }
