@@ -170,13 +170,15 @@
        "excursions": 24,
        "longest_ms": 90,
        "lasting_70ms_or_more": 2,
-       "highest_ms": 34
+       "highest_ms": 34,
+       "single_group": 13
       },
       "queue_above_15ms": {
        "excursions": 12,
        "longest_ms": 73,
        "lasting_70ms_or_more": 1,
-       "highest_ms": 34
+       "highest_ms": 34,
+       "single_group": 6
       }
      },
      "cuts": [
@@ -419,13 +421,15 @@
        "excursions": 15,
        "longest_ms": 11,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 59
+       "highest_ms": 59,
+       "single_group": 9
       },
       "queue_above_15ms": {
        "excursions": 10,
        "longest_ms": 9,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 59
+       "highest_ms": 59,
+       "single_group": 7
       }
      },
      "cuts": [
@@ -667,13 +671,15 @@
        "excursions": 21,
        "longest_ms": 10,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 49
+       "highest_ms": 49,
+       "single_group": 14
       },
       "queue_above_15ms": {
        "excursions": 10,
        "longest_ms": 8,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 49
+       "highest_ms": 49,
+       "single_group": 4
       }
      },
      "cuts": [
@@ -909,13 +915,15 @@
        "excursions": 29,
        "longest_ms": 25,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 38
+       "highest_ms": 38,
+       "single_group": 21
       },
       "queue_above_15ms": {
        "excursions": 8,
        "longest_ms": 12,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 38
+       "highest_ms": 38,
+       "single_group": 1
       }
      },
      "cuts": [
@@ -1157,13 +1165,15 @@
        "excursions": 26,
        "longest_ms": 170,
        "lasting_70ms_or_more": 1,
-       "highest_ms": 30
+       "highest_ms": 30,
+       "single_group": 15
       },
       "queue_above_15ms": {
        "excursions": 12,
        "longest_ms": 85,
        "lasting_70ms_or_more": 1,
-       "highest_ms": 30
+       "highest_ms": 30,
+       "single_group": 6
       }
      },
      "cuts": [
@@ -1385,13 +1395,15 @@
        "excursions": 20,
        "longest_ms": 32,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 39
+       "highest_ms": 39,
+       "single_group": 9
       },
       "queue_above_15ms": {
        "excursions": 14,
        "longest_ms": 7,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 39
+       "highest_ms": 39,
+       "single_group": 8
       }
      },
      "cuts": [
@@ -1659,13 +1671,15 @@
        "excursions": 20,
        "longest_ms": 3,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 43
+       "highest_ms": 43,
+       "single_group": 12
       },
       "queue_above_15ms": {
        "excursions": 10,
        "longest_ms": 2,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 43
+       "highest_ms": 43,
+       "single_group": 6
       }
      },
      "cuts": [
@@ -1914,13 +1928,15 @@
        "excursions": 19,
        "longest_ms": 9,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 34
+       "highest_ms": 34,
+       "single_group": 14
       },
       "queue_above_15ms": {
        "excursions": 9,
        "longest_ms": 0,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 34
+       "highest_ms": 34,
+       "single_group": 7
       }
      },
      "cuts": [
@@ -2777,13 +2793,15 @@
        "excursions": 4,
        "longest_ms": 5,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 44
+       "highest_ms": 44,
+       "single_group": 2
       },
       "queue_above_15ms": {
        "excursions": 2,
        "longest_ms": 5,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 44
+       "highest_ms": 44,
+       "single_group": 0
       }
      },
      "cuts": [
@@ -2978,13 +2996,15 @@
        "excursions": 6,
        "longest_ms": 8,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 46
+       "highest_ms": 46,
+       "single_group": 3
       },
       "queue_above_15ms": {
        "excursions": 4,
        "longest_ms": 6,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 46
+       "highest_ms": 46,
+       "single_group": 1
       }
      },
      "cuts": [
@@ -3175,13 +3195,15 @@
        "excursions": 5,
        "longest_ms": 0,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 44
+       "highest_ms": 44,
+       "single_group": 3
       },
       "queue_above_15ms": {
        "excursions": 3,
        "longest_ms": 0,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 44
+       "highest_ms": 44,
+       "single_group": 1
       }
      },
      "cuts": [
@@ -3375,13 +3397,15 @@
        "excursions": 3,
        "longest_ms": 0,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 44
+       "highest_ms": 44,
+       "single_group": 2
       },
       "queue_above_15ms": {
        "excursions": 2,
        "longest_ms": 0,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 44
+       "highest_ms": 44,
+       "single_group": 1
       }
      },
      "cuts": [
@@ -3574,13 +3598,15 @@
        "excursions": 5,
        "longest_ms": 5,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 41
+       "highest_ms": 41,
+       "single_group": 2
       },
       "queue_above_15ms": {
        "excursions": 3,
        "longest_ms": 3,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 41
+       "highest_ms": 41,
+       "single_group": 1
       }
      },
      "cuts": [],
@@ -3767,13 +3793,15 @@
        "excursions": 4,
        "longest_ms": 10,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 39
+       "highest_ms": 39,
+       "single_group": 2
       },
       "queue_above_15ms": {
        "excursions": 3,
        "longest_ms": 10,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 39
+       "highest_ms": 39,
+       "single_group": 1
       }
      },
      "cuts": [
@@ -3964,13 +3992,15 @@
        "excursions": 5,
        "longest_ms": 0,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 25
+       "highest_ms": 25,
+       "single_group": 3
       },
       "queue_above_15ms": {
        "excursions": 2,
        "longest_ms": 0,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 25
+       "highest_ms": 25,
+       "single_group": 2
       }
      },
      "cuts": [],
@@ -4156,13 +4186,15 @@
        "excursions": 3,
        "longest_ms": 0,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 54
+       "highest_ms": 54,
+       "single_group": 1
       },
       "queue_above_15ms": {
        "excursions": 2,
        "longest_ms": 0,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 54
+       "highest_ms": 54,
+       "single_group": 0
       }
      },
      "cuts": [
@@ -4355,13 +4387,15 @@
        "excursions": 4,
        "longest_ms": 4,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 34
+       "highest_ms": 34,
+       "single_group": 2
       },
       "queue_above_15ms": {
        "excursions": 2,
        "longest_ms": 4,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 34
+       "highest_ms": 34,
+       "single_group": 0
       }
      },
      "cuts": [
@@ -4556,13 +4590,15 @@
        "excursions": 4,
        "longest_ms": 6,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 50
+       "highest_ms": 50,
+       "single_group": 2
       },
       "queue_above_15ms": {
        "excursions": 2,
        "longest_ms": 6,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 50
+       "highest_ms": 50,
+       "single_group": 0
       }
      },
      "cuts": [
@@ -4753,13 +4789,15 @@
        "excursions": 5,
        "longest_ms": 0,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 47
+       "highest_ms": 47,
+       "single_group": 2
       },
       "queue_above_15ms": {
        "excursions": 3,
        "longest_ms": 0,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 47
+       "highest_ms": 47,
+       "single_group": 1
       }
      },
      "cuts": [
@@ -4953,13 +4991,15 @@
        "excursions": 5,
        "longest_ms": 0,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 34
+       "highest_ms": 34,
+       "single_group": 3
       },
       "queue_above_15ms": {
        "excursions": 3,
        "longest_ms": 0,
        "lasting_70ms_or_more": 0,
-       "highest_ms": 34
+       "highest_ms": 34,
+       "single_group": 2
       }
      },
      "cuts": [
@@ -12969,6 +13009,653 @@
     "--pad-frames",
     "--bitrate-mode",
     "fixed"
+   ],
+   "size": "2160x2160"
+  },
+  "recheck-new-padded": {
+   "code": "2a3ec8d",
+   "commit": "244d066-dirty",
+   "profiles": [
+    {
+     "description": "100 Mbit/s from server to client with a 20 ms drop-tail queue, 2 ms delay in both directions",
+     "name": "bottleneck"
+    },
+    {
+     "description": "200 Mbit/s from server to client with a 2 ms drop-tail queue, 2 ms delay in both directions",
+     "name": "shallow-queue"
+    }
+   ],
+   "refresh_hz": 90,
+   "runs": [
+    {
+     "client_exit": 1,
+     "client_to_server": {
+      "dropped": 0,
+      "forwarded": 33021,
+      "forwarded_bytes": 5951992,
+      "queue_full": 0
+     },
+     "commit_to_decoded_ms": {
+      "p50": 15.58,
+      "p99": 22.48
+     },
+     "corrupted_percent": 1.7222222222222223,
+     "encoder_mbit_per_s": 40.13,
+     "left": {
+      "corrupted": 91,
+      "frames": 5400,
+      "frozen": 91,
+      "keyframes": 1,
+      "lost": 6,
+      "presented": 5309,
+      "reassembly": {
+       "complete": 5395,
+       "lost": 4,
+       "recovered": 1
+      },
+      "recovery_frames": 2,
+      "refreshes": 5400,
+      "skipped": 0,
+      "superseded": 85,
+      "undecodable": 0,
+      "unreferenced": 0
+     },
+     "load_average": 2.03,
+     "parity": 0.111,
+     "profile": "bottleneck",
+     "rate_causes": "trend:0,queue:26,loss:0",
+     "rate_decreases": 26,
+     "recovery_requests": 11,
+     "right": {
+      "corrupted": 95,
+      "frames": 5400,
+      "frozen": 95,
+      "keyframes": 1,
+      "lost": 12,
+      "presented": 5305,
+      "reassembly": {
+       "complete": 5391,
+       "lost": 7,
+       "recovered": 2
+      },
+      "recovery_frames": 3,
+      "refreshes": 5400,
+      "skipped": 0,
+      "superseded": 83,
+      "undecodable": 0,
+      "unreferenced": 0
+     },
+     "seed": 1,
+     "server_to_client": {
+      "dropped": 291,
+      "forwarded": 563022,
+      "forwarded_bytes": 698548518,
+      "queue_full": 291
+     },
+     "session_mbit_per_s": 80.25
+    },
+    {
+     "client_exit": 1,
+     "client_to_server": {
+      "dropped": 0,
+      "forwarded": 33039,
+      "forwarded_bytes": 5956761,
+      "queue_full": 0
+     },
+     "commit_to_decoded_ms": {
+      "p50": 14.97,
+      "p99": 22.34
+     },
+     "corrupted_percent": 1.6481481481481481,
+     "encoder_mbit_per_s": 40.17,
+     "left": {
+      "corrupted": 85,
+      "frames": 5400,
+      "frozen": 85,
+      "keyframes": 1,
+      "lost": 3,
+      "presented": 5315,
+      "reassembly": {
+       "complete": 5398,
+       "lost": 3,
+       "recovered": 0
+      },
+      "recovery_frames": 1,
+      "refreshes": 5400,
+      "skipped": 0,
+      "superseded": 82,
+      "undecodable": 0,
+      "unreferenced": 0
+     },
+     "load_average": 1.31,
+     "parity": 0.109,
+     "profile": "bottleneck",
+     "rate_causes": "trend:0,queue:26,loss:0",
+     "rate_decreases": 26,
+     "recovery_requests": 7,
+     "right": {
+      "corrupted": 93,
+      "frames": 5400,
+      "frozen": 93,
+      "keyframes": 1,
+      "lost": 6,
+      "presented": 5307,
+      "reassembly": {
+       "complete": 5396,
+       "lost": 4,
+       "recovered": 0
+      },
+      "recovery_frames": 1,
+      "refreshes": 5400,
+      "skipped": 0,
+      "superseded": 87,
+      "undecodable": 0,
+      "unreferenced": 0
+     },
+     "seed": 2,
+     "server_to_client": {
+      "dropped": 119,
+      "forwarded": 563758,
+      "forwarded_bytes": 699461424,
+      "queue_full": 119
+     },
+     "session_mbit_per_s": 80.37
+    },
+    {
+     "client_exit": 1,
+     "client_to_server": {
+      "dropped": 0,
+      "forwarded": 32997,
+      "forwarded_bytes": 5956958,
+      "queue_full": 0
+     },
+     "commit_to_decoded_ms": {
+      "p50": 15.88,
+      "p99": 22.82
+     },
+     "corrupted_percent": 1.9907407407407407,
+     "encoder_mbit_per_s": 40.21,
+     "left": {
+      "corrupted": 111,
+      "frames": 5400,
+      "frozen": 111,
+      "keyframes": 1,
+      "lost": 22,
+      "presented": 5289,
+      "reassembly": {
+       "complete": 5387,
+       "lost": 10,
+       "recovered": 4
+      },
+      "recovery_frames": 4,
+      "refreshes": 5400,
+      "skipped": 0,
+      "superseded": 89,
+      "undecodable": 0,
+      "unreferenced": 0
+     },
+     "load_average": 1.05,
+     "parity": 0.109,
+     "profile": "bottleneck",
+     "rate_causes": "trend:0,queue:26,loss:0",
+     "rate_decreases": 26,
+     "recovery_requests": 19,
+     "right": {
+      "corrupted": 104,
+      "frames": 5400,
+      "frozen": 104,
+      "keyframes": 1,
+      "lost": 22,
+      "presented": 5296,
+      "reassembly": {
+       "complete": 5389,
+       "lost": 9,
+       "recovered": 2
+      },
+      "recovery_frames": 3,
+      "refreshes": 5400,
+      "skipped": 0,
+      "superseded": 82,
+      "undecodable": 0,
+      "unreferenced": 0
+     },
+     "seed": 3,
+     "server_to_client": {
+      "dropped": 487,
+      "forwarded": 565051,
+      "forwarded_bytes": 701070948,
+      "queue_full": 487
+     },
+     "session_mbit_per_s": 80.42
+    },
+    {
+     "client_exit": 0,
+     "client_to_server": {
+      "dropped": 0,
+      "forwarded": 33013,
+      "forwarded_bytes": 6450907,
+      "queue_full": 0
+     },
+     "commit_to_decoded_ms": {
+      "p50": 11.33,
+      "p99": 14.11
+     },
+     "corrupted_percent": 0.08331790409183484,
+     "encoder_mbit_per_s": 49.12,
+     "left": {
+      "corrupted": 5,
+      "frames": 5400,
+      "frozen": 5,
+      "keyframes": 1,
+      "lost": 0,
+      "presented": 5396,
+      "reassembly": {
+       "complete": 2515,
+       "lost": 1,
+       "recovered": 2886
+      },
+      "recovery_frames": 0,
+      "refreshes": 5401,
+      "skipped": 0,
+      "superseded": 4,
+      "undecodable": 0,
+      "unreferenced": 0
+     },
+     "load_average": 1.06,
+     "parity": 0.224,
+     "profile": "shallow-queue",
+     "rate_causes": "trend:0,queue:0,loss:2",
+     "rate_decreases": 0,
+     "recovery_requests": 2,
+     "right": {
+      "corrupted": 4,
+      "frames": 5400,
+      "frozen": 4,
+      "keyframes": 1,
+      "lost": 0,
+      "presented": 5397,
+      "reassembly": {
+       "complete": 2893,
+       "lost": 1,
+       "recovered": 2508
+      },
+      "recovery_frames": 0,
+      "refreshes": 5401,
+      "skipped": 0,
+      "superseded": 3,
+      "undecodable": 0,
+      "unreferenced": 0
+     },
+     "seed": 1,
+     "server_to_client": {
+      "dropped": 50997,
+      "forwarded": 720476,
+      "forwarded_bytes": 894152214,
+      "queue_full": 50997
+     },
+     "session_mbit_per_s": 98.24
+    },
+    {
+     "client_exit": 1,
+     "client_to_server": {
+      "dropped": 0,
+      "forwarded": 33045,
+      "forwarded_bytes": 6365770,
+      "queue_full": 0
+     },
+     "commit_to_decoded_ms": {
+      "p50": 11.77,
+      "p99": 13.75
+     },
+     "corrupted_percent": 0.11106997408367271,
+     "encoder_mbit_per_s": 50.0,
+     "left": {
+      "corrupted": 9,
+      "frames": 5401,
+      "frozen": 9,
+      "keyframes": 1,
+      "lost": 1,
+      "presented": 5393,
+      "reassembly": {
+       "complete": 5233,
+       "lost": 2,
+       "recovered": 168
+      },
+      "recovery_frames": 1,
+      "refreshes": 5402,
+      "skipped": 0,
+      "superseded": 7,
+      "undecodable": 0,
+      "unreferenced": 0
+     },
+     "load_average": 1.13,
+     "parity": 0.103,
+     "profile": "shallow-queue",
+     "rate_causes": "trend:0,queue:0,loss:2",
+     "rate_decreases": 0,
+     "recovery_requests": 3,
+     "right": {
+      "corrupted": 3,
+      "frames": 5401,
+      "frozen": 3,
+      "keyframes": 1,
+      "lost": 0,
+      "presented": 5399,
+      "reassembly": {
+       "complete": 5256,
+       "lost": 1,
+       "recovered": 146
+      },
+      "recovery_frames": 0,
+      "refreshes": 5402,
+      "skipped": 0,
+      "superseded": 2,
+      "undecodable": 0,
+      "unreferenced": 0
+     },
+     "seed": 2,
+     "server_to_client": {
+      "dropped": 2826,
+      "forwarded": 694305,
+      "forwarded_bytes": 861612858,
+      "queue_full": 2826
+     },
+     "session_mbit_per_s": 100.0
+    },
+    {
+     "client_exit": 0,
+     "client_to_server": {
+      "dropped": 0,
+      "forwarded": 33022,
+      "forwarded_bytes": 6452940,
+      "queue_full": 0
+     },
+     "commit_to_decoded_ms": {
+      "p50": 11.62,
+      "p99": 14.13
+     },
+     "corrupted_percent": 0.10181414291003332,
+     "encoder_mbit_per_s": 49.63,
+     "left": {
+      "corrupted": 6,
+      "frames": 5401,
+      "frozen": 6,
+      "keyframes": 1,
+      "lost": 0,
+      "presented": 5396,
+      "reassembly": {
+       "complete": 2674,
+       "lost": 1,
+       "recovered": 2728
+      },
+      "recovery_frames": 0,
+      "refreshes": 5402,
+      "skipped": 0,
+      "superseded": 5,
+      "undecodable": 0,
+      "unreferenced": 0
+     },
+     "load_average": 0.98,
+     "parity": 0.246,
+     "profile": "shallow-queue",
+     "rate_causes": "trend:0,queue:0,loss:2",
+     "rate_decreases": 0,
+     "recovery_requests": 2,
+     "right": {
+      "corrupted": 5,
+      "frames": 5401,
+      "frozen": 5,
+      "keyframes": 1,
+      "lost": 0,
+      "presented": 5397,
+      "reassembly": {
+       "complete": 2732,
+       "lost": 1,
+       "recovered": 2670
+      },
+      "recovery_frames": 0,
+      "refreshes": 5402,
+      "skipped": 0,
+      "superseded": 4,
+      "undecodable": 0,
+      "unreferenced": 0
+     },
+     "seed": 3,
+     "server_to_client": {
+      "dropped": 50315,
+      "forwarded": 720743,
+      "forwarded_bytes": 894480210,
+      "queue_full": 50315
+     },
+     "session_mbit_per_s": 99.25
+    }
+   ],
+   "seconds": 60,
+   "server": "kestrel-session with hello_xr",
+   "session_args": [
+    "--pad-frames"
+   ],
+   "size": "2160x2160"
+  },
+  "recheck-abrp01-padded": {
+   "code": "2a3ec8d",
+   "commit": "2a3ec8d-dirty",
+   "profiles": [
+    {
+     "description": "200 Mbit/s from server to client with a 2 ms drop-tail queue, 2 ms delay in both directions",
+     "name": "shallow-queue"
+    }
+   ],
+   "refresh_hz": 90,
+   "runs": [
+    {
+     "client_exit": 0,
+     "client_to_server": {
+      "dropped": 0,
+      "forwarded": 33056,
+      "forwarded_bytes": 6359247,
+      "queue_full": 0
+     },
+     "commit_to_decoded_ms": {
+      "p50": 11.9,
+      "p99": 13.72
+     },
+     "corrupted_percent": 0.046287724495463804,
+     "encoder_mbit_per_s": 50.0,
+     "left": {
+      "corrupted": 3,
+      "frames": 5401,
+      "frozen": 3,
+      "keyframes": 1,
+      "lost": 0,
+      "presented": 5398,
+      "reassembly": {
+       "complete": 5402,
+       "lost": 1,
+       "recovered": 0
+      },
+      "recovery_frames": 0,
+      "refreshes": 5401,
+      "skipped": 0,
+      "superseded": 3,
+      "undecodable": 0,
+      "unreferenced": 0
+     },
+     "load_average": 0.44,
+     "parity": 0.103,
+     "profile": "shallow-queue",
+     "rate_causes": "trend:0,queue:0,loss:1",
+     "rate_decreases": 0,
+     "recovery_requests": 2,
+     "right": {
+      "corrupted": 2,
+      "frames": 5401,
+      "frozen": 2,
+      "keyframes": 1,
+      "lost": 0,
+      "presented": 5399,
+      "reassembly": {
+       "complete": 5402,
+       "lost": 1,
+       "recovered": 0
+      },
+      "recovery_frames": 0,
+      "refreshes": 5401,
+      "skipped": 0,
+      "superseded": 2,
+      "undecodable": 0,
+      "unreferenced": 0
+     },
+     "seed": 1,
+     "server_to_client": {
+      "dropped": 31,
+      "forwarded": 692025,
+      "forwarded_bytes": 858769038,
+      "queue_full": 31
+     },
+     "session_mbit_per_s": 100.0
+    },
+    {
+     "client_exit": 0,
+     "client_to_server": {
+      "dropped": 0,
+      "forwarded": 33048,
+      "forwarded_bytes": 6357666,
+      "queue_full": 0
+     },
+     "commit_to_decoded_ms": {
+      "p50": 11.8,
+      "p99": 13.74
+     },
+     "corrupted_percent": 0.05556584552694944,
+     "encoder_mbit_per_s": 50.0,
+     "left": {
+      "corrupted": 4,
+      "frames": 5400,
+      "frozen": 4,
+      "keyframes": 1,
+      "lost": 0,
+      "presented": 5395,
+      "reassembly": {
+       "complete": 5401,
+       "lost": 1,
+       "recovered": 0
+      },
+      "recovery_frames": 0,
+      "refreshes": 5399,
+      "skipped": 0,
+      "superseded": 5,
+      "undecodable": 0,
+      "unreferenced": 0
+     },
+     "load_average": 0.73,
+     "parity": 0.103,
+     "profile": "shallow-queue",
+     "rate_causes": "trend:0,queue:0,loss:1",
+     "rate_decreases": 0,
+     "recovery_requests": 2,
+     "right": {
+      "corrupted": 2,
+      "frames": 5400,
+      "frozen": 2,
+      "keyframes": 1,
+      "lost": 0,
+      "presented": 5397,
+      "reassembly": {
+       "complete": 5401,
+       "lost": 1,
+       "recovered": 0
+      },
+      "recovery_frames": 0,
+      "refreshes": 5399,
+      "skipped": 0,
+      "superseded": 3,
+      "undecodable": 0,
+      "unreferenced": 0
+     },
+     "seed": 2,
+     "server_to_client": {
+      "dropped": 31,
+      "forwarded": 691897,
+      "forwarded_bytes": 858610062,
+      "queue_full": 31
+     },
+     "session_mbit_per_s": 100.0
+    },
+    {
+     "client_exit": 0,
+     "client_to_server": {
+      "dropped": 0,
+      "forwarded": 33052,
+      "forwarded_bytes": 6358248,
+      "queue_full": 0
+     },
+     "commit_to_decoded_ms": {
+      "p50": 11.72,
+      "p99": 13.74
+     },
+     "corrupted_percent": 0.037037037037037035,
+     "encoder_mbit_per_s": 50.0,
+     "left": {
+      "corrupted": 1,
+      "frames": 5400,
+      "frozen": 1,
+      "keyframes": 1,
+      "lost": 0,
+      "presented": 5399,
+      "reassembly": {
+       "complete": 5401,
+       "lost": 1,
+       "recovered": 0
+      },
+      "recovery_frames": 0,
+      "refreshes": 5400,
+      "skipped": 0,
+      "superseded": 1,
+      "undecodable": 0,
+      "unreferenced": 0
+     },
+     "load_average": 0.91,
+     "parity": 0.103,
+     "profile": "shallow-queue",
+     "rate_causes": "trend:0,queue:0,loss:1",
+     "rate_decreases": 0,
+     "recovery_requests": 1,
+     "right": {
+      "corrupted": 3,
+      "frames": 5402,
+      "frozen": 3,
+      "keyframes": 1,
+      "lost": 0,
+      "presented": 5397,
+      "reassembly": {
+       "complete": 5401,
+       "lost": 0,
+       "recovered": 1
+      },
+      "recovery_frames": 0,
+      "refreshes": 5400,
+      "skipped": 0,
+      "superseded": 5,
+      "undecodable": 0,
+      "unreferenced": 0
+     },
+     "seed": 3,
+     "server_to_client": {
+      "dropped": 32,
+      "forwarded": 691960,
+      "forwarded_bytes": 858688308,
+      "queue_full": 32
+     },
+     "session_mbit_per_s": 100.0
+    }
+   ],
+   "seconds": 60,
+   "server": "kestrel-session with hello_xr",
+   "session_args": [
+    "--pad-frames",
+    "--max-parity",
+    "0.1"
    ],
    "size": "2160x2160"
   }

@@ -11,12 +11,13 @@
 | `39d9265` | Before the cut and the growth limit apply, the received rate is scaled up by the share of the allowed rate the server sent. A stream that uses the whole rate is cut to 85% of the received rate as before; a stream the app keeps below it is cut to 85% of its current rate and grows back to the most. |
 | `29edd69` | The encoder takes the most bitrate even when it is within 1/32 of it, and the most send rate maps to exactly the most bitrate. Before, a rate that grew back left the encoder at 48.9 Mbit/s per eye. |
 | `14987ef` | `--bitrate-mode`, `adaptive` or `fixed`, replaces `--adaptive-bitrate`, and `adaptive` is the default. The most parity is 0.5 in adaptive mode and the least, 0.1, in fixed mode. |
+| `d9119ed` | The most parity is 0.1 in both modes again, after the `shallow-queue` runs under [Loopback](#padded-frames). |
 
 ## Setup
 
 As in [phase2-frame.md](phase2-frame.md): `hello_xr` on the PC against `kestrel-session` (`RelWithDebInfo`), `kestrel-client --openxr --no-audio --frames 5400` inside SLR4 on the Frame, connected directly over Wi-Fi without the relay, H.265 at 2160x2160 per eye and 90 Hz, 50 Mbit/s per eye, pacing 0.25. The client binary was built from this branch with `cargo xtask frame-build`, named `kestrel-client`. Nobody wore the headset, so SteamVR kept the session `SYNCHRONIZED`, and missing frames (lost in reassembly or not decodable for a missing reference) are counted instead of corrupted refreshes. The Frame was on Wi-Fi 7 at 5745 MHz, 80 MHz wide, -49 to -50 dBm, 648.5 or 720.6 Mbit/s receive PHY rate (`iw dev wlan0 link` before each run).
 
-The Frame runs used a session that also logged each delta of the trend line and each cut at debug level, which the code on this branch does not have. The baseline runs used `3a92b5d`; the final runs used the code of `14987ef`. Each run started with a 1-minute load average of 0.08 to 3.56 on 16 threads and stayed under 4.3; the session sent 89.7 fps or more in every 5 s window after the first.
+The Frame runs used a session that also logged each delta of the trend line and each cut at debug level, which is not committed. The baseline runs used `3a92b5d` with that logging; the final runs used the code of `14987ef` with that logging, built before `3dbf662` and later were committed, so the JSON records every Frame run as `3a92b5d-dirty` and names each batch's code in its `controller` field. The logs are not kept: the JSON has each run's excursion counts, but the replayed queue cuts and the traced run below cannot be checked from it. Each run started with a 1-minute load average of 0.08 to 3.56 on 16 threads and stayed under 4.3; the session sent 89.7 fps or more in every 5 s window after the first. Columns marked "median of windows" give each run's median over its twelve 5 s windows, as the range across runs.
 
 ## Which signal cut the rate on Wi-Fi
 
@@ -25,27 +26,27 @@ Eight 60 s runs at `3a92b5d`, 15:18 to 15:28 UTC. Cuts are the session's `causes
 | Frames, mode | Runs | Missing, % | Cuts per run: trend, queue, loss | Encoder Mbit/s per eye, median of windows (least) |
 |---|---|---|---|---|
 | padded, fixed | 3 | 0.63 (0.39 to 0.87) | 1, 7, 0; 0, 7, 0; 1, 4, 0 | 50 (50) |
-| padded, adaptive | 3 | 0.71 (0.39 to 1.12) | 1, 6, 0; 1, 5, 1; 0, 12, 0 | 47.2 to 49.5 (35.9) |
+| padded, adaptive | 3 | 0.71 (0.39 to 1.12) | 1, 6, 0; 1, 5, 1; 0, 12, 0 | 47.2 to 49.0 (35.9) |
 | natural, fixed | 1 | 0.27 | 0, 8, 0 | 50 (50) |
 | natural, adaptive | 1 | 0.04 | 0, 7, 0 | 10.1 (10.1) |
 
-The client received 110 to 115 Mbit/s in the median window of each padded run, with at most 1.56% loss in a window. The logged deltas show why the queue signal fired: Wi-Fi held a group back and then delivered the next ones at once. Over the eight runs the delay rose more than 15 ms above its least 85 times, by up to 59 ms. 45 of those were a single group, and the longest lasted 85 ms. Above 10 ms it rose 174 times, and 3 times stayed there 70 ms or more. In the fixed runs the controller does not change what is sent, so replaying the new queue rule over their deltas gives the queue cuts it would have made: 0, 0, 1 and 0 against 7, 7, 4 and 8.
+The client received 111.7 to 115.1 Mbit/s, median of windows, in the padded runs, with at most 1.56% loss in a window. The logged deltas show why the queue signal fired: Wi-Fi held a group back and then delivered the next ones at once. Over the eight runs the delay rose more than 15 ms above its least 85 times, by up to 59 ms. 45 of those were a single group, and the longest lasted 85 ms. Above 10 ms it rose 174 times, and 3 times stayed there 70 ms or more. In the fixed runs the controller does not change what is sent, so replaying the new queue rule over their deltas gives the queue cuts it would have made: 0, 0, 1 and 0 against 7, 7, 4 and 8.
 
 With natural frames at `3a92b5d`, the encoder fell to 10.1 Mbit/s per eye within the first 10 s and stayed there.
 
 ## Fixed against adaptive on the Frame
 
-Twelve 60 s runs with the changes, 15:58 to 16:13 UTC, fixed and adaptive alternating. Means over the runs, with the least and greatest run.
+Twelve 60 s runs with the changes, 15:58 to 16:13 UTC, fixed and adaptive alternating. The adaptive runs had parity 0.1 to 0.5, the default at `14987ef`, and reached at most 0.118. Means over the runs, with the least and greatest run.
 
 | Frames, mode | Runs | Missing, % | Lost in reassembly | Cuts per run: trend, queue, loss | Encoder Mbit/s per eye, median of windows (least) | Received Mbit/s, median of windows | Loss %, median of windows (most) | Parity, most | Commit to decoded p50/p99, ms |
 |---|---|---|---|---|---|---|---|---|---|
-| padded, fixed | 3 | 2.43 (1.74 to 2.83) | 138.3 | 1, 0, 1; 1, 0, 0; 1, 0, 1 | 50 (50) | 114.3 to 114.8 | 0.11 to 0.50 (1.60) | 0.103 | 9.41/12.61 |
-| padded, adaptive | 3 | 2.06 (1.83 to 2.39) | 118.7 | 1, 0, 0; 0, 0, 1; 1, 0, 1 | 50 (47.3) | 114.7 to 115.1 | 0.07 to 0.30 (1.61) | 0.118 | 9.40/12.62 |
+| padded, fixed | 3 | 2.43 (1.74 to 2.83) | 138.3 | 1, 0, 1; 1, 0, 0; 1, 0, 1 | 50 (50) | 114.5 to 114.8 | 0.09 to 0.48 (1.60) | 0.103 | 9.41/12.61 |
+| padded, adaptive | 3 | 2.06 (1.83 to 2.39) | 118.7 | 1, 0, 0; 0, 0, 1; 1, 0, 1 | 50 (47.3) | 115.0 to 115.1 | 0.07 to 0.27 (1.61) | 0.118 | 9.40/12.62 |
 | natural, fixed | 3 | 0.05 (0.04 to 0.07) | 3.0 | 1, 0, 0 in each | 50 (50) | 3.6 | 0.00 (0.54) | 0.103 | 6.67/10.00 |
-| natural, adaptive | 3 | 0.02 (0.00 to 0.05) | 1.7 | 1, 0, 0; 0, 0, 0; 1, 0, 0 | 50 (47.3) | 3.6 | 0.00 (0.54) | 0.118 | 6.62/9.82 |
+| natural, adaptive | 3 | 0.02 (0.00 to 0.05) | 1.7 | 1, 0, 0; 0, 0, 0; 1, 0, 0 | 50 (47.3) | 3.6 | 0.00 (0.64) | 0.118 | 6.62/9.82 |
 
 - The queue signal made no cut. The controller cut the rate 0 to 2 times per run, against 5 to 12 at `3a92b5d`.
-- Each loss cut came in the first 5 s window, while the loss reported was under 0.1% in every later window. The first loss report covers every counter below its highest, so datagrams sent before the client was listening count as lost.
+- Each loss cut came in the first 5 s window. Later windows reported at most 1.61% loss, under the 10% at which loss cuts the rate. The first loss report covers every counter below its highest, so datagrams sent before the client was listening count as lost.
 - Each of the 10 trend cuts came 6 to 7 s after the start of a wall-clock minute, after a group that arrived 24 to 54 ms late. In the run traced in full (natural, fixed, run 1), the four groups behind it arrived within 1 ms of it, and the smoothed trend crossed the threshold after the delay was back to 1.6 ms. Whatever stalls the link once a minute was not identified.
 - With natural frames the encoder stayed at 50 Mbit/s per eye in every window but one or two after a trend cut, which averaged 47.3 to 48.9.
 - Adaptive bitrate did not change missing frames measurably: the ranges overlap with both frame types.
@@ -53,7 +54,7 @@ Twelve 60 s runs with the changes, 15:58 to 16:13 UTC, fixed and adaptive altern
 
 ## Loopback
 
-`cargo xtask loopback` on all profiles, three 60 s runs with seeds 1 to 3, as in [phase2-transport.md](phase2-transport.md), pacing 0.25, with the code of `14987ef` (`29edd69-dirty` in the JSON). Three configurations: the old defaults (`--bitrate-mode fixed`, parity 0.1), adaptive bitrate with parity fixed at 0.1 (`--max-parity 0.1`), and the new defaults (adaptive bitrate, parity 0.1 to 0.5). Corrupted is the share of display refreshes frozen, means with the least and greatest run; counts add both eyes. Cuts are delay cuts per run with their causes. Load average at the start of each run: 0.22 to 2.16.
+`cargo xtask loopback` on all profiles, three 60 s runs with seeds 1 to 3, as in [phase2-transport.md](phase2-transport.md), pacing 0.25, with the code of `14987ef` (`29edd69-dirty` in the JSON). Three configurations: the old defaults (`--bitrate-mode fixed`, parity 0.1), adaptive bitrate with parity fixed at 0.1 (`--max-parity 0.1`, the defaults since `d9119ed`), and the defaults of `14987ef` (adaptive bitrate, parity 0.1 to 0.5). Corrupted is the share of display refreshes frozen, means with the least and greatest run; counts add both eyes. Encoder bitrate and parity are each run's median 5 s window, averaged over the runs. Cuts are delay cuts per run with their causes. Load average at the start of each run: 0.22 to 2.16.
 
 ### Padded frames
 
@@ -67,7 +68,7 @@ Twelve 60 s runs with the changes, 15:58 to 16:13 UTC, fixed and adaptive altern
 | | adaptive, parity 0.1 to 0.5 | 0.09 (0.07 to 0.10) | 9.7 | 0 | 0 | 6912 | 50 | 0.103 | 0, 0 | 9.06/10.32 |
 | `loss-1-bursts` | fixed | 4.29 (3.89 to 4.63) | 463.7 | 456.7 | 419.7 | 13720 | 50 | 0.103 | 0, 0 | 8.95/10.33 |
 | | adaptive, parity 0.1 | 4.23 (3.82 to 4.52) | 457 | 452 | 417.3 | 13722 | 50 | 0.103 | 0, 0 | 8.78/10.29 |
-| | adaptive, parity 0.1 to 0.5 | 3.52 (3.28 to 3.64) | 379.7 | 372 | 345.3 | 13961 | 49.8 | 0.121 | 0, 0 | 8.95/10.31 |
+| | adaptive, parity 0.1 to 0.5 | 3.52 (3.28 to 3.64) | 379.7 | 372 | 345.3 | 13961 | 49.7 | 0.121 | 0, 0 | 8.95/10.31 |
 | `bottleneck` | fixed | 80.37 (79.85 to 81.41) | 8720.3 | 8707.3 | 5419 | 87763 | 50 | 0.103 | 0, 29 | 19.97/22.28 |
 | | adaptive, parity 0.1 | 1.81 (1.61 to 2.03) | 195.3 | 16 | 10.7 | 170 | 40.2 | 0.106 | 0, 25 | 15.49/22.60 |
 | | adaptive, parity 0.1 to 0.5 | 1.85 (1.78 to 1.94) | 199.7 | 15 | 9.3 | 226 | 40.3 | 0.111 | 0, 26 | 15.38/22.72 |
@@ -75,9 +76,11 @@ Twelve 60 s runs with the changes, 15:58 to 16:13 UTC, fixed and adaptive altern
 | | adaptive, parity 0.1 | 0.07 (0.06 to 0.07) | 7.7 | 0 | 2 | 31 | 50 | 0.103 | 0, 0 | 11.87/13.76 |
 | | adaptive, parity 0.1 to 0.5 | 0.07 (0.06 to 0.07) | 7.3 | 0 | 2 | 1639 | 50 | 0.103 | 0, 0 | 11.89/13.76 |
 
-The three `clean` runs with the new defaults were the first after a build. Their frozen refreshes came one or two at a time throughout the runs, with no frame missing and no cut. Run again after the other configurations, three runs each gave 0.05% (0.04 to 0.07) with the new defaults and 0.06% (0.03 to 0.09) with the old ones.
+The three `clean` runs with parity 0.1 to 0.5 were the first after a build. Their frozen refreshes came one or two at a time throughout the runs, with no frame missing and no cut. Run again after the other configurations, three runs each gave 0.05% (0.04 to 0.07) with parity 0.1 to 0.5 and 0.06% (0.03 to 0.09) with the old defaults.
 
-On `shallow-queue` each configuration lost the first keyframe of each eye, as in [phase2-transport.md](phase2-transport.md), and the loss signal cut the rate 1 to 3 times. With parity up to 0.5 the relay dropped 1639 datagrams per run against 31, with the same 2 frames lost in reassembly and none missing. Every 5 s window showed at most 0.03% loss over its last second and parity 0.103, so when those drops happened was not measured.
+On `shallow-queue` each configuration lost the first keyframe of each eye, as in [phase2-transport.md](phase2-transport.md). The loss signal cut the rate once with parity 0.1 and 2 or 3 times with parity up to 0.5, all in the first 5 s window. With parity up to 0.5 the relay dropped 1639 datagrams per run against 31, with the same 2 frames lost in reassembly and none missing. The server sent 2275 to 3264 more datagrams per run than with parity 0.1, and the client's per-second line shows its FEC recovering 34 to 120 frames per eye in the first 3 s of each run and none later. This points to parity rising after the lost keyframe, its extra datagrams overflowing the 2 ms queue until it fell back, and FEC recovering what was dropped. Parity was not logged per second, so that sequence is inferred. The 5 s windows report loss and parity over their last second only, so they did not show it.
+
+Three more padded `shallow-queue` runs with parity 0.1 to 0.5, at `2a3ec8d` later the same day (`recheck-new-padded` in the JSON), did not recover. In two of them parity settled at 0.22 and 0.24 and loss at 6.1 and 6.7% (medians of the 5 s windows), the send rate stayed at 126 Mbit/s, and the relay dropped 50997 and 50315 datagrams; the third dropped 2826 and settled at parity 0.103. The extra parity kept the 2 ms queue overflowing, and the controller never cut the rate: the loss stayed under its 10% limit, and a 2 ms queue cannot reach the 10 ms queue limit. FEC recovered the drops, so corrupted refreshes stayed at 0.08 to 0.11%. Three runs with parity at 0.1 right after them (`recheck-abrp01-padded`) dropped 31 or 32 datagrams. Load average at the start of these runs: 0.44 to 1.13.
 
 ### Natural frames
 
@@ -91,7 +94,7 @@ On `shallow-queue` each configuration lost the first keyframe of each eye, as in
 | | adaptive, parity 0.1 to 0.5 | 0.09 (0.06 to 0.11) | 9.3 | 0.3 | 0.3 | 916 | 50 | 0.103 | 6.48/7.86 |
 | `loss-1-bursts` | fixed | 2.46 (2.21 to 2.76) | 266 | 256.7 | 184.3 | 1576 | 50 | 0.103 | 6.49/7.86 |
 | | adaptive, parity 0.1 | 2.38 (2.21 to 2.67) | 257 | 248 | 181.3 | 1578 | 50 | 0.103 | 6.52/7.88 |
-| | adaptive, parity 0.1 to 0.5 | 1.90 (1.74 to 2.17) | 205 | 196.7 | 136.7 | 2002 | 48.7 | 0.123 | 6.43/7.89 |
+| | adaptive, parity 0.1 to 0.5 | 1.90 (1.74 to 2.17) | 205 | 196.7 | 136.7 | 2002 | 48.8 | 0.128 | 6.43/7.89 |
 | `bottleneck` | fixed | 0.10 (0.09 to 0.13) | 11.3 | 0 | 0 | 0 | 50 | 0.103 | 8.77/10.58 |
 | | adaptive, parity 0.1 | 0.12 (0.08 to 0.16) | 12.7 | 0 | 0 | 0 | 50 | 0.103 | 8.76/10.57 |
 | | adaptive, parity 0.1 to 0.5 | 0.10 (0.08 to 0.11) | 10.3 | 0 | 0 | 0 | 50 | 0.103 | 8.81/10.54 |
@@ -117,8 +120,8 @@ The first try, 12 ms for 100 ms, removed every queue cut on the Frame in three r
 
 ## Defaults
 
-- **Adaptive bitrate is the default.** On the loopback harness it cut padded `bottleneck` from 80.37 to 1.85%, and on every other profile its ranges overlapped those of a fixed bitrate or were lower, except in the first set of `clean` runs, which a second set did not repeat. On the Frame's Wi-Fi it cut the rate 0 to 2 times a minute, against 5 to 12 before, kept `hello_xr`'s own frames at 50 Mbit/s per eye, and missed frames did not differ measurably from a fixed bitrate.
-- **Parity follows the loss between 0.1 and 0.5 in adaptive mode** and stays at 0.1 in fixed mode. With adaptive bitrate, the wider bound cut natural `loss-1` from 0.34 to 0.09% and `loss-1-bursts` from 2.38 to 1.90% natural and 4.23 to 3.52% padded, and left `bottleneck` and `shallow-queue` within the range of parity 0.1. With a fixed bitrate it turned queue loss into more load in [phase2-transport.md](phase2-transport.md), so fixed mode keeps the least. The least stays at 0.1 rather than the 0.05 measured there, so no setting protects less than the old default.
+- **Adaptive bitrate is the default.** On the loopback harness, with parity at 0.1, it cut padded `bottleneck` from 80.37 to 1.81%, and on every other profile its ranges overlapped those of a fixed bitrate. On the Frame's Wi-Fi it cut the rate 0 to 2 times a minute, against 5 to 12 before, kept `hello_xr`'s own frames at 50 Mbit/s per eye, and missed frames did not differ measurably from a fixed bitrate.
+- **Parity stays at 0.1 in both modes.** With adaptive bitrate, a most of 0.5 cut natural `loss-1` from 0.34 to 0.09% and `loss-1-bursts` from 2.38 to 1.90% natural and 4.23 to 3.52% padded. On padded `shallow-queue` it turned the queue's loss into more parity and more loss, as it did with a fixed bitrate in [phase2-transport.md](phase2-transport.md), and in 2 of 6 runs stayed there for the whole minute at about 6% loss. A higher most needs the controller to react to loss that parity causes before it is the default.
 
 ## Not covered
 
