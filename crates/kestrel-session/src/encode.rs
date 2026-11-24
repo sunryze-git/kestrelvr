@@ -220,6 +220,8 @@ impl Worker {
                 eye: self.eye,
                 frame_index,
                 commit_ns: job.commit_ns,
+                display_ns: job.display_time_ns,
+                keyframe: frame.frame_type == FrameType::Idr,
                 encode_start_ns,
                 encode_end_ns,
                 send_done_ns: monotonic_ns(),

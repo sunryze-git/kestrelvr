@@ -7,7 +7,7 @@ use std::num::NonZeroI64;
 use std::time::{Duration, Instant};
 
 use common::{Link, bitstream, metadata, settings, wait_for, wait_for_frame};
-use kestrel_netsim::Impairment;
+use kestrel_netsim::{Impairment, Stall};
 use kestrel_proto::control::{Capabilities, CloseReason, Codec, CodecSet, FecSet, TrackingSet};
 use kestrel_proto::feedback::{DisplayTiming, FeedbackRecord, FrameTimes};
 use kestrel_proto::input::{Buttons, ControllerInput, Haptics, HeadPose, InputRecord};
@@ -242,6 +242,54 @@ fn unrecoverable_frame_requests_an_idr() {
 
     let frame = session.round_trip(Eye::Right, &metadata(2, true), &bitstream(50_000, 2));
     assert_eq!(frame.frame_index, lost + 1);
+}
+
+#[test]
+fn frames_a_stalled_link_releases_at_once_all_reach_a_slow_decoder() {
+    const FRAMES: u32 = 20;
+    let link = Link::new(17, |_| {});
+    let session = link.session();
+    let first = session.round_trip(Eye::Left, &metadata(0, true), &bitstream(10_000, 0));
+    // The frames sent during the stall, 14 at 90 Hz, arrive together.
+    link.udp.set_downstream(Impairment {
+        stall: Some(Stall {
+            period: Duration::from_secs(60),
+            length: Duration::from_millis(150),
+        }),
+        ..Impairment::default()
+    });
+    let server = &session.server;
+    let received = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for n in 1..=FRAMES {
+                let seed = u8::try_from(n).expect("few frames");
+                server
+                    .send_frame(
+                        Eye::Left,
+                        &metadata(i64::from(n), false),
+                        &bitstream(10_000, seed),
+                    )
+                    .expect("frame sent");
+                std::thread::sleep(Duration::from_micros(11_111));
+            }
+        });
+        let mut indexes = Vec::new();
+        while let Some(frame) = wait_for_frame(&session.receivers.left, Duration::from_millis(500))
+        {
+            indexes.push(frame.frame_index);
+            // A hardware decoder takes about this long per frame.
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        indexes
+    });
+    let expected: Vec<u32> = (1..=FRAMES).map(|n| first.frame_index + n).collect();
+    assert_eq!(received, expected);
+    let idr_requests = session
+        .events
+        .try_iter()
+        .filter(|event| matches!(event, ServerEvent::IdrRequested { .. }))
+        .count();
+    assert_eq!(idr_requests, 0);
 }
 
 #[test]

@@ -409,15 +409,11 @@ fn handle_event(event: &ServerEvent, state: &StreamState) {
             if let (Some(eye), Some(clock)) = (Eye::from_stream(times.stream), clock()) {
                 let client = client_times(times, clock);
                 let mut telemetry = state.telemetry();
-                if let (Some(commit_ns), Some(decoded_ns)) = (
-                    telemetry.commit_ns(eye, times.frame_index),
+                if let (Some(sent), Some(decoded_ns)) = (
+                    telemetry.sent_frame(eye, times.frame_index),
                     client.decode_end_ns,
                 ) {
-                    frame_pacer().record_decoded(
-                        eye,
-                        commit_ns.cast_signed(),
-                        decoded_ns.cast_signed(),
-                    );
+                    frame_pacer().record_decoded(eye, sent, decoded_ns.cast_signed());
                 }
                 telemetry.record_client(eye, times.frame_index, client);
             }

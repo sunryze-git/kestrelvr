@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use nix::sys::socket::{setsockopt, sockopt};
 
-use crate::Impairment;
+use crate::{Impairment, Stall};
 
 /// How often blocked threads check whether the proxy was dropped.
 const POLL: Duration = Duration::from_millis(20);
@@ -98,12 +98,12 @@ impl UdpProxy {
 
     /// Impairs datagrams from the client to the server.
     pub fn set_upstream(&self, impairment: Impairment) {
-        self.upstream.lock().impairment = impairment;
+        self.upstream.lock().impair(impairment);
     }
 
     /// Impairs datagrams from the server to the client.
     pub fn set_downstream(&self, impairment: Impairment) {
-        self.downstream.lock().impairment = impairment;
+        self.downstream.lock().impair(impairment);
     }
 
     /// Drops every datagram in both directions while `on` is set.
@@ -157,6 +157,8 @@ struct DirectionState {
     in_burst: bool,
     rng: fastrand::Rng,
     stats: Stats,
+    /// When `impairment` was set. Stalls are counted from here.
+    impaired_since: Instant,
 }
 
 impl Direction {
@@ -168,6 +170,7 @@ impl Direction {
             in_burst: false,
             rng: fastrand::Rng::with_seed(seed),
             stats: Stats::default(),
+            impaired_since: Instant::now(),
         }))
     }
 
@@ -177,14 +180,20 @@ impl Direction {
 }
 
 impl DirectionState {
-    /// Decides the fate of one datagram: where and after how long to send
-    /// it, or `None` to drop it.
-    fn admit(&mut self) -> Option<(SocketAddr, Duration)> {
+    fn impair(&mut self, impairment: Impairment) {
+        self.impairment = impairment;
+        self.impaired_since = Instant::now();
+    }
+
+    /// Decides the fate of one datagram arriving at `now`: where and after
+    /// how long to send it, or `None` to drop it.
+    fn admit(&mut self, now: Instant) -> Option<(SocketAddr, Duration)> {
         let Impairment {
             loss,
             burst,
             delay,
             jitter,
+            stall,
         } = self.impairment;
         let mut loss = loss;
         if let Some(burst) = burst {
@@ -205,9 +214,10 @@ impl DirectionState {
             Some(target) if !dropped => {
                 self.stats.forwarded += 1;
                 let jitter = u64::try_from(jitter.as_nanos()).unwrap_or(u64::MAX);
+                let held = stall.map_or(Duration::ZERO, |stall| self.held_for(stall, now));
                 Some((
                     target,
-                    delay + Duration::from_nanos(self.rng.u64(0..=jitter)),
+                    held + delay + Duration::from_nanos(self.rng.u64(0..=jitter)),
                 ))
             }
             _ => {
@@ -215,6 +225,19 @@ impl DirectionState {
                 None
             }
         }
+    }
+
+    /// How long a datagram arriving at `now` waits for the stall to end.
+    /// Every datagram held by one stall is due at the same instant, so they
+    /// leave in arrival order.
+    fn held_for(&self, stall: Stall, now: Instant) -> Duration {
+        let period = stall.period.as_nanos().max(1);
+        let phase = now
+            .saturating_duration_since(self.impaired_since)
+            .as_nanos()
+            % period;
+        let length = stall.length.as_nanos();
+        Duration::from_nanos(u64::try_from(length.saturating_sub(phase)).unwrap_or(u64::MAX))
     }
 }
 
@@ -229,11 +252,12 @@ fn receive(socket: &UdpSocket, direction: &Direction, queue: &Sender<Pending>, s
         let Ok(len) = socket.recv(&mut buf) else {
             continue;
         };
-        let Some((target, delay)) = direction.lock().admit() else {
+        let now = Instant::now();
+        let Some((target, delay)) = direction.lock().admit(now) else {
             continue;
         };
         sequence += 1;
-        let due = Instant::now() + delay;
+        let due = now + delay;
         if queue
             .send(Reverse((due, sequence, target, buf[..len].to_vec())))
             .is_err()

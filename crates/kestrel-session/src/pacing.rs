@@ -7,9 +7,21 @@ use std::ops::RangeInclusive;
 
 use kestrel_transport::Eye;
 
-/// Time between a frame's decode end and the latch it is meant for, on top
-/// of the estimated pipeline time.
-const MARGIN_NS: i64 = 1_000_000;
+/// Least time between a frame's decode end and the latch it is meant for,
+/// on top of the estimated pipeline time.
+const MIN_MARGIN_NS: i64 = 1_000_000;
+
+/// Most the margin grows to after late frames.
+const MAX_MARGIN_NS: i64 = 10_000_000;
+
+/// How much a late frame after an on-time one adds to the margin. A run of
+/// late frames, as a Wi-Fi stall makes, counts once.
+const LATE_STEP_NS: i64 = 2_000_000;
+
+/// Each frame on time takes this share of the margin above the minimum
+/// away: the extra margin halves in about 44 frames, half a second at
+/// 90 Hz.
+const MARGIN_DECAY_DIVISOR: i64 = 64;
 
 /// Commit to decode end of the later eye assumed before any frame has been
 /// measured.
@@ -18,8 +30,9 @@ const DEFAULT_PIPELINE_NS: i64 = 8_000_000;
 /// Measured frames the pipeline estimate is taken from: two seconds at 90 Hz.
 const PIPELINE_SAMPLES: usize = 180;
 
-/// The pipeline estimate is this percentile of the measured frames.
-const PIPELINE_PERCENTILE: usize = 99;
+/// The pipeline estimate is this percentile of the measured frames. Late
+/// frames above it raise the margin.
+const PIPELINE_PERCENTILE: usize = 90;
 
 /// Display timing records the latch offset is taken from: one second at
 /// 90 Hz.
@@ -56,6 +69,15 @@ pub struct HeadsetTiming {
     pub latch_ns: i64,
 }
 
+/// What the session sent for one frame, as the pacer needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SentFrame {
+    pub commit_ns: i64,
+    /// The display time the frame was rendered for, in server time.
+    pub display_ns: i64,
+    pub keyframe: bool,
+}
+
 /// What the compositor does next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FramePrediction {
@@ -77,10 +99,16 @@ pub struct FramePacer {
     grid: Option<HeadsetTiming>,
     /// Latch minus display time of recent records, newest last.
     latch_offsets: VecDeque<i64>,
-    /// Commit to decode end of the later eye of recent frames, newest last.
+    /// Commit to decode end of the later eye of recent frames without a
+    /// keyframe, newest last. Keyframes are larger and rare, so they would
+    /// raise the estimate for every other frame.
     pipeline: VecDeque<i64>,
     /// The same times in ascending order.
     pipeline_sorted: Vec<i64>,
+    /// Time kept between the estimated decode end and the latch.
+    margin_ns: i64,
+    /// Whether the last measured frame was decoded after its latch.
+    last_was_late: bool,
     pending: VecDeque<PendingFrame>,
     last_display_ns: Option<i64>,
     next_frame_id: i64,
@@ -88,7 +116,7 @@ pub struct FramePacer {
 
 #[derive(Debug, Clone, Copy)]
 struct PendingFrame {
-    commit_ns: i64,
+    sent: SentFrame,
     decode_end_ns: [Option<i64>; 2],
 }
 
@@ -101,6 +129,8 @@ impl FramePacer {
             latch_offsets: VecDeque::new(),
             pipeline: VecDeque::new(),
             pipeline_sorted: Vec::new(),
+            margin_ns: MIN_MARGIN_NS,
+            last_was_late: false,
             pending: VecDeque::new(),
             last_display_ns: None,
             next_frame_id: 0,
@@ -137,39 +167,63 @@ impl FramePacer {
         });
     }
 
-    /// Records when the client finished decoding `eye` of the frame
-    /// committed at `commit_ns`. Once both eyes are in, the later one gives
-    /// the frame's pipeline time.
-    pub fn record_decoded(&mut self, eye: Eye, commit_ns: i64, decode_end_ns: i64) {
+    /// Records when the client finished decoding `eye` of `sent`. Once both
+    /// eyes are in, the later one gives the frame's pipeline time, and
+    /// whether it was decoded before its latch adjusts the margin.
+    pub fn record_decoded(&mut self, eye: Eye, sent: SentFrame, decode_end_ns: i64) {
         let index = self
             .pending
             .iter()
-            .position(|frame| frame.commit_ns == commit_ns)
+            .position(|frame| frame.sent.commit_ns == sent.commit_ns)
             .unwrap_or_else(|| {
                 if self.pending.len() == PENDING_FRAMES {
                     self.pending.pop_front();
                 }
                 self.pending.push_back(PendingFrame {
-                    commit_ns,
+                    sent,
                     decode_end_ns: [None; 2],
                 });
                 self.pending.len() - 1
             });
         let frame = &mut self.pending[index];
+        frame.sent.keyframe |= sent.keyframe;
         frame.decode_end_ns[eye as usize] = Some(decode_end_ns);
         if let [Some(left), Some(right)] = frame.decode_end_ns {
+            let sent = frame.sent;
             self.pending.remove(index);
-            if self.pipeline.len() == PIPELINE_SAMPLES
-                && let Some(oldest) = self.pipeline.pop_front()
-            {
-                let at = self.pipeline_sorted.partition_point(|&time| time < oldest);
-                self.pipeline_sorted.remove(at);
+            if !sent.keyframe {
+                let decoded_ns = left.max(right);
+                self.measure(decoded_ns - sent.commit_ns);
+                if let Some(grid) = self.grid {
+                    let latch_ns = sent.display_ns + grid.latch_ns - grid.display_ns;
+                    self.adjust_margin(decoded_ns > latch_ns);
+                }
             }
-            let time_ns = left.max(right) - commit_ns;
-            self.pipeline.push_back(time_ns);
-            let at = self.pipeline_sorted.partition_point(|&time| time < time_ns);
-            self.pipeline_sorted.insert(at, time_ns);
         }
+    }
+
+    fn measure(&mut self, time_ns: i64) {
+        if self.pipeline.len() == PIPELINE_SAMPLES
+            && let Some(oldest) = self.pipeline.pop_front()
+        {
+            let at = self.pipeline_sorted.partition_point(|&time| time < oldest);
+            self.pipeline_sorted.remove(at);
+        }
+        self.pipeline.push_back(time_ns);
+        let at = self.pipeline_sorted.partition_point(|&time| time < time_ns);
+        self.pipeline_sorted.insert(at, time_ns);
+    }
+
+    /// Raises the margin when a frame misses its latch after one that did
+    /// not, and lets it decay back towards the minimum while frames are on
+    /// time.
+    fn adjust_margin(&mut self, late: bool) {
+        if late && !self.last_was_late {
+            self.margin_ns = (self.margin_ns + LATE_STEP_NS).min(MAX_MARGIN_NS);
+        } else if !late {
+            self.margin_ns -= (self.margin_ns - MIN_MARGIN_NS) / MARGIN_DECAY_DIVISOR;
+        }
+        self.last_was_late = late;
     }
 
     /// Time from commit to the latch the frame is meant for. Frames that
@@ -177,9 +231,9 @@ impl FramePacer {
     fn lead_ns(&self) -> i64 {
         let sorted = &self.pipeline_sorted;
         if sorted.is_empty() {
-            return DEFAULT_PIPELINE_NS + MARGIN_NS;
+            return DEFAULT_PIPELINE_NS + self.margin_ns;
         }
-        sorted[(sorted.len() - 1) * PIPELINE_PERCENTILE / 100] + MARGIN_NS
+        sorted[(sorted.len() - 1) * PIPELINE_PERCENTILE / 100] + self.margin_ns
     }
 
     /// The next frame after `now_ns`: the first display time of the grid
@@ -219,7 +273,7 @@ pub fn unpaced(now_ns: i64) -> FramePrediction {
     FramePrediction {
         frame_id: 0,
         wake_up_ns,
-        display_ns: wake_up_ns + DEFAULT_PIPELINE_NS + MARGIN_NS,
+        display_ns: wake_up_ns + DEFAULT_PIPELINE_NS + MIN_MARGIN_NS,
         period_ns: DEFAULT_PERIOD_NS,
     }
 }
@@ -263,12 +317,31 @@ mod tests {
         }
     }
 
+    /// A frame committed at `commit_ns` and rendered for 20 ms later.
+    fn sent(commit_ns: i64) -> SentFrame {
+        SentFrame {
+            commit_ns,
+            display_ns: commit_ns + 20 * MS,
+            keyframe: false,
+        }
+    }
+
     fn measure(pacer: &mut FramePacer, pipeline_ns: [i64; 2], frames: i64) {
         for frame in 0..frames {
             let commit_ns = frame * PERIOD;
-            pacer.record_decoded(Eye::Left, commit_ns, commit_ns + pipeline_ns[0]);
-            pacer.record_decoded(Eye::Right, commit_ns, commit_ns + pipeline_ns[1]);
+            pacer.record_decoded(Eye::Left, sent(commit_ns), commit_ns + pipeline_ns[0]);
+            pacer.record_decoded(Eye::Right, sent(commit_ns), commit_ns + pipeline_ns[1]);
         }
+    }
+
+    /// Records a frame whose later eye is decoded `late_ns` after the latch
+    /// of the display time it was rendered for.
+    fn decode_relative_to_latch(pacer: &mut FramePacer, commit_ns: i64, late_ns: i64) {
+        let frame = sent(commit_ns);
+        let grid = pacer.grid.expect("headset timing");
+        let latch_ns = frame.display_ns + grid.latch_ns - grid.display_ns;
+        pacer.record_decoded(Eye::Left, frame, latch_ns - 2 * MS);
+        pacer.record_decoded(Eye::Right, frame, latch_ns + late_ns);
     }
 
     #[test]
@@ -279,7 +352,7 @@ mod tests {
         assert_eq!(first.period_ns, 13_888_888);
         assert_eq!(
             first.wake_up_ns,
-            first.display_ns - DEFAULT_PIPELINE_NS - MARGIN_NS
+            first.display_ns - DEFAULT_PIPELINE_NS - MIN_MARGIN_NS
         );
         assert!(first.wake_up_ns >= 1_000 * MS);
         let second = pacer.predict(first.wake_up_ns + 3 * MS);
@@ -300,26 +373,79 @@ mod tests {
     }
 
     #[test]
-    fn the_estimate_covers_slow_frames() {
+    fn the_estimate_covers_all_but_the_slowest_tenth() {
         let mut pacer = FramePacer::new();
-        measure(&mut pacer, [4 * MS, 5 * MS], 170);
-        measure(&mut pacer, [4 * MS, 7 * MS], 10);
-        assert_eq!(pacer.lead_ns(), 7 * MS + MARGIN_NS);
+        measure(&mut pacer, [4 * MS, 5 * MS], 165);
+        measure(&mut pacer, [4 * MS, 9 * MS], 15);
+        assert_eq!(pacer.lead_ns(), 5 * MS + MIN_MARGIN_NS);
+        measure(&mut pacer, [4 * MS, 7 * MS], 20);
+        assert_eq!(pacer.lead_ns(), 7 * MS + MIN_MARGIN_NS);
         // Slow frames leave the window.
         measure(&mut pacer, [4 * MS, 5 * MS], 180);
-        assert_eq!(pacer.lead_ns(), 5 * MS + MARGIN_NS);
+        assert_eq!(pacer.lead_ns(), 5 * MS + MIN_MARGIN_NS);
+    }
+
+    #[test]
+    fn keyframes_are_not_measured() {
+        let mut pacer = FramePacer::new();
+        measure(&mut pacer, [4 * MS, 5 * MS], 10);
+        let keyframe = SentFrame {
+            keyframe: true,
+            ..sent(10 * PERIOD)
+        };
+        // One eye's keyframe makes the whole frame a keyframe.
+        pacer.record_decoded(Eye::Left, sent(10 * PERIOD), 10 * PERIOD + 30 * MS);
+        pacer.record_decoded(Eye::Right, keyframe, 10 * PERIOD + 30 * MS);
+        assert_eq!(pacer.pipeline.len(), 10);
+        assert_eq!(pacer.lead_ns(), 5 * MS + MIN_MARGIN_NS);
+    }
+
+    #[test]
+    fn a_run_of_late_frames_raises_the_margin_once_and_it_decays() {
+        let mut pacer = FramePacer::new();
+        pacer.set_headset_timing(headset(0, -2 * MS), 0);
+        decode_relative_to_latch(&mut pacer, 0, 3 * MS);
+        assert_eq!(pacer.margin_ns, MIN_MARGIN_NS + LATE_STEP_NS);
+        for frame in 1..5 {
+            decode_relative_to_latch(&mut pacer, frame * PERIOD, 3 * MS);
+        }
+        assert_eq!(pacer.margin_ns, MIN_MARGIN_NS + LATE_STEP_NS);
+        // A frame decoded right at the latch is on time.
+        decode_relative_to_latch(&mut pacer, 5 * PERIOD, 0);
+        assert!(pacer.margin_ns < MIN_MARGIN_NS + LATE_STEP_NS);
+        decode_relative_to_latch(&mut pacer, 6 * PERIOD, MS);
+        assert!(pacer.margin_ns > MIN_MARGIN_NS + LATE_STEP_NS);
+        for frame in 7..507 {
+            decode_relative_to_latch(&mut pacer, frame * PERIOD, -MS);
+        }
+        assert!(pacer.margin_ns < MIN_MARGIN_NS + MS / 100);
+        assert!(pacer.margin_ns >= MIN_MARGIN_NS);
+    }
+
+    #[test]
+    fn the_margin_stops_growing_at_its_maximum() {
+        let mut pacer = FramePacer::new();
+        pacer.set_headset_timing(headset(0, 0), 0);
+        for frame in 0..40 {
+            let late_ns = if frame % 2 == 0 { MS } else { -MS };
+            decode_relative_to_latch(&mut pacer, frame * PERIOD, late_ns);
+        }
+        assert_eq!(
+            pacer.margin_ns,
+            MAX_MARGIN_NS - (MAX_MARGIN_NS - MIN_MARGIN_NS) / 64
+        );
     }
 
     #[test]
     fn frames_with_one_eye_missing_are_not_measured() {
         let mut pacer = FramePacer::new();
         for frame in 0..20 {
-            pacer.record_decoded(Eye::Left, frame * PERIOD, frame * PERIOD + 2 * MS);
+            pacer.record_decoded(Eye::Left, sent(frame * PERIOD), frame * PERIOD + 2 * MS);
         }
-        assert_eq!(pacer.lead_ns(), DEFAULT_PIPELINE_NS + MARGIN_NS);
+        assert_eq!(pacer.lead_ns(), DEFAULT_PIPELINE_NS + MIN_MARGIN_NS);
         assert_eq!(pacer.pending.len(), PENDING_FRAMES);
-        pacer.record_decoded(Eye::Right, 19 * PERIOD, 19 * PERIOD + 3 * MS);
-        assert_eq!(pacer.lead_ns(), 3 * MS + MARGIN_NS);
+        pacer.record_decoded(Eye::Right, sent(19 * PERIOD), 19 * PERIOD + 3 * MS);
+        assert_eq!(pacer.lead_ns(), 3 * MS + MIN_MARGIN_NS);
     }
 
     #[test]
@@ -426,10 +552,10 @@ mod tests {
         let mut pacer = FramePacer::new();
         for (frame, pipeline_ns) in (0..).zip([5, 1, 9, 3]) {
             let commit_ns = frame * PERIOD;
-            pacer.record_decoded(Eye::Left, commit_ns, commit_ns + pipeline_ns * MS);
-            pacer.record_decoded(Eye::Right, commit_ns, commit_ns + pipeline_ns * MS);
+            pacer.record_decoded(Eye::Left, sent(commit_ns), commit_ns + pipeline_ns * MS);
+            pacer.record_decoded(Eye::Right, sent(commit_ns), commit_ns + pipeline_ns * MS);
         }
         assert_eq!(pacer.pipeline_sorted, [MS, 3 * MS, 5 * MS, 9 * MS]);
-        assert_eq!(pacer.lead_ns(), 5 * MS + MARGIN_NS);
+        assert_eq!(pacer.lead_ns(), 5 * MS + MIN_MARGIN_NS);
     }
 }

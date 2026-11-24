@@ -6,6 +6,8 @@ use std::time::Duration;
 use kestrel_transport::Eye;
 use tracing::info;
 
+use crate::pacing::SentFrame;
+
 /// How often the summary is logged.
 const REPORT_INTERVAL_NS: u64 = 5_000_000_000;
 
@@ -24,6 +26,9 @@ pub struct EyeFrame {
     pub frame_index: u32,
     /// Monado handed the frame to the session.
     pub commit_ns: u64,
+    /// The display time the app rendered the frame for.
+    pub display_ns: u64,
+    pub keyframe: bool,
     pub encode_start_ns: u64,
     pub encode_end_ns: u64,
     /// The last datagram of the frame was sent.
@@ -60,8 +65,8 @@ pub struct Telemetry {
     decode: Vec<u64>,
     commit_to_decoded: Vec<u64>,
     commit_to_presented: Vec<u64>,
-    /// Frame index and commit time of recently sent frames, a ring per eye.
-    sent: [[Option<(u32, u64)>; SENT_FRAMES]; 2],
+    /// Recently sent frames by frame index, a ring per eye.
+    sent: [[Option<(u32, SentFrame)>; SENT_FRAMES]; 2],
 }
 
 impl Telemetry {
@@ -103,8 +108,14 @@ impl Telemetry {
         self.commit_to_sent
             .push(frame.send_done_ns.saturating_sub(frame.commit_ns));
 
-        self.sent[eye][frame.frame_index as usize % SENT_FRAMES] =
-            Some((frame.frame_index, frame.commit_ns));
+        self.sent[eye][frame.frame_index as usize % SENT_FRAMES] = Some((
+            frame.frame_index,
+            SentFrame {
+                commit_ns: frame.commit_ns.cast_signed(),
+                display_ns: frame.display_ns.cast_signed(),
+                keyframe: frame.keyframe,
+            },
+        ));
     }
 
     /// Records the client's stage times for a frame, from its feedback.
@@ -129,13 +140,17 @@ impl Telemetry {
         }
     }
 
-    /// When the frame of `eye` with `frame_index` was committed, if it was
-    /// sent recently.
+    /// The frame of `eye` with `frame_index`, if it was sent recently.
     #[must_use]
-    pub fn commit_ns(&self, eye: Eye, frame_index: u32) -> Option<u64> {
+    pub fn sent_frame(&self, eye: Eye, frame_index: u32) -> Option<SentFrame> {
         self.sent[eye as usize][frame_index as usize % SENT_FRAMES]
             .filter(|(index, _)| *index == frame_index)
-            .map(|(_, commit_ns)| commit_ns)
+            .map(|(_, frame)| frame)
+    }
+
+    fn commit_ns(&self, eye: Eye, frame_index: u32) -> Option<u64> {
+        self.sent_frame(eye, frame_index)
+            .map(|frame| frame.commit_ns.cast_unsigned())
     }
 
     /// Logs the summary and starts a new window once five seconds have
@@ -232,6 +247,8 @@ mod tests {
             eye,
             frame_index,
             commit_ns,
+            display_ns: commit_ns + 20_000_000,
+            keyframe: false,
             encode_start_ns: commit_ns + 100_000,
             encode_end_ns: commit_ns + 2_000_000,
             send_done_ns: commit_ns + 2_500_000,

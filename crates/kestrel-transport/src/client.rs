@@ -42,8 +42,10 @@ const RETRY_INTERVAL: Duration = Duration::from_millis(250);
 const POLL: Duration = Duration::from_millis(50);
 
 /// Reassembled frames waiting for the app, per eye. A frame that finds the
-/// queue full is dropped and the eye waits for a keyframe.
-const FRAME_QUEUE: usize = 4;
+/// queue full is dropped and the eye waits for a keyframe. A Wi-Fi link
+/// that stalls delivers the frames it held back at once, 15 after a 170 ms
+/// stall at 90 Hz, and each of them is needed to decode the next.
+const FRAME_QUEUE: usize = 32;
 
 /// Events queued for the application before new ones are dropped.
 const EVENT_QUEUE: usize = 1024;
@@ -375,6 +377,8 @@ struct ActiveLink {
     sealer: Arc<DatagramSealer>,
     /// The first datagram key of the server's direction.
     datagram_s2c: Key,
+    /// The server sends each frame's shards in order (protocol 1.1).
+    shards_in_order: bool,
 }
 
 /// A connection that reached `SessionAccept`.
@@ -696,6 +700,7 @@ impl ClientCore {
                 keys.datagram_c2s.clone(),
             )),
             datagram_s2c: keys.datagram_s2c.clone(),
+            shards_in_order: welcome.version.minor >= 1,
         });
         let settings = match self.next_message(&link_events, deadline) {
             Ok(ControlMessage::Settings(settings)) if is_complete(&settings) => settings,
@@ -820,16 +825,17 @@ struct DatagramReceiver<'a> {
 
 impl DatagramReceiver<'_> {
     fn receive(&mut self, datagram: &mut [u8], from: SocketAddr, at: (Instant, i64)) {
-        let Some((server_udp, epoch, new_key)) = self.core.link().as_ref().map(|active| {
-            let new_key = (active.epoch != self.epoch).then(|| active.datagram_s2c.clone());
-            (active.server_udp, active.epoch, new_key)
+        let Some((server_udp, epoch, new_link)) = self.core.link().as_ref().map(|active| {
+            let new_link = (active.epoch != self.epoch)
+                .then(|| (active.datagram_s2c.clone(), active.shards_in_order));
+            (active.server_udp, active.epoch, new_link)
         }) else {
             return;
         };
-        if let Some(key) = new_key {
+        if let Some((key, shards_in_order)) = new_link {
             self.epoch = epoch;
             self.opener = Some(DatagramOpener::new(Direction::ServerToClient, key));
-            self.reassembler.reset();
+            self.reassembler.reset(shards_in_order);
             self.loss = LossTracker::new();
             self.samples.clear();
         }
