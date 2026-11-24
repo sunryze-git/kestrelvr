@@ -10,7 +10,6 @@
 //! after.
 
 use std::io::Cursor;
-use std::ptr::NonNull;
 use std::time::Duration;
 
 use ash::vk::{self, TaggedStructure as _};
@@ -18,6 +17,7 @@ use kestrel_decode::{DRM_FORMAT_MOD_LINEAR, DecodedFrame, FrameStorage, Nv12Plan
 
 use super::gpu::Gpu;
 use super::import::{self, Imports};
+use super::memory::{self, HostBuffer, ReadBack};
 use super::sink::EyeImage;
 use super::{Call as _, Error};
 
@@ -95,10 +95,7 @@ struct Texture {
     image: vk::Image,
     image_memory: vk::DeviceMemory,
     view: vk::ImageView,
-    staging: vk::Buffer,
-    staging_memory: vk::DeviceMemory,
-    mapped: NonNull<u8>,
-    staging_len: usize,
+    staging: HostBuffer,
     /// Where the staged chroma plane starts.
     chroma_offset: u64,
     /// Row lengths of the staged luma and chroma planes, in texels.
@@ -331,9 +328,11 @@ impl Renderer {
         }
         let images = read_backs.map(|buffers| {
             let images = drawn.as_ref().ok().map(|()| {
-                buffers
-                    .each_ref()
-                    .map(|buffer| buffer.image(self.target_format))
+                buffers.each_ref().map(|buffer| {
+                    // SAFETY: the draw and its copies finished.
+                    let rgba = unsafe { buffer.srgb_rgba(self.target_format) };
+                    eye_image(buffer.extent(), &rgba)
+                })
             });
             for buffer in buffers {
                 buffer.destroy(&self.device);
@@ -477,7 +476,7 @@ impl Renderer {
         };
         let current = self.textures[eye]
             .as_ref()
-            .map(|texture| (texture.frame_id, texture.extent, texture.staging_len));
+            .map(|texture| (texture.frame_id, texture.extent, texture.staging.len()));
         if !picture.is_new
             && current.is_some_and(|(id, size, _)| id == frame.frame_id && size == extent)
         {
@@ -574,87 +573,13 @@ impl Renderer {
 
     /// Host-visible buffers for copies of both targets.
     fn read_back_buffers(&self, targets: [Target; 2]) -> Result<[ReadBack; 2], Error> {
-        let first = ReadBack::new(self, targets[0].extent)?;
-        match ReadBack::new(self, targets[1].extent) {
+        let new =
+            |target: Target| ReadBack::new(&self.device, &self.memory_properties, target.extent);
+        let first = new(targets[0])?;
+        match new(targets[1]) {
             Ok(second) => Ok([first, second]),
             Err(error) => {
                 first.destroy(&self.device);
-                Err(error)
-            }
-        }
-    }
-
-    fn memory_type(
-        &self,
-        requirements: &vk::MemoryRequirements,
-        flags: vk::MemoryPropertyFlags,
-    ) -> Result<u32, Error> {
-        let properties = &self.memory_properties;
-        (0..properties.memory_type_count)
-            .find(|&index| {
-                requirements.memory_type_bits & (1 << index) != 0
-                    && properties.memory_types[index as usize]
-                        .property_flags
-                        .contains(flags)
-            })
-            .ok_or_else(|| Error::Unsupported(format!("the GPU has no {flags:?} memory")))
-    }
-
-    fn allocate(
-        &self,
-        requirements: &vk::MemoryRequirements,
-        flags: vk::MemoryPropertyFlags,
-    ) -> Result<vk::DeviceMemory, Error> {
-        let info = vk::MemoryAllocateInfo::default()
-            .allocation_size(requirements.size)
-            .memory_type_index(self.memory_type(requirements, flags)?);
-        // SAFETY: `info` is valid.
-        unsafe { self.device.allocate_memory(&info, None) }.call("vkAllocateMemory")
-    }
-
-    /// A host-visible buffer of `len` bytes, mapped for its whole life.
-    fn mapped_buffer(
-        &self,
-        len: usize,
-        usage: vk::BufferUsageFlags,
-    ) -> Result<(vk::Buffer, vk::DeviceMemory, NonNull<u8>), Error> {
-        let device = &self.device;
-        let info = vk::BufferCreateInfo::default()
-            .size(len as u64)
-            .usage(usage)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        // SAFETY: `info` is valid.
-        let buffer = unsafe { device.create_buffer(&info, None) }.call("vkCreateBuffer")?;
-        let memory = (|| {
-            // SAFETY: `buffer` is valid.
-            let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
-            let memory = self.allocate(
-                &requirements,
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            )?;
-            // SAFETY: the memory fits the buffer and is not bound or mapped yet.
-            let mapped = unsafe {
-                device.bind_buffer_memory(buffer, memory, 0).and_then(|()| {
-                    device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
-                })
-            };
-            match mapped.call("vkMapMemory") {
-                Ok(pointer) => Ok((
-                    memory,
-                    NonNull::new(pointer.cast()).expect("vkMapMemory returns a pointer"),
-                )),
-                Err(error) => {
-                    // SAFETY: nothing uses the memory.
-                    unsafe { device.free_memory(memory, None) };
-                    Err(error)
-                }
-            }
-        })();
-        match memory {
-            Ok((memory, mapped)) => Ok((buffer, memory, mapped)),
-            Err(error) => {
-                // SAFETY: nothing uses the buffer.
-                unsafe { device.destroy_buffer(buffer, None) };
                 Err(error)
             }
         }
@@ -696,8 +621,12 @@ impl Drop for Renderer {
 impl Texture {
     fn new(renderer: &Renderer, extent: vk::Extent2D, staging_len: usize) -> Result<Self, Error> {
         let device = &renderer.device;
-        let (staging, staging_memory, mapped) =
-            renderer.mapped_buffer(staging_len, vk::BufferUsageFlags::TRANSFER_SRC)?;
+        let staging = HostBuffer::new(
+            device,
+            &renderer.memory_properties,
+            staging_len,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+        )?;
         let mut texture = Self {
             frame_id: 0,
             extent,
@@ -705,9 +634,6 @@ impl Texture {
             image_memory: vk::DeviceMemory::null(),
             view: vk::ImageView::null(),
             staging,
-            staging_memory,
-            mapped,
-            staging_len,
             chroma_offset: 0,
             row_lengths: [0; 2],
         };
@@ -728,8 +654,12 @@ impl Texture {
                 unsafe { device.create_image(&image_info, None) }.call("vkCreateImage")?;
             // SAFETY: the image is valid.
             let requirements = unsafe { device.get_image_memory_requirements(texture.image) };
-            texture.image_memory =
-                renderer.allocate(&requirements, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+            texture.image_memory = memory::allocate(
+                device,
+                &renderer.memory_properties,
+                &requirements,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )?;
             // SAFETY: the memory fits the image and is not bound.
             unsafe { device.bind_image_memory(texture.image, texture.image_memory, 0) }
                 .call("vkBindImageMemory")?;
@@ -758,11 +688,9 @@ impl Texture {
     /// Copies `planes` of frame `frame_id` into the staging buffer.
     fn stage(&mut self, frame_id: u64, planes: &Nv12Planes) {
         let (chroma_offset, len) = staging_layout(planes);
-        assert!(len <= self.staging_len, "the staging buffer is too small");
-        // SAFETY: the mapping is `staging_len` bytes long, and the GPU is idle, so nothing else
-        // reads or writes it.
-        let staging =
-            unsafe { std::slice::from_raw_parts_mut(self.mapped.as_ptr(), self.staging_len) };
+        assert!(len <= self.staging.len(), "the staging buffer is too small");
+        // SAFETY: the GPU is idle, so nothing else reads or writes the buffer.
+        let staging = unsafe { self.staging.bytes_mut() };
         staging[..planes.y.len()].copy_from_slice(&planes.y);
         staging[chroma_offset..len].copy_from_slice(&planes.uv);
         self.frame_id = frame_id;
@@ -831,7 +759,7 @@ impl Texture {
             );
             device.cmd_copy_buffer_to_image(
                 command_buffer,
-                self.staging,
+                self.staging.buffer(),
                 self.image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &regions,
@@ -844,172 +772,28 @@ impl Texture {
     }
 
     fn destroy(self, device: &ash::Device) {
-        // SAFETY: no submitted work uses the texture; null handles are ignored, and freeing
-        // mapped memory unmaps it.
+        // SAFETY: no submitted work uses the texture; null handles are ignored.
         unsafe {
             device.destroy_image_view(self.view, None);
             device.destroy_image(self.image, None);
             device.free_memory(self.image_memory, None);
-            device.destroy_buffer(self.staging, None);
-            device.free_memory(self.staging_memory, None);
         }
+        self.staging.destroy(device);
     }
 }
 
-/// A host-visible copy of one target.
-struct ReadBack {
-    buffer: vk::Buffer,
-    memory: vk::DeviceMemory,
-    mapped: NonNull<u8>,
-    extent: vk::Extent2D,
-}
-
-impl ReadBack {
-    fn new(renderer: &Renderer, extent: vk::Extent2D) -> Result<Self, Error> {
-        let len = extent.width as usize * extent.height as usize * 4;
-        let (buffer, memory, mapped) =
-            renderer.mapped_buffer(len, vk::BufferUsageFlags::TRANSFER_DST)?;
-        Ok(Self {
-            buffer,
-            memory,
-            mapped,
-            extent,
-        })
+/// An eye's read back as 8-bit sRGB-encoded RGB.
+fn eye_image(extent: vk::Extent2D, rgba: &[u8]) -> EyeImage {
+    EyeImage {
+        width: extent.width,
+        height: extent.height,
+        rgb: rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|&[red, green, blue, _]| [red, green, blue])
+            .collect(),
     }
-
-    /// # Safety
-    ///
-    /// `command_buffer` must be recording, after the commands that draw `target`.
-    unsafe fn record_copy(
-        &self,
-        device: &ash::Device,
-        command_buffer: vk::CommandBuffer,
-        target: Target,
-    ) {
-        let barrier = |src_stage, src_access, dst_stage, dst_access, old, new| {
-            vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(src_stage)
-                .src_access_mask(src_access)
-                .dst_stage_mask(dst_stage)
-                .dst_access_mask(dst_access)
-                .old_layout(old)
-                .new_layout(new)
-                .image(target.image)
-                .subresource_range(color_range())
-        };
-        let to_transfer = barrier(
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            vk::PipelineStageFlags2::COPY,
-            vk::AccessFlags2::TRANSFER_READ,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-        );
-        let to_attachment = barrier(
-            vk::PipelineStageFlags2::COPY,
-            vk::AccessFlags2::NONE,
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-        );
-        let host_read = vk::BufferMemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::COPY)
-            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
-            .dst_access_mask(vk::AccessFlags2::HOST_READ)
-            .buffer(self.buffer)
-            .size(vk::WHOLE_SIZE);
-        let region = vk::BufferImageCopy::default()
-            .image_subresource(vk::ImageSubresourceLayers {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                mip_level: 0,
-                base_array_layer: 0,
-                layer_count: 1,
-            })
-            .image_extent(target.extent.into());
-        // SAFETY: the caller guarantees the command buffer is recording; the buffer holds the
-        // whole image.
-        unsafe {
-            device.cmd_pipeline_barrier2(
-                command_buffer,
-                &vk::DependencyInfo::default().image_memory_barriers(&[to_transfer]),
-            );
-            device.cmd_copy_image_to_buffer(
-                command_buffer,
-                target.image,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                self.buffer,
-                &[region],
-            );
-            device.cmd_pipeline_barrier2(
-                command_buffer,
-                &vk::DependencyInfo::default()
-                    .image_memory_barriers(&[to_attachment])
-                    .buffer_memory_barriers(&[host_read]),
-            );
-        }
-    }
-
-    /// The copied pixels as 8-bit sRGB-encoded RGB. Call only after the copy
-    /// finished.
-    fn image(&self, format: vk::Format) -> EyeImage {
-        let len = self.extent.width as usize * self.extent.height as usize * 4;
-        // SAFETY: the mapping holds `len` bytes, which the finished copy wrote.
-        let pixels = unsafe { std::slice::from_raw_parts(self.mapped.as_ptr(), len) };
-        EyeImage {
-            width: self.extent.width,
-            height: self.extent.height,
-            rgb: srgb_rgb(format, pixels),
-        }
-    }
-
-    fn destroy(self, device: &ash::Device) {
-        // SAFETY: the copy finished or was never submitted; freeing mapped memory unmaps it.
-        unsafe {
-            device.destroy_buffer(self.buffer, None);
-            device.free_memory(self.memory, None);
-        }
-    }
-}
-
-/// Converts 4-byte pixels of a swapchain `format` to sRGB-encoded RGB.
-fn srgb_rgb(format: vk::Format, pixels: &[u8]) -> Vec<u8> {
-    let bgr = matches!(
-        format,
-        vk::Format::B8G8R8A8_SRGB | vk::Format::B8G8R8A8_UNORM
-    );
-    let linear = matches!(
-        format,
-        vk::Format::R8G8B8A8_UNORM | vk::Format::B8G8R8A8_UNORM
-    );
-    let encode = |value: u8| {
-        if !linear {
-            return value;
-        }
-        let linear = f32::from(value) / 255.0;
-        let srgb = if linear <= 0.003_130_8 {
-            12.92 * linear
-        } else {
-            1.055 * linear.powf(1.0 / 2.4) - 0.055
-        };
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "the value is rounded and clamped to 0..=255 first"
-        )]
-        let byte = (srgb * 255.0).round().clamp(0.0, 255.0) as u8;
-        byte
-    };
-    pixels
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .flat_map(|&[first, g, third, _]| {
-            let [r, b] = if bgr { [third, first] } else { [first, third] };
-            [encode(r), encode(g), encode(b)]
-        })
-        .collect()
 }
 
 /// Swapchain formats the renderer draws into, in order of preference. The
@@ -1234,23 +1018,6 @@ mod tests {
     }
 
     #[test]
-    fn swapchain_pixels_become_srgb_rgb() {
-        let pixels = [10, 20, 30, 255, 0, 255, 128, 255];
-        assert_eq!(
-            srgb_rgb(vk::Format::R8G8B8A8_SRGB, &pixels),
-            [10, 20, 30, 0, 255, 128]
-        );
-        assert_eq!(
-            srgb_rgb(vk::Format::B8G8R8A8_SRGB, &pixels),
-            [30, 20, 10, 128, 255, 0]
-        );
-        assert_eq!(
-            srgb_rgb(vk::Format::R8G8B8A8_UNORM, &pixels),
-            [56, 79, 96, 0, 255, 188]
-        );
-    }
-
-    #[test]
     fn planes_must_cover_the_picture() {
         let planes = Nv12Planes {
             y: vec![0; 64 * 32],
@@ -1344,9 +1111,13 @@ mod tests {
             unsafe {
                 let image = device.create_image(&info, None).expect("vkCreateImage");
                 let requirements = device.get_image_memory_requirements(image);
-                let memory = renderer
-                    .allocate(&requirements, vk::MemoryPropertyFlags::DEVICE_LOCAL)
-                    .expect("vkAllocateMemory");
+                let memory = memory::allocate(
+                    device,
+                    &renderer.memory_properties,
+                    &requirements,
+                    vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                )
+                .expect("vkAllocateMemory");
                 device
                     .bind_image_memory(image, memory, 0)
                     .expect("vkBindImageMemory");
@@ -1472,13 +1243,12 @@ mod tests {
             unsafe {
                 let buffer = device.create_buffer(&info, None).expect("vkCreateBuffer");
                 let requirements = device.get_buffer_memory_requirements(buffer);
-                let memory_type = renderer
-                    .memory_type(
-                        &requirements,
-                        vk::MemoryPropertyFlags::HOST_VISIBLE
-                            | vk::MemoryPropertyFlags::HOST_COHERENT,
-                    )
-                    .expect("host-visible memory");
+                let memory_type = memory::memory_type(
+                    &renderer.memory_properties,
+                    &requirements,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                )
+                .expect("host-visible memory");
                 let mut export = vk::ExportMemoryAllocateInfo::default()
                     .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
                 let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);

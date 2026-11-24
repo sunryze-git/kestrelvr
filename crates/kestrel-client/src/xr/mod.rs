@@ -11,6 +11,7 @@ mod gpu;
 mod headset;
 mod import;
 mod input;
+mod memory;
 mod renderer;
 mod sink;
 
