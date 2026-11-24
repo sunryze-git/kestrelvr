@@ -85,12 +85,24 @@ pub struct DisplayTiming {
     pub latch_time: i64,
 }
 
+/// When the headset plays one sample of
+/// [`StreamId::AUDIO_OUTPUT`], from protocol minor version 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AudioPlayback {
+    /// The sample's position in the stream, as in
+    /// [`AudioHeader::timestamp`](crate::datagram::AudioHeader::timestamp).
+    pub timestamp: u32,
+    /// When the headset's audio output plays it, as `XrTime`.
+    pub played: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FeedbackRecord {
     Loss(LossReport),
     ReceiveTimes(Vec<ReceiveSample>),
     FrameTimes(FrameTimes),
     DisplayTiming(DisplayTiming),
+    AudioPlayback(AudioPlayback),
 }
 
 impl FeedbackRecord {
@@ -98,6 +110,7 @@ impl FeedbackRecord {
     const RECEIVE_TIMES: u16 = 2;
     const FRAME_TIMES: u16 = 3;
     const DISPLAY_TIMING: u16 = 4;
+    const AUDIO_PLAYBACK: u16 = 5;
 
     /// Appends the record.
     ///
@@ -128,6 +141,10 @@ impl FeedbackRecord {
                 out.put_i64(timing.predicted_display_time);
                 out.put_i64(timing.predicted_display_period_ns);
                 out.put_i64(timing.latch_time);
+            }),
+            Self::AudioPlayback(playback) => put_record(out, Self::AUDIO_PLAYBACK, |out| {
+                out.put_u32(playback.timestamp);
+                out.put_i64(playback.played);
             }),
         }
     }
@@ -182,6 +199,10 @@ impl FeedbackRecord {
                 predicted_display_time: reader.i64()?,
                 predicted_display_period_ns: reader.i64()?,
                 latch_time: reader.i64()?,
+            }),
+            Self::AUDIO_PLAYBACK => Self::AudioPlayback(AudioPlayback {
+                timestamp: reader.u32()?,
+                played: reader.i64()?,
             }),
             _ => return Ok(None),
         }))
@@ -241,6 +262,9 @@ mod tests {
                     })
                 }
             ),
+            (any::<u32>(), any::<i64>()).prop_map(|(timestamp, played)| {
+                FeedbackRecord::AudioPlayback(AudioPlayback { timestamp, played })
+            }),
         ]
     }
 
@@ -310,6 +334,16 @@ mod tests {
     }
 
     #[test]
+    fn audio_playback_layout() {
+        let out = encode_all(&[FeedbackRecord::AudioPlayback(AudioPlayback {
+            timestamp: 0x0403_0201,
+            played: -1,
+        })]);
+        assert_eq!(out[..8], [5, 0, 12, 0, 1, 2, 3, 4]);
+        assert_eq!(out[8..], [0xff; 8]);
+    }
+
+    #[test]
     fn partial_receive_sample_is_rejected() {
         let mut out = Vec::new();
         put_record(&mut out, FeedbackRecord::RECEIVE_TIMES, |out| {
@@ -335,7 +369,7 @@ mod tests {
         #[test]
         fn unknown_tags_are_skipped(
             records in proptest::collection::vec(record(), 1..4),
-            tag in 5u16..,
+            tag in 6u16..,
             value in proptest::collection::vec(any::<u8>(), 0..32),
         ) {
             let mut out = Vec::new();

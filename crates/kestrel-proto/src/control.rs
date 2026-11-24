@@ -72,6 +72,14 @@ bitflags! {
         const CONTROLLER_INPUT = 1 << 1;
         const HAPTICS = 1 << 2;
     }
+
+    /// Audio streams, from protocol minor version 1.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct AudioSet: u32 {
+        /// The server streams what the PC plays for the headset on
+        /// [`StreamId::AUDIO_OUTPUT`].
+        const OUTPUT = 1 << 0;
+    }
 }
 
 macro_rules! flags_field {
@@ -88,7 +96,7 @@ macro_rules! flags_field {
     )*};
 }
 
-flags_field!(CodecSet, FecSet, TrackingSet);
+flags_field!(CodecSet, FecSet, TrackingSet, AudioSet);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Codec {
@@ -133,6 +141,7 @@ pub struct Capabilities {
     pub codecs: CodecSet,
     pub fec: FecSet,
     pub tracking: TrackingSet,
+    pub audio: AudioSet,
 }
 
 impl Capabilities {
@@ -146,20 +155,28 @@ impl Capabilities {
             codecs: self.codecs & other.codecs,
             fec: self.fec & other.fec,
             tracking: self.tracking & other.tracking,
+            audio: self.audio & other.audio,
         }
     }
 
-    fn write(&self, fields: &mut FieldWriter<'_>) -> Result<(), EncodeError> {
+    /// Writes the sets, the audio set under `audio_tag` and only when it is
+    /// not empty, so a peer without audio sends what minor version 0 sent.
+    fn write(&self, fields: &mut FieldWriter<'_>, audio_tag: u16) -> Result<(), EncodeError> {
         fields.put(Self::CODECS, &self.codecs)?;
         fields.put(Self::FEC, &self.fec)?;
-        fields.put(Self::TRACKING, &self.tracking)
+        fields.put(Self::TRACKING, &self.tracking)?;
+        fields.put_opt(
+            audio_tag,
+            Some(&self.audio).filter(|audio| !audio.is_empty()),
+        )
     }
 
-    fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError> {
+    fn read(fields: &FieldReader<'_>, audio_tag: u16) -> Result<Self, DecodeError> {
         Ok(Self {
             codecs: fields.required(Self::CODECS)?,
             fec: fields.required(Self::FEC)?,
             tracking: fields.required(Self::TRACKING)?,
+            audio: fields.optional(audio_tag)?.unwrap_or_else(AudioSet::empty),
         })
     }
 }
@@ -370,10 +387,14 @@ trait Body: Sized {
     fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError>;
 }
 
+impl Hello {
+    const AUDIO: u16 = 8;
+}
+
 impl Body for Hello {
     fn write(&self, fields: &mut FieldWriter<'_>) -> Result<(), EncodeError> {
         fields.put(1, &self.version)?;
-        self.capabilities.write(fields)?;
+        self.capabilities.write(fields, Self::AUDIO)?;
         fields.put_opt(5, self.device_name.as_ref())?;
         fields.put(6, &self.view_size)?;
         fields.put(7, &self.refresh_rates_millihertz)?;
@@ -383,7 +404,7 @@ impl Body for Hello {
     fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError> {
         Ok(Self {
             version: fields.required(1)?,
-            capabilities: Capabilities::read(fields)?,
+            capabilities: Capabilities::read(fields, Self::AUDIO)?,
             device_name: fields.optional(5)?,
             view_size: fields.required(6)?,
             refresh_rates_millihertz: fields.required(7)?,
@@ -392,17 +413,21 @@ impl Body for Hello {
     }
 }
 
+impl Welcome {
+    const AUDIO: u16 = 6;
+}
+
 impl Body for Welcome {
     fn write(&self, fields: &mut FieldWriter<'_>) -> Result<(), EncodeError> {
         fields.put(1, &self.version)?;
-        self.capabilities.write(fields)?;
+        self.capabilities.write(fields, Self::AUDIO)?;
         fields.put_opt(5, self.server_name.as_ref())
     }
 
     fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError> {
         Ok(Self {
             version: fields.required(1)?,
-            capabilities: Capabilities::read(fields)?,
+            capabilities: Capabilities::read(fields, Self::AUDIO)?,
             server_name: fields.optional(5)?,
         })
     }
@@ -834,13 +859,14 @@ mod tests {
     }
 
     fn capabilities() -> impl Strategy<Value = Capabilities> {
-        (any::<u32>(), any::<u32>(), any::<u32>()).prop_map(|(codecs, fec, tracking)| {
-            Capabilities {
+        (any::<u32>(), any::<u32>(), any::<u32>(), any::<u32>()).prop_map(
+            |(codecs, fec, tracking, audio)| Capabilities {
                 codecs: CodecSet::from_bits_retain(codecs),
                 fec: FecSet::from_bits_retain(fec),
                 tracking: TrackingSet::from_bits_retain(tracking),
-            }
-        })
+                audio: AudioSet::from_bits_retain(audio),
+            },
+        )
     }
 
     fn bytes() -> impl Strategy<Value = Vec<u8>> {
@@ -978,6 +1004,7 @@ mod tests {
                 codecs: CodecSet::H264 | CodecSet::H265,
                 fec: FecSet::empty(),
                 tracking: TrackingSet::HAPTICS,
+                audio: AudioSet::empty(),
             },
             device_name: None,
             view_size: ViewSize {
@@ -999,6 +1026,38 @@ mod tests {
             8, 0, 4, 0, 0xde, 0x28, 0x00, 0x00,
         ];
         assert_eq!(encode(&hello), expected);
+    }
+
+    #[test]
+    fn audio_set_is_field_8_of_hello_and_6_of_welcome() {
+        let capabilities = Capabilities {
+            codecs: CodecSet::H265,
+            fec: FecSet::empty(),
+            tracking: TrackingSet::empty(),
+            audio: AudioSet::OUTPUT,
+        };
+        let hello = encode(&ControlMessage::Hello(Hello {
+            version: ProtocolVersion::CURRENT,
+            capabilities,
+            device_name: None,
+            view_size: ViewSize {
+                width: 2,
+                height: 2,
+            },
+            refresh_rates_millihertz: Vec::new(),
+        }));
+        let welcome = encode(&ControlMessage::Welcome(Welcome {
+            version: ProtocolVersion::CURRENT,
+            capabilities,
+            server_name: None,
+        }));
+        let has_record = |frame: &[u8], tag: u8| {
+            frame
+                .windows(8)
+                .any(|record| record == [tag, 0, 4, 0, 1, 0, 0, 0])
+        };
+        assert!(has_record(&hello, 8));
+        assert!(has_record(&welcome, 6));
     }
 
     #[test]

@@ -160,7 +160,13 @@ fn presents_the_stream_through_openxr() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_kestrel-client"))
         .env("KESTREL_CONFIG_DIR", dirs[1].path())
         .arg(address.to_string())
-        .args(["--openxr", "--frames", &FRAMES.to_string(), "--snapshot"])
+        .args([
+            "--openxr",
+            "--no-audio",
+            "--frames",
+            &FRAMES.to_string(),
+            "--snapshot",
+        ])
         .arg(&snapshots)
         .env("XDG_RUNTIME_DIR", &monado.runtime_dir)
         .env("XR_RUNTIME_JSON", &monado.manifest)

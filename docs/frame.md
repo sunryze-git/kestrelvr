@@ -10,7 +10,9 @@ nix develop --command cargo xtask frame-build
 
 The first run downloads the pinned SDK sysroot (775 MB, 2.5 GB unpacked) from `repo.steampowered.com` into `target/steamrt4-sdk-arm64/`, checks its SHA-256 and unpacks it. Later runs reuse it. The command builds `kestrel-client-linux` with only its `v4l2` feature, so the client decodes with the Frame's V4L2 decoder and leaves out the default FFmpeg decoder, which the SLR4 lacks. It prints the path of each binary, currently `target/aarch64-unknown-linux-gnu/release/kestrel-probe` and `target/aarch64-unknown-linux-gnu/release/kestrel-client`.
 
-Outside the Nix shell, the build needs `curl`, `sha256sum`, `tar`, an unwrapped `clang`, `ld.lld` and the `aarch64-unknown-linux-gnu` Rust target. Set `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER` if `clang` on `PATH` is a wrapper that adds host library paths, as the Nix one does.
+The client's audio ([audio.md](audio.md)) adds two native parts. libopus is compiled from source with CMake and the sysroot's `clang` and linked statically. The PipeWire bindings are generated with bindgen from the sysroot's headers, found with `pkg-config` in the sysroot, and the client links the sysroot's `libpipewire-0.3.so.0` dynamically; SLR4 ships it (1.4.2). `cargo xtask` sets the target's `CC`, `AR`, `CFLAGS`, bindgen and `pkg-config` variables for this.
+
+Outside the Nix shell, the build needs `curl`, `sha256sum`, `tar`, `cmake`, `pkg-config`, `ar`, an unwrapped `clang` with libclang, `ld.lld` and the `aarch64-unknown-linux-gnu` Rust target. Set `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER` if `clang` on `PATH` is a wrapper that adds host library paths, as the Nix one does; the build also uses it as the C compiler and as bindgen's `clang`.
 
 ### Sysroot instead of the SDK container
 
@@ -32,6 +34,8 @@ From a terminal, pair once and then run a frame check against `kestrel-session` 
 ~/.local/share/Steam/steamapps/common/SteamLinuxRuntime_4-arm64/run -- \
   ./kestrel-client 192.168.1.20:9770 --openxr --frames 900 --snapshot snap --stats-json stats.jsonl
 ```
+
+The client plays the server's audio on the Frame's default output through PipeWire, which SLR4 makes reachable inside the container ([client.md](client.md#audio)); `--no-audio` turns it off.
 
 On SteamOS 0.5.10 with SteamVR running and the headset not worn, the client decoded every frame of both eyes on the hardware at 1.2 ms median, but the OpenXR session stayed `SYNCHRONIZED` and SteamVR asked for no frame to be rendered, so nothing was shown and no snapshot was saved ([results/frame-client.md](results/frame-client.md)). In later runs the session reached `VISIBLE` and `FOCUSED` and frames ended with a projection layer ([results/phase1-frame.md](results/phase1-frame.md)). SteamVR ignores controller vibrations while the session is not focused ([results/frame-controllers.md](results/frame-controllers.md)).
 

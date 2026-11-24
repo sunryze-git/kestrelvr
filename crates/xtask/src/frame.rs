@@ -20,6 +20,8 @@ const SYSROOT_ARCHIVE: &str = "com.valvesoftware.SteamRuntime.Sdk-arm64-steamrt4
 const SYSROOT_SHA256: &str = "3062a5a92c920e37bdcba9817a2b23a25d7da3f711a3e05ecbb51da091912657";
 const TARGET: &str = "aarch64-unknown-linux-gnu";
 const LINKER_VAR: &str = "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER";
+/// Where the sysroot keeps arm64 libraries and their pkg-config files.
+const LIBRARY_DIR: &str = "usr/lib/aarch64-linux-gnu";
 /// Packages and the binaries they build.
 const PACKAGES: [(&str, &str); 2] = [
     ("kestrel-probe", "kestrel-probe"),
@@ -98,9 +100,37 @@ fn cargo(target_dir: &Path) -> Result<Command> {
 
     let mut cargo = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     cargo.env("CARGO_ENCODED_RUSTFLAGS", rustflags);
-    if env::var_os(LINKER_VAR).is_none() {
-        cargo.env(LINKER_VAR, "clang");
-    }
+    let linker = env::var_os(LINKER_VAR).unwrap_or_else(|| "clang".into());
+    cargo.env(LINKER_VAR, &linker);
+
+    // kestrel-audio's build scripts: libopus is compiled from source, and
+    // PipeWire's bindings are generated from the sysroot's headers and link
+    // its libpipewire, which the Steam Linux Runtime ships.
+    let compile_flags = format!("--target=aarch64-linux-gnu --sysroot={sysroot}");
+    let pkg_config_dirs =
+        format!("{sysroot}/{LIBRARY_DIR}/pkgconfig:{sysroot}/usr/share/pkgconfig");
+    cargo
+        .env("CC_aarch64_unknown_linux_gnu", &linker)
+        .env("AR_aarch64_unknown_linux_gnu", "ar")
+        .env("CFLAGS_aarch64_unknown_linux_gnu", &compile_flags)
+        .env(
+            "BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_gnu",
+            &compile_flags,
+        )
+        // bindgen asks this clang for its default include paths, which must
+        // be the sysroot's, not those a wrapper adds.
+        .env("CLANG_PATH", &linker)
+        .env("PKG_CONFIG_ALLOW_CROSS_aarch64_unknown_linux_gnu", "1")
+        .env("PKG_CONFIG_SYSROOT_DIR_aarch64_unknown_linux_gnu", sysroot)
+        .env(
+            "PKG_CONFIG_LIBDIR_aarch64_unknown_linux_gnu",
+            &pkg_config_dirs,
+        )
+        // Replaces the host's search path, which the Nix shell sets.
+        .env(
+            "PKG_CONFIG_PATH_aarch64_unknown_linux_gnu",
+            &pkg_config_dirs,
+        );
     Ok(cargo)
 }
 

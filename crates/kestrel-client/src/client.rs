@@ -6,11 +6,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use kestrel_decode::{DecodeError, Decoder};
 use kestrel_proto::control::{Codec, Settings};
-use kestrel_proto::feedback::DisplayTiming;
+use kestrel_proto::feedback::{AudioPlayback, DisplayTiming};
 use kestrel_proto::input::InputRecord;
 use kestrel_transport::{
-    ClientConfig, ClientEvent, CloseCause, Eye, PairingCode, ReassemblyStats, ReceivedFrame,
-    SessionInfo,
+    AudioPacket, ClientConfig, ClientEvent, CloseCause, Eye, PairingCode, ReassemblyStats,
+    ReceivedFrame, SessionInfo,
 };
 
 use crate::error::Error;
@@ -63,6 +63,28 @@ pub struct Client {
     decoder_failure: Option<(Eye, DecodeError)>,
     records: Vec<FrameRecord>,
     input: Vec<InputRecord>,
+    audio: Option<Receiver<AudioPacket>>,
+}
+
+/// The audio output stream of a [`Client`], for the platform's audio
+/// output to play on its own thread.
+#[derive(Debug)]
+pub struct AudioLink {
+    /// Packets in the order they arrived.
+    pub packets: Receiver<AudioPacket>,
+    transport: Arc<kestrel_transport::Client>,
+}
+
+impl AudioLink {
+    /// Tells the server when the headset plays a sample, for its latency
+    /// measurement.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the client has stopped or the datagram cannot be sent.
+    pub fn send_playback(&self, playback: AudioPlayback) -> Result<(), Error> {
+        Ok(self.transport.send_audio_playback(playback)?)
+    }
 }
 
 #[derive(Debug)]
@@ -109,6 +131,17 @@ impl Client {
             decoder_failure: None,
             records: Vec::new(),
             input: Vec::new(),
+            audio: Some(receivers.audio),
+        })
+    }
+
+    /// The audio output stream, once. Packets arrive only when the
+    /// capabilities in the config include audio output and the server
+    /// agrees.
+    pub fn take_audio(&mut self) -> Option<AudioLink> {
+        self.audio.take().map(|packets| AudioLink {
+            packets,
+            transport: Arc::clone(&self.transport),
         })
     }
 

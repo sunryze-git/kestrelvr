@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use kestrel_proto::control::{
-    BitrateMode, Capabilities, Codec, CodecSet, FecSet, Settings, TrackingSet,
+    AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, Settings, TrackingSet,
 };
 use kestrel_proto::frame::{FrameFlags, FrameMetadata};
 use kestrel_proto::{Fov, Pose, ViewSize};
@@ -28,6 +28,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         codecs: CodecSet::H265,
         fec: FecSet::REED_SOLOMON_GF16,
         tracking: TrackingSet::all(),
+        audio: AudioSet::empty(),
     };
     let dir = tempfile::tempdir()?;
     let server_keys = ServerKeys::open(&dir.path().join("server"))?;

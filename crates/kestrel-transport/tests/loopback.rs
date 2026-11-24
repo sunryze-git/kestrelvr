@@ -8,12 +8,15 @@ use std::time::{Duration, Instant};
 
 use common::{Link, bitstream, metadata, settings, wait_for, wait_for_frame};
 use kestrel_netsim::{Impairment, Stall};
-use kestrel_proto::control::{Capabilities, CloseReason, Codec, CodecSet, FecSet, TrackingSet};
-use kestrel_proto::feedback::{DisplayTiming, FeedbackRecord, FrameTimes};
+use kestrel_proto::control::{
+    AudioSet, Capabilities, CloseReason, Codec, CodecSet, FecSet, TrackingSet,
+};
+use kestrel_proto::feedback::{AudioPlayback, DisplayTiming, FeedbackRecord, FrameTimes};
 use kestrel_proto::input::{Buttons, ControllerInput, Haptics, HeadPose, InputRecord};
 use kestrel_proto::{Hand, Pose, PoseFlags, Velocity};
 use kestrel_transport::{
-    ClientEvent, CloseCause, Error, Eye, ReassemblyStats, ServerEvent, XrClock, monotonic_ns,
+    AudioPacket, ClientEvent, CloseCause, Error, Eye, ReassemblyStats, ServerEvent, XrClock,
+    monotonic_ns,
 };
 
 #[test]
@@ -25,6 +28,7 @@ fn handshake_negotiates_capabilities_and_delivers_settings() {
         codecs: CodecSet::H265,
         fec: FecSet::REED_SOLOMON_GF16,
         tracking: TrackingSet::CONTROLLER_POSE | TrackingSet::CONTROLLER_INPUT,
+        audio: AudioSet::OUTPUT,
     };
     assert_eq!(incoming.capabilities(), both);
     assert_eq!(
@@ -599,6 +603,67 @@ fn input_feedback_and_haptics_cross_the_link() {
         _ => None,
     });
     assert_eq!(requested, (Eye::Right, None));
+}
+
+#[test]
+fn audio_and_playback_reports_cross_the_link() {
+    let link = Link::new(16, |_| {});
+    let session = link.session();
+    for sequence in 0..20 {
+        let seed = u8::try_from(sequence).expect("few packets");
+        let sent = AudioPacket {
+            sequence: (u32::MAX - 10).wrapping_add(sequence),
+            timestamp: sequence.wrapping_mul(480),
+            opus: bitstream(100 + usize::from(seed), seed),
+        };
+        session
+            .server
+            .send_audio(sent.sequence, sent.timestamp, &sent.opus)
+            .expect("audio sent");
+        let received = session
+            .receivers
+            .audio
+            .recv_timeout(common::TIMEOUT)
+            .expect("audio arrives");
+        assert_eq!(received, sent);
+    }
+
+    let playback = AudioPlayback {
+        timestamp: 960,
+        played: 1_234_567,
+    };
+    session
+        .client
+        .send_audio_playback(playback)
+        .expect("playback report sent");
+    let received = wait_for(
+        &session.events,
+        "the playback report",
+        |event| match event {
+            ServerEvent::Feedback(FeedbackRecord::AudioPlayback(playback)) => Some(playback),
+            _ => None,
+        },
+    );
+    assert_eq!(received, playback);
+}
+
+#[test]
+fn audio_needs_the_headsets_agreement() {
+    let link = Link::new(17, |_| {});
+    let mut config = link.client_config();
+    config.capabilities.audio = AudioSet::empty();
+    let session = common::start_session(&link.server, link.connect(config));
+    assert!(
+        !session
+            .server
+            .capabilities()
+            .audio
+            .contains(AudioSet::OUTPUT)
+    );
+    assert!(matches!(
+        session.server.send_audio(0, 0, &[0; 10]),
+        Err(Error::AudioNotAgreed)
+    ));
 }
 
 #[test]

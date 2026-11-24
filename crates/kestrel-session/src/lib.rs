@@ -19,6 +19,7 @@ use tracing::level_filters::LevelFilter;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
+mod audio;
 pub mod controller;
 mod encode;
 mod pacing;
@@ -27,6 +28,7 @@ mod stream;
 pub mod telemetry;
 pub mod vulkan;
 
+use audio::AudioOutput;
 use controller::Controllers;
 use encode::EyeEncoders;
 use pacing::FramePacer;
@@ -285,12 +287,18 @@ struct Session {
     encoders: Option<EyeEncoders>,
     vulkan: Option<Vulkan>,
     stream: Arc<Stream>,
+    /// The PipeWire sink, removed when the session ends.
+    _audio: Option<AudioOutput>,
 }
 
 fn start_session() -> Result<ffi::StreamConfig> {
     init_logging();
     guarded(|| {
-        let stream = Stream::start(stream::bind()?, &START_CANCELLED, stop_monado)?;
+        let audio = AudioOutput::start()
+            .inspect_err(|error| warn!("audio output is off: {error:#}"))
+            .ok();
+        let server = stream::bind(AudioOutput::capabilities(audio.as_ref()))?;
+        let stream = Stream::start(server, &START_CANCELLED, stop_monado)?;
         let config = stream.config();
         let stream = Arc::new(stream);
         *STREAM.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&stream);
@@ -299,6 +307,7 @@ fn start_session() -> Result<ffi::StreamConfig> {
             encoders: None,
             vulkan: None,
             stream,
+            _audio: audio,
         });
         Ok(config)
     })

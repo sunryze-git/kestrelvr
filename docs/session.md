@@ -4,7 +4,7 @@
 
 ## Startup
 
-1. Monado's `ipc_server_main` calls `xrt_instance_create`, which calls `start_session`. The Rust core opens the key store ([security.md](security.md), "Keys on disk"), listens on `--listen` or `KESTREL_LISTEN` (default `0.0.0.0:9770`, `kestrel_proto::DEFAULT_PORT`) and blocks until a headset starts a session. The stream is H.265 at the eye size from the headset's `Hello` rounded down to even numbers (1832x1920 if it reports none), 90 Hz and a fixed 50 Mbit/s per eye.
+1. Monado's `ipc_server_main` calls `xrt_instance_create`, which calls `start_session`. The Rust core creates the "KestrelVR headset" PipeWire sink ([Audio](#audio)), opens the key store ([security.md](security.md), "Keys on disk"), listens on `--listen` or `KESTREL_LISTEN` (default `0.0.0.0:9770`, `kestrel_proto::DEFAULT_PORT`) and blocks until a headset starts a session. The stream is H.265 at the eye size from the headset's `Hello` rounded down to even numbers (1832x1920 if it reports none), 90 Hz and a fixed 50 Mbit/s per eye.
 2. `create_system` builds the HMD with that eye size and refresh rate, named after the headset ([What apps see](#what-apps-see)), a left and a right controller (`controller.cpp`), and the system compositor: Monado's `comp_multi` on top of `kestrel::create_system_compositor` (`compositor.cpp`), a `comp_base` target.
 3. The compositor calls `create_vulkan_device`. Rust creates a Vulkan 1.3 instance and device with `ash` (`vulkan.rs`) on a GPU with a graphics and compute family and an H.265 encode family, with the extensions Monado's compositor helpers load by their KHR names. C++ passes the handles to `vk_init_from_given` and calls `start_encoders` with the main queue's mutex, which becomes the encoders' `QueueLock`.
 4. Monado creates its IPC socket, `$XDG_RUNTIME_DIR/kestrel_comp_ipc`, and apps can connect. The socket path must stay under 108 bytes.
@@ -22,6 +22,8 @@ The compositor offers apps only the colour formats the encoder reads (8-bit RGBA
 | Waiter, one per app | `comp_multi` | Waits for the app's GPU work before its layers reach `layer_commit` |
 | `kestrel-encode-left`, `kestrel-encode-right` | Rust core | Encode one eye, report that the GPU is done with the image, send the frame |
 | `kestrel-events` | Rust core | Applies transport events |
+| `kestrel-audio-sink` and PipeWire's data thread | `kestrel-audio` | The sink's main loop, and handing each quantum to `kestrel-audio` |
+| `kestrel-audio` | Rust core | Encodes the sink's audio and sends it |
 | Accept, UDP receive, timer, control | `kestrel-transport` | The network session |
 
 ## Frame path
@@ -44,6 +46,7 @@ A `hello_xr` run with the Khronos validation layer and synchronization validatio
 
 - Head poses are converted to server time with the clock sync offset and go into the pose history with the velocities whose valid flags are set; samples before the first clock sync are dropped. `predicted_head_motion` interpolates poses and velocities within the history. Past the newest sample it extrapolates for at most 50 ms with that sample's velocities, and estimates a velocity the headset did not report from the two newest samples. Monado's space relations carry the reported velocities with their valid bits. Before any sample the head stands still at 1.6 m.
 - Controller poses and buttons are converted to server time the same way and kept per hand ([Controllers](#controllers)).
+- Audio playback reports go into the telemetry as `audio_latency` ([Audio](#audio)).
 - `IdrRequested` makes that eye's next frame an IDR picture; `Resumed` does so for both eyes.
 - `LinkLost` pauses encoding: `submit_frame` returns at once until `Resumed`.
 - `FrameTimes` feedback goes into the telemetry and, with the frame's commit time, into the pacer. `DisplayTiming` feedback goes into the pacer.
@@ -85,6 +88,12 @@ With `RUST_LOG=kestrel_session::stream=debug` the session logs each change of a 
 
 When another headset replaces the first, the session keeps the first one's name and vendor id, as it keeps its eye size. `hello_xr` against a session streaming to the Frame logs `System Properties: Name=SteamVR/OpenXR : cv VendorId=10462`.
 
+## Audio
+
+At startup the session creates a PipeWire sink, "KestrelVR headset" (node `kestrelvr.headset`), with `kestrel-audio`'s `VirtualSink` ([audio.md](audio.md)). It stays until the session ends, through lost links and resumes, and PipeWire removes it with the process. If PipeWire is not running, the session logs `audio output is off` and offers headsets no audio set. The sink does not become the default output; play into it by choosing it in the desktop's sound settings, or with `pw-play --target kestrelvr.headset`.
+
+The `kestrel-audio` thread takes each quantum the sink receives. While the headset's link is up and it agreed to audio output, the thread encodes the quantum into 10 ms Opus packets and sends them with `ServerSession::send_audio`. Otherwise it skips the samples, so the timestamps keep counting time. The sink's callback copies each quantum into one of 64 buffers allocated at start and queues it without allocating or logging; a quantum that finds none free is dropped in the same way, and the thread logs the gap in capture times it leaves. The thread keeps the capture time of the last 500 packets to match the headset's playback reports. The CMake build links libpipewire-0.3, which it finds with pkg-config.
+
 ## Stopping
 
 `main.cpp` blocks SIGTERM and SIGINT in every thread before Monado starts, and its signal thread takes them with `sigwait`, so Monado's own handlers never run. While `start_session` waits for a headset, a signal makes it give up within 0.5 s: Monado logs the failed start and the process exits with status 0. Once Monado's main loop runs, a signal calls `ipc_server_stop`, and Monado asks the apps to exit, destroys the compositor and removes its IPC socket. Further signals while it stops change nothing.
@@ -99,7 +108,7 @@ nix develop --command cargo run --release -p kestrel-client-linux -- 127.0.0.1:9
 nix develop --command env XR_RUNTIME_JSON=$PWD/build/session/openxr_kestrel-dev.json hello_xr -g Vulkan2 -ff Hmd -vc Stereo
 ```
 
-Monado is built without libbsd, so it writes no pid file. A second session in the same `$XDG_RUNTIME_DIR` fails only once its headset connects, when it cannot bind `kestrel_comp_ipc` (`Address already in use`). A session killed with SIGKILL leaves that socket behind; delete it before the next start. `--snapshot` saves the last decoded image of each eye as `left.ppm` and `right.ppm`. `hello_xr` quits on any input or EOF on stdin, so a scripted run keeps its stdin open, as in [spikes/monado.md](spikes/monado.md). Without `--frames`, the client streams until it is stopped.
+libpipewire finds the PipeWire socket in `$XDG_RUNTIME_DIR`. A session started with another `XDG_RUNTIME_DIR`, to keep its IPC socket apart, needs `PIPEWIRE_RUNTIME_DIR=/run/user/$UID` for its sink. Monado is built without libbsd, so it writes no pid file. A second session in the same `$XDG_RUNTIME_DIR` fails only once its headset connects, when it cannot bind `kestrel_comp_ipc` (`Address already in use`). A session killed with SIGKILL leaves that socket behind; delete it before the next start. `--snapshot` saves the last decoded image of each eye as `left.ppm` and `right.ppm`. `hello_xr` quits on any input or EOF on stdin, so a scripted run keeps its stdin open, as in [spikes/monado.md](spikes/monado.md). Without `--frames`, the client streams until it is stopped.
 
 | Flag | Environment | Effect |
 |---|---|---|
@@ -137,8 +146,9 @@ Every 5 s the session logs p50 and p99 in milliseconds of each stage, frames per
 | `decode` | Client decode start | Client decode end |
 | `commit_to_decoded` | `submit_frame` called | Client decode end |
 | `commit_to_presented` | `submit_frame` called | Client composited the frame |
+| `audio_latency` | The sink received a sample | The headset played it, from its playback reports, about one a second |
 
-Client times are converted with the clock sync offset. Windows without frames are not logged.
+`audio_packets` counts the audio packets sent in the window. Client times are converted with the clock sync offset. Windows without frames or audio are not logged.
 
 ## Measurements
 
@@ -172,4 +182,5 @@ One 30 s run: `hello_xr` against the session, and `kestrel-client --headless --m
 - `SettingsRequested` and bitrate changes while streaming.
 - The controllers have no `XR_EXT_palm_pose` or grip surface pose.
 - After `Error::Timeout` the encoder's GPU work may still read the image, but `layer_commit` releases it anyway.
+- The sink is not made the default output while a headset streams ([audio.md](audio.md#pipewire)), and there is no microphone source.
 - A session serves one headset at a time and stops when the headset sends `Close` or the grace period runs out. `kestrel-server` spawning sessions and owning the listening sockets is not done.

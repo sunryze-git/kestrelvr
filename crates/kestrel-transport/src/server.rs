@@ -15,10 +15,10 @@ use std::time::{Duration, Instant};
 use kestrel_fec::Encoder;
 use kestrel_proto::clock::ClockSync;
 use kestrel_proto::control::{
-    AuthMessage, Capabilities, CloseReason, CodecSet, ControlMessage, FecSet, Hello, PairStart,
-    ProtocolVersion, SessionAccept, SessionRequest, SessionToken, Settings, Welcome,
+    AudioSet, AuthMessage, Capabilities, CloseReason, CodecSet, ControlMessage, FecSet, Hello,
+    PairStart, ProtocolVersion, SessionAccept, SessionRequest, SessionToken, Settings, Welcome,
 };
-use kestrel_proto::datagram::{Header, ShardHeader, StreamId, TAG_LEN};
+use kestrel_proto::datagram::{AudioHeader, Header, ShardHeader, StreamId, TAG_LEN};
 use kestrel_proto::feedback::{self, FeedbackRecord};
 use kestrel_proto::frame::{FrameFlags, FrameMetadata, FramePayload};
 use kestrel_proto::input::{self, Haptics, InputRecord};
@@ -486,6 +486,37 @@ impl ServerSession {
         })
     }
 
+    /// Sends one packet of the audio output stream: 10 ms of Opus in two
+    /// channels at 48 kHz (protocol.md section 5.4). Dropped while the link
+    /// is lost.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the session has ended, the client did not agree to audio
+    /// output, or the datagram cannot be sent.
+    pub fn send_audio(&self, sequence: u32, timestamp: u32, opus: &[u8]) -> Result<(), Error> {
+        let session = &self.core;
+        if !session.capabilities.audio.contains(AudioSet::OUTPUT) {
+            return Err(Error::AudioNotAgreed);
+        }
+        let Some((to, sealer)) = session.client_udp()? else {
+            return Ok(());
+        };
+        let reserved = sealer.reserve().map_err(|_| Error::CountersExhausted)?;
+        let mut datagram = Vec::with_capacity(usize::from(AudioHeader::LEN) + opus.len() + TAG_LEN);
+        AudioHeader {
+            stream: StreamId::AUDIO_OUTPUT,
+            counter: reserved.counter,
+            sequence,
+            timestamp,
+        }
+        .encode(&mut datagram);
+        datagram.extend_from_slice(opus);
+        reserved.seal(&mut datagram, usize::from(AudioHeader::LEN));
+        session.server.udp.send_to(&datagram, to)?;
+        Ok(())
+    }
+
     /// Tells the client which settings are now in effect. Fields left out
     /// are unchanged.
     ///
@@ -913,7 +944,7 @@ impl SessionCore {
         };
         let (header, payload) = match opened {
             Ok((Header::Message(header), payload)) => (header, payload),
-            Ok((Header::Media(_), _)) => return,
+            Ok((Header::Media(_) | Header::Audio(_), _)) => return,
             Err(Dropped::TooManyFailures) => {
                 tracing::warn!("too many datagrams from the client failed to decrypt");
                 if let LinkState::Connected { link, .. } = &*self.state() {

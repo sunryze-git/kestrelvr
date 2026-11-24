@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use ash::vk;
 use kestrel_encode::{Device, Encoder, FrameType};
 use kestrel_proto::control::{
-    BitrateMode, Capabilities, Codec, CodecSet, FecSet, Settings, TrackingSet,
+    AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, Settings, TrackingSet,
 };
 use kestrel_proto::frame::{FrameFlags, FrameMetadata};
 use kestrel_proto::input::{Haptics, InputRecord};
@@ -160,6 +160,7 @@ impl TestServer {
                 codecs: CodecSet::H265,
                 fec: FecSet::REED_SOLOMON_GF16,
                 tracking: TrackingSet::CONTROLLER_POSE | TrackingSet::HAPTICS,
+                audio: AudioSet::empty(),
             },
             config.keys.clone(),
         );

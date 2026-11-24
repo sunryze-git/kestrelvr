@@ -65,6 +65,10 @@ corrosion_import_crate(
     CRATES kestrel-session
 )
 corrosion_add_cxxbridge(kestrel-session-bridge CRATE kestrel_session FILES lib.rs)
+# The Rust core's audio sink links libpipewire dynamically, and a Rust
+# static library does not carry its dynamic libraries.
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3)
 
 add_executable(kestrel-session main.cpp instance.cpp hmd.cpp controller.cpp compositor.cpp)
 target_compile_options(kestrel-session PRIVATE -Wall -Wextra -Werror)
@@ -72,6 +76,7 @@ target_link_libraries(
     kestrel-session
     PRIVATE
         kestrel-session-bridge
+        PkgConfig::PIPEWIRE
         aux_os
         aux_util
         aux_vk

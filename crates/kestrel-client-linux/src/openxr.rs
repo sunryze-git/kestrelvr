@@ -10,10 +10,11 @@ use kestrel_client::{DecoderFactory, EyeView, FrameSink, FrameTiming, SinkError}
 use kestrel_proto::control::{Capabilities, CodecSet, FecSet};
 use kestrel_transport::Eye;
 
+use crate::audio::Audio;
 use crate::console::{self, Snapshot};
 use crate::snapshot;
 use crate::telemetry::Telemetry;
-use crate::{Args, client_config, connect};
+use crate::{Args, client_config, connect, play};
 
 /// Saves the images the sink drew into its swapchains.
 struct CapturingSink<'a> {
@@ -71,6 +72,7 @@ pub fn run(
         capture: args.snapshot.is_some(),
     })
     .context("cannot start the OpenXR session")?;
+    let audio = args.audio();
     let mut config = client_config(
         args,
         server,
@@ -78,6 +80,7 @@ pub fn run(
             codecs,
             fec: FecSet::REED_SOLOMON_GF16,
             tracking: headset.tracking(),
+            audio: Audio::capabilities(audio.as_ref()),
         },
         headset.view_size(),
         headset.refresh_rates_millihertz().to_vec(),
@@ -85,7 +88,8 @@ pub fn run(
     config.device_name = Some(headset.system_name().to_owned());
     config.vendor_id = Some(headset.vendor_id());
     config.clock = headset.clock();
-    let client = connect(config, decoders)?;
+    let mut client = connect(config, decoders)?;
+    play(audio, &mut client, headset.clock());
 
     let mut sink = CapturingSink {
         sink: &mut headset.sink,

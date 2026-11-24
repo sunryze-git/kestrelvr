@@ -42,7 +42,7 @@ use std::time::Duration;
 use kestrel_proto::control::Settings;
 use kestrel_proto::datagram::StreamId;
 
-pub use client::{Client, ClientConfig, ClientEvent, ClientReceivers, SessionInfo};
+pub use client::{AudioPacket, Client, ClientConfig, ClientEvent, ClientReceivers, SessionInfo};
 pub use clock::ClockOffset;
 pub use error::{CloseCause, Error};
 pub use keys::{ClientKeys, PublicKey, ServerKeys};

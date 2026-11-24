@@ -65,6 +65,9 @@ pub struct Telemetry {
     decode: Vec<u64>,
     commit_to_decoded: Vec<u64>,
     commit_to_presented: Vec<u64>,
+    audio_packets: u32,
+    /// From the sink receiving a sample to the headset playing it.
+    audio_latency: Vec<u64>,
     /// Recently sent frames by frame index, a ring per eye.
     sent: [[Option<(u32, SentFrame)>; SENT_FRAMES]; 2],
 }
@@ -86,6 +89,8 @@ impl Telemetry {
             decode: samples(),
             commit_to_decoded: samples(),
             commit_to_presented: samples(),
+            audio_packets: 0,
+            audio_latency: Vec::new(),
             sent: [[None; SENT_FRAMES]; 2],
         }
     }
@@ -140,6 +145,17 @@ impl Telemetry {
         }
     }
 
+    /// Counts one audio packet sent.
+    pub fn record_audio_packet(&mut self) {
+        self.audio_packets += 1;
+    }
+
+    /// Records the time from the sink receiving a sample to the headset
+    /// playing it, from a playback report.
+    pub fn record_audio_latency(&mut self, latency_ns: u64) {
+        self.audio_latency.push(latency_ns);
+    }
+
     /// The frame of `eye` with `frame_index`, if it was sent recently.
     #[must_use]
     pub fn sent_frame(&self, eye: Eye, frame_index: u32) -> Option<SentFrame> {
@@ -154,18 +170,20 @@ impl Telemetry {
     }
 
     /// Logs the summary and starts a new window once five seconds have
-    /// passed since the last one. Windows without frames are not logged.
+    /// passed since the last one. Windows without frames or audio are not
+    /// logged.
     pub fn report_if_due(&mut self, now_ns: u64) {
         let elapsed_ns = now_ns.saturating_sub(self.window_start_ns);
         if elapsed_ns < REPORT_INTERVAL_NS {
             return;
         }
-        if self.frames > 0 {
+        if self.frames > 0 || self.audio_packets > 0 {
             self.log(elapsed_ns);
         }
         self.window_start_ns = now_ns;
         self.frames = 0;
         self.bytes = 0;
+        self.audio_packets = 0;
         let [left, right] = &mut self.encode;
         for series in [
             &mut self.commit_to_encode,
@@ -178,6 +196,7 @@ impl Telemetry {
             &mut self.decode,
             &mut self.commit_to_decoded,
             &mut self.commit_to_presented,
+            &mut self.audio_latency,
         ] {
             series.clear();
         }
@@ -208,6 +227,8 @@ impl Telemetry {
             decode = %Percentiles::of(&mut self.decode),
             commit_to_decoded = %Percentiles::of(&mut self.commit_to_decoded),
             commit_to_presented = %Percentiles::of(&mut self.commit_to_presented),
+            audio_packets = self.audio_packets,
+            audio_latency = %Percentiles::of(&mut self.audio_latency),
             "stream timing, p50/p99 in ms"
         );
     }
