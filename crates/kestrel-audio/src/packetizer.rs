@@ -161,6 +161,8 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(packets.len(), 10);
+        // 2.5 ms in the CELT-only mode.
+        assert_eq!(packetizer.lookahead(), 120);
         for (n, &(sequence, timestamp, captured_ns)) in packets.iter().enumerate() {
             assert_eq!(sequence, u32::try_from(n).unwrap());
             assert_eq!(timestamp, sequence * 480);
