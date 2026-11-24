@@ -19,7 +19,7 @@ The protocol version is a major and a minor number, both `u16`.
 
 - The client sends its version in `Hello`. If the majors differ, the server answers `Close` with reason `VERSION_MISMATCH` and its own version, and closes. Both sides show the user both versions and which side to update.
 - With equal majors, each side uses only the features of the lower minor version.
-- A minor version may only add: control message types, optional control fields, record tags, fields appended to fixed-layout records, and bytes appended to the datagram header. Every other change is a major bump.
+- A minor version may only add: control message types, optional control fields, record tags, fields appended to fixed-layout records, and bytes appended to the datagram header. A minor version may also add sender behavior that the receiver relies on only when the peer's minor version is at least that one (section 5.2). Every other change is a major bump.
 - Tags and message types are never reused for a different meaning within a major version.
 
 These parts are frozen across all major versions, so any two builds can recognize a mismatch: the control framing (section 4.1), message types `0x0001` to `0x0003`, field 1 of `Hello` and `Welcome`, and fields 1 to 3 of `Close`.
