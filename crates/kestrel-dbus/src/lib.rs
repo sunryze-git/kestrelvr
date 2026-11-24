@@ -1,0 +1,249 @@
+//! The D-Bus API of `kestrel-server` on the session bus, as
+//! [docs/server.md](../../../docs/server.md) specifies it: the bus names, the
+//! types its methods and properties carry, its errors, and
+//! [`ServerProxy`] for clients such as the `kestrel` CLI.
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+use zbus::{DBusError, Type, proxy};
+
+/// Well-known name the daemon owns on the session bus.
+pub const BUS_NAME: &str = "io.github.sunryze_git.KestrelVR";
+
+/// Path of the daemon's one object.
+pub const OBJECT_PATH: &str = "/io/github/sunryze_git/KestrelVR";
+
+/// The interface [`ServerProxy`] calls.
+pub const INTERFACE: &str = "io.github.sunryze_git.KestrelVR.Server1";
+
+/// A headset paired with this PC, as the `Devices` property lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct Device {
+    /// X25519 public key, 64 hex digits.
+    pub public_key: String,
+    /// Device name from the headset's `Hello`, empty if it sent none.
+    pub name: String,
+    /// When it paired, RFC 3339 in UTC.
+    pub paired_at: String,
+}
+
+/// A headset that asked to pair and waits for its code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct PairingRequest {
+    pub id: u64,
+    /// Device name from the headset's `Hello`, empty if it sent none.
+    pub name: String,
+    /// The headset's IP address and port.
+    pub address: String,
+}
+
+/// The headset the session streams to. Every field is empty when there is
+/// none.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct Headset {
+    pub name: String,
+    pub address: String,
+    pub public_key: String,
+}
+
+/// What the session is doing, as the `State` property names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionState {
+    /// No session process runs. The daemon listens and starts one when a
+    /// headset connects.
+    Idle,
+    /// A session process started and is not listening yet.
+    Starting,
+    /// The session listens and no headset streams.
+    Waiting,
+    Streaming,
+    /// The headset's link is lost and the session waits for it to resume.
+    LinkLost,
+}
+
+impl SessionState {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Starting => "starting",
+            Self::Waiting => "waiting",
+            Self::Streaming => "streaming",
+            Self::LinkLost => "link-lost",
+        }
+    }
+}
+
+impl fmt::Display for SessionState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A state name this version does not know.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownState(pub String);
+
+impl FromStr for SessionState {
+    type Err = UnknownState;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        [
+            Self::Idle,
+            Self::Starting,
+            Self::Waiting,
+            Self::Streaming,
+            Self::LinkLost,
+        ]
+        .into_iter()
+        .find(|state| state.as_str() == text)
+        .ok_or_else(|| UnknownState(text.to_owned()))
+    }
+}
+
+/// How a pairing request ended, as `PairingFinished` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairingResult {
+    Paired,
+    /// The code did not match the headset's.
+    WrongCode,
+    /// No code was entered within 2 minutes.
+    TimedOut,
+    /// The headset or its session went away.
+    Disconnected,
+    /// `RejectPairingRequest` turned it away.
+    Rejected,
+    /// Pairing turned off before a code was entered.
+    Cancelled,
+    Failed,
+}
+
+impl PairingResult {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Paired => "paired",
+            Self::WrongCode => "wrong-code",
+            Self::TimedOut => "timed-out",
+            Self::Disconnected => "disconnected",
+            Self::Rejected => "rejected",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Errors the daemon's methods return. Each carries a message for the user.
+#[derive(Debug, DBusError, PartialEq)]
+#[zbus(prefix = "io.github.sunryze_git.KestrelVR.Error")]
+pub enum Error {
+    #[zbus(error)]
+    ZBus(zbus::Error),
+    /// The code is not six digits.
+    InvalidCode(String),
+    /// No open pairing request has this id.
+    NoSuchRequest(String),
+    /// The code did not match; the headset has to start pairing again.
+    WrongCode(String),
+    TimedOut(String),
+    Disconnected(String),
+    PairingFailed(String),
+    /// No paired headset has this key.
+    NoSuchDevice(String),
+    /// Unknown setting, or a value it does not take.
+    InvalidSetting(String),
+    InvalidArgument(String),
+    Failed(String),
+}
+
+impl Error {
+    /// The message for the user, without the error name.
+    #[must_use]
+    pub fn message(&self) -> String {
+        match self {
+            Self::ZBus(error) => error.to_string(),
+            Self::InvalidCode(message)
+            | Self::NoSuchRequest(message)
+            | Self::WrongCode(message)
+            | Self::TimedOut(message)
+            | Self::Disconnected(message)
+            | Self::PairingFailed(message)
+            | Self::NoSuchDevice(message)
+            | Self::InvalidSetting(message)
+            | Self::InvalidArgument(message)
+            | Self::Failed(message) => message.clone(),
+        }
+    }
+}
+
+#[proxy(
+    interface = "io.github.sunryze_git.KestrelVR.Server1",
+    default_service = "io.github.sunryze_git.KestrelVR",
+    default_path = "/io/github/sunryze_git/KestrelVR"
+)]
+pub trait Server {
+    /// Turns pairing on for `seconds`, until a headset pairs, or until the
+    /// caller leaves the bus, whichever comes first.
+    fn start_pairing(&self, seconds: u32) -> Result<(), Error>;
+
+    /// Turns pairing off and turns away the open requests.
+    fn stop_pairing(&self) -> Result<(), Error>;
+
+    /// Runs pairing for request `id` with the code the user typed and
+    /// returns once the headset's key is stored.
+    fn enter_pairing_code(&self, id: u64, code: &str) -> Result<(), Error>;
+
+    fn reject_pairing_request(&self, id: u64) -> Result<(), Error>;
+
+    /// Unpairs the headset with `public_key`, and ends its session if it
+    /// streams.
+    fn revoke_device(&self, public_key: &str) -> Result<(), Error>;
+
+    fn set_setting(&self, key: &str, value: &str) -> Result<(), Error>;
+
+    fn reset_setting(&self, key: &str) -> Result<(), Error>;
+
+    /// Ends the session process, if one runs.
+    fn stop_session(&self) -> Result<(), Error>;
+
+    #[zbus(property)]
+    fn version(&self) -> zbus::Result<String>;
+
+    /// The TCP address headsets connect to, empty while the daemon cannot
+    /// listen.
+    #[zbus(property)]
+    fn address(&self) -> zbus::Result<String>;
+
+    /// A [`SessionState`] name.
+    #[zbus(property)]
+    fn state(&self) -> zbus::Result<String>;
+
+    #[zbus(property)]
+    fn headset(&self) -> zbus::Result<Headset>;
+
+    /// Why the last session or listener failed, empty if it did not.
+    #[zbus(property)]
+    fn last_error(&self) -> zbus::Result<String>;
+
+    #[zbus(property)]
+    fn pairing(&self) -> zbus::Result<bool>;
+
+    #[zbus(property)]
+    fn pairing_requests(&self) -> zbus::Result<Vec<PairingRequest>>;
+
+    #[zbus(property)]
+    fn devices(&self) -> zbus::Result<Vec<Device>>;
+
+    /// Every setting with its current value.
+    #[zbus(property)]
+    fn settings(&self) -> zbus::Result<std::collections::HashMap<String, String>>;
+
+    #[zbus(signal)]
+    fn pairing_requested(&self, id: u64, name: String, address: String) -> zbus::Result<()>;
+
+    /// `result` is a [`PairingResult`] name.
+    #[zbus(signal)]
+    fn pairing_finished(&self, id: u64, result: String, message: String) -> zbus::Result<()>;
+}
