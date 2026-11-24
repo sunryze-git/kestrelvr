@@ -20,5 +20,12 @@ serde_json.workspace = true
 tokio.workspace = true
 zbus.workspace = true
 
+[dev-dependencies]
+kestrel-proto.workspace = true
+kestrel-session-link.workspace = true
+kestrel-transport.workspace = true
+nix = { workspace = true, features = ["signal"] }
+tempfile.workspace = true
+
 [lints]
 workspace = true
