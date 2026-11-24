@@ -1,17 +1,17 @@
 //! OpenXR mode: presents the stream in the headset through the OpenXR
 //! runtime, as on the Steam Frame, and sends its head and controller poses.
 
-use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use anyhow::Context;
 use kestrel_client::xr::{self, Headset, HeadsetOptions, XrSink};
 use kestrel_client::{DecoderFactory, EyeView, FrameSink, FrameTiming, SinkError};
 use kestrel_proto::control::{Capabilities, CodecSet, FecSet};
-use kestrel_transport::Eye;
+use kestrel_transport::{ClientKeys, Eye};
 
 use crate::audio::Audio;
 use crate::console::{self, Snapshot};
+use crate::discover::Target;
 use crate::snapshot;
 use crate::telemetry::Telemetry;
 use crate::{Args, client_config, connect, play};
@@ -63,7 +63,8 @@ impl Snapshot for CapturingSink<'_> {
 /// did not finish.
 pub fn run(
     args: &Args,
-    server: SocketAddr,
+    target: &Target,
+    keys: ClientKeys,
     codecs: CodecSet,
     decoders: DecoderFactory,
     telemetry: Telemetry,
@@ -75,7 +76,8 @@ pub fn run(
     let audio = args.audio();
     let mut config = client_config(
         args,
-        server,
+        target,
+        keys,
         Capabilities {
             codecs,
             fec: FecSet::REED_SOLOMON_GF16,
@@ -84,11 +86,11 @@ pub fn run(
         },
         headset.view_size(),
         headset.refresh_rates_millihertz().to_vec(),
-    )?;
+    );
     config.device_name = Some(headset.system_name().to_owned());
     config.vendor_id = Some(headset.vendor_id());
     config.clock = headset.clock();
-    let mut client = connect(config, decoders)?;
+    let mut client = connect(config, target, decoders)?;
     // Declared after `headset`, so the audio thread stops before the
     // instance its clock calls into is destroyed.
     let _playing = play(audio, &mut client, headset.clock());
