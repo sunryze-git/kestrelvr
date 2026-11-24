@@ -1,0 +1,757 @@
+//! The daemon's state: listener, session status, pairing and settings. The
+//! D-Bus interface and the supervisor change it through [`Daemon`], which
+//! announces each change on the bus.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
+
+use kestrel_dbus::{Device, Error, OBJECT_PATH, PairingRequest, PairingResult, SessionState};
+use kestrel_session_link::{FromSession, Headset, PairingOutcome, ToSession};
+use kestrel_transport::{PairingCode, PublicKey, ServerKeys};
+use tokio::sync::{mpsc, oneshot};
+use tracing::{debug, info, warn};
+use zbus::Connection;
+
+use crate::service::ServerInterface;
+use crate::settings::{self, Settings};
+
+/// How long a headset waits for its code before the session gives up on
+/// it (protocol.md section 9.3).
+const PAIRING_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Longest pairing window `StartPairing` opens.
+pub const MAX_PAIRING_SECONDS: u32 = 3600;
+
+/// What the supervisor is asked to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    /// The listen address changed: bind it once no session runs.
+    Rebind,
+    StopSession,
+    /// Stop the session and return.
+    Shutdown,
+}
+
+#[derive(Debug)]
+pub struct Daemon {
+    state: Mutex<State>,
+    keys: ServerKeys,
+    settings_path: PathBuf,
+    commands: mpsc::UnboundedSender<Command>,
+    connection: OnceLock<Connection>,
+}
+
+#[derive(Debug)]
+struct State {
+    address: Option<SocketAddr>,
+    session: SessionState,
+    headset: Option<Headset>,
+    last_error: String,
+    settings: Settings,
+    pairing: Option<PairingWindow>,
+    /// Counts pairing windows, so a window's timer leaves later ones alone.
+    pairing_windows: u64,
+    requests: Vec<Request>,
+    last_request: u64,
+    /// Messages for the running session.
+    to_session: Option<mpsc::UnboundedSender<ToSession>>,
+}
+
+#[derive(Debug)]
+struct PairingWindow {
+    number: u64,
+    /// Unique bus name of the caller that opened it.
+    owner: Option<String>,
+}
+
+#[derive(Debug)]
+struct Request {
+    id: u64,
+    /// The session's number for it.
+    session_id: u64,
+    name: Option<String>,
+    address: SocketAddr,
+    /// Set once a code was sent; takes the outcome.
+    answer: Option<oneshot::Sender<PairingOutcome>>,
+}
+
+/// A property whose value changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    Address,
+    State,
+    Headset,
+    LastError,
+    Pairing,
+    PairingRequests,
+    Devices,
+    Settings,
+}
+
+/// A signal to emit after the state is unlocked.
+#[derive(Debug)]
+enum Signal {
+    Requested(PairingRequest),
+    Finished {
+        id: u64,
+        result: PairingResult,
+        message: String,
+    },
+}
+
+/// Changes and signals gathered under the lock and announced after it.
+#[derive(Debug, Default)]
+struct Announcements {
+    changes: Vec<Change>,
+    signals: Vec<Signal>,
+}
+
+impl Announcements {
+    fn change(&mut self, change: Change) {
+        if !self.changes.contains(&change) {
+            self.changes.push(change);
+        }
+    }
+
+    fn finished(&mut self, id: u64, result: PairingResult, message: impl Into<String>) {
+        self.signals.push(Signal::Finished {
+            id,
+            result,
+            message: message.into(),
+        });
+    }
+}
+
+impl Daemon {
+    pub fn new(
+        keys: ServerKeys,
+        settings_path: PathBuf,
+        settings: Settings,
+        commands: mpsc::UnboundedSender<Command>,
+    ) -> Self {
+        Self {
+            state: Mutex::new(State {
+                address: None,
+                session: SessionState::Idle,
+                headset: None,
+                last_error: String::new(),
+                settings,
+                pairing: None,
+                pairing_windows: 0,
+                requests: Vec::new(),
+                last_request: 0,
+                to_session: None,
+            }),
+            keys,
+            settings_path,
+            commands,
+            connection: OnceLock::new(),
+        }
+    }
+
+    /// Announces changes on `connection` from now on.
+    pub fn set_connection(&self, connection: Connection) {
+        let _ = self.connection.set(connection);
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.state().settings.clone()
+    }
+
+    pub fn address(&self) -> Option<SocketAddr> {
+        self.state().address
+    }
+
+    pub fn session_state(&self) -> SessionState {
+        self.state().session
+    }
+
+    pub fn headset(&self) -> kestrel_dbus::Headset {
+        self.state()
+            .headset
+            .as_ref()
+            .map_or_default(|headset| kestrel_dbus::Headset {
+                name: headset.name.clone().unwrap_or_default(),
+                address: headset.address.to_string(),
+                public_key: headset.public_key.to_string(),
+            })
+    }
+
+    pub fn last_error(&self) -> String {
+        self.state().last_error.clone()
+    }
+
+    pub fn is_pairing(&self) -> bool {
+        self.state().pairing.is_some()
+    }
+
+    pub fn pairing_requests(&self) -> Vec<PairingRequest> {
+        self.state()
+            .requests
+            .iter()
+            .filter(|request| request.answer.is_none())
+            .map(Request::to_dbus)
+            .collect()
+    }
+
+    pub fn devices(&self) -> Result<Vec<Device>, String> {
+        let headsets = self.keys.headsets().map_err(|error| error.to_string())?;
+        Ok(headsets
+            .into_iter()
+            .map(|headset| Device {
+                public_key: headset.public_key.to_string(),
+                name: headset.name.unwrap_or_default(),
+                paired_at: headset.paired_at,
+            })
+            .collect())
+    }
+
+    pub fn setting_values(&self) -> std::collections::HashMap<String, String> {
+        self.state().settings.values()
+    }
+
+    /// Opens or extends the pairing window for `seconds`. `owner` leaving
+    /// the bus closes it.
+    pub async fn start_pairing(
+        self: &Arc<Self>,
+        seconds: u32,
+        owner: Option<String>,
+    ) -> Result<(), Error> {
+        if !(1..=MAX_PAIRING_SECONDS).contains(&seconds) {
+            return Err(Error::InvalidArgument(format!(
+                "Pairing stays on for 1 to {MAX_PAIRING_SECONDS} seconds, not {seconds}."
+            )));
+        }
+        let mut announcements = Announcements::default();
+        let number = {
+            let mut state = self.state();
+            state.pairing_windows += 1;
+            let number = state.pairing_windows;
+            if state.pairing.is_none() {
+                announcements.change(Change::Pairing);
+                state.send(ToSession::Pairing { on: true });
+            }
+            state.pairing = Some(PairingWindow { number, owner });
+            number
+        };
+        info!("pairing is on for {seconds} s");
+        let daemon = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(seconds.into())).await;
+            let current = daemon.state().pairing.as_ref().map(|window| window.number);
+            if current == Some(number) {
+                info!("pairing turned off after {seconds} s");
+                daemon.stop_pairing().await;
+            }
+        });
+        self.announce(announcements).await;
+        Ok(())
+    }
+
+    /// Closes the pairing window and turns away the requests that have no
+    /// code yet.
+    pub async fn stop_pairing(&self) {
+        let mut announcements = Announcements::default();
+        {
+            let mut state = self.state();
+            if state.pairing.take().is_none() {
+                return;
+            }
+            announcements.change(Change::Pairing);
+            state.send(ToSession::Pairing { on: false });
+            state.requests.retain(|request| {
+                if request.answer.is_some() {
+                    return true;
+                }
+                announcements.change(Change::PairingRequests);
+                announcements.finished(
+                    request.id,
+                    PairingResult::Cancelled,
+                    "Pairing was turned off.",
+                );
+                false
+            });
+        }
+        self.announce(announcements).await;
+    }
+
+    /// Closes the pairing window if `name` opened it and has left the bus.
+    pub async fn bus_name_left(&self, name: &str) {
+        let owned = self
+            .state()
+            .pairing
+            .as_ref()
+            .is_some_and(|window| window.owner.as_deref() == Some(name));
+        if owned {
+            info!("the client that turned pairing on left the bus; pairing is off");
+            self.stop_pairing().await;
+        }
+    }
+
+    /// Runs pairing for request `id` with `code` and waits for the outcome.
+    pub async fn enter_pairing_code(&self, id: u64, code: &str) -> Result<(), Error> {
+        let code: PairingCode = code.parse().map_err(|_| {
+            Error::InvalidCode("A pairing code is six digits, such as 483 920.".into())
+        })?;
+        let (answer, outcome) = oneshot::channel();
+        let mut announcements = Announcements::default();
+        {
+            let mut state = self.state();
+            let state = &mut *state;
+            let request = state
+                .requests
+                .iter_mut()
+                .find(|request| request.id == id && request.answer.is_none())
+                .ok_or_else(|| no_such_request(id))?;
+            request.answer = Some(answer);
+            let message = ToSession::Code {
+                request: request.session_id,
+                code: code.to_string(),
+            };
+            state.send(message);
+            announcements.change(Change::PairingRequests);
+        }
+        self.announce(announcements).await;
+        let outcome = outcome.await.unwrap_or(PairingOutcome::Disconnected);
+        result_error(&outcome)
+    }
+
+    pub async fn reject_pairing_request(&self, id: u64) -> Result<(), Error> {
+        let mut announcements = Announcements::default();
+        {
+            let mut state = self.state();
+            let index = state
+                .requests
+                .iter()
+                .position(|request| request.id == id && request.answer.is_none())
+                .ok_or_else(|| no_such_request(id))?;
+            let request = state.requests.remove(index);
+            state.send(ToSession::Reject {
+                request: request.session_id,
+            });
+            announcements.change(Change::PairingRequests);
+            announcements.finished(id, PairingResult::Rejected, "The request was rejected.");
+        }
+        self.announce(announcements).await;
+        Ok(())
+    }
+
+    /// Unpairs the headset with `public_key` and ends its session.
+    pub async fn revoke_device(&self, public_key: &str) -> Result<(), Error> {
+        let key: PublicKey = public_key.trim().parse().map_err(|_| {
+            Error::InvalidArgument(format!(
+                "{public_key:?} is not a public key; a key is 64 hex digits, as kestrel devices lists them."
+            ))
+        })?;
+        let removed = self.keys.remove_headset(&key).map_err(|error| {
+            Error::Failed(format!("Cannot change the paired headsets: {error}."))
+        })?;
+        if !removed {
+            return Err(Error::NoSuchDevice(format!(
+                "No paired headset has the key {key}. Run kestrel devices to list them."
+            )));
+        }
+        info!("unpaired {key}");
+        let streaming = self
+            .state()
+            .headset
+            .as_ref()
+            .is_some_and(|headset| headset.public_key == key);
+        if streaming {
+            info!("ending the session of the unpaired headset");
+            self.command(Command::StopSession);
+        }
+        let mut announcements = Announcements::default();
+        announcements.change(Change::Devices);
+        self.announce(announcements).await;
+        Ok(())
+    }
+
+    pub async fn set_setting(&self, key: &str, value: &str) -> Result<(), Error> {
+        self.change_settings(key, |settings| settings.set(key, value))
+            .await
+    }
+
+    pub async fn reset_setting(&self, key: &str) -> Result<(), Error> {
+        self.change_settings(key, |settings| settings.reset(key))
+            .await
+    }
+
+    async fn change_settings(
+        &self,
+        key: &str,
+        change: impl FnOnce(&mut Settings) -> Result<(), String>,
+    ) -> Result<(), Error> {
+        {
+            let mut state = self.state();
+            let mut settings = state.settings.clone();
+            change(&mut settings).map_err(Error::InvalidSetting)?;
+            if settings == state.settings {
+                return Ok(());
+            }
+            settings::save(&self.settings_path, &settings)
+                .map_err(|error| Error::Failed(format!("{error:#}.")))?;
+            state.settings = settings;
+        }
+        info!("setting {key} changed");
+        if key == settings::LISTEN {
+            self.command(Command::Rebind);
+        }
+        let mut announcements = Announcements::default();
+        announcements.change(Change::Settings);
+        self.announce(announcements).await;
+        Ok(())
+    }
+
+    pub fn stop_session(&self) {
+        self.command(Command::StopSession);
+    }
+
+    fn command(&self, command: Command) {
+        let _ = self.commands.send(command);
+    }
+
+    /// The listener is bound to `address`, or cannot be bound.
+    pub async fn listening(&self, address: Result<SocketAddr, String>) {
+        let mut announcements = Announcements::default();
+        {
+            let mut state = self.state();
+            let (address, error) = match address {
+                Ok(address) => (Some(address), None),
+                Err(error) => (None, Some(error)),
+            };
+            if state.address != address {
+                state.address = address;
+                announcements.change(Change::Address);
+            }
+            if let Some(error) = error
+                && error != state.last_error
+            {
+                state.set_error(error, &mut announcements);
+            }
+        }
+        self.announce(announcements).await;
+    }
+
+    /// A session process started; `to_session` reaches it.
+    pub async fn session_started(&self, to_session: mpsc::UnboundedSender<ToSession>) {
+        let mut announcements = Announcements::default();
+        {
+            let mut state = self.state();
+            let _ = to_session.send(ToSession::Pairing {
+                on: state.pairing.is_some(),
+            });
+            state.to_session = Some(to_session);
+            state.set_session(SessionState::Starting, None, &mut announcements);
+        }
+        self.announce(announcements).await;
+    }
+
+    /// Applies a message from the session.
+    pub async fn session_message(self: &Arc<Self>, message: FromSession) {
+        let mut announcements = Announcements::default();
+        let mut new_request = None;
+        {
+            let mut state = self.state();
+            match message {
+                FromSession::Waiting => {
+                    state.set_session(SessionState::Waiting, None, &mut announcements);
+                }
+                FromSession::Streaming { headset } => {
+                    info!(
+                        "streaming to {} at {}",
+                        headset.name.as_deref().unwrap_or("a headset"),
+                        headset.address
+                    );
+                    state.set_session(SessionState::Streaming, Some(headset), &mut announcements);
+                }
+                FromSession::LinkLost => {
+                    let headset = state.headset.take();
+                    state.set_session(SessionState::LinkLost, headset, &mut announcements);
+                }
+                FromSession::LinkUp => {
+                    let headset = state.headset.take();
+                    state.set_session(SessionState::Streaming, headset, &mut announcements);
+                }
+                FromSession::PairingRequest {
+                    request,
+                    name,
+                    address,
+                } => {
+                    new_request =
+                        state.pairing_requested(request, name, address, &mut announcements);
+                }
+                FromSession::PairingResult { request, outcome } => {
+                    state.pairing_finished(request, outcome, &mut announcements);
+                }
+            }
+        }
+        self.announce(announcements).await;
+        if let Some(id) = new_request {
+            let daemon = Arc::clone(self);
+            tokio::spawn(async move {
+                tokio::time::sleep(PAIRING_REQUEST_TIMEOUT).await;
+                daemon.expire_request(id).await;
+            });
+        }
+    }
+
+    /// Turns request `id` away if it still has no code: by now the headset
+    /// has stopped waiting.
+    async fn expire_request(&self, id: u64) {
+        let mut announcements = Announcements::default();
+        {
+            let mut state = self.state();
+            let Some(index) = state
+                .requests
+                .iter()
+                .position(|request| request.id == id && request.answer.is_none())
+            else {
+                return;
+            };
+            let request = state.requests.remove(index);
+            state.send(ToSession::Reject {
+                request: request.session_id,
+            });
+            announcements.change(Change::PairingRequests);
+            let (result, message) = describe(&PairingOutcome::TimedOut);
+            announcements.finished(id, result, message);
+        }
+        self.announce(announcements).await;
+    }
+
+    /// The session process ended, with `error` if it failed.
+    pub async fn session_ended(&self, error: Option<String>) {
+        let mut announcements = Announcements::default();
+        {
+            let mut state = self.state();
+            state.to_session = None;
+            state.set_session(SessionState::Idle, None, &mut announcements);
+            for request in std::mem::take(&mut state.requests) {
+                announcements.change(Change::PairingRequests);
+                announcements.finished(
+                    request.id,
+                    PairingResult::Disconnected,
+                    "The session ended before pairing finished.",
+                );
+                if let Some(answer) = request.answer {
+                    let _ = answer.send(PairingOutcome::Disconnected);
+                }
+            }
+            if let Some(error) = error {
+                state.set_error(error, &mut announcements);
+            }
+        }
+        self.announce(announcements).await;
+    }
+
+    /// Emits the property changes and signals in `announcements`.
+    async fn announce(&self, announcements: Announcements) {
+        let Some(connection) = self.connection.get() else {
+            return;
+        };
+        let Ok(interface) = connection
+            .object_server()
+            .interface::<_, ServerInterface>(OBJECT_PATH)
+            .await
+        else {
+            return;
+        };
+        let emitter = interface.signal_emitter();
+        for signal in announcements.signals {
+            let sent = match signal {
+                Signal::Requested(request) => {
+                    ServerInterface::pairing_requested(
+                        emitter,
+                        request.id,
+                        &request.name,
+                        &request.address,
+                    )
+                    .await
+                }
+                Signal::Finished {
+                    id,
+                    result,
+                    message,
+                } => {
+                    ServerInterface::pairing_finished(emitter, id, result.as_str(), &message).await
+                }
+            };
+            if let Err(error) = sent {
+                debug!("cannot emit a signal: {error}");
+            }
+        }
+        let interface = interface.get().await;
+        for change in announcements.changes {
+            let sent = match change {
+                Change::Address => interface.address_changed(emitter).await,
+                Change::State => interface.state_changed(emitter).await,
+                Change::Headset => interface.headset_changed(emitter).await,
+                Change::LastError => interface.last_error_changed(emitter).await,
+                Change::Pairing => interface.pairing_changed(emitter).await,
+                Change::PairingRequests => interface.pairing_requests_changed(emitter).await,
+                Change::Devices => interface.devices_changed(emitter).await,
+                Change::Settings => interface.settings_changed(emitter).await,
+            };
+            if let Err(error) = sent {
+                debug!("cannot announce a property change: {error}");
+            }
+        }
+    }
+}
+
+impl State {
+    fn send(&self, message: ToSession) {
+        if let Some(session) = &self.to_session {
+            let _ = session.send(message);
+        }
+    }
+
+    fn set_session(
+        &mut self,
+        session: SessionState,
+        headset: Option<Headset>,
+        announcements: &mut Announcements,
+    ) {
+        if self.session != session {
+            self.session = session;
+            announcements.change(Change::State);
+        }
+        if self.headset != headset {
+            self.headset = headset;
+            announcements.change(Change::Headset);
+        }
+        if session == SessionState::Streaming && !self.last_error.is_empty() {
+            self.last_error.clear();
+            announcements.change(Change::LastError);
+        }
+    }
+
+    fn set_error(&mut self, error: String, announcements: &mut Announcements) {
+        warn!("{error}");
+        self.last_error = error;
+        announcements.change(Change::LastError);
+    }
+
+    /// Adds a request and returns its id, or turns it away while pairing
+    /// is off.
+    fn pairing_requested(
+        &mut self,
+        session_id: u64,
+        name: Option<String>,
+        address: SocketAddr,
+        announcements: &mut Announcements,
+    ) -> Option<u64> {
+        if self.pairing.is_none() {
+            self.send(ToSession::Reject {
+                request: session_id,
+            });
+            return None;
+        }
+        self.last_request += 1;
+        let request = Request {
+            id: self.last_request,
+            session_id,
+            name,
+            address,
+            answer: None,
+        };
+        info!(
+            "pairing request {} from {} at {}",
+            request.id,
+            request.name.as_deref().unwrap_or("a headset"),
+            request.address
+        );
+        announcements
+            .signals
+            .push(Signal::Requested(request.to_dbus()));
+        announcements.change(Change::PairingRequests);
+        let id = request.id;
+        self.requests.push(request);
+        Some(id)
+    }
+
+    fn pairing_finished(
+        &mut self,
+        session_id: u64,
+        outcome: PairingOutcome,
+        announcements: &mut Announcements,
+    ) {
+        let Some(index) = self
+            .requests
+            .iter()
+            .position(|request| request.session_id == session_id)
+        else {
+            return;
+        };
+        let request = self.requests.remove(index);
+        let (result, message) = describe(&outcome);
+        info!("pairing request {}: {}", request.id, result.as_str());
+        announcements.finished(request.id, result, message);
+        if outcome == PairingOutcome::Paired {
+            announcements.change(Change::Devices);
+            if self.pairing.take().is_some() {
+                self.send(ToSession::Pairing { on: false });
+                announcements.change(Change::Pairing);
+            }
+        }
+        if let Some(answer) = request.answer {
+            let _ = answer.send(outcome);
+        }
+    }
+}
+
+impl Request {
+    fn to_dbus(&self) -> PairingRequest {
+        PairingRequest {
+            id: self.id,
+            name: self.name.clone().unwrap_or_default(),
+            address: self.address.to_string(),
+        }
+    }
+}
+
+fn no_such_request(id: u64) -> Error {
+    Error::NoSuchRequest(format!(
+        "No pairing request {id} is waiting for a code. Run kestrel pair to see new requests."
+    ))
+}
+
+/// The `PairingFinished` result and message for `outcome`.
+fn describe(outcome: &PairingOutcome) -> (PairingResult, String) {
+    match outcome {
+        PairingOutcome::Paired => (PairingResult::Paired, "Paired.".into()),
+        PairingOutcome::WrongCode => (
+            PairingResult::WrongCode,
+            "The code did not match. Start pairing again on the headset to get a new code.".into(),
+        ),
+        PairingOutcome::TimedOut => (
+            PairingResult::TimedOut,
+            "No code was entered within 2 minutes. Start pairing again on the headset.".into(),
+        ),
+        PairingOutcome::Disconnected => (
+            PairingResult::Disconnected,
+            "The headset disconnected before pairing finished.".into(),
+        ),
+        PairingOutcome::Failed { detail } => {
+            (PairingResult::Failed, format!("Pairing failed: {detail}."))
+        }
+    }
+}
+
+fn result_error(outcome: &PairingOutcome) -> Result<(), Error> {
+    let (result, message) = describe(outcome);
+    Err(match result {
+        PairingResult::Paired => return Ok(()),
+        PairingResult::WrongCode => Error::WrongCode(message),
+        PairingResult::TimedOut => Error::TimedOut(message),
+        PairingResult::Disconnected => Error::Disconnected(message),
+        _ => Error::PairingFailed(message),
+    })
+}

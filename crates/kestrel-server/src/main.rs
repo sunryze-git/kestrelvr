@@ -1,0 +1,113 @@
+//! `kestrel-server`: the KestrelVR daemon. It listens for headsets, starts
+//! `kestrel-session` when one connects, and serves pairing, paired devices,
+//! settings and session status on the session bus (docs/server.md).
+
+mod daemon;
+mod service;
+mod settings;
+mod supervisor;
+
+use std::io::IsTerminal;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::Context;
+use clap::Parser;
+use futures_util::StreamExt;
+use kestrel_dbus::{BUS_NAME, OBJECT_PATH};
+use kestrel_transport::{ServerKeys, keys};
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::mpsc;
+use tracing::{info, warn};
+use tracing_subscriber::EnvFilter;
+use zbus::Connection;
+
+use crate::daemon::{Command, Daemon};
+use crate::service::ServerInterface;
+
+#[derive(Debug, Parser)]
+#[command(
+    version,
+    about = "KestrelVR daemon: starts kestrel-session for headsets and serves the D-Bus API"
+)]
+struct Args {
+    /// The program to start for each headset. Defaults to kestrel-session
+    /// next to this program, else kestrel-session on PATH.
+    #[arg(long, env = "KESTREL_SESSION", value_name = "PATH")]
+    session: Option<PathBuf>,
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_ansi(std::io::stderr().is_terminal())
+        .init();
+    let args = Args::parse();
+    let session = args.session.unwrap_or_else(default_session);
+
+    let dir = keys::default_dir()?;
+    let keys = ServerKeys::open(&dir)?;
+    let settings_path = dir.join("settings.json");
+    let settings = settings::load(&settings_path)?;
+    let (commands, receiver) = mpsc::unbounded_channel();
+    let daemon = Arc::new(Daemon::new(keys, settings_path, settings, commands.clone()));
+
+    let connection = zbus::connection::Builder::session()
+        .serve_at(OBJECT_PATH, ServerInterface::new(Arc::clone(&daemon)))
+        .name(BUS_NAME)
+        .build()
+        .await
+        .with_context(|| {
+            format!("cannot own {BUS_NAME} on the session bus; is kestrel-server already running?")
+        })?;
+    daemon.set_connection(connection.clone());
+    tokio::spawn(close_pairing_of_departed_clients(
+        connection.clone(),
+        Arc::clone(&daemon),
+    ));
+    info!("serving {BUS_NAME}; sessions run {}", session.display());
+
+    let mut supervisor = tokio::spawn(supervisor::run(daemon, session, receiver));
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    tokio::select! {
+        _ = terminate.recv() => {}
+        _ = interrupt.recv() => {}
+        _ = &mut supervisor => return Ok(()),
+    }
+    info!("stopping");
+    let _ = commands.send(Command::Shutdown);
+    supervisor.await?;
+    Ok(())
+}
+
+fn default_session() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name("kestrel-session"))
+        .filter(|path| path.exists())
+        .unwrap_or_else(|| "kestrel-session".into())
+}
+
+/// Closes the pairing window when the client that opened it leaves the bus,
+/// for example a `kestrel pair` stopped with Ctrl+C.
+async fn close_pairing_of_departed_clients(connection: Connection, daemon: Arc<Daemon>) {
+    let changes = async {
+        let bus = zbus::fdo::DBusProxy::new(&connection).await?;
+        bus.receive_name_owner_changed().await
+    };
+    let mut changes = match changes.await {
+        Ok(changes) => changes,
+        Err(error) => {
+            warn!("pairing will not end when its client leaves the bus: {error}");
+            return;
+        }
+    };
+    while let Some(change) = changes.next().await {
+        let Ok(args) = change.args() else { continue };
+        if args.new_owner().is_none() {
+            daemon.bus_name_left(args.name()).await;
+        }
+    }
+}
