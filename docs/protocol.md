@@ -2,7 +2,7 @@
 
 This is the wire format between `kestrel-session` on the PC (server) and the headset client (client). The design behind it is in [architecture.md](architecture.md) section 6, and the threat model in [security.md](security.md).
 
-This document is version 1.3, which `kestrel-proto` and `kestrel-transport` implement. The microphone and the TCP-only wired mode are not part of it.
+This document is version 1.2, which `kestrel-proto` and `kestrel-transport` implement. The microphone and the TCP-only wired mode are not part of it.
 
 ## 1. Conventions
 
@@ -26,7 +26,6 @@ The protocol version is a major and a minor number, both `u16`.
 |---|---|
 | 1 | the headset vendor id in `Hello` and the audio set in `Hello` and `Welcome` (section 4.5), early recovery requests (section 4.11), in-order shard sending (section 5.2), the audio output stream (section 5.4), the audio playback feedback record (section 7) |
 | 2 | recovery from a reference frame: the reference field in `RecoveryRequest` (section 4.11) and in frame metadata (section 5.3) |
-| 3 | the mDNS advertisement (section 10). It changes nothing on a connection. |
 
 These parts are frozen across all major versions, so any two builds can recognize a mismatch: the control framing (section 4.1), message types `0x0001` to `0x0003`, field 1 of `Hello` and `Welcome`, and fields 1 to 3 of `Close`.
 
