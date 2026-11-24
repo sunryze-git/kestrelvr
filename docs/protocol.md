@@ -2,7 +2,7 @@
 
 This is the wire format between `kestrel-session` on the PC (server) and the headset client (client). The design behind it is in [architecture.md](architecture.md) section 6, and the threat model in [security.md](security.md).
 
-This document is version 1.0, which `kestrel-proto` and `kestrel-transport` implement. Audio and the TCP-only wired mode are not part of it.
+This document is version 1.1, which `kestrel-proto` and `kestrel-transport` implement. Audio and the TCP-only wired mode are not part of it.
 
 ## 1. Conventions
 
@@ -253,6 +253,8 @@ The server is authoritative. `Settings` states what is in effect; the codec is a
 
 The client sends `IdrRequest` when a frame cannot be reassembled or decoded. The server makes the next frame of that stream a keyframe. Until it arrives, the client drops frames of that stream.
 
+The frame after a lost one is predicted from it and is lost too, unless the request reaches the server before that frame is encoded. So the client sends the request as soon as it knows a frame cannot be reassembled: with a 1.1 server, when a block has lost more shards than it has parity shards (section 5.2), without waiting for a later frame or the frame's deadline.
+
 ### 4.12 Close
 
 | Tag | Field | Type | Required |
@@ -314,6 +316,8 @@ Ids `0x10` to `0x1f` are media streams and use the shard header. Datagrams on un
 | `H` | rest | shard payload |
 
 Shards `0` to `k - 1` of a block are data shards and `k` to `k + m - 1` are parity shards. A datagram with `k = 0` or a shard index of `k + m` or more is dropped. Without FEC, `m` is 0.
+
+From version 1.1, the server sends the shards of a frame in order: block by block, and within a block by shard index. Each therefore has a higher packet counter than the shards before it. A shard that has not arrived when a later shard of the same frame has is lost, unless the network reorders datagrams. A client that has seen datagrams arrive out of counter order allows for that reordering before it counts such a shard as lost. It relies on the order only when the server's version is 1.1 or later.
 
 ### 5.3 Frame payload
 
