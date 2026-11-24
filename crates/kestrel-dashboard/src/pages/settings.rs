@@ -282,7 +282,9 @@ impl RuntimeRow {
             row.add_suffix(&button);
             button
         };
-        let make_default = button("_Make Default", Command::MakeDefaultRuntime);
+        // No mnemonic: the banner's Make Default button shows whenever this
+        // one does and takes Alt+M.
+        let make_default = button("Make Default", Command::MakeDefaultRuntime);
         let restore = button("_Restore Previous", Command::RestorePreviousRuntime);
         Self {
             row,
