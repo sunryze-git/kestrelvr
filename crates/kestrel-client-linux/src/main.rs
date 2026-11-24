@@ -98,13 +98,13 @@ struct Args {
     /// output.
     #[arg(long, value_name = "NODE")]
     audio_output: Option<String>,
-    /// Do not offer the microphone to the server. Without this, the server
-    /// can turn it on; it is off until then.
+    /// Offer the microphone to the server, which can then turn it on. It
+    /// stays off until the server does.
     #[arg(long)]
-    no_microphone: bool,
+    microphone: bool,
     /// PipeWire node to record the microphone from, by name, instead of
     /// the default input.
-    #[arg(long, value_name = "NODE", conflicts_with = "no_microphone")]
+    #[arg(long, value_name = "NODE", requires = "microphone")]
     microphone_input: Option<String>,
 }
 
@@ -122,10 +122,10 @@ impl Args {
 
     /// The audio set to offer the server, with `audio` the audio output.
     fn audio_set(&self, audio: Option<&Audio>) -> AudioSet {
-        let microphone = if self.no_microphone {
-            AudioSet::empty()
-        } else {
+        let microphone = if self.microphone {
             AudioSet::MICROPHONE
+        } else {
+            AudioSet::empty()
         };
         Audio::capabilities(audio) | microphone
     }
@@ -133,7 +133,7 @@ impl Args {
     /// Follows the server's microphone setting on `client`, unless the
     /// microphone is not offered. Drop the result after the client.
     fn microphone(&self, client: &Client, clock: XrClock) -> Option<Microphone> {
-        if self.no_microphone {
+        if !self.microphone {
             return None;
         }
         Microphone::start(client.microphone(), self.microphone_input.clone(), clock)

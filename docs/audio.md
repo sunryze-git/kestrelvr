@@ -6,7 +6,7 @@
 
 The microphone is off until the user turns it on with the `microphone` setting of `kestrel-server` (`kestrel config set microphone on`, [server.md](server.md#settings)). A headset microphone records the room, including people who are not playing, and apps on the PC can record the source without asking, so it should run only when the user asked for it. While it is off, the client does not open its input at all, so the headset shows no recording.
 
-The setting reaches the headset as the microphone field of `Settings` ([protocol.md](protocol.md) section 4.9). `kestrel-server` passes it to a new session in `KESTREL_MICROPHONE` and to a running one over the link, and the session sends the headset a `Settings` with the new value. Turning it off stops the headset's recording when that `Settings` arrives, and the PC drops packets that arrive after it was sent. A client started with `--no-microphone` does not offer the microphone in `Hello`, and the setting has no effect on it.
+The setting reaches the headset as the microphone field of `Settings` ([protocol.md](protocol.md) section 4.9). `kestrel-server` passes it to a new session in `KESTREL_MICROPHONE` and to a running one over the link, and the session sends the headset a `Settings` with the new value. Turning it off stops the headset's recording when that `Settings` arrives, and the PC drops packets that arrive after it was sent. The Linux client offers the microphone in `Hello` only when started with `--microphone`; without it, the setting has no effect on that headset. Recording needs both: the headset's offer and the PC's setting.
 
 ## Opus
 
@@ -69,6 +69,6 @@ nix develop --command target/release/kestrel-client 127.0.0.1:9770 --headless --
 
 ```sh
 nix develop --command cargo run --release -p kestrel-audio --features pipewire --example mouth -- 60
-nix develop --command target/release/kestrel-client 127.0.0.1:9770 --headless --microphone-input kvr.mouth
+nix develop --command target/release/kestrel-client 127.0.0.1:9770 --headless --microphone --microphone-input kvr.mouth
 kestrel config set microphone on
 ```
