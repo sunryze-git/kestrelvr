@@ -30,6 +30,22 @@ impl Encoder {
         if !(0.0..=1.0).contains(&parity_ratio) {
             return Err(EncodeError::ParityRatio(parity_ratio));
         }
+        self.encode_with(frame, |data_count| parity_count(data_count, parity_ratio))
+    }
+
+    /// Encodes one frame as [`encode`](Self::encode) does, with
+    /// `parity_count(k)` parity shards for a block of `k` data shards, at most
+    /// `k`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError`] if the length prefix does not match the frame or
+    /// the frame needs more than [`MAX_BLOCKS`] blocks.
+    pub fn encode_with(
+        &self,
+        frame: &[u8],
+        parity_count: impl Fn(u16) -> u16,
+    ) -> Result<Vec<Shard>, EncodeError> {
         let declared = frame
             .first_chunk::<LENGTH_PREFIX>()
             .map(|prefix| u32::from_le_bytes(*prefix));
@@ -56,15 +72,21 @@ impl Encoder {
             let data_count = base + usize::from(block < longer);
             let (data, rest) = remaining.split_at(data_count * payload);
             remaining = rest;
-            self.encode_block(&mut shards, block, data, parity_ratio);
+            self.encode_block(&mut shards, block, data, &parity_count);
         }
         Ok(shards)
     }
 
-    fn encode_block(&self, shards: &mut Vec<Shard>, block: usize, data: &[u8], ratio: f32) {
+    fn encode_block(
+        &self,
+        shards: &mut Vec<Shard>,
+        block: usize,
+        data: &[u8],
+        parity_count: impl Fn(u16) -> u16,
+    ) {
         let payload = self.config.shard_payload();
         let data_count = u16::try_from(data.len() / payload).expect("block fits max_data_shards");
-        let parity_count = parity_count(data_count, ratio);
+        let parity_count = parity_count(data_count).min(data_count);
         // `Config::new` checked that the codec supports the largest block
         // with as many parity shards as data shards.
         let parity = match parity_count {
@@ -92,5 +114,5 @@ fn parity_count(data_count: u16, ratio: f32) -> u16 {
     let wanted = (ratio * f32::from(data_count)).ceil();
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let wanted = wanted as u16;
-    wanted.min(data_count)
+    wanted
 }
