@@ -121,12 +121,12 @@ impl XrPoses {
 
     fn try_sample(&self, time: i64, records: &mut Vec<InputRecord>) -> Result<(), Error> {
         let at = xr::Time::from_nanos(time);
-        let (location, velocity) = self.view.relate(&self.space, at).call("xrLocateSpace")?;
+        let (location, flags, velocity) = locate_moving(&self.view, &self.space, at)?;
         records.push(InputRecord::HeadPose(HeadPose {
             time,
-            flags: pose_flags(location.location_flags, velocity.velocity_flags),
+            flags,
             pose: to_pose(location.pose),
-            velocity: to_velocity(&velocity),
+            velocity,
         }));
 
         let controllers = &self.controllers;
@@ -141,15 +141,15 @@ impl XrPoses {
             {
                 continue;
             }
-            let (grip, velocity) = hand.grip.relate(&self.space, at).call("xrLocateSpace")?;
+            let (grip, flags, velocity) = locate_moving(&hand.grip, &self.space, at)?;
             let aim = hand.aim.locate(&self.space, at).call("xrLocateSpace")?;
             records.push(InputRecord::ControllerPose(ControllerPose {
                 time,
                 hand: hand.hand,
-                flags: pose_flags(grip.location_flags, velocity.velocity_flags),
+                flags,
                 grip: to_pose(grip.pose),
                 aim: to_pose(aim.pose),
-                velocity: to_velocity(&velocity),
+                velocity,
             }));
             records.push(InputRecord::ControllerInput(controllers.input(
                 &self.session,
@@ -407,12 +407,90 @@ impl From<&Haptics> for Vibration {
     }
 }
 
-/// The protocol's pose flags carry `XrSpaceLocationFlags` in bits 0 to 3 and
-/// `XrSpaceVelocityFlags` in bits 4 and 5.
-fn pose_flags(location: xr::SpaceLocationFlags, velocity: xr::SpaceVelocityFlags) -> PoseFlags {
-    let location = location.into_raw() & 0xf;
-    let velocity = (velocity.into_raw() & 0x3) << 4;
-    PoseFlags::from_bits_truncate(u8::try_from(location | velocity).unwrap_or_default())
+/// Time between the two poses a velocity is taken from.
+const VELOCITY_SPAN_NS: i64 = 10_000_000;
+
+/// Locates `space` in `base` at `at`, with velocities taken from the
+/// runtime's poses at `at` and `VELOCITY_SPAN_NS` earlier. SteamVR 2.19.4 on
+/// the Steam Frame reports controller angular velocities turned about 42
+/// degrees around the vertical axis from its poses and about 25 ms behind
+/// them, which tilts a fast roll into pitch once Monado predicts with it.
+fn locate_moving(
+    space: &xr::Space,
+    base: &xr::Space,
+    at: xr::Time,
+) -> Result<(xr::SpaceLocation, PoseFlags, Velocity), Error> {
+    let now = space.locate(base, at).call("xrLocateSpace")?;
+    let before = space
+        .locate(base, xr::Time::from_nanos(at.as_nanos() - VELOCITY_SPAN_NS))
+        .call("xrLocateSpace")?;
+    let (flags, velocity) = velocity_between(&before, &now, VELOCITY_SPAN_NS);
+    Ok((now, flags, velocity))
+}
+
+/// Pose flags of `now`, and the linear and angular velocity that move
+/// `before` to `now` in `span_ns`, valid where both poses are valid.
+fn velocity_between(
+    before: &xr::SpaceLocation,
+    now: &xr::SpaceLocation,
+    span_ns: i64,
+) -> (PoseFlags, Velocity) {
+    let location = now.location_flags.into_raw() & 0xf;
+    let mut flags = PoseFlags::from_bits_truncate(u8::try_from(location).unwrap_or_default());
+    let both = |flag: xr::SpaceLocationFlags| {
+        before.location_flags.contains(flag) && now.location_flags.contains(flag)
+    };
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a span of milliseconds fits an f32"
+    )]
+    let seconds = span_ns as f32 / 1e9;
+    let mut velocity = Velocity::default();
+    if both(xr::SpaceLocationFlags::POSITION_VALID) {
+        let (a, b) = (before.pose.position, now.pose.position);
+        velocity.linear = [
+            (b.x - a.x) / seconds,
+            (b.y - a.y) / seconds,
+            (b.z - a.z) / seconds,
+        ];
+        flags |= PoseFlags::LINEAR_VELOCITY_VALID;
+    }
+    if both(xr::SpaceLocationFlags::ORIENTATION_VALID) {
+        let turn = rotation_between(before.pose.orientation, now.pose.orientation);
+        velocity.angular = turn.map(|component| component / seconds);
+        flags |= PoseFlags::ANGULAR_VELOCITY_VALID;
+    }
+    (flags, velocity)
+}
+
+/// The rotation from `from` to `to` in the base space, as an axis scaled by
+/// its angle in radians, the short way round.
+fn rotation_between(from: xr::Quaternionf, to: xr::Quaternionf) -> [f32; 3] {
+    // to * from⁻¹, with from⁻¹ the conjugate of a unit quaternion.
+    let (a, b) = (
+        to,
+        xr::Quaternionf {
+            x: -from.x,
+            y: -from.y,
+            z: -from.z,
+            w: from.w,
+        },
+    );
+    let mut delta = [
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    ];
+    if delta[3] < 0.0 {
+        delta = delta.map(|component| -component);
+    }
+    let sin_half = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+    if sin_half < f32::EPSILON {
+        return [0.0; 3];
+    }
+    let angle = 2.0 * sin_half.atan2(delta[3]);
+    [delta[0], delta[1], delta[2]].map(|component| component / sin_half * angle)
 }
 
 pub(crate) fn to_pose(pose: xr::Posef) -> Pose {
@@ -441,39 +519,77 @@ pub(crate) fn to_posef(pose: &Pose) -> xr::Posef {
     }
 }
 
-fn to_velocity(velocity: &xr::SpaceVelocity) -> Velocity {
-    let xr::Vector3f { x, y, z } = velocity.linear_velocity;
-    let angular = velocity.angular_velocity;
-    Velocity {
-        linear: [x, y, z],
-        angular: [angular.x, angular.y, angular.z],
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn location(flags: xr::SpaceLocationFlags, turn_y: f32, x: f32) -> xr::SpaceLocation {
+        let half = turn_y / 2.0;
+        xr::SpaceLocation {
+            location_flags: flags,
+            pose: xr::Posef {
+                orientation: xr::Quaternionf {
+                    x: 0.0,
+                    y: half.sin(),
+                    z: 0.0,
+                    w: half.cos(),
+                },
+                position: xr::Vector3f { x, y: 1.5, z: 0.0 },
+            },
+        }
+    }
+
     #[test]
-    fn openxr_flags_map_to_pose_flags() {
-        let location = xr::SpaceLocationFlags::ORIENTATION_VALID
+    fn velocity_comes_from_the_two_poses() {
+        let valid = xr::SpaceLocationFlags::ORIENTATION_VALID
             | xr::SpaceLocationFlags::POSITION_VALID
             | xr::SpaceLocationFlags::ORIENTATION_TRACKED;
-        let velocity = xr::SpaceVelocityFlags::ANGULAR_VALID;
+        let before = location(valid, 0.3, 0.2);
+        let now = location(valid, 0.32, 0.21);
+        let (flags, velocity) = velocity_between(&before, &now, 10_000_000);
         assert_eq!(
-            pose_flags(location, velocity),
+            flags,
             PoseFlags::ORIENTATION_VALID
                 | PoseFlags::POSITION_VALID
                 | PoseFlags::ORIENTATION_TRACKED
+                | PoseFlags::LINEAR_VELOCITY_VALID
                 | PoseFlags::ANGULAR_VELOCITY_VALID
         );
-        assert_eq!(
-            pose_flags(
-                xr::SpaceLocationFlags::POSITION_TRACKED,
-                xr::SpaceVelocityFlags::LINEAR_VALID
-            ),
-            PoseFlags::POSITION_TRACKED | PoseFlags::LINEAR_VELOCITY_VALID
+        let [lx, ly, lz] = velocity.linear;
+        assert!((lx - 1.0).abs() < 1e-3 && ly.abs() < 1e-3 && lz.abs() < 1e-3);
+        let [ax, ay, az] = velocity.angular;
+        assert!(ax.abs() < 1e-3 && (ay - 2.0).abs() < 1e-2 && az.abs() < 1e-3);
+    }
+
+    #[test]
+    fn velocity_is_left_out_where_a_pose_is_not_valid() {
+        let before = location(xr::SpaceLocationFlags::ORIENTATION_VALID, 0.0, 0.0);
+        let now = location(
+            xr::SpaceLocationFlags::ORIENTATION_VALID | xr::SpaceLocationFlags::POSITION_VALID,
+            0.1,
+            1.0,
         );
+        let (flags, velocity) = velocity_between(&before, &now, 10_000_000);
+        assert_eq!(
+            flags,
+            PoseFlags::ORIENTATION_VALID
+                | PoseFlags::POSITION_VALID
+                | PoseFlags::ANGULAR_VELOCITY_VALID
+        );
+        assert_eq!(velocity.linear, [0.0; 3]);
+    }
+
+    #[test]
+    fn rotation_takes_the_short_way_round() {
+        let quarter = |angle: f32| xr::Quaternionf {
+            x: 0.0,
+            y: 0.0,
+            z: (angle / 2.0).sin(),
+            w: (angle / 2.0).cos(),
+        };
+        // 350 degrees to 10 degrees is +20 degrees, not -340.
+        let [_, _, z] = rotation_between(quarter(350f32.to_radians()), quarter(10f32.to_radians()));
+        assert!((z - 20f32.to_radians()).abs() < 1e-4);
     }
 
     #[test]
