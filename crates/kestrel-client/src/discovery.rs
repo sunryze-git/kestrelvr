@@ -12,13 +12,17 @@ use std::net::{IpAddr, SocketAddr, SocketAddrV6};
 use std::time::{Duration, Instant};
 
 use kestrel_proto::PROTOCOL_MAJOR;
-use kestrel_proto::discovery::{Advertisement, SERVICE_TYPE};
+use kestrel_proto::discovery::{Advertisement, MAX_INSTANCE_NAME_BYTES, SERVICE_TYPE, printable};
 use kestrel_transport::keys::KeyStoreError;
 use kestrel_transport::{ClientKeys, PublicKey};
 use mdns_sd::{IfKind, ResolvedService, ScopedIp, ServiceDaemon, ServiceEvent};
 
 /// The mDNS port.
 pub const MDNS_PORT: u16 = 5353;
+
+/// Most servers [`Browser::collect`] keeps, so that a host that floods the
+/// network with advertisements cannot exhaust memory.
+pub const MAX_SERVERS: usize = 64;
 
 /// A server that advertised itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,7 +73,7 @@ impl DiscoveredServer {
     }
 
     fn from_resolved(service: &ResolvedService) -> Option<Self> {
-        let instance = mdns_sd::instance_name_unescaped(service.get_fullname());
+        let instance = instance_name(service.get_fullname());
         let advertisement =
             match Advertisement::from_txt(&instance, |key| service.get_property_val_str(key)) {
                 Ok(advertisement) => advertisement,
@@ -92,6 +96,14 @@ impl DiscoveredServer {
             addresses,
         })
     }
+}
+
+/// The instance name of a DNS-SD full name, safe to print.
+fn instance_name(fullname: &str) -> String {
+    printable(
+        &mdns_sd::instance_name_unescaped(fullname),
+        MAX_INSTANCE_NAME_BYTES,
+    )
 }
 
 fn socket_address(address: &ScopedIp, port: u16) -> SocketAddr {
@@ -196,7 +208,7 @@ impl Browser {
                 }
                 ServiceEvent::ServiceRemoved(_, fullname) => {
                     return Some(DiscoveryEvent::Lost {
-                        instance: mdns_sd::instance_name_unescaped(&fullname),
+                        instance: instance_name(&fullname),
                     });
                 }
                 _ => {}
@@ -204,7 +216,8 @@ impl Browser {
         }
     }
 
-    /// The servers found within `duration`, by instance name.
+    /// The servers found within `duration`, by instance name, at most
+    /// [`MAX_SERVERS`].
     #[must_use]
     pub fn collect(&self, duration: Duration) -> Vec<DiscoveredServer> {
         let deadline = Instant::now() + duration;
@@ -213,7 +226,9 @@ impl Browser {
         {
             match event {
                 DiscoveryEvent::Found(server) => {
-                    servers.insert(server.instance.clone(), server);
+                    if servers.len() < MAX_SERVERS || servers.contains_key(&server.instance) {
+                        servers.insert(server.instance.clone(), server);
+                    }
                 }
                 DiscoveryEvent::Lost { instance } => {
                     servers.remove(&instance);

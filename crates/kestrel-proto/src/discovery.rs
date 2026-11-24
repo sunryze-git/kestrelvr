@@ -114,7 +114,8 @@ impl Advertisement {
 
     /// Reads a TXT record through `value`, which returns the value of a
     /// key. Unknown keys are ignored. Without `name`, the server name is
-    /// `instance`.
+    /// `instance`. The name passes through [`printable`], since any host on
+    /// the network can send one.
     ///
     /// # Errors
     ///
@@ -148,12 +149,30 @@ impl Advertisement {
             .filter(|name| !name.is_empty())
             .unwrap_or(instance);
         Ok(Self {
-            name: name.to_owned(),
+            name: printable(name, MAX_TXT_NAME_BYTES),
             version,
             fingerprint,
             udp_port,
         })
     }
+}
+
+/// A name received from the network, safe to print to a terminal or log:
+/// control characters, which could move the cursor or clear the screen,
+/// become U+FFFD, and the result is cut to at most `max` bytes.
+#[must_use]
+pub fn printable(text: &str, max: usize) -> String {
+    let text: String = text
+        .chars()
+        .map(|c| {
+            if c.is_control() {
+                char::REPLACEMENT_CHARACTER
+            } else {
+                c
+            }
+        })
+        .collect();
+    truncate(&text, max).to_owned()
 }
 
 /// `text` cut to at most `max` bytes at a character boundary.
@@ -201,6 +220,23 @@ mod tests {
             ]
         );
         assert_eq!(advertisement().host_name(), "kestrelvr-abababab.local.");
+    }
+
+    #[test]
+    fn a_name_with_control_characters_cannot_reach_the_terminal() {
+        let fp = "ab".repeat(16);
+        let advertisement = read(
+            "a",
+            &[
+                ("txtvers", "1"),
+                ("name", "PC\u{1b}[2J\nnext"),
+                ("proto", "1.2"),
+                ("fp", &fp),
+            ],
+        )
+        .unwrap();
+        assert_eq!(advertisement.name, "PC\u{fffd}[2J\u{fffd}next");
+        assert_eq!(printable(&"é".repeat(40), 63).len(), 62);
     }
 
     #[test]
@@ -266,7 +302,7 @@ mod tests {
     proptest! {
         #[test]
         fn txt_round_trips(
-            name in "[^\\x00]{1,60}",
+            name in "[^\\p{Cc}]{1,60}",
             major: u16,
             minor: u16,
             fingerprint: [u8; 16],

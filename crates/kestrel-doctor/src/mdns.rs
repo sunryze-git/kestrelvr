@@ -3,7 +3,7 @@
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
-use kestrel_proto::discovery::{Advertisement, SERVICE_TYPE};
+use kestrel_proto::discovery::{Advertisement, MAX_INSTANCE_NAME_BYTES, SERVICE_TYPE, printable};
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 
 use crate::{Check, Server};
@@ -92,7 +92,10 @@ fn browse(fingerprint: &str, port: u16) -> Result<Option<Seen>, mdns_sd::Error> 
         let ServiceEvent::ServiceResolved(service) = event else {
             continue;
         };
-        let instance = mdns_sd::instance_name_unescaped(service.get_fullname());
+        let instance = printable(
+            &mdns_sd::instance_name_unescaped(service.get_fullname()),
+            MAX_INSTANCE_NAME_BYTES,
+        );
         let advertised =
             Advertisement::from_txt(&instance, |key| service.get_property_val_str(key))
                 .is_ok_and(|advertisement| advertisement.fingerprint.to_string() == fingerprint);
