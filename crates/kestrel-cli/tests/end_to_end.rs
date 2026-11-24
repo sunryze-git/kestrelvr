@@ -383,7 +383,7 @@ fn kestrel_doctor_sees_the_daemons_advertisement() {
     fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o700)).expect("private");
     fs::write(
         config_dir.join("settings.json"),
-        "{\"listen\": \"127.0.0.1:0\", \"name\": \"Doctor PC\"}",
+        "{\"listen\": \"127.0.0.1:0\", \"name\": \"Doctor PC\", \"advertise\": true}",
     )
     .expect("settings written");
     let _server = Running(

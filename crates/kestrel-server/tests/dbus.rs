@@ -254,6 +254,10 @@ async fn the_server_is_advertised_while_it_listens() {
         .set_setting("udp-port", "9771")
         .await
         .expect("setting changes");
+    proxy
+        .set_setting("advertise", "on")
+        .await
+        .expect("setting changes");
     let fingerprint = server.keys().public_key().fingerprint();
     assert_eq!(
         proxy.fingerprint().await.expect("fingerprint"),

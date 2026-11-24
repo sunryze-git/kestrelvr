@@ -178,7 +178,7 @@ QUIC was considered for control and for datagram media. It was not chosen for th
 
 ### Discovery and pairing
 
-- Advertise over mDNS (`_kestrelvr._udp`, [protocol.md](protocol.md) section 10) for convenience, but never require it. The advertisement carries a fingerprint of the PC's key, so a headset finds its stored key after the PC's address changes.
+- Advertise over mDNS (`_kestrelvr._udp`, [protocol.md](protocol.md) section 10) when the user turns it on, but never require it. The advertisement carries a fingerprint of the PC's key, so a headset finds its stored key after the PC's address changes.
 - Baseline (phase 1): manual host entry on the headset. The headset shows a short pairing code and the user enters it on the PC (`kestrel pair`, [server.md](server.md#pairing)), so no headset camera access is needed.
 - A QR code shown by the server is a later convenience. It needs per-vendor camera or passthrough access on the headset (on Quest this is a vendor permission, not OpenXR), so it is gated per headset.
 - Paired devices store each other's public keys and reconnect without prompts.

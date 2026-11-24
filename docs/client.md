@@ -41,7 +41,7 @@ NAME     ADDRESS          PROTOCOL  PAIRED  FINGERPRINT
 polaris  10.26.0.56:9770  1.3       yes     c6380a4426eaac917ecd5106ff622781
 ```
 
-`--mdns-interface NAME` restricts the search to one network interface, such as `wlan0`, for a headset that is also on another network. `PAIRED` says whether a stored server key has the advertised fingerprint. A server with another major version is marked `(incompatible)`. With none found, it says so and names UDP port 5353 on the PC's firewall.
+`--mdns-interface NAME` restricts the search to one network interface, such as `wlan0`, for a headset that is also on another network. `PAIRED` says whether a stored server key has the advertised fingerprint. A server with another major version is marked `(incompatible)`. A PC advertises only after `kestrel config set advertise on`. With none found, the client says so and names that setting and UDP port 5353 on the PC's firewall.
 
 Given a name, the client browses for up to 5 s and connects to the first server whose instance name or server name matches, ignoring ASCII case, at its first IPv4 address if it has one. It uses the stored key whose fingerprint the server advertises, so a PC paired at another address connects without pairing again; the Noise handshake still proves the PC holds that key.
 

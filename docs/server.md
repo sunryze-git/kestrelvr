@@ -1,6 +1,6 @@
 # Server
 
-`kestrel-server` is the long-lived daemon of [architecture.md](architecture.md) section 4. It listens for headsets, advertises itself over mDNS, starts `kestrel-session` when one connects, owns pairing, the list of paired headsets and the settings, and tracks the session's state. All of it is on a D-Bus API on the session bus. The `kestrel` CLI is a client of that API, and so will be the dashboard. The daemon holds no Vulkan device and links neither Monado nor an encoder.
+`kestrel-server` is the long-lived daemon of [architecture.md](architecture.md) section 4. It listens for headsets, advertises itself over mDNS if the user turns that on, starts `kestrel-session` when one connects, owns pairing, the list of paired headsets and the settings, and tracks the session's state. All of it is on a D-Bus API on the session bus. The `kestrel` CLI is a client of that API, and so will be the dashboard. The daemon holds no Vulkan device and links neither Monado nor an encoder.
 
 | Crate | Job |
 |---|---|
@@ -159,7 +159,7 @@ The daemon keeps the settings that were set in `settings.json` in the key direct
 | `udp-port` | `0`, any free port | UDP port the session binds |
 | `advertised-udp-port` | empty | UDP port named to headsets instead of the bound one, for port forwarding or relays; `0` clears it |
 | `name` | the host name | Server name shown on the headset, 1 to 255 bytes |
-| `advertise` | `on` | `off` stops the mDNS advertisement; headsets then connect by address |
+| `advertise` | `off` | `on` advertises the PC over mDNS on every network it listens on, so headsets can find it by name ([Discovery](#discovery)); without it they connect by address |
 
 ## kestrel
 

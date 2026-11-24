@@ -57,7 +57,8 @@ impl Target {
             .with_context(|| {
                 format!(
                     "no PC named {server:?} answered on the network within {} s; check that \
-                 kestrel-server runs on it, or connect by address as HOST:PORT",
+                 kestrel-server runs on it with `kestrel config set advertise on`, or connect by \
+                 address as HOST:PORT",
                     FIND_TIMEOUT.as_secs()
                 )
             })?;
@@ -104,8 +105,9 @@ fn browser(interface: Option<&str>) -> Result<Browser, DiscoveryError> {
 
 fn table(servers: &[DiscoveredServer], paired: &[bool]) -> String {
     if servers.is_empty() {
-        return "No PCs found. Check that kestrel-server runs on the PC and that its firewall \
-                lets in UDP port 5353, or connect by address as HOST:PORT.\n"
+        return "No PCs found. Check that kestrel-server runs on the PC with `kestrel config set \
+                advertise on` and that its firewall lets in UDP port 5353, or connect by address \
+                as HOST:PORT.\n"
             .to_owned();
     }
     let rows: Vec<[String; 5]> = servers

@@ -61,9 +61,11 @@ impl Settings {
         self.name.clone().unwrap_or_else(host_name)
     }
 
-    /// Whether to advertise the server over mDNS.
+    /// Whether to advertise the server over mDNS. Off unless set, since the
+    /// advertisement tells every network the PC joins its name and a stable
+    /// key fingerprint.
     pub fn advertise(&self) -> bool {
-        self.advertise.unwrap_or(true)
+        self.advertise.unwrap_or(false)
     }
 
     /// The UDP port the server advertises, when it uses a fixed one.
@@ -209,7 +211,7 @@ mod tests {
         assert_eq!(values[UDP_PORT], "0");
         assert_eq!(values[ADVERTISED_UDP_PORT], "");
         assert_eq!(values[NAME], host_name());
-        assert_eq!(values[ADVERTISE], "on");
+        assert_eq!(values[ADVERTISE], "off");
         assert_eq!(values.len(), KEYS.len());
         assert_eq!(settings.fixed_udp_port(), None);
     }
@@ -228,8 +230,8 @@ mod tests {
         assert_eq!(settings.advertised_udp_port(), None);
         settings.set(UDP_PORT, "9773").unwrap();
         assert_eq!(settings.fixed_udp_port(), Some(9773));
-        settings.set(ADVERTISE, "off").unwrap();
-        assert!(!settings.advertise());
+        settings.set(ADVERTISE, "on").unwrap();
+        assert!(settings.advertise());
         assert!(
             settings
                 .set(ADVERTISE, "no")
