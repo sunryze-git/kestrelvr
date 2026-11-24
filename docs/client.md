@@ -141,7 +141,7 @@ Headless against the test server on loopback, release build: 90 presented frames
 ## Not done
 
 - The Android binary.
-- Presentation on a Frame through SteamVR with the headset worn: in the runs so far the session stayed `SYNCHRONIZED` and the runtime asked for no frames to be rendered ([results/frame-client.md](results/frame-client.md)).
+- Checking the picture on a Frame's display. SteamVR asked for frames in the 30-minute run, but the images shown were not inspected ([results/phase1-frame.md](results/phase1-frame.md)).
 - The desktop shows no vibration; it only logs it.
 - `SettingsRequest` from the client.
 - `AHardwareBuffer` frames in the renderer, and P010 dmabufs. The desktop window shows only CPU frames.
