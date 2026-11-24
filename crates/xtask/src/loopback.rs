@@ -240,6 +240,7 @@ struct Run<'a> {
 
 impl Run<'_> {
     fn execute(&self) -> Result<RunResult> {
+        let load_average = load_average();
         let server_tcp = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), free_tcp_port()?);
         let server_udp = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), free_udp_port()?);
         let client_udp = free_udp_port()?;
@@ -316,6 +317,7 @@ impl Run<'_> {
         Ok(RunResult::new(
             self.profile.name,
             self.seed,
+            load_average,
             client_status.and_then(|status| status.code()),
             &records,
             &server_log,
@@ -370,6 +372,16 @@ impl Run<'_> {
         // `hello_xr` quits on any input or end of file on standard input.
         Process::spawn("hello_xr", app, &self.dir.join("app.log"), true)
     }
+}
+
+/// The 1-minute load average, from `/proc/loadavg`.
+fn load_average() -> Option<f64> {
+    fs::read_to_string("/proc/loadavg")
+        .ok()?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
 }
 
 fn free_tcp_port() -> Result<u16> {

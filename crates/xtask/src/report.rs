@@ -78,6 +78,8 @@ impl EyeResult {
 pub struct RunResult {
     profile: &'static str,
     seed: u64,
+    /// The machine's 1-minute load average when the run started.
+    load_average: Option<f64>,
     /// `None` if the client was stopped or killed by a signal.
     client_exit: Option<i32>,
     eyes: [EyeResult; 2],
@@ -96,6 +98,7 @@ impl RunResult {
     pub fn new(
         profile: &'static str,
         seed: u64,
+        load_average: Option<f64>,
         client_exit: Option<i32>,
         records: &str,
         server_log: &str,
@@ -105,6 +108,7 @@ impl RunResult {
         Self {
             profile,
             seed,
+            load_average,
             client_exit,
             eyes: eyes(records),
             keyframe_requests: server_log
@@ -162,6 +166,7 @@ impl RunResult {
         json!({
             "profile": self.profile,
             "seed": self.seed,
+            "load_average": self.load_average,
             "client_exit": self.client_exit,
             "left": self.eyes[0].json(),
             "right": self.eyes[1].json(),
@@ -472,11 +477,11 @@ fn run_table(md: &mut String, results: &[RunResult]) -> Result<()> {
         md,
         "| Profile | Seed | Corrupted, % | Refreshes | Frozen | Broken | Missing | Superseded | \
          Keyframes | Requests | Reassembly lost | Recovered by parity | Dropped down (queue) / up \
-         | Session Mbit/s | Client exit |"
+         | Session Mbit/s | Load | Client exit |"
     )?;
     writeln!(
         md,
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
     )?;
     for run in results {
         let [left, right] = run.eyes;
@@ -485,7 +490,7 @@ fn run_table(md: &mut String, results: &[RunResult]) -> Result<()> {
         writeln!(
             md,
             "| `{}` | {} | {:.2} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} ({}) / {} | \
-             {} | {} |",
+             {} | {} | {} |",
             run.profile,
             run.seed,
             run.corrupted_percent(),
@@ -502,6 +507,7 @@ fn run_table(md: &mut String, results: &[RunResult]) -> Result<()> {
             down.queue_full,
             up.dropped,
             optional(run.session_mbit_per_s),
+            optional(run.load_average),
             run.client_exit
                 .map_or_else(|| "stopped".to_owned(), |code| code.to_string()),
         )?;
