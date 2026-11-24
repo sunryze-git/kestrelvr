@@ -24,10 +24,10 @@ xrt_result_t get_tracked_pose(xrt_device * /*xdev*/, xrt_input_name name, int64_
         return XRT_ERROR_INPUT_UNSUPPORTED;
     }
 
-    out_relation->pose = to_xrt_pose(predicted_head_pose(at_timestamp_ns));
-    out_relation->relation_flags = static_cast<xrt_space_relation_flags>(
+    *out_relation = to_xrt_relation(
+        predicted_head_motion(at_timestamp_ns),
         XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_POSITION_VALID_BIT |
-        XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT | XRT_SPACE_RELATION_POSITION_TRACKED_BIT);
+            XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT | XRT_SPACE_RELATION_POSITION_TRACKED_BIT);
     return XRT_SUCCESS;
 }
 

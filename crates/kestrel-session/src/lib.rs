@@ -30,7 +30,7 @@ pub mod vulkan;
 use controller::Controllers;
 use encode::EyeEncoders;
 use pacing::FramePacer;
-use pose::PoseHistory;
+use pose::{Motion, PoseHistory};
 use stream::Stream;
 use vulkan::{MonadoQueueLock, Vulkan};
 
@@ -42,6 +42,19 @@ mod ffi {
         /// Unit quaternion as `[x, y, z, w]`.
         orientation: [f32; 4],
         position: [f32; 3],
+    }
+
+    /// A pose with its velocities, for Monado's `xrt_space_relation`. A
+    /// velocity whose valid flag is false is zero.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct Motion {
+        pose: Pose,
+        /// In m/s.
+        linear_velocity: [f32; 3],
+        /// The rotation axis scaled by the rate in rad/s.
+        angular_velocity: [f32; 3],
+        linear_velocity_valid: bool,
+        angular_velocity_valid: bool,
     }
 
     /// Angles of a view's edges in radians, as `XrFovf`.
@@ -66,8 +79,8 @@ mod ffi {
     #[derive(Debug, Clone, Copy, PartialEq)]
     #[allow(clippy::struct_excessive_bools)]
     struct ControllerPoses {
-        grip: Pose,
-        aim: Pose,
+        grip: Motion,
+        aim: Motion,
         orientation_valid: bool,
         position_valid: bool,
         orientation_tracked: bool,
@@ -201,13 +214,13 @@ mod ffi {
         /// eyes reach the headset just before it takes them for display.
         fn predict_frame(now_ns: i64) -> FramePrediction;
 
-        /// Head pose predicted for `at_timestamp_ns` on Monado's monotonic
-        /// clock. Monado calls this concurrently from its IPC client threads
-        /// and the compositor thread.
-        fn predicted_head_pose(at_timestamp_ns: i64) -> Pose;
+        /// Head pose and velocities predicted for `at_timestamp_ns` on
+        /// Monado's monotonic clock. Monado calls this concurrently from its
+        /// IPC client threads and the compositor thread.
+        fn predicted_head_motion(at_timestamp_ns: i64) -> Motion;
 
         /// Grip and aim of `hand`'s controller predicted for
-        /// `at_timestamp_ns`, like [`predicted_head_pose`]. Safe to call
+        /// `at_timestamp_ns`, like [`predicted_head_motion`]. Safe to call
         /// from any thread.
         fn predicted_controller_poses(
             hand: ControllerHand,
@@ -334,16 +347,16 @@ fn predict_frame(now_ns: i64) -> ffi::FramePrediction {
     }
 }
 
-fn predicted_head_pose(at_timestamp_ns: i64) -> ffi::Pose {
+fn predicted_head_motion(at_timestamp_ns: i64) -> ffi::Motion {
     let predicted = guarded(|| {
         Ok(HEAD_POSES
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .predict(at_timestamp_ns))
     });
-    bridge_pose(predicted.unwrap_or_else(|error| {
+    bridge_motion(&predicted.unwrap_or_else(|error| {
         error!("{error:#}");
-        pose::STATIONARY
+        Motion::still(pose::STATIONARY)
     }))
 }
 
@@ -358,14 +371,14 @@ fn predicted_controller_poses(
     let poses = predicted.unwrap_or_else(|error| {
         error!("{error:#}");
         controller::PredictedPoses {
-            grip: pose::STATIONARY,
-            aim: pose::STATIONARY,
+            grip: Motion::still(pose::STATIONARY),
+            aim: Motion::still(pose::STATIONARY),
             flags: PoseFlags::empty(),
         }
     });
     ffi::ControllerPoses {
-        grip: bridge_pose(poses.grip),
-        aim: bridge_pose(poses.aim),
+        grip: bridge_motion(&poses.grip),
+        aim: bridge_motion(&poses.aim),
         orientation_valid: poses.flags.contains(PoseFlags::ORIENTATION_VALID),
         position_valid: poses.flags.contains(PoseFlags::POSITION_VALID),
         orientation_tracked: poses.flags.contains(PoseFlags::ORIENTATION_TRACKED),
@@ -462,10 +475,16 @@ fn controller_buttons(buttons: Buttons) -> ffi::ControllerButtons {
     }
 }
 
-fn bridge_pose(pose: kestrel_proto::Pose) -> ffi::Pose {
-    ffi::Pose {
-        orientation: pose.orientation,
-        position: pose.position,
+fn bridge_motion(motion: &Motion) -> ffi::Motion {
+    ffi::Motion {
+        pose: ffi::Pose {
+            orientation: motion.pose.orientation,
+            position: motion.pose.position,
+        },
+        linear_velocity: motion.linear_velocity.unwrap_or_default(),
+        angular_velocity: motion.angular_velocity.unwrap_or_default(),
+        linear_velocity_valid: motion.linear_velocity.is_some(),
+        angular_velocity_valid: motion.angular_velocity.is_some(),
     }
 }
 

@@ -26,6 +26,7 @@ use tracing::{debug, info, warn};
 
 use crate::ffi::StreamConfig;
 use crate::pacing::HeadsetTiming;
+use crate::pose::Motion;
 use crate::telemetry::{ClientTimes, Telemetry};
 use crate::{HEAD_POSES, controllers, frame_pacer};
 
@@ -387,7 +388,10 @@ fn handle_event(event: &ServerEvent, state: &StreamState) {
                 HEAD_POSES
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .push(at_ns, &head.pose);
+                    .push(
+                        at_ns,
+                        &Motion::reported(head.pose, &head.velocity, head.flags),
+                    );
             }
         }
         ServerEvent::Input(InputRecord::ControllerPose(pose)) => {
