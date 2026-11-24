@@ -1,7 +1,7 @@
 [package]
 name = "kestrel-audio"
 version = "0.0.0"
-description = "Opus audio stream of KestrelVR: packetizer, jitter buffer and PipeWire devices"
+description = "Opus audio streams of KestrelVR: packetizer, jitter buffer and PipeWire devices"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true

@@ -1,10 +1,12 @@
-//! PipeWire devices: the virtual sink apps on the PC play into, and the
-//! headset's playback stream.
+//! PipeWire devices: on the PC the virtual sink apps play into and the
+//! virtual source they record the headset's microphone from, on the
+//! headset its playback and capture streams.
 //!
 //! Each runs a PipeWire main loop on its own thread and moves samples on
-//! PipeWire's data thread, where nothing may block, allocate or log. The sink is a stream with the `Audio/Sink` media
-//! class, so it belongs to this process's PipeWire connection and
-//! disappears with it, also when the process crashes.
+//! PipeWire's data thread, where nothing may block, allocate or log. The
+//! sink and the source are streams with the `Audio/Sink` and `Audio/Source`
+//! media classes, so they belong to this process's PipeWire connection and
+//! disappear with it, also when the process crashes.
 
 use std::io::Cursor;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -28,6 +30,12 @@ pub const SINK_NODE_NAME: &str = "kestrelvr.headset";
 
 /// What PipeWire shows for the session's sink.
 pub const SINK_DESCRIPTION: &str = "KestrelVR headset";
+
+/// Node name of the session's microphone source.
+pub const SOURCE_NODE_NAME: &str = "kestrelvr.microphone";
+
+/// What PipeWire shows for the session's microphone source.
+pub const SOURCE_DESCRIPTION: &str = "KestrelVR headset microphone";
 
 /// Quantum both streams ask the graph for: 5.3 ms, below one packet.
 const NODE_LATENCY: &str = "256/48000";
@@ -79,32 +87,157 @@ impl VirtualSink {
                 .add_local_listener::<()>()
                 .state_changed(|_, (), old, new| log_state(&old, &new))
                 .process(move |stream, ()| {
-                    let Some(mut buffer) = stream.dequeue_buffer() else {
-                        return;
-                    };
-                    let Some(data) = buffer.datas_mut().first_mut() else {
-                        return;
-                    };
-                    let size = data.chunk().size() as usize;
-                    let offset = data.chunk().offset() as usize;
-                    let Some(bytes) = data.data() else {
-                        return;
-                    };
-                    let Some(bytes) = bytes.get(offset..offset + size) else {
-                        return;
-                    };
-                    samples.clear();
-                    samples.extend(bytes.as_chunks::<SAMPLE_BYTES>().0.iter().map(|sample| {
-                        f32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]])
-                    }));
-                    let now = stream.time().map_or(0, |time| time.now());
-                    on_samples(&samples, u64::try_from(now).unwrap_or(0));
+                    if read_quantum(stream, &mut samples) {
+                        let now = stream.time().map_or(0, |time| time.now());
+                        on_samples(&samples, u64::try_from(now).unwrap_or(0));
+                    }
                 })
                 .register()?;
             connect(&stream, Direction::Input, StreamFlags::empty())?;
             Ok((stream, listener))
         })?;
         Ok(Self { _running: running })
+    }
+}
+
+/// A virtual source apps record from like from any input device. Dropping
+/// it removes the source.
+#[derive(Debug)]
+pub struct VirtualSource {
+    _running: Running,
+}
+
+impl VirtualSource {
+    /// Creates a source with the node name `name`, shown as `description`,
+    /// usually [`SOURCE_NODE_NAME`] and [`SOURCE_DESCRIPTION`]. `fill` runs
+    /// on PipeWire's data thread for each quantum with zeroed interleaved
+    /// stereo samples to fill at 48 kHz and the time of the graph cycle
+    /// they enter the graph in, on `CLOCK_MONOTONIC` in nanoseconds. It must
+    /// not block, allocate or log. [`pull_from`] fills from a [`Playout`].
+    ///
+    /// The source runs in every graph cycle, also while nothing records
+    /// from it, so a jitter buffer behind it keeps its pace.
+    ///
+    /// # Errors
+    ///
+    /// Fails if PipeWire is not running or refuses the stream.
+    pub fn start(
+        name: &str,
+        description: &str,
+        fill: impl FnMut(&mut [f32], u64) + Send + 'static,
+    ) -> Result<Self, Error> {
+        let (name, description) = (name.to_owned(), description.to_owned());
+        let running = Running::start("kestrel-audio-source", move |core| {
+            let stream = StreamRc::new(
+                core.clone(),
+                &description,
+                properties! {
+                    *pw::keys::MEDIA_CLASS => "Audio/Source",
+                    *pw::keys::NODE_NAME => name.as_str(),
+                    *pw::keys::NODE_DESCRIPTION => description.as_str(),
+                    *pw::keys::NODE_LATENCY => NODE_LATENCY,
+                    *pw::keys::NODE_ALWAYS_PROCESS => "true",
+                },
+            )?;
+            let mut fill = fill;
+            let mut samples = Vec::with_capacity(RESERVED_SAMPLES);
+            let listener = stream
+                .add_local_listener::<()>()
+                .state_changed(|_, (), old, new| log_state(&old, &new))
+                .process(move |stream, ()| {
+                    write_quantum(stream, &mut samples, |_| 0, &mut fill);
+                })
+                .register()?;
+            connect(&stream, Direction::Output, StreamFlags::empty())?;
+            Ok((stream, listener))
+        })?;
+        Ok(Self { _running: running })
+    }
+}
+
+/// A [`VirtualSource`] or [`Playback`] fill that pulls from `playout`. A
+/// cycle that finds the buffer locked plays silence instead of waiting; the
+/// network thread holds the lock only to store a packet.
+pub fn pull_from(playout: Arc<Mutex<Playout>>) -> impl FnMut(&mut [f32], u64) + Send + 'static {
+    move |samples, played_ns| match playout.try_lock() {
+        Ok(mut playout) => playout.pull(samples, played_ns),
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().pull(samples, played_ns),
+        Err(TryLockError::WouldBlock) => {}
+    }
+}
+
+/// The headset's microphone: a capture stream on the default input device.
+#[derive(Debug)]
+pub struct Capture {
+    _running: Running,
+    input_delay_ns: Arc<AtomicI64>,
+}
+
+impl Capture {
+    /// Starts recording under the application name `name` from the node
+    /// named `target`, or from the default input. `on_samples` runs on
+    /// PipeWire's data thread with each quantum of interleaved stereo
+    /// samples at 48 kHz and when its first sample was captured, on
+    /// `CLOCK_MONOTONIC` in nanoseconds: the graph cycle's time less the
+    /// delay from the device that PipeWire reports. It must not block,
+    /// allocate or log.
+    ///
+    /// # Errors
+    ///
+    /// Fails if PipeWire is not running or refuses the stream.
+    pub fn start(
+        name: &str,
+        target: Option<&str>,
+        on_samples: impl FnMut(&[f32], u64) + Send + 'static,
+    ) -> Result<Self, Error> {
+        let name = name.to_owned();
+        let target = target.map(str::to_owned);
+        let delay = Arc::new(AtomicI64::new(0));
+        let shared_delay = Arc::clone(&delay);
+        let running = Running::start("kestrel-audio-in", move |core| {
+            let stream = StreamRc::new(core.clone(), &name, {
+                let mut properties = properties! {
+                    *pw::keys::MEDIA_TYPE => "Audio",
+                    *pw::keys::MEDIA_CATEGORY => "Capture",
+                    *pw::keys::MEDIA_ROLE => "Communication",
+                    *pw::keys::APP_NAME => name.as_str(),
+                    *pw::keys::NODE_LATENCY => NODE_LATENCY,
+                };
+                if let Some(target) = &target {
+                    properties.insert(*pw::keys::TARGET_OBJECT, target.as_str());
+                }
+                properties
+            })?;
+            let mut on_samples = on_samples;
+            let mut samples = Vec::with_capacity(RESERVED_SAMPLES);
+            let listener = stream
+                .add_local_listener::<()>()
+                .state_changed(|_, (), old, new| log_state(&old, &new))
+                .process(move |stream, ()| {
+                    let (cycle_ns, input_delay) = stream
+                        .time()
+                        .map_or((0, 0), |time| (time.now(), device_delay_ns(&time)));
+                    shared_delay.store(input_delay, Ordering::Relaxed);
+                    if read_quantum(stream, &mut samples) {
+                        let captured_ns = u64::try_from(cycle_ns - input_delay).unwrap_or(0);
+                        on_samples(&samples, captured_ns);
+                    }
+                })
+                .register()?;
+            connect(&stream, Direction::Input, StreamFlags::AUTOCONNECT)?;
+            Ok((stream, listener))
+        })?;
+        Ok(Self {
+            _running: running,
+            input_delay_ns: delay,
+        })
+    }
+
+    /// How long ago a sample that reaches the stream now was captured, as
+    /// PipeWire last reported it, in nanoseconds.
+    #[must_use]
+    pub fn input_delay_ns(&self) -> i64 {
+        self.input_delay_ns.load(Ordering::Relaxed)
     }
 }
 
@@ -147,58 +280,16 @@ impl Playback {
                 properties
             })?;
             let mut samples = Vec::with_capacity(RESERVED_SAMPLES);
+            let mut fill = pull_from(playout);
             let listener = stream
                 .add_local_listener::<()>()
                 .state_changed(|_, (), old, new| log_state(&old, &new))
                 .process(move |stream, ()| {
-                    let Some(mut buffer) = stream.dequeue_buffer() else {
-                        return;
-                    };
-                    let requested = usize::try_from(buffer.requested()).unwrap_or(0);
-                    let Some(data) = buffer.datas_mut().first_mut() else {
-                        return;
-                    };
-                    let stride = CHANNELS * SAMPLE_BYTES;
-                    let Some(bytes) = data.data() else {
-                        return;
-                    };
-                    let capacity = bytes.len() / stride;
-                    let frames = if requested == 0 {
-                        capacity
-                    } else {
-                        requested.min(capacity)
-                    };
-                    // What is written now plays one device delay after
-                    // the cycle's start.
-                    let (cycle_ns, output_delay) = stream
-                        .time()
-                        .map_or((0, 0), |time| (time.now(), output_delay_ns(&time)));
+                    // What is written now plays one device delay after the
+                    // cycle's start.
+                    let output_delay =
+                        write_quantum(stream, &mut samples, device_delay_ns, &mut fill);
                     shared_delay.store(output_delay, Ordering::Relaxed);
-                    let played_ns = u64::try_from(cycle_ns + output_delay).unwrap_or(0);
-                    samples.clear();
-                    samples.resize(frames * CHANNELS, 0.0);
-                    // The network thread holds the lock only to store a
-                    // packet. A cycle that finds it taken plays silence
-                    // instead of waiting.
-                    match playout.try_lock() {
-                        Ok(mut playout) => playout.pull(&mut samples, played_ns),
-                        Err(TryLockError::Poisoned(poisoned)) => {
-                            poisoned.into_inner().pull(&mut samples, played_ns);
-                        }
-                        Err(TryLockError::WouldBlock) => {}
-                    }
-                    for (out, sample) in bytes
-                        .as_chunks_mut::<SAMPLE_BYTES>()
-                        .0
-                        .iter_mut()
-                        .zip(&samples)
-                    {
-                        out.copy_from_slice(&sample.to_le_bytes());
-                    }
-                    let chunk = data.chunk_mut();
-                    *chunk.offset_mut() = 0;
-                    *chunk.stride_mut() = i32::try_from(stride).unwrap_or(0);
-                    *chunk.size_mut() = u32::try_from(frames * stride).unwrap_or(0);
                 })
                 .register()?;
             connect(&stream, Direction::Output, StreamFlags::AUTOCONNECT)?;
@@ -218,9 +309,85 @@ impl Playback {
     }
 }
 
-/// Time from writing a sample in this cycle to the device playing it: the
-/// graph's delay to the device plus what the stream's resampler holds.
-fn output_delay_ns(time: &pw::stream::Time) -> i64 {
+/// Copies the samples of the stream's next buffer into `samples`. Returns
+/// `false` if there was no buffer.
+fn read_quantum(stream: &Stream, samples: &mut Vec<f32>) -> bool {
+    let Some(mut buffer) = stream.dequeue_buffer() else {
+        return false;
+    };
+    let Some(data) = buffer.datas_mut().first_mut() else {
+        return false;
+    };
+    let size = data.chunk().size() as usize;
+    let offset = data.chunk().offset() as usize;
+    let Some(bytes) = data.data() else {
+        return false;
+    };
+    let Some(bytes) = bytes.get(offset..offset + size) else {
+        return false;
+    };
+    samples.clear();
+    samples.extend(
+        bytes
+            .as_chunks::<SAMPLE_BYTES>()
+            .0
+            .iter()
+            .map(|sample| f32::from_le_bytes(*sample)),
+    );
+    true
+}
+
+/// Fills the stream's next buffer with `fill`, which gets the samples'
+/// time: the cycle's time plus `delay_ns`. Returns that delay.
+fn write_quantum(
+    stream: &Stream,
+    samples: &mut Vec<f32>,
+    delay_ns: impl FnOnce(&pw::stream::Time) -> i64,
+    fill: &mut impl FnMut(&mut [f32], u64),
+) -> i64 {
+    let (cycle_ns, delay) = stream
+        .time()
+        .map_or((0, 0), |time| (time.now(), delay_ns(&time)));
+    let Some(mut buffer) = stream.dequeue_buffer() else {
+        return delay;
+    };
+    let requested = usize::try_from(buffer.requested()).unwrap_or(0);
+    let Some(data) = buffer.datas_mut().first_mut() else {
+        return delay;
+    };
+    let stride = CHANNELS * SAMPLE_BYTES;
+    let Some(bytes) = data.data() else {
+        return delay;
+    };
+    let capacity = bytes.len() / stride;
+    let frames = if requested == 0 {
+        capacity
+    } else {
+        requested.min(capacity)
+    };
+    samples.clear();
+    samples.resize(frames * CHANNELS, 0.0);
+    fill(samples, u64::try_from(cycle_ns + delay).unwrap_or(0));
+    for (out, sample) in bytes
+        .as_chunks_mut::<SAMPLE_BYTES>()
+        .0
+        .iter_mut()
+        .zip(samples.iter())
+    {
+        out.copy_from_slice(&sample.to_le_bytes());
+    }
+    let chunk = data.chunk_mut();
+    *chunk.offset_mut() = 0;
+    *chunk.stride_mut() = i32::try_from(stride).unwrap_or(0);
+    *chunk.size_mut() = u32::try_from(frames * stride).unwrap_or(0);
+    delay
+}
+
+/// The delay between this cycle and the device: for output, from writing a
+/// sample to the device playing it; for input, from the device capturing a
+/// sample to the stream reading it. The graph's delay plus what the
+/// stream's resampler holds.
+fn device_delay_ns(time: &pw::stream::Time) -> i64 {
     let rate = time.rate();
     let ticks_ns = if rate.denom == 0 {
         0

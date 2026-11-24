@@ -1,18 +1,24 @@
-//! The audio output stream of KestrelVR (architecture.md section 10): what
-//! the PC plays for the headset, as Opus packets of 10 ms at 48 kHz in two
-//! channels (protocol.md section 5.4).
+//! The audio streams of KestrelVR (architecture.md section 10): what the PC
+//! plays for the headset and what the headset's microphone captures, as
+//! Opus packets of 10 ms at 48 kHz in two channels (protocol.md section
+//! 5.4).
 //!
-//! On the PC a [`Packetizer`] cuts captured samples into packets and
-//! encodes them. On the headset a [`Playout`] buffers the packets, decodes
-//! them in order, conceals lost ones and resamples slightly so that its
-//! delay holds while the two audio clocks drift apart.
+//! The sending side cuts captured samples into packets and encodes them
+//! with a [`Packetizer`]. The receiving side buffers the packets in a
+//! [`Playout`], which decodes them in order, conceals lost ones and
+//! resamples slightly so that its delay holds while the two audio clocks
+//! drift apart. A [`quantum_queue`] moves samples from an audio callback to
+//! the encoder's thread.
 //!
-//! The `pipewire` feature adds [`pipewire::VirtualSink`], the "KestrelVR
-//! headset" sink apps on the PC play into, and [`pipewire::Playback`], the
-//! headset's playback stream.
+//! The `pipewire` feature adds the devices: [`pipewire::VirtualSink`], the
+//! "KestrelVR headset" sink apps on the PC play into,
+//! [`pipewire::VirtualSource`], the "KestrelVR headset microphone" source
+//! they record from, and on the headset [`pipewire::Playback`] and
+//! [`pipewire::Capture`].
 
 mod packetizer;
 mod playout;
+mod queue;
 mod resample;
 mod store;
 
@@ -21,6 +27,7 @@ pub mod pipewire;
 
 pub use packetizer::{Packet, Packetizer};
 pub use playout::{Playout, PlayoutMark, PlayoutStats};
+pub use queue::{Quantum, QuantumReceiver, QuantumSender, quantum_queue};
 
 /// Sample rate of the stream and of both ends' audio.
 pub const SAMPLE_RATE: u32 = 48_000;
