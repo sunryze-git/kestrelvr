@@ -1771,6 +1771,8 @@ dependencies = [
  "mdns-sd",
  "nix 0.32.0",
  "openxr",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",

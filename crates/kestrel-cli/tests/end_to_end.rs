@@ -333,6 +333,12 @@ fn kestrel_pair_pairs_the_desktop_client_and_revoke_unpairs_it() {
     let (_bus, bus) = start_bus(bus_dir.path());
     let cli = Cli { bus };
     let (mut server, address) = start_server(&cli, server_dir.path(), bus_dir.path());
+    // The client asks for the stream settings saved on the headset.
+    fs::write(
+        client_dir.path().join("stream-settings.json"),
+        r#"{"bitrate-bps": 8000000, "pacing-thousandths": 500}"#,
+    )
+    .expect("settings saved");
     let client = pair(&cli, address, client_dir.path());
 
     let client_key = ClientKeys::open(client_dir.path())
@@ -349,12 +355,18 @@ fn kestrel_pair_pairs_the_desktop_client_and_revoke_unpairs_it() {
     cli.wait_for_status("the statistics", |status| {
         status["telemetry"]["frame-rate"] == 90.0
     });
-    let status = cli.wait_for_status("the stream settings", |status| {
-        status["stream_settings"]["bitrate"] == "10"
+    let status = cli.wait_for_status("the headset's stream settings", |status| {
+        status["stream_settings"]["pacing"] == "0.5"
     });
+    assert_eq!(status["stream_settings"]["bitrate"], "8");
     assert_eq!(status["stream_settings"]["eye-size"], "1832x1920");
     assert_eq!(status["stream_settings"]["bitrate-mode"], "fixed");
-    assert_eq!(status["stream_settings"]["pacing"], "0.25");
+    let text = cli.run(&["status"]);
+    let text = String::from_utf8(text.stdout).expect("UTF-8");
+    assert!(
+        text.contains("Bitrate:  fixed at 8 Mbit/s per eye\nPacing:   0.5 of the frame interval\n"),
+        "{text}"
+    );
     let mut watch = Running(
         cli.command()
             .args(["status", "--watch", "--json"])

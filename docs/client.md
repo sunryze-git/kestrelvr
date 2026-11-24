@@ -24,7 +24,7 @@ The first run pairs: the client prints `Pairing code: 483 920. Enter it on the P
 | `--stats-json FILE` | One JSON object per frame and eye (JSON Lines): outcome, keyframe flag, the frame it references (`reference`), `reference_broken`, the server's display time and the client stage times, all as `XrTime` nanoseconds. Readers must skip lines without an `"eye"` key. Every second and at exit, one line holds the display and reassembly counts so far: `{"display":{"left":{"frozen":…,"refreshes":…},"right":{…}},"reassembly":{"left":{"complete":…,"lost":…,"recovered":…},"right":{…}}}`. |
 | `--motion` | Turn the head 0.35 rad to each side over 8 s instead of holding it still. |
 | `--press-buttons` | Press, for the first half of each second in turn: left grip, right grip, left trigger, right trigger, X, Y, A, B. Conflicts with `--openxr`. |
-| `--view-size SIZE` | Eye size to ask the server for, such as `2160x2160` (default `1832x1920`, the Quest 2's). `kestrel-session` streams at this size. Conflicts with `--openxr`, which asks for the runtime's recommended size. |
+| `--view-size SIZE` | Eye size to ask the server for, such as `2160x2160`. The default is the eye size in the saved stream settings ([Stream settings](#stream-settings)), else `1832x1920`, the Quest 2's. `kestrel-session` streams at this size. Conflicts with `--openxr`, which asks for the saved eye size or the runtime's recommended size. |
 | `--udp-port PORT` | Bind this local UDP port instead of a free one. |
 | `--advertise-udp-port PORT` | Name this UDP port to the server, for port forwarding or relays. |
 | `--pair` | Pair with the server first. The server's key is stored under `HOST:PORT` as given, or under the address a name was found at. |
@@ -66,6 +66,18 @@ The client sends a left and a right controller with the buttons of the Oculus To
 A held trigger or grip reads 1.0. Holding a button or the trigger also sets its touch bit, and moving a thumbstick sets the thumbstick touch bit. The log says which controls are held whenever that changes, and names each vibration the server starts or stops.
 
 `kestrel-test-server` takes `--pair`, `--listen` (default `0.0.0.0:9870`), `--udp-port` and `--advertise-udp-port` as `kestrel-session` does, `--size` (default `1832x1920`), `--refresh` in Hz (90), `--bitrate` in Mbit/s per eye (30), `--corrupt-frame INDEX`, which sends that left-eye frame cut to 8 bytes, and `--vibrate`, which repeats a 4 s haptics pattern to a client that takes haptics: 200 ms at 160 Hz on the left, 200 ms at the headset's frequency on the right, the shortest vibration on the left, and 1 s on the right that a stop record ends after 300 ms. The content scrolls on its own and moves with the head pose the client sends. The left eye is tinted warm and the right eye cool.
+
+## Stream settings
+
+The headset can ask the PC for stream settings ([protocol.md](protocol.md) section 4.9). `kestrel_client::settings` holds the API for the lobby:
+
+- `Client::request_settings` asks for a change during a stream. The PC's answer replaces the settings in `State::Streaming` once `run_frame` handles it, and may differ from the request. The transport asks again at the start of each new session after a lost link.
+- `Setting::is_offered_by` and `offered_by` say which settings the PC takes, from the protocol version in `SessionInfo::server_version`: a 1.3 PC takes the codec, eye size, refresh rate, bitrate and bitrate mode, a 1.4 PC also the least bitrate, pacing and parity bounds. `Setting::applies_during_stream` is false for the codec, eye size and refresh rate, which the PC may keep until its session ends.
+- `load` and `save` read and write the choices for the next connection in `stream-settings.json` in the client's config directory, next to its key store. `configure` puts them into a `ClientConfig`: the eye size into `Hello`, and the rest into the request the transport sends at the start of each new session.
+
+The file is a JSON object whose keys all may be left out: `codec` (`h264`, `h265`, `h265-10bit`, `av1` or `av1-10bit`), `eye-size` (`{"width": 2160, "height": 2160}`), `refresh-millihertz`, `bitrate-bps`, `bitrate-mode` (`fixed` or `adaptive`), `min-bitrate-bps`, `pacing-thousandths`, `min-parity-thousandths` and `max-parity-thousandths`. Unknown keys are ignored. The microphone is not kept there, since the PC turns it on. The file is not `settings.json`, because `kestrel-server` keeps its own `settings.json` in the same directory on a PC that runs both.
+
+`kestrel-client` asks for the saved choices on every connection and logs the file's path when it has any. A file it cannot read is logged and left out.
 
 ## Core loop
 
@@ -170,7 +182,7 @@ Headless against the test server on loopback, release build: 90 presented frames
 
 ## Tests
 
-- `crates/kestrel-client/tests/loopback.rs` runs the core against a `kestrel-transport` server with a stand-in decoder: frame times and poses reach the server, controller records reach it only when its tracking set has their bit, haptics reach the pose source, a decoder error asks for a keyframe and decoding resumes at the next keyframe, a frame whose reference never arrived sends a `RecoveryRequest` that names the last frame decoded and a frame that references that one is presented, and the session resumes after the TCP connection is cut, also when the decoders take the resumed stream's keyframe before the render loop handles the resume. Decoders restarted for a codec change after the new keyframe has passed ask for another. These run with plain `cargo test`.
+- `crates/kestrel-client/tests/loopback.rs` runs the core against a `kestrel-transport` server with a stand-in decoder: frame times and poses reach the server, controller records reach it only when its tracking set has their bit, haptics reach the pose source, a decoder error asks for a keyframe and decoding resumes at the next keyframe, a frame whose reference never arrived sends a `RecoveryRequest` that names the last frame decoded and a frame that references that one is presented, and the session resumes after the TCP connection is cut, also when the decoders take the resumed stream's keyframe before the render loop handles the resume. Decoders restarted for a codec change after the new keyframe has passed ask for another. A settings request reaches the server, and its answer shows in the client's state. These run with plain `cargo test`.
 - `crates/kestrel-client/tests/discovery.rs` advertises a server with `mdns-sd` on loopback and on a UDP port of its own, and checks that the browser finds it by name, matches its fingerprint to a stored key and sees it withdrawn. A second test advertises two servers with the same name and checks that the one with a stored key is chosen.
 - `crates/kestrel-client-linux/tests/pairing.rs` runs the `kestrel-client` binary against a `kestrel-transport` server: without a stored key it exits and names `--pair`, and with `--pair` it prints a code that, entered on the server side, leaves each side's key in the other's store. It needs no GPU.
 - `crates/kestrel-client-linux/tests/loopback.rs` runs the `kestrel-client` binary headless against `kestrel-test-server` through `kestrel-netsim` relays. They need a GPU with Vulkan Video H.265 encode, so they are ignored by default:
@@ -189,6 +201,5 @@ Headless against the test server on loopback, release build: 90 presented frames
 - The Android binary, which waits for the headsets phase ([architecture.md](architecture.md) section 14).
 - Checking the picture on a Frame's display. SteamVR asked for frames in the 30-minute run, but the images shown were not inspected ([results/phase1-frame.md](results/phase1-frame.md)).
 - The desktop shows no vibration; it only logs it.
-- `SettingsRequest` from the client.
 - `AHardwareBuffer` frames in the renderer, and P010 dmabufs. The desktop window shows only CPU frames.
 - libavcodec does not flag every corrupt frame. Slice data overwritten with garbage decoded without an error in RADV streams, so the test server cuts the frame short instead. A corrupt frame that decodes is shown as is.

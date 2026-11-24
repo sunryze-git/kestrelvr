@@ -8,6 +8,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use kestrel_client::settings::{Setting, offered_by};
 use kestrel_client::{
     Client, EyeView, FrameOutcome, FrameRecord, FrameSink, FrameTiming, PoseSource, SinkError,
     State,
@@ -15,7 +16,8 @@ use kestrel_client::{
 use kestrel_decode::{AccessUnit, DecodeError, DecodedFrame, Decoder, FrameStorage, Nv12Planes};
 use kestrel_netsim::TcpProxy;
 use kestrel_proto::control::{
-    AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, Settings, TrackingSet,
+    AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, Settings, Thousandths,
+    TrackingSet,
 };
 use kestrel_proto::feedback::{FeedbackRecord, FrameTimes};
 use kestrel_proto::frame::{FrameFlags, FrameMetadata};
@@ -744,4 +746,41 @@ fn controller_records_need_the_tracking_bits() {
         }
         _ => None,
     });
+}
+
+#[test]
+fn the_server_answers_a_settings_request_during_the_stream() {
+    let mut harness = Harness::new();
+    let State::Streaming(info) = harness.client.state() else {
+        unreachable!("the harness starts streaming");
+    };
+    assert_eq!(
+        offered_by(info.server_version),
+        Setting::ALL,
+        "a server of this version takes every setting"
+    );
+    let request = Settings {
+        bitrate_bps: Some(8_000_000),
+        pacing: Some(Thousandths(0)),
+        max_parity: Some(Thousandths(200)),
+        ..Settings::default()
+    };
+    harness.client.request_settings(request).expect("sent");
+    let received = harness.wait_for_server("the request", |event| match event {
+        ServerEvent::SettingsRequested(received) => Some(received),
+        _ => None,
+    });
+    assert_eq!(received, request);
+    let applied = harness
+        .session
+        .answer_settings_request(received)
+        .expect("answered");
+    harness.run_until("the answer", |harness| {
+        matches!(
+            harness.client.state(),
+            State::Streaming(info) if info.settings == applied
+        )
+    });
+    assert_eq!(applied.bitrate_bps, Some(8_000_000));
+    assert_eq!(applied.pacing, Some(Thousandths(0)));
 }

@@ -217,6 +217,19 @@ impl Client {
         }
     }
 
+    /// Asks the server to change the stream's settings, and asks again at
+    /// the start of each new session. The answer, which may differ, shows
+    /// in [`State::Streaming`] once a later [`run_frame`](Self::run_frame)
+    /// handles it. Fields the server's protocol version lacks are left out
+    /// ([`settings::Setting::is_offered_by`](crate::settings::Setting::is_offered_by)).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the client has stopped.
+    pub fn request_settings(&self, settings: Settings) -> Result<(), Error> {
+        Ok(self.transport.request_settings(settings)?)
+    }
+
     /// The bound UDP address.
     #[must_use]
     pub fn local_udp_addr(&self) -> SocketAddr {

@@ -21,6 +21,8 @@ kestrel-transport.workspace = true
 mdns-sd.workspace = true
 nix = { workspace = true, optional = true, features = ["fs"] }
 openxr = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
