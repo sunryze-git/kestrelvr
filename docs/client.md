@@ -41,11 +41,11 @@ NAME     ADDRESS          PROTOCOL  PAIRED  FINGERPRINT
 polaris  10.26.0.56:9770  1.3       yes     c6380a4426eaac917ecd5106ff622781
 ```
 
-`PAIRED` says whether a stored server key has the advertised fingerprint. A server with another major version is marked `(incompatible)`. With none found, it says so and names UDP port 5353 on the PC's firewall.
+`--mdns-interface NAME` restricts the search to one network interface, such as `wlan0`, for a headset that is also on another network. `PAIRED` says whether a stored server key has the advertised fingerprint. A server with another major version is marked `(incompatible)`. With none found, it says so and names UDP port 5353 on the PC's firewall.
 
 Given a name, the client browses for up to 5 s and connects to the first server whose instance name or server name matches, ignoring ASCII case, at its first IPv4 address if it has one. It uses the stored key whose fingerprint the server advertises, so a PC paired at another address connects without pairing again; the Noise handshake still proves the PC holds that key.
 
-`kestrel_client::discovery` holds the browsing behind a small API for the coming lobby: `Browser::start`, `next_event` for servers found and lost, `collect` for the servers found within a time, and `find` for one by name. It uses the `mdns-sd` crate, which binds UDP port 5353 with `SO_REUSEPORT` and so runs next to Avahi.
+`kestrel_client::discovery` holds the browsing behind a small API for the coming lobby: `Browser::start` or `Browser::on_interface`, `next_event` for servers found and lost, `collect` for the servers found within a time, and `find` for one by name. It uses the `mdns-sd` crate, which binds UDP port 5353 with `SO_REUSEPORT` and so runs next to Avahi.
 
 In the window, dragging with the left mouse button turns the head, on top of `--motion`. The client keeps reconnecting until it is stopped.
 

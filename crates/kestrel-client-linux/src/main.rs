@@ -53,6 +53,9 @@ struct Args {
     /// exit.
     #[arg(long, conflicts_with = "server")]
     discover: bool,
+    /// Look for PCs only on this network interface, such as wlan0.
+    #[arg(long, value_name = "NAME")]
+    mdns_interface: Option<String>,
     /// Present in the headset through the OpenXR runtime, with head and
     /// controller tracking, and print statistics every second.
     #[arg(long)]
@@ -127,9 +130,9 @@ fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let keys = ClientKeys::open(&keys::default_dir()?)?;
     let Some(server) = &args.server else {
-        return discover::list(&keys);
+        return discover::list(args.mdns_interface.as_deref(), &keys);
     };
-    let target = Target::resolve(server, &keys)?;
+    let target = Target::resolve(server, args.mdns_interface.as_deref(), &keys)?;
     let (codecs, decoders) = decoders()?;
     let telemetry = Telemetry::new(args.stats_json.as_deref(), args.frames)?;
     if args.openxr {

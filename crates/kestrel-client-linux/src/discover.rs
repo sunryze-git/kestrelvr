@@ -6,7 +6,7 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use kestrel_client::discovery::{Browser, DiscoveredServer};
+use kestrel_client::discovery::{Browser, DiscoveredServer, DiscoveryError};
 use kestrel_proto::{PROTOCOL_MAJOR, PROTOCOL_MINOR};
 use kestrel_transport::{ClientKeys, PublicKey};
 
@@ -31,8 +31,12 @@ pub struct Target {
 
 impl Target {
     /// `server` as HOST:PORT, or without a port as the name of an
-    /// advertised server.
-    pub fn resolve(server: &str, keys: &ClientKeys) -> anyhow::Result<Self> {
+    /// advertised server, looked for on `interface` or on every interface.
+    pub fn resolve(
+        server: &str,
+        interface: Option<&str>,
+        keys: &ClientKeys,
+    ) -> anyhow::Result<Self> {
         if server.contains(':') {
             let address = server
                 .to_socket_addrs()
@@ -48,7 +52,7 @@ impl Target {
                 key: None,
             });
         }
-        let found = Browser::start()?
+        let found = browser(interface)?
             .find(server, FIND_TIMEOUT)
             .with_context(|| {
                 format!(
@@ -79,15 +83,23 @@ impl Target {
     }
 }
 
-/// Prints the servers that answer within a few seconds.
-pub fn list(keys: &ClientKeys) -> anyhow::Result<()> {
-    let servers = Browser::start()?.collect(LIST_TIME);
+/// Prints the servers that answer on `interface`, or on every interface,
+/// within a few seconds.
+pub fn list(interface: Option<&str>, keys: &ClientKeys) -> anyhow::Result<()> {
+    let servers = browser(interface)?.collect(LIST_TIME);
     let paired = servers
         .iter()
         .map(|server| server.paired_key(keys).map(|key| key.is_some()))
         .collect::<Result<Vec<_>, _>>()?;
     print!("{}", table(&servers, &paired));
     Ok(())
+}
+
+fn browser(interface: Option<&str>) -> Result<Browser, DiscoveryError> {
+    match interface {
+        Some(interface) => Browser::on_interface(interface),
+        None => Browser::start(),
+    }
 }
 
 fn table(servers: &[DiscoveredServer], paired: &[bool]) -> String {

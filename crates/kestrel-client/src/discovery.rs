@@ -15,7 +15,7 @@ use kestrel_proto::PROTOCOL_MAJOR;
 use kestrel_proto::discovery::{Advertisement, SERVICE_TYPE};
 use kestrel_transport::keys::KeyStoreError;
 use kestrel_transport::{ClientKeys, PublicKey};
-use mdns_sd::{ResolvedService, ScopedIp, ServiceDaemon, ServiceEvent};
+use mdns_sd::{IfKind, ResolvedService, ScopedIp, ServiceDaemon, ServiceEvent};
 
 /// The mDNS port.
 pub const MDNS_PORT: u16 = 5353;
@@ -148,7 +148,17 @@ impl Browser {
     ///
     /// Fails if neither an IPv4 nor an IPv6 socket can be bound.
     pub fn start() -> Result<Self, DiscoveryError> {
-        Self::on_port(MDNS_PORT)
+        Self::new(MDNS_PORT, None)
+    }
+
+    /// Starts browsing on the network interface named `interface` only,
+    /// such as `wlan0`.
+    ///
+    /// # Errors
+    ///
+    /// As [`start`](Self::start).
+    pub fn on_interface(interface: &str) -> Result<Self, DiscoveryError> {
+        Self::new(MDNS_PORT, Some(interface))
     }
 
     /// Starts browsing on UDP `port`, which the server must advertise on.
@@ -158,7 +168,15 @@ impl Browser {
     ///
     /// As [`start`](Self::start).
     pub fn on_port(port: u16) -> Result<Self, DiscoveryError> {
+        Self::new(port, None)
+    }
+
+    fn new(port: u16, interface: Option<&str>) -> Result<Self, DiscoveryError> {
         let responder = ServiceDaemon::new_with_port(port)?;
+        if let Some(interface) = interface {
+            responder.disable_interface(IfKind::All)?;
+            responder.enable_interface(IfKind::Name(interface.to_owned()))?;
+        }
         let events = responder.browse(SERVICE_TYPE)?;
         Ok(Self { responder, events })
     }
