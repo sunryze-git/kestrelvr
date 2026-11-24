@@ -1,8 +1,10 @@
 //! Audio output: plays the server's audio stream through PipeWire and tells
 //! the server when its samples play.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use kestrel_audio::pipewire::Playback;
@@ -14,6 +16,9 @@ use kestrel_transport::{XrClock, monotonic_ns};
 
 /// How often the buffer's state is logged while audio plays.
 const LOG_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How often the audio thread checks whether it should stop.
+const POLL: Duration = Duration::from_millis(50);
 
 /// The playback stream and the buffer it plays from.
 #[derive(Debug)]
@@ -56,20 +61,37 @@ impl Audio {
     }
 
     /// Plays `link`'s packets and reports their play times on a thread
-    /// that runs until the client stops.
-    pub fn play(self, link: AudioLink, clock: XrClock) {
+    /// that runs until the client stops or the returned [`Playing`] is
+    /// dropped.
+    pub fn play(self, link: AudioLink, clock: XrClock) -> Option<Playing> {
+        let stop = Arc::new(AtomicBool::new(false));
         let spawned = thread::Builder::new()
             .name("kestrel-audio-in".into())
-            .spawn(move || self.receive(&link, &clock));
-        if let Err(error) = spawned {
-            tracing::warn!("audio is off: cannot start its thread: {error}");
+            .spawn({
+                let stop = Arc::clone(&stop);
+                move || self.receive(&link, &clock, &stop)
+            });
+        match spawned {
+            Ok(thread) => Some(Playing {
+                stop,
+                thread: Some(thread),
+            }),
+            Err(error) => {
+                tracing::warn!("audio is off: cannot start its thread: {error}");
+                None
+            }
         }
     }
 
-    fn receive(&self, link: &AudioLink, clock: &XrClock) {
+    fn receive(&self, link: &AudioLink, clock: &XrClock, stop: &AtomicBool) {
         let mut reported = None;
         let mut logged = Instant::now();
-        for packet in &link.packets {
+        while !stop.load(Ordering::Relaxed) {
+            let packet = match link.packets.recv_timeout(POLL) {
+                Ok(packet) => packet,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
             let mark = {
                 let mut playout = self.playout.lock().unwrap_or_else(PoisonError::into_inner);
                 playout.push(packet.sequence, packet.timestamp, &packet.opus);
@@ -113,6 +135,24 @@ impl Audio {
             playing = stats.playing,
             "audio"
         );
+    }
+}
+
+/// The thread that plays the audio stream. Dropping it stops the thread and
+/// waits for it, so that it no longer reads the clock, which in OpenXR mode
+/// calls into the runtime.
+#[derive(Debug)]
+pub struct Playing {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for Playing {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 

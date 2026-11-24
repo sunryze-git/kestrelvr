@@ -32,7 +32,7 @@ use kestrel_proto::control::{Capabilities, CodecSet, FecSet, TrackingSet};
 use kestrel_transport::{ClientConfig, ClientKeys, XrClock, keys};
 use tracing_subscriber::EnvFilter;
 
-use crate::audio::Audio;
+use crate::audio::{Audio, Playing};
 use crate::poses::DesktopPoses;
 use crate::telemetry::Telemetry;
 
@@ -141,7 +141,7 @@ fn main() -> anyhow::Result<()> {
     config.device_name = Some("Desktop client".into());
     config.clock = clock.clone();
     let mut client = connect(config, decoders)?;
-    play(audio, &mut client, clock.clone());
+    let _playing = play(audio, &mut client, clock.clone());
     if args.headless {
         let poses = DesktopPoses::new(
             args.motion,
@@ -247,11 +247,11 @@ fn open_decoder(codec: Codec) -> Result<Box<dyn Decoder>, DecodeError> {
     }
 }
 
-/// Plays the client's audio stream on `audio`, if audio is on.
-fn play(audio: Option<Audio>, client: &mut Client, clock: XrClock) {
-    if let (Some(audio), Some(link)) = (audio, client.take_audio()) {
-        audio.play(link, clock);
-    }
+/// Plays the client's audio stream on `audio`, if audio is on. Drop the
+/// result after the client.
+fn play(audio: Option<Audio>, client: &mut Client, clock: XrClock) -> Option<Playing> {
+    let link = client.take_audio()?;
+    audio?.play(link, clock)
 }
 
 /// Prints the pairing code once, when pairing starts.
