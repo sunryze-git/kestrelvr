@@ -2,7 +2,7 @@
 
 This is the wire format between `kestrel-session` on the PC (server) and the headset client (client). The design behind it is in [architecture.md](architecture.md) section 6, and the threat model in [security.md](security.md).
 
-This document is version 1.0, which `kestrel-proto` and `kestrel-transport` implement. Audio and the TCP-only wired mode are not part of it.
+This document is version 1.1, which `kestrel-proto` and `kestrel-transport` implement. The microphone and the TCP-only wired mode are not part of it.
 
 ## 1. Conventions
 
@@ -19,8 +19,12 @@ The protocol version is a major and a minor number, both `u16`.
 
 - The client sends its version in `Hello`. If the majors differ, the server answers `Close` with reason `VERSION_MISMATCH` and its own version, and closes. Both sides show the user both versions and which side to update.
 - With equal majors, each side uses only the features of the lower minor version.
-- A minor version may only add: control message types, optional control fields, record tags, fields appended to fixed-layout records, and bytes appended to the datagram header. Every other change is a major bump.
+- A minor version may only add: control message types, optional control fields, record tags, fields appended to fixed-layout records, datagram streams, and bytes appended to the datagram header. Every other change is a major bump.
 - Tags and message types are never reused for a different meaning within a major version.
+
+| Minor | Adds |
+|---|---|
+| 1 | the audio set in `Hello` and `Welcome` (section 4.5), the audio output stream (section 5.4), the audio playback feedback record (section 7) |
 
 These parts are frozen across all major versions, so any two builds can recognize a mismatch: the control framing (section 4.1), message types `0x0001` to `0x0003`, field 1 of `Hello` and `Welcome`, and fields 1 to 3 of `Close`.
 
@@ -133,6 +137,7 @@ Before `AuthResponse`, only `Hello`, `Welcome`, `Close`, the pairing messages, `
 | 5 | device name, for the server's device list | `string` | no |
 | 6 | recommended render size | `view_size` | yes |
 | 7 | supported refresh rates, millihertz; empty if the headset runtime does not report them | `u32[]` | yes |
+| 8 | audio | `u32`, audio set | no |
 
 `Welcome`:
 
@@ -143,8 +148,9 @@ Before `AuthResponse`, only `Hello`, `Welcome`, `Close`, the pairing messages, `
 | 3 | fec | `u32`, FEC set | yes |
 | 4 | tracking | `u32`, tracking set | yes |
 | 5 | server name | `string` | no |
+| 6 | audio | `u32`, audio set | no |
 
-Fields 2 to 4 of `Welcome` hold the bitwise AND of both sides' sets. Unknown bits are kept, so a newer peer's bits pass through an older one unchanged.
+Fields 2 to 4 and 6 of `Welcome` hold the bitwise AND of both sides' sets; an absent audio field is an empty set. Unknown bits are kept, so a newer peer's bits pass through an older one unchanged.
 
 Codec set bit `n` means codec value `n` is supported. The codec values are also used by `Settings`:
 
@@ -171,6 +177,14 @@ Tracking set:
 | 2 | haptics |
 
 Head pose is always supported and has no bit. Controller pose, controller buttons and axes, and haptics records (section 6) are sent only when their bit is in `Welcome`'s tracking set.
+
+Audio set:
+
+| Bit | Feature |
+|---|---|
+| 0 | audio output: the server streams what the PC plays for the headset (section 5.4) |
+
+The audio output stream and the audio playback record (section 7) are sent only when bit 0 is in `Welcome`'s audio set.
 
 ### 4.6 Pairing
 
@@ -224,7 +238,7 @@ Each side sends datagrams to the peer's TCP address and the UDP port the peer na
 
 When the link is lost (section 4.10), the server keeps the session for a grace period (target 30 s) so the OpenXR app keeps running. A client that reconnects within it authenticates as on any connection and sends the token from its last `SessionAccept`. If the token names a live session that the same client key started, the server sets `resumed` and makes the next frame of every video stream a keyframe. Otherwise it starts a new session and sets `resumed` to false. Headset sleep, Wi-Fi drops and address changes all go through this path.
 
-After `SessionAccept`, the server sends `Settings` with every field set. Packet counters (section 5.1) start at 0 in both directions at the connection's only `SessionAccept`, under the datagram keys of that connection (section 9.6). Frame indexes (section 5.2) continue across a resume, so frames the server dropped while the link was lost leave a gap; a new session starts them at 0.
+After `SessionAccept`, the server sends `Settings` with every field set. Packet counters (section 5.1) start at 0 in both directions at the connection's only `SessionAccept`, under the datagram keys of that connection (section 9.6). Frame indexes (section 5.2) continue across a resume, so frames the server dropped while the link was lost leave a gap; a new session starts them at 0. Audio sequence numbers and timestamps (section 5.4) may start anywhere.
 
 ### 4.9 Settings
 
@@ -287,7 +301,7 @@ One UDP socket on each side carries every stream. Each datagram is one header fo
 
 The packet counter counts every datagram one side sends in a session, across all streams. The first datagram has counter 0, and a counter never repeats within a connection. Counters start at 0 at the connection's only `SessionAccept`, so a resumed session starts again from 0 on its new connection. The receiver uses it for loss detection, feedback and replay protection, and it is part of the AEAD nonce (section 9.6). Counter 2^64 - 1 is never sent.
 
-`H` is 11 for non-media streams and 26 for media streams. A minor version may append header fields, making `H` larger; a receiver skips bytes between the fields it knows and `H`. The receiver drops a datagram whose version differs from its own major, whose `H` is smaller than its stream requires, or that is shorter than `H` plus the 16-byte tag. The body is encrypted and the tag follows it (section 9.6); the sizes and layouts in sections 5.2 to 8 are those of the decrypted body.
+`H` is 11 for non-media streams, 19 for audio streams and 26 for media streams. A minor version may append header fields, making `H` larger; a receiver skips bytes between the fields it knows and `H`. The receiver drops a datagram whose version differs from its own major, whose `H` is smaller than its stream requires, or that is shorter than `H` plus the 16-byte tag. The body is encrypted and the tag follows it (section 9.6); the sizes and layouts in sections 5.2 to 8 are those of the decrypted body.
 
 | Stream id | Stream | Direction | Body |
 |---|---|---|---|
@@ -296,8 +310,9 @@ The packet counter counts every datagram one side sends in a session, across all
 | `0x02` | feedback | client to server | record list, section 7 |
 | `0x10` | video, left eye | server to client | shard payload |
 | `0x11` | video, right eye | server to client | shard payload |
+| `0x20` | audio output | server to client | Opus packet, section 5.4 |
 
-Ids `0x10` to `0x1f` are media streams and use the shard header. Datagrams on unknown streams are dropped.
+Ids `0x10` to `0x1f` are media streams and use the shard header. Ids `0x20` to `0x2f` are audio streams and use the audio header. Datagrams on unknown streams are dropped.
 
 ### 5.2 Media shard header
 
@@ -348,6 +363,22 @@ Pose, 28 bytes, after `XrPosef`:
 | 16 | 12 | position `x, y, z` in meters, `f32` each |
 
 Fov, 16 bytes, after `XrFovf`: `angle_left`, `angle_right`, `angle_up`, `angle_down` in radians, `f32` each.
+
+### 5.4 Audio
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 11 | common header, `H` >= 19 |
+| 11 | 4 | sequence number, `u32`, wrapping, per stream |
+| 15 | 4 | timestamp, `u32`, wrapping: position of the packet's first sample in the sender's stream, in 48 kHz sample periods |
+| 19 | `H - 19` | extension, skipped |
+| `H` | rest | one Opus packet |
+
+The body is one Opus packet ([RFC 6716](https://www.rfc-editor.org/rfc/rfc6716)) holding 10 ms of audio, 480 samples per channel at 48 kHz, in two channels, left then right. Each packet's sequence number is one more than the previous packet's. Its timestamp is 480 more, or more than that where the sender discarded samples instead of sending them.
+
+The receiver orders packets by sequence number and plays them after a short, fixed delay. It conceals a packet that is missing when its turn comes with Opus packet loss concealment (decoding without a packet, RFC 6716 section 4.4), and drops a packet that arrives after its turn. Audio has no FEC. Concealment covers isolated 10 ms losses, and Opus in-band FEC works only in the SILK and hybrid modes, which a sender in the CELT-only low-delay mode (`OPUS_APPLICATION_RESTRICTED_LOWDELAY`) does not use.
+
+The sender's and the receiver's audio clocks drift apart. The receiver resamples by a fraction of a percent to hold its delay, so its buffer neither grows nor drains.
 
 ## 6. Input
 
@@ -439,6 +470,7 @@ The client sends at least one feedback datagram per received frame, and one disp
 | 2 | receive times | `12 * n` |
 | 3 | frame times | 53 |
 | 4 | display timing | 24 |
+| 5 | audio playback | 12 |
 
 Loss report:
 
@@ -475,6 +507,15 @@ Display timing describes one frame of the client's render loop, after `XrFrameSt
 | 16 | 8 | latch time: when the client took the newest decoded frame of each eye for this display time, `XrTime` |
 
 A decoded frame can be shown at a display time only if its decode ended before that display time's latch. Later frames of the render loop follow at multiples of the period. The server paces the app so that both eyes of a frame are decoded before a latch, and sets the frame's predicted display time (section 5.3) to that latch's display time. The server ignores a record whose period is outside 1 ms to 100 ms, or whose display time or latch time is more than one second from the server's clock after clock sync.
+
+Audio playback ties a sample of the audio output stream (section 5.4) to the time the headset plays it:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | timestamp of a sample, as in section 5.4 |
+| 4 | 8 | when the headset's audio output plays that sample, `XrTime` |
+
+While it plays audio, the client sends one at least once a second, for a sample it has just handed to its audio output. The server compares the time with when it captured that sample to measure audio latency.
 
 ## 8. Clock sync
 
@@ -613,7 +654,7 @@ After `AuthResponse`, a frame that is not `Sealed` or does not decrypt ends the 
 
 | Offset | Size | Field |
 |---|---|---|
-| 0 | `H` | header (sections 5.1 and 5.2), in the clear |
+| 0 | `H` | header (sections 5.1, 5.2 and 5.4), in the clear |
 | `H` | `b` | body, encrypted |
 | `H + b` | 16 | Poly1305 tag |
 
