@@ -2,7 +2,7 @@ use std::mem;
 use std::net::SocketAddr;
 use std::num::NonZeroI64;
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use kestrel_decode::{DecodeError, Decoder};
 use kestrel_proto::control::{Codec, Settings};
@@ -69,12 +69,13 @@ pub struct Client {
 }
 
 /// The audio output stream of a [`Client`], for the platform's audio
-/// output to play on its own thread.
+/// output to play on its own thread. It does not keep the client's
+/// transport running: once the [`Client`] is dropped, `packets` ends.
 #[derive(Debug)]
 pub struct AudioLink {
     /// Packets in the order they arrived.
     pub packets: Receiver<AudioPacket>,
-    transport: Arc<kestrel_transport::Client>,
+    transport: Weak<kestrel_transport::Client>,
 }
 
 impl AudioLink {
@@ -85,7 +86,11 @@ impl AudioLink {
     ///
     /// Fails if the client has stopped or the datagram cannot be sent.
     pub fn send_playback(&self, playback: AudioPlayback) -> Result<(), Error> {
-        Ok(self.transport.send_audio_playback(playback)?)
+        let transport = self
+            .transport
+            .upgrade()
+            .ok_or(kestrel_transport::Error::SessionClosed)?;
+        Ok(transport.send_audio_playback(playback)?)
     }
 }
 
@@ -146,7 +151,7 @@ impl Client {
     pub fn take_audio(&mut self) -> Option<AudioLink> {
         self.audio.take().map(|packets| AudioLink {
             packets,
-            transport: Arc::clone(&self.transport),
+            transport: Arc::downgrade(&self.transport),
         })
     }
 

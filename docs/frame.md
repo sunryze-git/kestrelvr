@@ -39,6 +39,10 @@ The client plays the server's audio on the Frame's default output through PipeWi
 
 On SteamOS 0.5.10 with SteamVR running and the headset not worn, the client decoded every frame of both eyes on the hardware at 1.2 ms median, but the OpenXR session stayed `SYNCHRONIZED` and SteamVR asked for no frame to be rendered, so nothing was shown and no snapshot was saved ([results/frame-client.md](results/frame-client.md)). In later runs the session reached `VISIBLE` and `FOCUSED` and frames ended with a projection layer ([results/phase1-frame.md](results/phase1-frame.md)). SteamVR ignores controller vibrations while the session is not focused ([results/frame-controllers.md](results/frame-controllers.md)).
 
+### SteamVR settings per binary name
+
+SteamVR keeps per-application settings in `~/.config/openvr/config/steamvr.vrsettings`. An OpenXR application's entry is named after the application name it gives OpenXR and its executable's file name: `system.generated.openxr.kestrelvr.kestrel-client` for the client. On the test Frame that entry holds `"preferredRefreshRate" : 90` and `"resolutionOverride" : 2160`, and a binary named `kestrel-client` gets a recommended size of 2160x2160 and 90 Hz from any directory. The same 1.1 build copied as `kestrel-client-1.1` got 1728x1728, and the session paced it at 72 fps ([results/phase2-frame.md](results/phase2-frame.md)). Other names used for test builds (`kestrel-client-p1`, `kestrel-client-diag`) have controller binding files in `~/.config/openvr/config/openxr/` but no entry in `steamvr.vrsettings`. To compare builds at the same resolution and refresh rate, name each `kestrel-client` and keep them in separate directories.
+
 ## Test the renderer on the Frame
 
 The renderer's dmabuf path is checked on the Frame by `samples_v4l2_pictures_like_uploaded_copies` ([client.md](client.md#openxr)), a unit test of `kestrel-client` that needs the Iris decoder. Build the test binary for the Frame:

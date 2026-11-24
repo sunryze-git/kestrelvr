@@ -4,7 +4,7 @@
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -586,6 +586,17 @@ fn frames_wait_for_their_display_time() {
     let record = harness.records.last().expect("a record");
     assert_eq!(record.outcome, FrameOutcome::Presented);
     assert!(record.times.displayed.expect("a display time").get() < far - 9_000_000_000);
+}
+
+#[test]
+fn dropping_the_client_ends_its_audio_stream() {
+    let mut harness = Harness::new();
+    let audio = harness.client.take_audio().expect("the audio stream");
+    drop(harness.client);
+    assert!(matches!(
+        audio.packets.recv_timeout(TIMEOUT),
+        Err(RecvTimeoutError::Disconnected)
+    ));
 }
 
 #[test]

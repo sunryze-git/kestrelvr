@@ -80,7 +80,7 @@ The daemon and the bus were stopped afterwards. The device name is the OpenXR sy
 
 ## Other findings
 
-- The client crashed with SIGSEGV after printing its result in 4 runs: 1 of 23 runs of the current client (`app-1`; the 19 runs in this file, two trial runs, the pairing run and the run after revoking) and 3 of 13 runs of the 1.1 build. `coredumpctl` lists them but the dumps are inaccessible to the `steamos` user. The cause was not found.
+- The client crashed with SIGSEGV after printing its result in 4 runs: 1 of 23 runs of the current client (`app-1`; the 19 runs in this file, two trial runs, the pairing run and the run after revoking) and 3 of 13 runs of the 1.1 build. `coredumpctl` lists them but the dumps are inaccessible to the `steamos` user. [frame-client-exit.md](frame-client-exit.md) has the cause and the fix.
 - In 3 runs the client warned `the server streams at 90 Hz, which the headset does not offer; it offers [72.0] Hz`. The session still streamed at 90 fps.
 
 ## Not covered

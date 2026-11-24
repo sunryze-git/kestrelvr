@@ -1,0 +1,1290 @@
+{
+ "date": "2026-11-24",
+ "frames": 900,
+ "builds": [
+  {
+   "name": "base",
+   "code": "64ba270",
+   "fix": false,
+   "runs_count": 70,
+   "exits": {
+    "1": 47,
+    "0": 21,
+    "139": 2
+   },
+   "runs": [
+    {
+     "run": "r000",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "control link lost",
+     "pc_load_start": 2.23,
+     "frame_load_start": 0.58
+    },
+    {
+     "run": "r001",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "control link lost",
+     "pc_load_start": 0.76,
+     "frame_load_start": 0.77
+    },
+    {
+     "run": "r002",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "control link lost",
+     "pc_load_start": 0.75,
+     "frame_load_start": 0.92
+    },
+    {
+     "run": "r003",
+     "exit": 1,
+     "frames_not_decoded": 3,
+     "session_close": "control link lost",
+     "pc_load_start": 5.63,
+     "frame_load_start": 0.89
+    },
+    {
+     "run": "r004",
+     "exit": 1,
+     "frames_not_decoded": 3,
+     "session_close": "control link lost",
+     "pc_load_start": 4.98,
+     "frame_load_start": 0.91
+    },
+    {
+     "run": "r005",
+     "exit": 1,
+     "frames_not_decoded": 6,
+     "session_close": "control link lost",
+     "pc_load_start": 4.26,
+     "frame_load_start": 0.94
+    },
+    {
+     "run": "r006",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "control link lost",
+     "pc_load_start": 3.44,
+     "frame_load_start": 1.57
+    },
+    {
+     "run": "r007",
+     "exit": 1,
+     "frames_not_decoded": 1,
+     "session_close": "control link lost",
+     "pc_load_start": 2.07,
+     "frame_load_start": 1.2
+    },
+    {
+     "run": "r008",
+     "exit": 1,
+     "frames_not_decoded": 1,
+     "session_close": "control link lost",
+     "pc_load_start": 1.64,
+     "frame_load_start": 1.49
+    },
+    {
+     "run": "r009",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "control link lost",
+     "pc_load_start": 1.34,
+     "frame_load_start": 1.42
+    },
+    {
+     "run": "r010",
+     "exit": 1,
+     "frames_not_decoded": 3,
+     "session_close": "control link lost",
+     "pc_load_start": 1.23,
+     "frame_load_start": 1.37
+    },
+    {
+     "run": "r011",
+     "exit": 1,
+     "frames_not_decoded": 4,
+     "session_close": "control link lost",
+     "pc_load_start": 1.01,
+     "frame_load_start": 1.44
+    },
+    {
+     "run": "r012",
+     "exit": 1,
+     "frames_not_decoded": 4,
+     "session_close": "control link lost",
+     "pc_load_start": 0.73,
+     "frame_load_start": 1.33
+    },
+    {
+     "run": "r013",
+     "exit": 139,
+     "frames_not_decoded": 0,
+     "session_close": "control link lost",
+     "pc_load_start": 0.48,
+     "frame_load_start": 1.35
+    },
+    {
+     "run": "r014",
+     "exit": 1,
+     "frames_not_decoded": 1,
+     "session_close": "control link lost",
+     "pc_load_start": 0.38,
+     "frame_load_start": 1.43
+    },
+    {
+     "run": "r015",
+     "exit": 1,
+     "frames_not_decoded": 4,
+     "session_close": "control link lost",
+     "pc_load_start": 0.27,
+     "frame_load_start": 1.62
+    },
+    {
+     "run": "r016",
+     "exit": 1,
+     "frames_not_decoded": 59,
+     "session_close": "control link lost",
+     "pc_load_start": 0.8,
+     "frame_load_start": 1.48
+    },
+    {
+     "run": "r017",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "control link lost",
+     "pc_load_start": 0.73,
+     "frame_load_start": 1.64
+    },
+    {
+     "run": "r018",
+     "exit": 1,
+     "frames_not_decoded": 1,
+     "session_close": "control link lost",
+     "pc_load_start": 0.89,
+     "frame_load_start": 1.67
+    },
+    {
+     "run": "r019",
+     "exit": 1,
+     "frames_not_decoded": 10,
+     "session_close": "control link lost",
+     "pc_load_start": 1.28,
+     "frame_load_start": 1.15
+    },
+    {
+     "run": "r020",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "control link lost",
+     "pc_load_start": 0.23,
+     "frame_load_start": 0.58
+    },
+    {
+     "run": "r021",
+     "exit": 1,
+     "frames_not_decoded": 1,
+     "session_close": "control link lost",
+     "pc_load_start": 0.15,
+     "frame_load_start": 0.64
+    },
+    {
+     "run": "r022",
+     "exit": 1,
+     "frames_not_decoded": 7,
+     "session_close": "control link lost",
+     "pc_load_start": 0.11,
+     "frame_load_start": 0.96
+    },
+    {
+     "run": "r023",
+     "exit": 1,
+     "frames_not_decoded": 1,
+     "session_close": "control link lost",
+     "pc_load_start": 0.13,
+     "frame_load_start": 0.91
+    },
+    {
+     "run": "r024",
+     "exit": 1,
+     "frames_not_decoded": 1,
+     "session_close": "control link lost",
+     "pc_load_start": 0.56,
+     "frame_load_start": 0.79
+    },
+    {
+     "run": "r025",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "control link lost",
+     "pc_load_start": 0.61,
+     "frame_load_start": 0.85
+    },
+    {
+     "run": "r026",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "control link lost",
+     "pc_load_start": 1.4,
+     "frame_load_start": 0.96
+    },
+    {
+     "run": "r027",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "control link lost",
+     "pc_load_start": 1.37,
+     "frame_load_start": 0.83
+    },
+    {
+     "run": "r028",
+     "exit": 139,
+     "frames_not_decoded": 1,
+     "session_close": "control link lost",
+     "pc_load_start": 1.5,
+     "frame_load_start": 1.35
+    },
+    {
+     "run": "r029",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "control link lost",
+     "pc_load_start": 1.25,
+     "frame_load_start": 1.3
+    },
+    {
+     "run": "r030",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "control link lost",
+     "pc_load_start": 1.11,
+     "frame_load_start": 1.27
+    },
+    {
+     "run": "r031",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "control link lost",
+     "pc_load_start": 1.35,
+     "frame_load_start": 1.12
+    },
+    {
+     "run": "r032",
+     "exit": 1,
+     "frames_not_decoded": 5,
+     "session_close": "control link lost",
+     "pc_load_start": 1.12,
+     "frame_load_start": 1.14
+    },
+    {
+     "run": "r033",
+     "exit": 1,
+     "frames_not_decoded": 6,
+     "session_close": "control link lost",
+     "pc_load_start": 1.0,
+     "frame_load_start": 1.47
+    },
+    {
+     "run": "r034",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "control link lost",
+     "pc_load_start": 1.22,
+     "frame_load_start": 1.32
+    },
+    {
+     "run": "r035",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "control link lost",
+     "pc_load_start": 1.21,
+     "frame_load_start": 1.23
+    },
+    {
+     "run": "r036",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "control link lost",
+     "pc_load_start": 1.02,
+     "frame_load_start": 1.87
+    },
+    {
+     "run": "r037",
+     "exit": 1,
+     "frames_not_decoded": 4,
+     "session_close": "control link lost",
+     "pc_load_start": 1.13,
+     "frame_load_start": 1.61
+    },
+    {
+     "run": "r038",
+     "exit": 1,
+     "frames_not_decoded": 4,
+     "session_close": "control link lost",
+     "pc_load_start": 1.29,
+     "frame_load_start": 1.7
+    },
+    {
+     "run": "r039",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "control link lost",
+     "pc_load_start": 1.16,
+     "frame_load_start": 1.83
+    },
+    {
+     "run": "r040",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "control link lost",
+     "pc_load_start": 1.41,
+     "frame_load_start": 0.59
+    },
+    {
+     "run": "r041",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "control link lost",
+     "pc_load_start": 1.33,
+     "frame_load_start": 0.71
+    },
+    {
+     "run": "r042",
+     "exit": 1,
+     "frames_not_decoded": 5,
+     "session_close": "control link lost",
+     "pc_load_start": 1.29,
+     "frame_load_start": 1.12
+    },
+    {
+     "run": "r043",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "control link lost",
+     "pc_load_start": 1.19,
+     "frame_load_start": 1.31
+    },
+    {
+     "run": "r044",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "control link lost",
+     "pc_load_start": 1.11,
+     "frame_load_start": 1.74
+    },
+    {
+     "run": "r045",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "control link lost",
+     "pc_load_start": 0.92,
+     "frame_load_start": 1.25
+    },
+    {
+     "run": "r046",
+     "exit": 1,
+     "frames_not_decoded": 3,
+     "session_close": "control link lost",
+     "pc_load_start": 0.96,
+     "frame_load_start": 1.44
+    },
+    {
+     "run": "r047",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "control link lost",
+     "pc_load_start": 0.9,
+     "frame_load_start": 1.02
+    },
+    {
+     "run": "r048",
+     "exit": 1,
+     "frames_not_decoded": 3,
+     "session_close": "control link lost",
+     "pc_load_start": 1.03,
+     "frame_load_start": 0.96
+    },
+    {
+     "run": "r049",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "control link lost",
+     "pc_load_start": 1.0,
+     "frame_load_start": 0.75
+    },
+    {
+     "run": "r050",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "control link lost",
+     "pc_load_start": 0.95,
+     "frame_load_start": 1.0
+    },
+    {
+     "run": "r051",
+     "exit": 1,
+     "frames_not_decoded": 4,
+     "session_close": "control link lost",
+     "pc_load_start": 1.02,
+     "frame_load_start": 0.92
+    },
+    {
+     "run": "r052",
+     "exit": 1,
+     "frames_not_decoded": 1,
+     "session_close": "control link lost",
+     "pc_load_start": 1.19,
+     "frame_load_start": 1.45
+    },
+    {
+     "run": "r053",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "control link lost",
+     "pc_load_start": 1.21,
+     "frame_load_start": 1.95
+    },
+    {
+     "run": "r054",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "control link lost",
+     "pc_load_start": 1.27,
+     "frame_load_start": 1.83
+    },
+    {
+     "run": "r055",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "control link lost",
+     "pc_load_start": 1.08,
+     "frame_load_start": 1.45
+    },
+    {
+     "run": "r056",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "control link lost",
+     "pc_load_start": 0.77,
+     "frame_load_start": 2.08
+    },
+    {
+     "run": "r057",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "control link lost",
+     "pc_load_start": 0.9,
+     "frame_load_start": 1.63
+    },
+    {
+     "run": "r058",
+     "exit": 1,
+     "frames_not_decoded": 5,
+     "session_close": "control link lost",
+     "pc_load_start": 0.73,
+     "frame_load_start": 1.65
+    },
+    {
+     "run": "r059",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "control link lost",
+     "pc_load_start": 0.35,
+     "frame_load_start": 0.64
+    },
+    {
+     "run": "r060",
+     "exit": 1,
+     "frames_not_decoded": 8,
+     "session_close": "control link lost",
+     "pc_load_start": 0.08,
+     "frame_load_start": 0.66
+    },
+    {
+     "run": "r061",
+     "exit": 1,
+     "frames_not_decoded": 6,
+     "session_close": "control link lost",
+     "pc_load_start": 0.25,
+     "frame_load_start": 0.81
+    },
+    {
+     "run": "r062",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "control link lost",
+     "pc_load_start": 0.1,
+     "frame_load_start": 0.71
+    },
+    {
+     "run": "r063",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "control link lost",
+     "pc_load_start": 0.12,
+     "frame_load_start": 1.15
+    },
+    {
+     "run": "r064",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "control link lost",
+     "pc_load_start": 0.21,
+     "frame_load_start": 0.57
+    },
+    {
+     "run": "r065",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "control link lost",
+     "pc_load_start": 0.13,
+     "frame_load_start": 0.94
+    },
+    {
+     "run": "r066",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "control link lost",
+     "pc_load_start": 0.32,
+     "frame_load_start": 1.09
+    },
+    {
+     "run": "r067",
+     "exit": 1,
+     "frames_not_decoded": 15,
+     "session_close": "control link lost",
+     "pc_load_start": 1.07,
+     "frame_load_start": 1.16
+    },
+    {
+     "run": "r068",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "control link lost",
+     "pc_load_start": 0.77,
+     "frame_load_start": 1.2
+    },
+    {
+     "run": "r069",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "control link lost",
+     "pc_load_start": 1.07,
+     "frame_load_start": 1.74
+    }
+   ]
+  },
+  {
+   "name": "fix",
+   "code": "c9a9c3d",
+   "fix": true,
+   "runs_count": 70,
+   "exits": {
+    "1": 46,
+    "0": 24
+   },
+   "runs": [
+    {
+     "run": "r000",
+     "exit": 1,
+     "frames_not_decoded": 5,
+     "session_close": "headset ended the session",
+     "pc_load_start": 1.37,
+     "frame_load_start": 0.47
+    },
+    {
+     "run": "r001",
+     "exit": 1,
+     "frames_not_decoded": 3,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.8,
+     "frame_load_start": 0.91
+    },
+    {
+     "run": "r002",
+     "exit": 1,
+     "frames_not_decoded": 3,
+     "session_close": "headset ended the session",
+     "pc_load_start": 2.26,
+     "frame_load_start": 0.85
+    },
+    {
+     "run": "r003",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "headset ended the session",
+     "pc_load_start": 6.02,
+     "frame_load_start": 0.9
+    },
+    {
+     "run": "r004",
+     "exit": 1,
+     "frames_not_decoded": 4,
+     "session_close": "headset ended the session",
+     "pc_load_start": 4.67,
+     "frame_load_start": 0.93
+    },
+    {
+     "run": "r005",
+     "exit": 1,
+     "frames_not_decoded": 4,
+     "session_close": "headset ended the session",
+     "pc_load_start": 3.69,
+     "frame_load_start": 0.87
+    },
+    {
+     "run": "r006",
+     "exit": 1,
+     "frames_not_decoded": 3,
+     "session_close": "headset ended the session",
+     "pc_load_start": 2.46,
+     "frame_load_start": 1.33
+    },
+    {
+     "run": "r007",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "headset ended the session",
+     "pc_load_start": 1.75,
+     "frame_load_start": 1.76
+    },
+    {
+     "run": "r008",
+     "exit": 1,
+     "frames_not_decoded": 1,
+     "session_close": "headset ended the session",
+     "pc_load_start": 1.49,
+     "frame_load_start": 1.56
+    },
+    {
+     "run": "r009",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "headset ended the session",
+     "pc_load_start": 1.21,
+     "frame_load_start": 1.35
+    },
+    {
+     "run": "r010",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "headset ended the session",
+     "pc_load_start": 1.19,
+     "frame_load_start": 1.35
+    },
+    {
+     "run": "r011",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.86,
+     "frame_load_start": 1.48
+    },
+    {
+     "run": "r012",
+     "exit": 1,
+     "frames_not_decoded": 1,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.62,
+     "frame_load_start": 1.28
+    },
+    {
+     "run": "r013",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.41,
+     "frame_load_start": 1.43
+    },
+    {
+     "run": "r014",
+     "exit": 1,
+     "frames_not_decoded": 5,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.32,
+     "frame_load_start": 1.74
+    },
+    {
+     "run": "r015",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.66,
+     "frame_load_start": 1.45
+    },
+    {
+     "run": "r016",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.75,
+     "frame_load_start": 1.32
+    },
+    {
+     "run": "r017",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.62,
+     "frame_load_start": 1.62
+    },
+    {
+     "run": "r018",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "headset ended the session",
+     "pc_load_start": 1.33,
+     "frame_load_start": 1.5
+    },
+    {
+     "run": "r019",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.63,
+     "frame_load_start": 0.63
+    },
+    {
+     "run": "r020",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.11,
+     "frame_load_start": 0.56
+    },
+    {
+     "run": "r021",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.13,
+     "frame_load_start": 0.88
+    },
+    {
+     "run": "r022",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.16,
+     "frame_load_start": 0.96
+    },
+    {
+     "run": "r023",
+     "exit": 1,
+     "frames_not_decoded": 3,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.27,
+     "frame_load_start": 0.84
+    },
+    {
+     "run": "r024",
+     "exit": 1,
+     "frames_not_decoded": 1,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.63,
+     "frame_load_start": 0.91
+    },
+    {
+     "run": "r025",
+     "exit": 1,
+     "frames_not_decoded": 5,
+     "session_close": "headset ended the session",
+     "pc_load_start": 1.56,
+     "frame_load_start": 0.87
+    },
+    {
+     "run": "r026",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "headset ended the session",
+     "pc_load_start": 1.48,
+     "frame_load_start": 0.81
+    },
+    {
+     "run": "r027",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "headset ended the session",
+     "pc_load_start": 1.24,
+     "frame_load_start": 1.41
+    },
+    {
+     "run": "r028",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "headset ended the session",
+     "pc_load_start": 1.39,
+     "frame_load_start": 1.36
+    },
+    {
+     "run": "r029",
+     "exit": 1,
+     "frames_not_decoded": 1,
+     "session_close": "headset ended the session",
+     "pc_load_start": 1.14,
+     "frame_load_start": 1.25
+    },
+    {
+     "run": "r030",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "headset ended the session",
+     "pc_load_start": 1.17,
+     "frame_load_start": 1.24
+    },
+    {
+     "run": "r031",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "headset ended the session",
+     "pc_load_start": 1.14,
+     "frame_load_start": 1.26
+    },
+    {
+     "run": "r032",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "headset ended the session",
+     "pc_load_start": 1.08,
+     "frame_load_start": 1.11
+    },
+    {
+     "run": "r033",
+     "exit": 1,
+     "frames_not_decoded": 4,
+     "session_close": "headset ended the session",
+     "pc_load_start": 1.07,
+     "frame_load_start": 1.47
+    },
+    {
+     "run": "r034",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "headset ended the session",
+     "pc_load_start": 1.26,
+     "frame_load_start": 1.37
+    },
+    {
+     "run": "r035",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.94,
+     "frame_load_start": 1.58
+    },
+    {
+     "run": "r036",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "headset ended the session",
+     "pc_load_start": 1.26,
+     "frame_load_start": 1.81
+    },
+    {
+     "run": "r037",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "headset ended the session",
+     "pc_load_start": 1.25,
+     "frame_load_start": 1.74
+    },
+    {
+     "run": "r038",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "headset ended the session",
+     "pc_load_start": 1.37,
+     "frame_load_start": 1.88
+    },
+    {
+     "run": "r039",
+     "exit": 1,
+     "frames_not_decoded": 4,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.98,
+     "frame_load_start": 1.69
+    },
+    {
+     "run": "r040",
+     "exit": 1,
+     "frames_not_decoded": 4,
+     "session_close": "headset ended the session",
+     "pc_load_start": 1.38,
+     "frame_load_start": 0.66
+    },
+    {
+     "run": "r041",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "headset ended the session",
+     "pc_load_start": 1.29,
+     "frame_load_start": 1.05
+    },
+    {
+     "run": "r042",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "headset ended the session",
+     "pc_load_start": 1.32,
+     "frame_load_start": 1.37
+    },
+    {
+     "run": "r043",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "headset ended the session",
+     "pc_load_start": 1.22,
+     "frame_load_start": 1.41
+    },
+    {
+     "run": "r044",
+     "exit": 1,
+     "frames_not_decoded": 3,
+     "session_close": "headset ended the session",
+     "pc_load_start": 1.09,
+     "frame_load_start": 1.47
+    },
+    {
+     "run": "r045",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.85,
+     "frame_load_start": 1.62
+    },
+    {
+     "run": "r046",
+     "exit": 1,
+     "frames_not_decoded": 4,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.88,
+     "frame_load_start": 1.12
+    },
+    {
+     "run": "r047",
+     "exit": 1,
+     "frames_not_decoded": 1,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.83,
+     "frame_load_start": 0.94
+    },
+    {
+     "run": "r048",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "headset ended the session",
+     "pc_load_start": 1.11,
+     "frame_load_start": 0.89
+    },
+    {
+     "run": "r049",
+     "exit": 1,
+     "frames_not_decoded": 1,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.85,
+     "frame_load_start": 1.1
+    },
+    {
+     "run": "r050",
+     "exit": 1,
+     "frames_not_decoded": 4,
+     "session_close": "headset ended the session",
+     "pc_load_start": 1.12,
+     "frame_load_start": 1.01
+    },
+    {
+     "run": "r051",
+     "exit": 1,
+     "frames_not_decoded": 9,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.87,
+     "frame_load_start": 0.93
+    },
+    {
+     "run": "r052",
+     "exit": 1,
+     "frames_not_decoded": 1,
+     "session_close": "headset ended the session",
+     "pc_load_start": 1.16,
+     "frame_load_start": 2.22
+    },
+    {
+     "run": "r053",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "headset ended the session",
+     "pc_load_start": 1.4,
+     "frame_load_start": 1.8
+    },
+    {
+     "run": "r054",
+     "exit": 1,
+     "frames_not_decoded": 6,
+     "session_close": "headset ended the session",
+     "pc_load_start": 1.38,
+     "frame_load_start": 1.62
+    },
+    {
+     "run": "r055",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.91,
+     "frame_load_start": 1.76
+    },
+    {
+     "run": "r056",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.6,
+     "frame_load_start": 1.92
+    },
+    {
+     "run": "r057",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.84,
+     "frame_load_start": 1.45
+    },
+    {
+     "run": "r058",
+     "exit": 1,
+     "frames_not_decoded": 4,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.62,
+     "frame_load_start": 1.07
+    },
+    {
+     "run": "r059",
+     "exit": 1,
+     "frames_not_decoded": 9,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.17,
+     "frame_load_start": 0.75
+    },
+    {
+     "run": "r060",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.24,
+     "frame_load_start": 0.76
+    },
+    {
+     "run": "r061",
+     "exit": 1,
+     "frames_not_decoded": 3,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.31,
+     "frame_load_start": 0.55
+    },
+    {
+     "run": "r062",
+     "exit": 1,
+     "frames_not_decoded": 1,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.15,
+     "frame_load_start": 0.65
+    },
+    {
+     "run": "r063",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.15,
+     "frame_load_start": 0.58
+    },
+    {
+     "run": "r064",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.06,
+     "frame_load_start": 0.93
+    },
+    {
+     "run": "r065",
+     "exit": 1,
+     "frames_not_decoded": 3,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.1,
+     "frame_load_start": 1.2
+    },
+    {
+     "run": "r066",
+     "exit": 1,
+     "frames_not_decoded": 5,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.57,
+     "frame_load_start": 0.99
+    },
+    {
+     "run": "r067",
+     "exit": 1,
+     "frames_not_decoded": 5,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.91,
+     "frame_load_start": 1.06
+    },
+    {
+     "run": "r068",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "headset ended the session",
+     "pc_load_start": 0.99,
+     "frame_load_start": 1.6
+    },
+    {
+     "run": "r069",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "headset ended the session",
+     "pc_load_start": 1.12,
+     "frame_load_start": 1.47
+    }
+   ]
+  },
+  {
+   "name": "diag",
+   "code": "64ba270 with a temporary SIGSEGV handler",
+   "fix": false,
+   "runs_count": 7,
+   "exits": {
+    "1": 5,
+    "0": 1,
+    "139": 1
+   },
+   "runs": [
+    {
+     "run": "r000",
+     "exit": 1,
+     "frames_not_decoded": null,
+     "session_close": "control link lost",
+     "pc_load_start": 3.56,
+     "frame_load_start": null
+    },
+    {
+     "run": "r001",
+     "exit": 0,
+     "frames_not_decoded": 0,
+     "session_close": "control link lost",
+     "pc_load_start": 3.92,
+     "frame_load_start": 0.93
+    },
+    {
+     "run": "r002",
+     "exit": 139,
+     "frames_not_decoded": 0,
+     "session_close": "control link lost",
+     "pc_load_start": 3.46,
+     "frame_load_start": 1.27
+    },
+    {
+     "run": "r003",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "control link lost",
+     "pc_load_start": 2.69,
+     "frame_load_start": 1.15
+    },
+    {
+     "run": "r004",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "control link lost",
+     "pc_load_start": 2.36,
+     "frame_load_start": 1.2
+    },
+    {
+     "run": "r005",
+     "exit": 1,
+     "frames_not_decoded": 2,
+     "session_close": "control link lost",
+     "pc_load_start": 2.0,
+     "frame_load_start": 1.09
+    },
+    {
+     "run": "r006",
+     "exit": 1,
+     "frames_not_decoded": null,
+     "session_close": "control link lost",
+     "pc_load_start": null,
+     "frame_load_start": null
+    }
+   ]
+  },
+  {
+   "name": "diag2",
+   "code": "64ba270 with the handler and memory map printing",
+   "fix": false,
+   "runs_count": 4,
+   "exits": {
+    "1": 4
+   },
+   "runs": [
+    {
+     "run": "r000",
+     "exit": 1,
+     "frames_not_decoded": 3,
+     "session_close": "control link lost",
+     "pc_load_start": 0.6,
+     "frame_load_start": 1.05
+    },
+    {
+     "run": "r001",
+     "exit": 1,
+     "frames_not_decoded": 4,
+     "session_close": "control link lost",
+     "pc_load_start": 0.5,
+     "frame_load_start": 0.95
+    },
+    {
+     "run": "r002",
+     "exit": 1,
+     "frames_not_decoded": 1,
+     "session_close": "control link lost",
+     "pc_load_start": 0.51,
+     "frame_load_start": 0.79
+    },
+    {
+     "run": "r003",
+     "exit": 1,
+     "frames_not_decoded": 0,
+     "session_close": "control link lost",
+     "pc_load_start": 1.0,
+     "frame_load_start": null
+    }
+   ]
+  },
+  {
+   "name": "fixdiag",
+   "code": "c9a9c3d with the handler and memory map printing",
+   "fix": true,
+   "runs_count": 2,
+   "exits": {
+    "1": 2
+   },
+   "runs": [
+    {
+     "run": "r000",
+     "exit": 1,
+     "frames_not_decoded": 3,
+     "session_close": "headset ended the session",
+     "pc_load_start": 1.89,
+     "frame_load_start": 0.85
+    },
+    {
+     "run": "r001",
+     "exit": 1,
+     "frames_not_decoded": 3,
+     "session_close": "headset ended the session",
+     "pc_load_start": 3.56,
+     "frame_load_start": 0.7
+    }
+   ]
+  }
+ ]
+}

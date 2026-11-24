@@ -89,7 +89,9 @@ pub fn run(
     config.vendor_id = Some(headset.vendor_id());
     config.clock = headset.clock();
     let mut client = connect(config, decoders)?;
-    play(audio, &mut client, headset.clock());
+    // Declared after `headset`, so the audio thread stops before the
+    // instance its clock calls into is destroyed.
+    let _playing = play(audio, &mut client, headset.clock());
 
     let mut sink = CapturingSink {
         sink: &mut headset.sink,
