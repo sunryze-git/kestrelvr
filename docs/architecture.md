@@ -44,7 +44,7 @@ WiVRn is the more active of the two and uses the same runtime base this document
 
 | Area | WiVRn / ALVR today | KestrelVR | Pain point |
 |---|---|---|---|
-| Loss recovery | IDR on any loss, no FEC (source grep) | Per-frame FEC, then reference-frame recovery or intra refresh, IDR as last resort | Bad Wi-Fi behavior (4) |
+| Loss recovery | IDR on any loss, no FEC (source grep) | Per-frame FEC, then reference-frame recovery, IDR as last resort | Bad Wi-Fi behavior (4) |
 | Bitrate | Fixed (WiVRn), latency heuristic (ALVR) | Delay-gradient congestion controller using per-packet timestamps, with a fixed-bitrate mode kept | Bad Wi-Fi (4), stutter (1) |
 | Packet pacing | None found | Shards paced across a fraction of the frame interval | Stutter (1) |
 | Audio | PCM (WiVRn, inference); devices vanish between sessions (ALVR) | Opus; PipeWire devices that persist while the server runs | Audio (8), bandwidth |
@@ -156,10 +156,8 @@ On session start, set the active OpenXR runtime and `openvrpaths.vrpath`; restor
 - VAAPI is deliberately not a target: it is the backend with the most distro-specific breakage in both projects (research.md section 7).
 - One encoder session per eye, as WiVRn does, so the two eyes can use separate encode queues where hardware has them. Side-by-side remains an experiment, since no evidence favors either.
 - Rate control: CBR with a VBV of about one frame where the driver supports it. Probe capabilities at startup and keep a quirk table (for example `maxBitrate == 0`). RADV pads every CBR picture with filler data; `kestrel-encode` drops it, so the bitrate is an upper bound ([encode.md](encode.md)).
-- Recovery tools, in order of preference, chosen per loss event by the streaming core:
-  1. Reference-frame recovery: Vulkan Video has the application manage the decoded picture buffer, so the encoder can reference the last frame the client confirmed. This costs much less than an IDR. Decoder behavior on each headset must be tested.
-  2. Intra refresh (`VK_KHR_video_encode_intra_refresh`, exposed by RADV and ANV): spreads the recovery cost over several frames.
-  3. IDR as the last resort.
+- Reference-frame recovery after a lost frame (protocol 1.2): Vulkan Video has the application manage the decoded picture buffer, so the encoder references the last frame the client decoded, which the client names in its recovery request. On RADV the recovery frame is a P frame ([encode.md](encode.md)). The encoder sends an IDR when it no longer holds that frame or the client's decoder failed. Decoder behavior on each headset must be tested; the Frame's has not been.
+- Intra refresh (`VK_KHR_video_encode_intra_refresh`, exposed by RADV and ANV) spreads a keyframe's cost over several frames. It is not used: the client shows no frame whose reference is missing, so a refresh cycle would freeze the eye for longer than one IDR ([encode.md](encode.md#not-implemented)).
 - 10-bit H.265 where both sides support it.
 
 ### Packetize
@@ -204,7 +202,7 @@ QUIC was considered for control and for datagram media. It was not chosen for th
 | FEC block index, shard index, data count k, parity count m | 1 + 2 + 2 + 2 B | FEC |
 | send timestamp | 4 B (µs, wrapping) | one-way delay variation |
 
-Every frame payload starts with a 7-byte prefix (frame length, FEC block count, metadata length) and per-frame metadata (predicted display time, render pose, FOV, keyframe flag), all in the first data shard of block 0, which FEC protects like any other. The block count tells the receiver when a frame is complete. Byte layouts for every message are in [protocol.md](protocol.md).
+Every frame payload starts with a 7-byte prefix (frame length, FEC block count, metadata length) and per-frame metadata (predicted display time, render pose, FOV, keyframe flag, the frame it references), all in the first data shard of block 0, which FEC protects like any other. The block count tells the receiver when a frame is complete. Byte layouts for every message are in [protocol.md](protocol.md).
 
 ### Feedback and congestion control
 
@@ -413,7 +411,7 @@ Done:
 
 - Cargo workspace with the standards from section 11, CI (fmt, clippy, test, deny), `AGENTS.md`, `CONTRIBUTING.md`, Nix dev shell.
 - Monado spike: `kestrel-session` builds the pinned Monado with a C++ layer and a Rust core over `cxx`, and `hello_xr` runs against it ([spikes/monado.md](spikes/monado.md)).
-- Protocol spec 1.1 ([protocol.md](protocol.md)) and `kestrel-proto`; `kestrel-fec`.
+- Protocol spec ([protocol.md](protocol.md)) and `kestrel-proto`; `kestrel-fec`.
 - `kestrel-probe` and the Frame build pipeline ([frame.md](frame.md)), and the probe's run on a Steam Frame with its hardware decode test ([results/frame-probe.md](results/frame-probe.md)).
 - Loopback harness: the server streams to the desktop client on the same machine through `kestrel-netsim` relays, which inject loss, burst loss, delay and jitter without root ([results/phase1-loopback.md](results/phase1-loopback.md)).
 
@@ -433,9 +431,9 @@ Status: the server and a desktop client stream `hello_xr` end to end on one mach
 
 ### Phase 2: transport
 
-Status: the harness and the baseline are in. `cargo xtask loopback` streams `hello_xr` from `kestrel-session` to a headless client through each `kestrel-netsim` profile and counts the refreshes the client showed frozen or from a broken reference chain, the visibly corrupted frames of the exit criterion ([client.md](client.md)). [results/phase2-baseline.md](results/phase2-baseline.md) has the IDR-request numbers on each profile.
+Status: the harness and the baseline are in. `cargo xtask loopback` streams `hello_xr` from `kestrel-session` to a headless client through each `kestrel-netsim` profile and counts the refreshes the client showed frozen, the visibly corrupted frames of the exit criterion ([client.md](client.md)). [results/phase2-baseline.md](results/phase2-baseline.md) has the IDR-request numbers on each profile. Reference-frame recovery replaced them (protocol 1.2): the client names the last frame it decoded, and the server answers with a P frame that references it. On `loss-1-bursts` it cut corrupted refreshes from 3.00 to 2.40% with `hello_xr`'s frames and from 5.94 to 4.62% with frames padded to the bitrate, against the baseline measured again on the same day ([results/phase2-recovery.md](results/phase2-recovery.md)). The Frame's decoder has not decoded a recovery frame yet.
 
-- FEC, pacing, delay-gradient congestion control, reference-frame recovery and intra refresh.
+- FEC, pacing, delay-gradient congestion control and reference-frame recovery.
 - Exit: on a scripted loss profile (for example 1% random loss plus bursts), fewer visibly corrupted frames than the IDR-request baseline, measured on the same harness.
 
 ### Phase 3: usability
