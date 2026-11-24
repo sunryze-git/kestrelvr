@@ -4,6 +4,7 @@
 
 mod advertise;
 mod daemon;
+mod runtime;
 mod service;
 mod settings;
 mod supervisor;
@@ -11,6 +12,7 @@ mod supervisor;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use clap::Parser;
@@ -26,6 +28,7 @@ use zbus::fdo::{RequestNameFlags, RequestNameReply};
 
 use crate::advertise::Advertiser;
 use crate::daemon::{Command, Daemon};
+use crate::runtime::RuntimeSwitch;
 use crate::service::ServerInterface;
 
 #[derive(Debug, Parser)]
@@ -47,7 +50,17 @@ struct Args {
         default_value_t = 5353
     )]
     mdns_port: u16,
+    /// KestrelVR's OpenXR runtime manifest, which kestrel runtime
+    /// make-default selects. Defaults to the dev build's manifest next to
+    /// the session program, else an installed one in the XDG data
+    /// directories.
+    #[arg(long, env = "KESTREL_RUNTIME_MANIFEST", value_name = "PATH")]
+    runtime_manifest: Option<PathBuf>,
 }
+
+/// How often the daemon reads the active OpenXR runtime again, to notice
+/// changes made by other programs.
+const RUNTIME_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
@@ -69,6 +82,7 @@ async fn main() -> anyhow::Result<()> {
         settings,
         commands.clone(),
         Advertiser::new(args.mdns_port),
+        RuntimeSwitch::new(&dir, args.runtime_manifest, &session),
     ));
 
     let connection = zbus::connection::Builder::session()
@@ -90,6 +104,7 @@ async fn main() -> anyhow::Result<()> {
         connection.clone(),
         Arc::clone(&daemon),
     ));
+    tokio::spawn(follow_openxr_runtime(Arc::clone(&daemon)));
     info!("serving {BUS_NAME}; sessions run {}", session.display());
 
     let mut supervisor = tokio::spawn(supervisor::run(Arc::clone(&daemon), session, receiver));
@@ -116,6 +131,14 @@ fn default_session() -> PathBuf {
         .map(|exe| exe.with_file_name("kestrel-session"))
         .filter(|path| path.exists())
         .unwrap_or_else(|| "kestrel-session".into())
+}
+
+async fn follow_openxr_runtime(daemon: Arc<Daemon>) {
+    let mut interval = tokio::time::interval(RUNTIME_POLL_INTERVAL);
+    loop {
+        interval.tick().await;
+        daemon.refresh_openxr_runtime().await;
+    }
 }
 
 /// Closes the pairing window when the client that opened it leaves the bus,

@@ -1919,6 +1919,7 @@ dependencies = [
  "futures-util",
  "kestrel-dbus",
  "kestrel-proto",
+ "kestrel-runtime",
  "kestrel-session-link",
  "kestrel-transport",
  "mdns-sd",
