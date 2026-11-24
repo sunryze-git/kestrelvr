@@ -1425,6 +1425,7 @@ dependencies = [
  "kestrel-netsim",
  "kestrel-proto",
  "kestrel-transport",
+ "mdns-sd",
  "nix 0.32.0",
  "openxr",
  "tempfile",
