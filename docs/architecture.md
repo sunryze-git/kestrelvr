@@ -253,6 +253,7 @@ Shared design:
 
 - Crate split: `kestrel-client` holds the OpenXR session, renderer, transport, clock sync and telemetry. `kestrel-decode` defines a `Decoder` trait with `mediacodec`, `v4l2` and `ffmpeg` (desktop development) backends behind cargo features; `mediacodec` arrives with the Android headsets. Thin binary crates per platform (`kestrel-client-linux`, later `kestrel-client-android`) only wire them together.
 - Vulkan only. Decoded frames are imported as external memory and sampled with `VkSamplerYcbcrConversion`, as WiVRn does on both platforms.
+- Until the phase 3 lobby (section 14), the client has no UI of its own: it takes the PC's address on the command line and prints the pairing code to standard output.
 - Required OpenXR extensions are checked at instance creation, and a missing one fails with a clear message naming it. Optional extensions are enabled only when the runtime reports them.
 - The Frame's Android runtime (Lepton) is not used. It lacks `XR_KHR_convert_timespec_time`, which is why ALVR's client shows a blank screen there, and it exposes only software decoders.
 - Decoded frames wait in a short queue per eye until their display time, and the render loop presents the newest one that is due ([client.md](client.md#core-loop)).
@@ -442,6 +443,7 @@ Status: the harness and the baseline are in. `cargo xtask loopback` streams `hel
 ### Phase 3: usability
 
 - `kestrel-dashboard` desktop GUI on the same D-Bus API as the CLI.
+- Headset UI: a lobby the client draws as an OpenXR quad layer outside a stream. It lists PCs found over mDNS or entered by address, shows the pairing code, the connection state and why a connection failed, and holds a few settings such as refresh rate and bitrate. It goes through the same design review as the dashboard.
 - Opt-in latency reports (section 15).
 - Microphone, `kestrel doctor`, Flatpak and AUR packages, mDNS discovery.
 - Intel Arc as best-effort through ANV's experimental Vulkan Video encode.
