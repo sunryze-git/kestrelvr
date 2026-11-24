@@ -27,7 +27,7 @@ With protocol 1.1 the server sends each frame's shards in order, and the client 
 |---|---|---|---|
 | Before, seed 1 | 8/8 | 4/4 | 5/5 |
 | Before, seed 2 | 18/9 | 9/3 | 10/6 |
-| After, seeds 1 to 3, both sessions | 41/16 | 32/15 | |
+| After, seeds 1 to 3, both sessions | 41/16 | 32/15 | not counted |
 
 The After row adds up the six loss runs of the pacing table below, which used the new client with the session before and after the pacing change. It leaves out the right eye of the seed 1 run with the new session: there the software decoder fell 500 ms behind while the machine was loaded (decode 10.4 ms p50 and 34.7 ms p99 in the first window), the 32-frame queue overflowed, and the eye missed 95 frames with 4 lost in reassembly. An earlier seed 1 run with the new client showed the same, 109 missing and 6 lost.
 
@@ -51,7 +51,7 @@ Wait is decode end to composited of presented frames, per eye, from the client's
 | 1% loss, seed 2 | 3.14/16.58 | 182/188 | 2.35/6.80 | 3/2 |
 | 1% loss, seed 3 | 3.22/14.63 | 6/6 | 3.48/6.30 | 12/17 |
 
-Right-eye waits are 0.2 to 0.8 ms shorter than the left, as the right eye is encoded second. In the runs without a mark, the wait p99 was 7.6 to 35.0 ms before and 5.6 to 17.6 ms after, 5.6 to 7.7 ms in five of the six. In the four pairs where neither run is marked, the p50 changed by -0.8 to +0.3 ms. Superseded frames were 1 to 19 per eye in all unmarked runs but one on each side: 182/188 before (1% loss, seed 2) and 156/198 after (clean 1). On loopback the pipeline varies by about 1.5 ms between p50 and p99 (`commit_to_decoded` 5.1/6.6 ms clean), so a lower percentile has little to save there.
+Right-eye waits are 0.2 to 0.8 ms shorter than the left, as the right eye is encoded second. In the runs without a mark, the wait p99 was 7.6 to 35.0 ms before and 5.6 to 17.6 ms after, 5.6 to 7.7 ms in five of the six. That is three runs per profile on a contended machine, with one marked run on each side, so the lower p99 was seen in these runs and is not established. In the five pairs where neither run is marked, the p50 changed by -0.8 to +0.3 ms. Superseded frames were 1 to 19 per eye in all unmarked runs but one on each side: 182/188 before (1% loss, seed 2) and 156/198 after (clean 1). On loopback the pipeline varies by about 1.5 ms between p50 and p99 (`commit_to_decoded` 5.1/6.6 ms clean), so a lower percentile has little to save there.
 
 The 17 ms in the Beat Saber run is mostly not the estimate. Over the run, frames were decoded 34.8 ms (p1) to 40.9 ms (p50) before their display time, and composited 25.8 ms before it with 0.7 ms spread from p1 to p99. Decode end to composited was at least 11 ms for 99% of frames, so about 11 ms of the 17 ms is between the latch and composition, or between the earliest latch the pacer plans for and the usual one. Replaying the run's first shard to decode end times through both rules puts the pacer's share at 4.9 ms p50 with 1.0% of frames late for the 99th percentile, and 4.2 ms with 1.5% late for the new rule. The replay leaves out the network time before the first shard, which is where Wi-Fi spikes are, so it understates the old rule's wait. In a run on the Frame with the headset not worn, `xrWaitFrame` returned 34 to 41 ms before the predicted display time; the time from there to composition was not measured with the session visible.
 
