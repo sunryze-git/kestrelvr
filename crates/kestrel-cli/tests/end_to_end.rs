@@ -62,7 +62,10 @@ fn stand_in_session() {
     link.serve_pairing(Arc::clone(&server))
         .expect("pairing thread");
     link.report(&FromSession::Waiting);
+    // The daemon that started this process may be killed without stopping it.
+    let deadline = Instant::now() + Duration::from_secs(30);
     let incoming = loop {
+        assert!(Instant::now() < deadline, "no headset connected in 30 s");
         let accepted = server
             .lock()
             .expect("server lock")
