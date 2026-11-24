@@ -93,7 +93,7 @@ struct Args {
     min_bitrate: Option<u32>,
     /// Share of the frame interval, 0 to 1, over which a frame of the
     /// bitrate's per-frame size is sent; 0 sends each frame at once
-    /// [default: 0].
+    /// [default: 0.25].
     #[arg(long, env = "KESTREL_PACING")]
     pacing: Option<f32>,
     /// Least parity shards per data shard, 0 to 1 [default: 0.1].

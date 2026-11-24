@@ -103,7 +103,7 @@ impl ServerConfig {
             shard_payload: 1200,
             min_parity_ratio: 0.1,
             max_parity_ratio: 0.1,
-            pacing: 0.0,
+            pacing: 0.25,
             min_bitrate_bps: 10_000_000,
             grace_period: Duration::from_secs(30),
             keys,
