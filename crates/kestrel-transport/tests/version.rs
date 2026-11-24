@@ -112,6 +112,7 @@ fn server_turns_away_a_newer_major_version() {
                 height: 1,
             },
             refresh_rates_millihertz: vec![90_000],
+            vendor_id: None,
         }),
     );
     let reply = receive(&mut stream, &mut Vec::new());

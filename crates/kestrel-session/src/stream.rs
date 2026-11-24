@@ -742,6 +742,7 @@ mod tests {
             device_name: None,
             view_size: ViewSize { width, height },
             refresh_rates_millihertz: vec![72_000, 90_000],
+            vendor_id: None,
         }
     }
 
