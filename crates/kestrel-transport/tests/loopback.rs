@@ -166,7 +166,10 @@ fn stream_frames(session: &common::Session, count: u32, len: usize) -> (u32, u32
 
 #[test]
 fn parity_recovers_most_frames_at_5_percent_loss() {
-    let link = Link::new(4, |config| config.parity_ratio = 0.1);
+    let link = Link::new(4, |config| {
+        config.min_parity_ratio = 0.1;
+        config.max_parity_ratio = 0.1;
+    });
     let session = link.session();
     link.udp.set_downstream(Impairment {
         loss: 0.05,
@@ -191,7 +194,10 @@ fn parity_recovers_most_frames_at_5_percent_loss() {
 
 #[test]
 fn without_parity_the_same_loss_breaks_most_frames() {
-    let link = Link::new(4, |config| config.parity_ratio = 0.0);
+    let link = Link::new(4, |config| {
+        config.min_parity_ratio = 0.0;
+        config.max_parity_ratio = 0.0;
+    });
     let session = link.session();
     link.udp.set_downstream(Impairment {
         loss: 0.05,
@@ -204,6 +210,22 @@ fn without_parity_the_same_loss_breaks_most_frames() {
     let [left, _] = session.client.reassembly_stats();
     assert_eq!(left.recovered, 0, "{left:?}");
     assert!(left.lost >= 30, "{left:?}");
+}
+
+#[test]
+fn parity_follows_the_loss_the_client_reports() {
+    let link = Link::new(4, |_| {});
+    let session = link.session();
+    assert!((session.server.parity_ratio() - 0.05).abs() < 0.01);
+    link.udp.set_downstream(Impairment {
+        loss: 0.05,
+        ..Impairment::default()
+    });
+    let (delivered, _) = stream_frames(&session, 200, 100_000);
+    let ratio = session.server.parity_ratio();
+    eprintln!("{delivered}/200 frames delivered, parity ratio {ratio}");
+    assert!(ratio > 0.12, "parity ratio {ratio} at 5% loss");
+    assert!(delivered >= 190, "{delivered} of 200 frames delivered");
 }
 
 #[test]

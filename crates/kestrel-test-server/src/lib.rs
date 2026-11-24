@@ -172,7 +172,8 @@ impl TestServer {
             "Pairing is off on this PC. Start kestrel-test-server with --pair.".into();
         server_config.udp_port = config.udp_port;
         server_config.advertised_udp_port = config.advertised_udp_port;
-        server_config.parity_ratio = config.parity_ratio;
+        server_config.min_parity_ratio = config.parity_ratio;
+        server_config.max_parity_ratio = config.parity_ratio;
         Ok(Self {
             server: Server::bind(server_config)?,
             config,

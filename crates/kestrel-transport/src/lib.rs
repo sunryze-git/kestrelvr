@@ -21,6 +21,7 @@
 
 mod client;
 mod clock;
+mod congestion;
 mod control;
 mod cpace;
 mod error;
@@ -28,6 +29,7 @@ pub mod keys;
 mod loss;
 mod noise;
 mod pairing;
+mod parity;
 mod reassembly;
 mod seal;
 mod server;
@@ -44,6 +46,7 @@ use kestrel_proto::datagram::StreamId;
 
 pub use client::{AudioPacket, Client, ClientConfig, ClientEvent, ClientReceivers, SessionInfo};
 pub use clock::ClockOffset;
+pub use congestion::CongestionState;
 pub use error::{CloseCause, Error};
 pub use keys::{ClientKeys, PublicKey, ServerKeys};
 pub use pairing::{

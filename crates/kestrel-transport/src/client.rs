@@ -56,8 +56,10 @@ const EVENT_QUEUE: usize = 1024;
 /// while the queue is full.
 const AUDIO_QUEUE: usize = 64;
 
-/// Every this many media datagrams one gets its receive time reported.
-const SAMPLE_EVERY: u64 = 8;
+/// Every this many media datagrams one gets its receive time reported, for
+/// the server's congestion control. A padded 50 Mbit/s eye sends about 64
+/// datagrams per frame, `hello_xr` about 6.
+const SAMPLE_EVERY: u64 = 4;
 
 /// Most receive time samples in one feedback datagram.
 const MAX_SAMPLES: usize = 32;
@@ -845,8 +847,9 @@ impl ClientCore {
             }
             match self.udp.recv_from(&mut buf) {
                 Ok((len, from)) => {
+                    let received_us = monotonic_us();
                     let at = (Instant::now(), self.config.clock.now());
-                    receiver.receive(&mut buf[..len], from, at);
+                    receiver.receive(&mut buf[..len], from, at, received_us);
                 }
                 Err(error)
                     if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
@@ -876,7 +879,13 @@ struct DatagramReceiver<'a> {
 }
 
 impl DatagramReceiver<'_> {
-    fn receive(&mut self, datagram: &mut [u8], from: SocketAddr, at: (Instant, i64)) {
+    fn receive(
+        &mut self,
+        datagram: &mut [u8],
+        from: SocketAddr,
+        at: (Instant, i64),
+        received_us: u32,
+    ) {
         let Some((server_udp, epoch, new_link)) = self.core.link().as_ref().map(|active| {
             let new_link =
                 (active.epoch != self.epoch).then(|| (active.datagram_s2c.clone(), active.minor));
@@ -931,7 +940,7 @@ impl DatagramReceiver<'_> {
                 {
                     self.samples.push(ReceiveSample {
                         counter: header.counter,
-                        time_us: monotonic_us(),
+                        time_us: received_us,
                     });
                 }
                 self.reassembler
