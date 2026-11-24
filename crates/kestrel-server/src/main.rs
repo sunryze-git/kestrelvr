@@ -11,7 +11,7 @@ use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use clap::Parser;
 use futures_util::StreamExt;
 use kestrel_dbus::{BUS_NAME, OBJECT_PATH};
@@ -21,6 +21,7 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use zbus::Connection;
+use zbus::fdo::{RequestNameFlags, RequestNameReply};
 
 use crate::daemon::{Command, Daemon};
 use crate::service::ServerInterface;
@@ -55,12 +56,18 @@ async fn main() -> anyhow::Result<()> {
 
     let connection = zbus::connection::Builder::session()
         .serve_at(OBJECT_PATH, ServerInterface::new(Arc::clone(&daemon)))
-        .name(BUS_NAME)
         .build()
         .await
-        .with_context(|| {
-            format!("cannot own {BUS_NAME} on the session bus; is kestrel-server already running?")
-        })?;
+        .context("cannot connect to the session bus")?;
+    let already_running =
+        || format!("cannot own {BUS_NAME} on the session bus; is kestrel-server already running?");
+    let reply = connection
+        .request_name_with_flags(BUS_NAME, RequestNameFlags::DO_NOT_QUEUE)
+        .await
+        .with_context(already_running)?;
+    if reply != RequestNameReply::PrimaryOwner {
+        bail!(already_running());
+    }
     daemon.set_connection(connection.clone());
     tokio::spawn(close_pairing_of_departed_clients(
         connection.clone(),
