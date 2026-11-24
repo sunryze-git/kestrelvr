@@ -290,7 +290,8 @@ Pose prediction targets the predicted display time computed from measured stage 
 
 ## 10. Audio
 
-- `kestrel-server` creates a PipeWire sink ("KestrelVR headset") and source ("KestrelVR microphone") when it starts and keeps them while it runs, so they survive reconnects (ALVR #2615). An optional setting makes them default on connect and restores the previous default on disconnect.
+- `kestrel-server` creates a PipeWire sink ("KestrelVR headset") and source ("KestrelVR headset microphone") when it starts and keeps them while it runs, so they survive reconnects (ALVR #2615). An optional setting makes them default on connect and restores the previous default on disconnect.
+- The microphone is opt-in: the headset records only while the user has turned it on on the PC, because it picks up the room and apps on the PC can record the source without asking ([audio.md](audio.md#microphone)).
 - Opus at 48 kHz stereo, 10 ms frames, low-delay mode, in both directions. This cuts bandwidth compared to PCM and gives loss concealment.
 - The client keeps a small jitter buffer and drifts playback rate slightly to track the server clock rather than dropping or repeating whole frames.
 

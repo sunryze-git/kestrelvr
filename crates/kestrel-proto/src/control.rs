@@ -79,6 +79,9 @@ bitflags! {
         /// The server streams what the PC plays for the headset on
         /// [`StreamId::AUDIO_OUTPUT`].
         const OUTPUT = 1 << 0;
+        /// The client streams what the headset's microphone captures on
+        /// [`StreamId::MICROPHONE`], from protocol minor version 3.
+        const MICROPHONE = 1 << 1;
     }
 }
 
@@ -371,6 +374,9 @@ pub struct Settings {
     /// Fixed bitrate, or the upper bound in adaptive mode.
     pub bitrate_bps: Option<u64>,
     pub bitrate_mode: Option<BitrateMode>,
+    /// Whether the client streams its microphone, from protocol minor
+    /// version 3. Absent in a complete `Settings` means off.
+    pub microphone: Option<bool>,
 }
 
 /// Client to server: the client cannot decode `stream` until the server
@@ -568,7 +574,8 @@ impl Body for Settings {
         fields.put_opt(2, self.view_size.as_ref())?;
         fields.put_opt(3, self.refresh_millihertz.as_ref())?;
         fields.put_opt(4, self.bitrate_bps.as_ref())?;
-        fields.put_opt(5, self.bitrate_mode.as_ref())
+        fields.put_opt(5, self.bitrate_mode.as_ref())?;
+        fields.put_opt(6, self.microphone.as_ref())
     }
 
     fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError> {
@@ -578,6 +585,7 @@ impl Body for Settings {
             refresh_millihertz: fields.optional(3)?,
             bitrate_bps: fields.optional(4)?,
             bitrate_mode: fields.optional(5)?,
+            microphone: fields.optional(6)?,
         })
     }
 }
@@ -904,14 +912,18 @@ mod tests {
                 Just(BitrateMode::Fixed),
                 Just(BitrateMode::Adaptive)
             ]),
+            any::<Option<bool>>(),
         )
             .prop_map(
-                |(codec, view_size, refresh_millihertz, bitrate_bps, bitrate_mode)| Settings {
-                    codec,
-                    view_size,
-                    refresh_millihertz,
-                    bitrate_bps,
-                    bitrate_mode,
+                |(codec, view_size, refresh_millihertz, bitrate_bps, bitrate_mode, microphone)| {
+                    Settings {
+                        codec,
+                        view_size,
+                        refresh_millihertz,
+                        bitrate_bps,
+                        bitrate_mode,
+                        microphone,
+                    }
                 },
             )
     }

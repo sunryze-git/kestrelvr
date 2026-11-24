@@ -3,13 +3,14 @@
 //! headset.
 
 use std::collections::VecDeque;
-use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use anyhow::{Context, Result};
 use kestrel_audio::pipewire::{SINK_DESCRIPTION, SINK_NODE_NAME, VirtualSink};
-use kestrel_audio::{CHANNELS, PACKET_FRAMES, Packetizer, SAMPLE_RATE};
+use kestrel_audio::{
+    CHANNELS, PACKET_FRAMES, Packetizer, QuantumReceiver, SAMPLE_RATE, quantum_queue,
+};
 use kestrel_proto::control::AudioSet;
 use tracing::{debug, info, warn};
 
@@ -18,14 +19,6 @@ use crate::STREAM;
 /// Quanta waiting for the encoder: about 340 ms at 256 frames. Quanta that
 /// find the queue full are dropped and leave a timestamp gap.
 const QUEUE_QUANTA: usize = 64;
-
-/// Samples reserved in each queued quantum, so that the sink's callback
-/// does not allocate for quanta up to 8192 frames.
-const QUANTUM_SAMPLES: usize = 8192 * CHANNELS;
-
-/// A quantum of interleaved samples and the time of the cycle that
-/// delivered it.
-type Quantum = (Vec<f32>, u64);
 
 /// Packets whose capture time is kept, 5 s, to match the headset's
 /// playback reports.
@@ -50,19 +43,21 @@ impl AudioOutput {
     ///
     /// Fails if PipeWire is not running or the encoder cannot start.
     pub fn start() -> Result<Self> {
-        let (quanta, received) = mpsc::sync_channel(QUEUE_QUANTA);
-        let (recycle, spare) = mpsc::sync_channel(QUEUE_QUANTA);
-        for _ in 0..QUEUE_QUANTA {
-            let _ = recycle.try_send(Vec::with_capacity(QUANTUM_SAMPLES));
-        }
+        let (quanta, received) = quantum_queue(QUEUE_QUANTA);
         let mut packetizer = Packetizer::new().context("cannot create the Opus encoder")?;
         captures().lookahead = packetizer.lookahead();
         let encoder = thread::Builder::new()
             .name("kestrel-audio".into())
-            .spawn(move || encode(&received, &recycle, &mut packetizer))
+            .spawn(move || encode(&received, &mut packetizer))
             .context("cannot start the audio thread")?;
-        let sink = VirtualSink::start(SINK_NODE_NAME, SINK_DESCRIPTION, queue(quanta, spare))
-            .context("cannot create the PipeWire sink")?;
+        let sink = VirtualSink::start(
+            SINK_NODE_NAME,
+            SINK_DESCRIPTION,
+            move |samples, cycle_ns| {
+                quanta.send(samples, cycle_ns);
+            },
+        )
+        .context("cannot create the PipeWire sink")?;
         info!("created the PipeWire sink \"{SINK_DESCRIPTION}\" ({SINK_NODE_NAME})");
         Ok(Self {
             sink: Some(sink),
@@ -93,31 +88,19 @@ pub fn captured_ns(timestamp: u32) -> Option<u64> {
     captures().find(timestamp)
 }
 
-/// The sink's callback: copies each quantum into a spare buffer and hands
-/// it to the encoder, without waiting, allocating or logging. A quantum
-/// with no spare buffer or no room in the queue is dropped.
-fn queue(
-    quanta: SyncSender<Quantum>,
-    spare: Receiver<Vec<f32>>,
-) -> impl FnMut(&[f32], u64) + Send + 'static {
-    move |samples, cycle_ns| {
-        let Ok(mut buffer) = spare.try_recv() else {
-            return;
-        };
-        buffer.clear();
-        buffer.extend_from_slice(samples);
-        let _ = quanta.try_send((buffer, cycle_ns));
-    }
-}
-
 /// Encodes quanta and sends them to the headset, or skips them while
 /// nobody listens, until the sink is gone. Returns each buffer to the
 /// sink's callback.
-fn encode(quanta: &Receiver<Quantum>, recycle: &SyncSender<Vec<f32>>, packetizer: &mut Packetizer) {
+fn encode(quanta: &QuantumReceiver, packetizer: &mut Packetizer) {
     let mut expected_ns = None;
-    while let Ok((samples, cycle_ns)) = quanta.recv() {
-        encode_quantum(&samples, cycle_ns, &mut expected_ns, packetizer);
-        let _ = recycle.try_send(samples);
+    while let Some(quantum) = quanta.recv() {
+        encode_quantum(
+            &quantum.samples,
+            quantum.time_ns,
+            &mut expected_ns,
+            packetizer,
+        );
+        quanta.recycle(quantum);
     }
 }
 

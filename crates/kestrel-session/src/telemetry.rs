@@ -6,6 +6,7 @@ use std::time::Duration;
 use kestrel_transport::{Eye, ServerSession};
 use tracing::info;
 
+use crate::microphone;
 use crate::pacing::SentFrame;
 
 /// How often the summary is logged.
@@ -73,6 +74,10 @@ pub struct Telemetry {
     audio_packets: u32,
     /// From the sink receiving a sample to the headset playing it.
     audio_latency: Vec<u64>,
+    microphone_packets: u32,
+    /// From the headset capturing a sample to the microphone source
+    /// playing it.
+    microphone_latency: Vec<u64>,
     /// Recently sent frames by frame index, a ring per eye.
     sent: [[Option<(u32, SentFrame)>; SENT_FRAMES]; 2],
 }
@@ -98,6 +103,8 @@ impl Telemetry {
             commit_to_presented: samples(),
             audio_packets: 0,
             audio_latency: Vec::new(),
+            microphone_packets: 0,
+            microphone_latency: Vec::new(),
             sent: [[None; SENT_FRAMES]; 2],
         }
     }
@@ -165,6 +172,17 @@ impl Telemetry {
         self.audio_latency.push(latency_ns);
     }
 
+    /// Counts one microphone packet received.
+    pub fn record_microphone_packet(&mut self) {
+        self.microphone_packets += 1;
+    }
+
+    /// Records the time from the headset capturing a sample to the
+    /// microphone source playing it.
+    pub fn record_microphone_latency(&mut self, latency_ns: u64) {
+        self.microphone_latency.push(latency_ns);
+    }
+
     /// The frame of `eye` with `frame_index`, if it was sent recently.
     #[must_use]
     pub fn sent_frame(&self, eye: Eye, frame_index: u32) -> Option<SentFrame> {
@@ -187,7 +205,7 @@ impl Telemetry {
         if elapsed_ns < REPORT_INTERVAL_NS {
             return;
         }
-        if self.frames > 0 || self.audio_packets > 0 {
+        if self.frames > 0 || self.audio_packets > 0 || self.microphone_packets > 0 {
             self.log(elapsed_ns);
             log_rate(self.mean_bitrate_bps());
         }
@@ -197,6 +215,7 @@ impl Telemetry {
         self.bitrate_sum = 0;
         self.eye_frames = 0;
         self.audio_packets = 0;
+        self.microphone_packets = 0;
         let [left, right] = &mut self.encode;
         for series in [
             &mut self.commit_to_encode,
@@ -210,6 +229,7 @@ impl Telemetry {
             &mut self.commit_to_decoded,
             &mut self.commit_to_presented,
             &mut self.audio_latency,
+            &mut self.microphone_latency,
         ] {
             series.clear();
         }
@@ -246,6 +266,8 @@ impl Telemetry {
             commit_to_presented = %Percentiles::of(&mut self.commit_to_presented),
             audio_packets = self.audio_packets,
             audio_latency = %Percentiles::of(&mut self.audio_latency),
+            microphone_packets = self.microphone_packets,
+            microphone_latency = %Percentiles::of(&mut self.microphone_latency),
             "stream timing, p50/p99 in ms"
         );
     }
@@ -303,6 +325,25 @@ impl fmt::Display for Percentiles {
             None => f.write_str("-"),
         }
     }
+}
+
+/// Logs the microphone's jitter buffer: its level, its rate against the
+/// headset's clock and what became of the packets so far.
+pub fn log_microphone() {
+    let Some(stats) = microphone::stats() else {
+        return;
+    };
+    info!(
+        buffer_ms = format_args!("{:.1}", stats.level_ms),
+        rate_ppm = format_args!("{:+.0}", (stats.rate - 1.0) * 1e6),
+        received = stats.received,
+        concealed = stats.concealed,
+        late = stats.late,
+        underruns = stats.underruns,
+        skipped = stats.skipped,
+        playing = stats.playing,
+        "microphone"
+    );
 }
 
 #[cfg(test)]

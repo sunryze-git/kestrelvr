@@ -10,7 +10,6 @@ use kestrel_client::{DecoderFactory, EyeView, FrameSink, FrameTiming, SinkError}
 use kestrel_proto::control::{Capabilities, CodecSet, FecSet};
 use kestrel_transport::Eye;
 
-use crate::audio::Audio;
 use crate::console::{self, Snapshot};
 use crate::snapshot;
 use crate::telemetry::Telemetry;
@@ -80,7 +79,7 @@ pub fn run(
             codecs,
             fec: FecSet::REED_SOLOMON_GF16,
             tracking: headset.tracking(),
-            audio: Audio::capabilities(audio.as_ref()),
+            audio: args.audio_set(audio.as_ref()),
         },
         headset.view_size(),
         headset.refresh_rates_millihertz().to_vec(),
@@ -89,9 +88,10 @@ pub fn run(
     config.vendor_id = Some(headset.vendor_id());
     config.clock = headset.clock();
     let mut client = connect(config, decoders)?;
-    // Declared after `headset`, so the audio thread stops before the
-    // instance its clock calls into is destroyed.
+    // Declared after `headset`, so the audio threads stop before the
+    // instance their clock calls into is destroyed.
     let _playing = play(audio, &mut client, headset.clock());
+    let _microphone = args.microphone(&client, headset.clock());
 
     let mut sink = CapturingSink {
         sink: &mut headset.sink,

@@ -15,9 +15,10 @@ pub const LISTEN: &str = "listen";
 pub const UDP_PORT: &str = "udp-port";
 pub const ADVERTISED_UDP_PORT: &str = "advertised-udp-port";
 pub const NAME: &str = "name";
+pub const MICROPHONE: &str = "microphone";
 
 /// Every setting, in the order `kestrel config get` lists them.
-pub const KEYS: [&str; 4] = [LISTEN, UDP_PORT, ADVERTISED_UDP_PORT, NAME];
+pub const KEYS: [&str; 5] = [LISTEN, UDP_PORT, ADVERTISED_UDP_PORT, NAME, MICROPHONE];
 
 /// Longest server name, in bytes.
 const MAX_NAME_BYTES: usize = 255;
@@ -34,6 +35,8 @@ pub struct Settings {
     advertised_udp_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    microphone: Option<bool>,
 }
 
 impl Settings {
@@ -58,6 +61,13 @@ impl Settings {
         self.name.clone().unwrap_or_else(host_name)
     }
 
+    /// Whether the headset's microphone streams to the PC. Off unless set,
+    /// so that nothing records the room around the headset without the
+    /// user asking.
+    pub fn microphone(&self) -> bool {
+        self.microphone.unwrap_or(false)
+    }
+
     /// Every setting with its current value as text.
     pub fn values(&self) -> HashMap<String, String> {
         KEYS.iter()
@@ -73,6 +83,7 @@ impl Settings {
                 .advertised_udp_port
                 .map_or_default(|port| port.to_string()),
             NAME => self.name(),
+            MICROPHONE => on_off(self.microphone()).into(),
             _ => return None,
         })
     }
@@ -101,6 +112,13 @@ impl Settings {
                 }
                 self.name = Some(value.to_owned());
             }
+            MICROPHONE => {
+                self.microphone = Some(match value {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(format!("The {MICROPHONE} setting takes on or off.")),
+                });
+            }
             _ => return Err(unknown(key)),
         }
         Ok(())
@@ -113,10 +131,16 @@ impl Settings {
             UDP_PORT => self.udp_port = None,
             ADVERTISED_UDP_PORT => self.advertised_udp_port = None,
             NAME => self.name = None,
+            MICROPHONE => self.microphone = None,
             _ => return Err(unknown(key)),
         }
         Ok(())
     }
+}
+
+/// A switch setting as text.
+pub fn on_off(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
 }
 
 fn port(key: &str, value: &str) -> Result<u16, String> {
@@ -186,6 +210,7 @@ mod tests {
         assert_eq!(values[UDP_PORT], "0");
         assert_eq!(values[ADVERTISED_UDP_PORT], "");
         assert_eq!(values[NAME], host_name());
+        assert_eq!(values[MICROPHONE], "off");
         assert_eq!(values.len(), KEYS.len());
     }
 
@@ -215,6 +240,17 @@ mod tests {
                 .unwrap_err()
                 .contains("listen, udp-port")
         );
+
+        settings.set(MICROPHONE, "on").unwrap();
+        assert!(settings.microphone());
+        assert!(
+            settings
+                .set(MICROPHONE, "yes")
+                .unwrap_err()
+                .contains("on or off")
+        );
+        settings.reset(MICROPHONE).unwrap();
+        assert!(!settings.microphone());
 
         settings.reset(LISTEN).unwrap();
         assert_eq!(settings.listen().port(), 9770);

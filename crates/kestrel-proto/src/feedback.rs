@@ -96,6 +96,19 @@ pub struct AudioPlayback {
     pub played: i64,
 }
 
+/// When the headset captured one sample of [`StreamId::MICROPHONE`], from
+/// protocol minor version 3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AudioCapture {
+    /// A position in the stream, as in
+    /// [`AudioHeader::timestamp`](crate::datagram::AudioHeader::timestamp).
+    pub timestamp: u32,
+    /// When the headset's microphone captured the sample a decoder outputs
+    /// at `timestamp`, as `XrTime`: the sample the client encoded at
+    /// `timestamp` less its encoder's lookahead.
+    pub captured: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FeedbackRecord {
     Loss(LossReport),
@@ -103,6 +116,7 @@ pub enum FeedbackRecord {
     FrameTimes(FrameTimes),
     DisplayTiming(DisplayTiming),
     AudioPlayback(AudioPlayback),
+    AudioCapture(AudioCapture),
 }
 
 impl FeedbackRecord {
@@ -111,6 +125,7 @@ impl FeedbackRecord {
     const FRAME_TIMES: u16 = 3;
     const DISPLAY_TIMING: u16 = 4;
     const AUDIO_PLAYBACK: u16 = 5;
+    const AUDIO_CAPTURE: u16 = 6;
 
     /// Appends the record.
     ///
@@ -145,6 +160,10 @@ impl FeedbackRecord {
             Self::AudioPlayback(playback) => put_record(out, Self::AUDIO_PLAYBACK, |out| {
                 out.put_u32(playback.timestamp);
                 out.put_i64(playback.played);
+            }),
+            Self::AudioCapture(capture) => put_record(out, Self::AUDIO_CAPTURE, |out| {
+                out.put_u32(capture.timestamp);
+                out.put_i64(capture.captured);
             }),
         }
     }
@@ -203,6 +222,10 @@ impl FeedbackRecord {
             Self::AUDIO_PLAYBACK => Self::AudioPlayback(AudioPlayback {
                 timestamp: reader.u32()?,
                 played: reader.i64()?,
+            }),
+            Self::AUDIO_CAPTURE => Self::AudioCapture(AudioCapture {
+                timestamp: reader.u32()?,
+                captured: reader.i64()?,
             }),
             _ => return Ok(None),
         }))
@@ -264,6 +287,12 @@ mod tests {
             ),
             (any::<u32>(), any::<i64>()).prop_map(|(timestamp, played)| {
                 FeedbackRecord::AudioPlayback(AudioPlayback { timestamp, played })
+            }),
+            (any::<u32>(), any::<i64>()).prop_map(|(timestamp, captured)| {
+                FeedbackRecord::AudioCapture(AudioCapture {
+                    timestamp,
+                    captured,
+                })
             }),
         ]
     }
@@ -341,6 +370,16 @@ mod tests {
         })]);
         assert_eq!(out[..8], [5, 0, 12, 0, 1, 2, 3, 4]);
         assert_eq!(out[8..], [0xff; 8]);
+    }
+
+    #[test]
+    fn audio_capture_layout() {
+        let out = encode_all(&[FeedbackRecord::AudioCapture(AudioCapture {
+            timestamp: 0x0403_0201,
+            captured: 0x0102,
+        })]);
+        assert_eq!(out[..8], [6, 0, 12, 0, 1, 2, 3, 4]);
+        assert_eq!(out[8..], [2, 1, 0, 0, 0, 0, 0, 0]);
     }
 
     #[test]

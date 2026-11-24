@@ -4,7 +4,7 @@
 
 ## Startup
 
-1. Monado's `ipc_server_main` calls `xrt_instance_create`, which calls `start_session`. The Rust core creates the "KestrelVR headset" PipeWire sink ([Audio](#audio)), opens the key store ([security.md](security.md), "Keys on disk"), listens on the socket `kestrel-server` passed ([server.md](server.md#sessions)), or without the daemon on `--listen` or `KESTREL_LISTEN` (default `0.0.0.0:9770`, `kestrel_proto::DEFAULT_PORT`), and blocks until a headset starts a session. The stream is H.265 at the eye size from the headset's `Hello` rounded down to even numbers (1832x1920 if it reports none), 90 Hz and a fixed 50 Mbit/s per eye.
+1. Monado's `ipc_server_main` calls `xrt_instance_create`, which calls `start_session`. The Rust core creates the "KestrelVR headset" PipeWire sink and the "KestrelVR headset microphone" source ([Audio](#audio)), opens the key store ([security.md](security.md), "Keys on disk"), listens on the socket `kestrel-server` passed ([server.md](server.md#sessions)), or without the daemon on `--listen` or `KESTREL_LISTEN` (default `0.0.0.0:9770`, `kestrel_proto::DEFAULT_PORT`), and blocks until a headset starts a session. The stream is H.265 at the eye size from the headset's `Hello` rounded down to even numbers (1832x1920 if it reports none), 90 Hz and a fixed 50 Mbit/s per eye.
 2. `create_system` builds the HMD with that eye size and refresh rate, named after the headset ([What apps see](#what-apps-see)), a left and a right controller (`controller.cpp`), and the system compositor: Monado's `comp_multi` on top of `kestrel::create_system_compositor` (`compositor.cpp`), a `comp_base` target.
 3. The compositor calls `create_vulkan_device`. Rust creates a Vulkan 1.3 instance and device with `ash` (`vulkan.rs`) on a GPU with a graphics and compute family and an H.265 encode family, with the extensions Monado's compositor helpers load by their KHR names. C++ passes the handles to `vk_init_from_given` and calls `start_encoders` with the main queue's mutex, which becomes the encoders' `QueueLock`.
 4. Monado creates its IPC socket, `$XDG_RUNTIME_DIR/kestrel_comp_ipc`, and apps can connect. The socket path must stay under 108 bytes.
@@ -90,9 +90,17 @@ When another headset replaces the first, the session keeps the first one's name 
 
 ## Audio
 
-At startup the session creates a PipeWire sink, "KestrelVR headset" (node `kestrelvr.headset`), with `kestrel-audio`'s `VirtualSink` ([audio.md](audio.md)). It stays until the session ends, through lost links and resumes, and PipeWire removes it with the process. If PipeWire is not running, the session logs `audio output is off` and offers headsets no audio set. The sink does not become the default output; play into it by choosing it in the desktop's sound settings, or with `pw-play --target kestrelvr.headset`.
+At startup the session creates a PipeWire sink, "KestrelVR headset" (node `kestrelvr.headset`), with `kestrel-audio`'s `VirtualSink` ([audio.md](audio.md)). It stays until the session ends, through lost links and resumes, and PipeWire removes it with the process. If PipeWire is not running, the session logs `audio output is off` and does not offer audio output. The sink does not become the default output; play into it by choosing it in the desktop's sound settings, or with `pw-play --target kestrelvr.headset`.
 
 The `kestrel-audio` thread takes each quantum the sink receives. While the headset's link is up and it agreed to audio output, the thread encodes the quantum into 10 ms Opus packets and sends them with `ServerSession::send_audio`. Otherwise it skips the samples, so the timestamps keep counting time. The sink's callback copies each quantum into one of 64 buffers allocated at start and queues it without allocating or logging; a quantum that finds none free is dropped in the same way, and the thread logs the gap in capture times it leaves. The thread keeps the capture time of the last 500 packets to match the headset's playback reports. The CMake build links libpipewire-0.3, which it finds with pkg-config.
+
+### Microphone
+
+At startup the session also creates a PipeWire source, "KestrelVR headset microphone" (node `kestrelvr.microphone`), with `VirtualSource`, and offers headsets the microphone in `Welcome`. It plays silence until the headset sends its microphone, and goes away with the session like the sink. If PipeWire is not running, the session logs `the microphone is off` and does not offer it.
+
+The microphone is off unless `--microphone` or `KESTREL_MICROPHONE` (`on`, `off`, `true` or `false`) says otherwise ([audio.md](audio.md#microphone)). The first `Settings` sets the microphone field for a headset that offered the microphone. While a session runs, kestrel-server's `microphone` link message overrides the start value, and the event thread sends the headset a `Settings` with the new value and logs `turned the headset's microphone on` or `off`.
+
+The event thread pushes each microphone packet into a `Playout` with a 30 ms target, which the source plays from. The headset's capture reports, converted to server time with the clock sync, give the delay from the headset capturing a sample to the source playing it, `microphone_latency` in the 5 s timing summary. The summary also counts `microphone_packets`, and while the microphone is on a second line logs the buffer level, the rate correction against the headset's clock and the received, concealed, late and skipped packets and the underruns.
 
 ## Stopping
 
@@ -116,6 +124,7 @@ libpipewire finds the PipeWire socket in `$XDG_RUNTIME_DIR`. A session started w
 | `--udp-port PORT` | `KESTREL_UDP_PORT` | UDP port to bind instead of a free one. |
 | `--advertise-udp-port PORT` | `KESTREL_ADVERTISE_UDP_PORT` | Name this UDP port to headsets instead of the bound one, for port forwarding or relays. |
 | `--name NAME` | `KESTREL_NAME` | Server name shown on the headset (default `kestrel-session`). |
+| `--microphone` | `KESTREL_MICROPHONE` | Stream the headset's microphone to the `kestrelvr.microphone` source ([Microphone](#microphone)). Off by default. |
 | `--bitrate MBIT` | `KESTREL_BITRATE` | Each eye's bitrate in Mbit/s (default 50) in fixed mode, or the most the congestion controller allows in adaptive mode. |
 | `--bitrate-mode MODE` | `KESTREL_BITRATE_MODE` | `adaptive` (the default) sets each eye's encoder to the bitrate the congestion controller allows, between `--min-bitrate` and `--bitrate` ([architecture.md](architecture.md) section 6). `fixed` keeps it at `--bitrate`; the controller still runs and logs its rate. |
 | `--min-bitrate MBIT` | `KESTREL_MIN_BITRATE` | Each eye's least bitrate in Mbit/s in adaptive mode (default 10). |
@@ -190,5 +199,5 @@ One 30 s run: `hello_xr` against the session, and `kestrel-client --headless --m
 - `SettingsRequested`.
 - The controllers have no `XR_EXT_palm_pose` or grip surface pose.
 - After `Error::Timeout` the encoder's GPU work may still read the image, but `layer_commit` releases it anyway.
-- The sink is not made the default output while a headset streams ([audio.md](audio.md#pipewire)), and there is no microphone source.
+- The sink and the source are not made the defaults while a headset streams ([audio.md](audio.md#pipewire)).
 - A session serves one headset at a time and stops when the headset sends `Close` or the grace period runs out.

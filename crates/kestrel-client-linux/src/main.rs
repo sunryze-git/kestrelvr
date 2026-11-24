@@ -6,6 +6,7 @@ mod audio;
 mod console;
 mod controls;
 mod headless;
+mod microphone;
 mod openxr;
 mod pacer;
 mod poses;
@@ -28,11 +29,12 @@ use kestrel_decode::v4l2::{V4l2Decoder, V4l2Options};
 #[cfg(any(feature = "ffmpeg", feature = "v4l2"))]
 use kestrel_decode::{Codec, DecodeError, Decoder};
 use kestrel_proto::ViewSize;
-use kestrel_proto::control::{Capabilities, CodecSet, FecSet, TrackingSet};
+use kestrel_proto::control::{AudioSet, Capabilities, CodecSet, FecSet, TrackingSet};
 use kestrel_transport::{ClientConfig, ClientKeys, XrClock, keys};
 use tracing_subscriber::EnvFilter;
 
 use crate::audio::{Audio, Playing};
+use crate::microphone::Microphone;
 use crate::poses::DesktopPoses;
 use crate::telemetry::Telemetry;
 
@@ -96,6 +98,14 @@ struct Args {
     /// output.
     #[arg(long, value_name = "NODE")]
     audio_output: Option<String>,
+    /// Offer the microphone to the server, which can then turn it on. It
+    /// stays off until the server does.
+    #[arg(long)]
+    microphone: bool,
+    /// PipeWire node to record the microphone from, by name, instead of
+    /// the default input.
+    #[arg(long, value_name = "NODE", requires = "microphone")]
+    microphone_input: Option<String>,
 }
 
 impl Args {
@@ -108,6 +118,25 @@ impl Args {
             Duration::from_millis(self.audio_buffer),
             self.audio_output.as_deref(),
         )
+    }
+
+    /// The audio set to offer the server, with `audio` the audio output.
+    fn audio_set(&self, audio: Option<&Audio>) -> AudioSet {
+        let microphone = if self.microphone {
+            AudioSet::MICROPHONE
+        } else {
+            AudioSet::empty()
+        };
+        Audio::capabilities(audio) | microphone
+    }
+
+    /// Follows the server's microphone setting on `client`, unless the
+    /// microphone is not offered. Drop the result after the client.
+    fn microphone(&self, client: &Client, clock: XrClock) -> Option<Microphone> {
+        if !self.microphone {
+            return None;
+        }
+        Microphone::start(client.microphone(), self.microphone_input.clone(), clock)
     }
 }
 
@@ -133,7 +162,7 @@ fn main() -> anyhow::Result<()> {
             codecs,
             fec: FecSet::REED_SOLOMON_GF16,
             tracking: TrackingSet::all(),
-            audio: Audio::capabilities(audio.as_ref()),
+            audio: args.audio_set(audio.as_ref()),
         },
         args.view_size,
         vec![72_000, 90_000, 120_000],
@@ -142,6 +171,7 @@ fn main() -> anyhow::Result<()> {
     config.clock = clock.clone();
     let mut client = connect(config, decoders)?;
     let _playing = play(audio, &mut client, clock.clone());
+    let _microphone = args.microphone(&client, clock.clone());
     if args.headless {
         let poses = DesktopPoses::new(
             args.motion,

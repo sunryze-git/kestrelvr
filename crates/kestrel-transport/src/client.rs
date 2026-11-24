@@ -13,12 +13,13 @@ use std::time::{Duration, Instant};
 
 use kestrel_proto::clock::ClockSync;
 use kestrel_proto::control::{
-    AuthMessage, Capabilities, Close, CloseReason, ControlMessage, Hello, ProtocolVersion,
-    RecoveryRequest, SessionAccept, SessionRequest, SessionToken, Settings, Welcome,
+    AudioSet, AuthMessage, Capabilities, Close, CloseReason, ControlMessage, Hello,
+    ProtocolVersion, RecoveryRequest, SessionAccept, SessionRequest, SessionToken, Settings,
+    Welcome,
 };
 use kestrel_proto::datagram::{Header, StreamId};
 use kestrel_proto::feedback::{
-    AudioPlayback, DisplayTiming, FeedbackRecord, FrameTimes, ReceiveSample,
+    AudioCapture, AudioPlayback, DisplayTiming, FeedbackRecord, FrameTimes, ReceiveSample,
 };
 use kestrel_proto::input::{self, Haptics, InputRecord};
 use kestrel_proto::{PROTOCOL_MAJOR, PROTOCOL_MINOR, ViewSize};
@@ -173,8 +174,8 @@ pub enum ClientEvent {
     Closed(CloseCause),
 }
 
-/// One packet of the audio output stream (protocol.md section 5.4), in the
-/// order it arrived.
+/// One packet of an audio stream (protocol.md section 5.4), in the order it
+/// arrived.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioPacket {
     /// One more than the previous packet's, wrapping.
@@ -246,6 +247,7 @@ impl Client {
             stopping: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             keyframe_requested: [AtomicBool::new(false), AtomicBool::new(false)],
+            microphone: AtomicBool::new(false),
         });
         let (wake, woken) = mpsc::channel();
         let supervisor = spawn("kestrel-client-control", {
@@ -324,6 +326,40 @@ impl Client {
     pub fn send_audio_playback(&self, playback: AudioPlayback) -> Result<(), Error> {
         self.core.send_datagram(StreamId::FEEDBACK, |body| {
             FeedbackRecord::AudioPlayback(playback).encode(body)
+        })
+    }
+
+    /// Whether the server wants the microphone now. Capture only while it
+    /// does (protocol.md section 4.9).
+    #[must_use]
+    pub fn microphone_on(&self) -> bool {
+        self.core.microphone.load(Ordering::Relaxed)
+    }
+
+    /// Sends one packet of the microphone stream: 10 ms of Opus in two
+    /// channels at 48 kHz (protocol.md section 5.4). Dropped while the link
+    /// is lost.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the client has stopped, the server has not turned the
+    /// microphone on, or the datagram cannot be sent.
+    pub fn send_microphone(&self, sequence: u32, timestamp: u32, opus: &[u8]) -> Result<(), Error> {
+        if !self.microphone_on() {
+            return Err(Error::MicrophoneOff);
+        }
+        self.core
+            .send_audio(StreamId::MICROPHONE, sequence, timestamp, opus)
+    }
+
+    /// Reports when the headset captured a sample of the microphone stream.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the client has stopped or the datagram cannot be sent.
+    pub fn send_audio_capture(&self, capture: AudioCapture) -> Result<(), Error> {
+        self.core.send_datagram(StreamId::FEEDBACK, |body| {
+            FeedbackRecord::AudioCapture(capture).encode(body)
         })
     }
 
@@ -421,6 +457,8 @@ struct ClientCore {
     /// Set per eye when the app asks for a keyframe, until the datagram
     /// receiver has seen it.
     keyframe_requested: [AtomicBool; 2],
+    /// The microphone is agreed and the server's settings turn it on.
+    microphone: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -498,6 +536,33 @@ impl ClientCore {
             return Ok(());
         };
         udp::send_message(&self.udp, to, &sealer, stream, write_body)
+    }
+
+    fn send_audio(
+        &self,
+        stream: StreamId,
+        sequence: u32,
+        timestamp: u32,
+        opus: &[u8],
+    ) -> Result<(), Error> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(Error::SessionClosed);
+        }
+        let Some((to, sealer)) = self
+            .link()
+            .as_ref()
+            .map(|active| (active.server_udp, Arc::clone(&active.sealer)))
+        else {
+            return Ok(());
+        };
+        udp::send_audio(&self.udp, to, &sealer, stream, sequence, timestamp, opus)
+    }
+
+    /// Follows the microphone field of the server's settings.
+    fn apply_microphone(&self, agreed: bool, setting: Option<bool>) {
+        if let Some(on) = setting {
+            self.microphone.store(agreed && on, Ordering::Relaxed);
+        }
     }
 
     /// Connects, serves the session and reconnects after a lost link until
@@ -764,6 +829,11 @@ impl ClientCore {
                 return Err(refused(&active.control, other));
             }
         };
+        let microphone_agreed = welcome.capabilities.audio.contains(AudioSet::MICROPHONE);
+        self.microphone.store(
+            microphone_agreed && settings.microphone == Some(true),
+            Ordering::Relaxed,
+        );
         self.send_event(ClientEvent::Connected {
             info: SessionInfo {
                 server_version: welcome.version,
@@ -791,6 +861,7 @@ impl ClientCore {
             match event {
                 LinkEvent::Message(ControlMessage::Heartbeat) => {}
                 LinkEvent::Message(ControlMessage::Settings(settings)) => {
+                    self.apply_microphone(microphone_agreed, settings.microphone);
                     self.send_event(ClientEvent::Settings(settings));
                 }
                 LinkEvent::Message(ControlMessage::Close(close)) => {
@@ -812,6 +883,7 @@ impl ClientCore {
                 }
             }
         };
+        self.microphone.store(false, Ordering::Relaxed);
         *self.link() = None;
         Ok(end)
     }

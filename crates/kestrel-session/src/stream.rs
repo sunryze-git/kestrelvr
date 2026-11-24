@@ -12,7 +12,8 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use clap::{Parser, ValueEnum};
+use clap::builder::BoolishValueParser;
+use clap::{ArgAction, Parser, ValueEnum};
 use kestrel_proto::control::{
     AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, Hello, Settings, TrackingSet,
 };
@@ -30,7 +31,7 @@ use crate::ffi::{HeadsetIdentity, StreamConfig};
 use crate::pacing::HeadsetTiming;
 use crate::pose::Motion;
 use crate::telemetry::{self, ClientTimes, Telemetry};
-use crate::{HEAD_POSES, audio, controllers, frame_pacer, recovery};
+use crate::{HEAD_POSES, audio, controllers, frame_pacer, microphone, recovery};
 
 /// Eye size when the headset reports none: the Quest 2's.
 const DEFAULT_EYE_SIZE: ViewSize = ViewSize {
@@ -103,6 +104,16 @@ struct Args {
     /// fix it.
     #[arg(long, env = "KESTREL_MAX_PARITY")]
     max_parity: Option<f32>,
+    /// Stream the headset's microphone to the "KestrelVR headset
+    /// microphone" source. kestrel-server turns it on and off during the
+    /// session as its microphone setting changes.
+    #[arg(
+        long,
+        env = "KESTREL_MICROPHONE",
+        action = ArgAction::SetTrue,
+        value_parser = BoolishValueParser::new()
+    )]
+    microphone: bool,
 }
 
 /// `--bitrate-mode`.
@@ -120,6 +131,8 @@ pub struct StreamOptions {
     /// Each eye's bitrate: the most in adaptive mode.
     pub bitrate_bps: u64,
     pub bitrate_mode: BitrateMode,
+    /// See `--microphone`.
+    pub microphone: bool,
 }
 
 impl Default for StreamOptions {
@@ -128,6 +141,7 @@ impl Default for StreamOptions {
             pad_frames: false,
             bitrate_bps: u64::from(BITRATE_MBPS) * 1_000_000,
             bitrate_mode: BitrateMode::Adaptive,
+            microphone: false,
         }
     }
 }
@@ -163,6 +177,7 @@ pub fn bind(audio: AudioSet) -> Result<(Listening, StreamOptions)> {
                 RateMode::Adaptive => BitrateMode::Adaptive,
                 RateMode::Fixed => BitrateMode::Fixed,
             },
+            microphone: args.microphone,
         },
     ))
 }
@@ -277,6 +292,8 @@ struct StreamState {
     /// The session is ending on Monado's request, so a closed stream must
     /// not stop Monado again.
     ending: AtomicBool,
+    /// Whether the headset was last told to stream its microphone.
+    microphone: AtomicBool,
     telemetry: Mutex<Telemetry>,
 }
 
@@ -310,7 +327,12 @@ impl Stream {
             accept_headset(&server, cancel)?.context("stopped while waiting for a headset")?;
         let config = stream_config(incoming.hello());
         let identity = headset_identity(incoming.hello());
-        let (session, events) = start_streaming(incoming, &config, options, link.as_deref())?;
+        let microphone = wants_microphone(link.as_deref(), options);
+        let (session, events) =
+            start_streaming(incoming, &config, options, microphone, link.as_deref())?;
+        let microphone = AtomicBool::new(
+            microphone && session.capabilities().audio.contains(AudioSet::MICROPHONE),
+        );
         let state = Arc::new(StreamState {
             session: RwLock::new(Arc::new(session)),
             server,
@@ -321,6 +343,7 @@ impl Stream {
             link_up: AtomicBool::new(true),
             wanted: Default::default(),
             ending: AtomicBool::new(false),
+            microphone,
             telemetry: Mutex::new(Telemetry::new(monotonic_ns())),
         });
         thread::Builder::new()
@@ -432,12 +455,56 @@ impl StreamState {
         let Some(incoming) = accept_headset(&self.server, &self.ending)? else {
             return Ok(None);
         };
-        let (session, events) =
-            start_streaming(incoming, &self.config, self.options, self.link.as_deref())?;
+        let microphone = wants_microphone(self.link.as_deref(), self.options);
+        let (session, events) = start_streaming(
+            incoming,
+            &self.config,
+            self.options,
+            microphone,
+            self.link.as_deref(),
+        )?;
+        self.microphone.store(
+            microphone && session.capabilities().audio.contains(AudioSet::MICROPHONE),
+            Ordering::Relaxed,
+        );
         *self.session.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(session);
         self.link_up.store(true, Ordering::Relaxed);
         Ok(Some(events))
     }
+
+    /// Tells the headset to start or stop its microphone when
+    /// kestrel-server has changed the setting.
+    fn follow_microphone(&self) {
+        let wanted = wants_microphone(self.link.as_deref(), self.options);
+        if self.microphone.load(Ordering::Relaxed) == wanted {
+            return;
+        }
+        let session = self.session();
+        if !session.capabilities().audio.contains(AudioSet::MICROPHONE) {
+            return;
+        }
+        let sent = session.send_settings(Settings {
+            microphone: Some(wanted),
+            ..Settings::default()
+        });
+        match sent {
+            Ok(()) => {
+                info!(
+                    "turned the headset's microphone {}",
+                    if wanted { "on" } else { "off" }
+                );
+                self.microphone.store(wanted, Ordering::Relaxed);
+            }
+            Err(error) => warn!("cannot change the headset's microphone: {error}"),
+        }
+    }
+}
+
+/// Whether the headset should stream its microphone: as kestrel-server
+/// last said, or as the command line says.
+fn wants_microphone(link: Option<&SessionLink>, options: StreamOptions) -> bool {
+    link.and_then(SessionLink::microphone)
+        .unwrap_or(options.microphone)
 }
 
 /// Waits for a headset that decodes H.265. Returns `None` once `give_up` is
@@ -471,6 +538,7 @@ fn start_streaming(
     incoming: Incoming,
     config: &StreamConfig,
     options: StreamOptions,
+    microphone: bool,
     link: Option<&SessionLink>,
 ) -> Result<(ServerSession, Receiver<ServerEvent>)> {
     info!(
@@ -490,8 +558,13 @@ fn start_streaming(
         address: incoming.peer_addr(),
         public_key: incoming.client_key(),
     };
+    let microphone = incoming
+        .capabilities()
+        .audio
+        .contains(AudioSet::MICROPHONE)
+        .then_some(microphone);
     let started = incoming
-        .accept(settings(config, options))
+        .accept(settings(config, options, microphone))
         .context("cannot start the session")?;
     report(link, &FromSession::Streaming { headset });
     Ok(started)
@@ -534,8 +607,9 @@ fn headset_identity(hello: &Hello) -> HeadsetIdentity {
     }
 }
 
-/// H.265 at the configured bitrate and mode.
-fn settings(config: &StreamConfig, options: StreamOptions) -> Settings {
+/// H.265 at the configured bitrate and mode, and the microphone if the
+/// headset streams it.
+fn settings(config: &StreamConfig, options: StreamOptions, microphone: Option<bool>) -> Settings {
     Settings {
         codec: Some(Codec::H265),
         view_size: Some(ViewSize {
@@ -545,6 +619,7 @@ fn settings(config: &StreamConfig, options: StreamOptions) -> Settings {
         refresh_millihertz: Some(config.refresh_millihertz),
         bitrate_bps: Some(options.bitrate_bps),
         bitrate_mode: Some(options.bitrate_mode),
+        microphone,
     }
 }
 
@@ -579,8 +654,12 @@ fn handle_events(mut events: Receiver<ServerEvent>, state: &Weak<StreamState>) -
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return ControlFlow::Continue(()),
         }
+        state.follow_microphone();
         state.telemetry().report_if_due(monotonic_ns(), |bitrate| {
             telemetry::log_rate(&state.session(), bitrate);
+            if state.microphone.load(Ordering::Relaxed) {
+                telemetry::log_microphone();
+            }
         });
     }
 }
@@ -643,15 +722,10 @@ fn handle_event(event: &ServerEvent, state: &StreamState) {
                 );
             }
         }
-        ServerEvent::Feedback(FeedbackRecord::AudioPlayback(playback)) => {
-            if let (Some(played_ns), Some(captured_ns)) = (
-                server_ns(playback.played),
-                audio::captured_ns(playback.timestamp),
-            ) {
-                let latency_ns = played_ns.cast_unsigned().saturating_sub(captured_ns);
-                state.telemetry().record_audio_latency(latency_ns);
-            }
-        }
+        ServerEvent::Feedback(
+            FeedbackRecord::AudioPlayback(_) | FeedbackRecord::AudioCapture(_),
+        )
+        | ServerEvent::Microphone(_) => handle_audio_event(event, state),
         ServerEvent::RecoveryRequested {
             eye,
             frame_index,
@@ -688,6 +762,42 @@ fn handle_event(event: &ServerEvent, state: &StreamState) {
     }
 }
 
+/// Applies an event of the audio output or the microphone stream.
+fn handle_audio_event(event: &ServerEvent, state: &StreamState) {
+    // Samples before the first clock sync cannot be placed in time.
+    let server_ns = |xr_time| {
+        state
+            .session()
+            .clock_offset()
+            .map(|clock| clock.to_server_ns(xr_time))
+    };
+    match event {
+        ServerEvent::Feedback(FeedbackRecord::AudioPlayback(playback)) => {
+            if let (Some(played_ns), Some(captured_ns)) = (
+                server_ns(playback.played),
+                audio::captured_ns(playback.timestamp),
+            ) {
+                let latency_ns = played_ns.saturating_sub(captured_ns);
+                state.telemetry().record_audio_latency(latency_ns);
+            }
+        }
+        ServerEvent::Feedback(FeedbackRecord::AudioCapture(capture)) => {
+            if let Some(captured_ns) = server_ns(capture.captured) {
+                microphone::captured(capture.timestamp, captured_ns);
+            }
+        }
+        ServerEvent::Microphone(packet) => {
+            let latency_ns = microphone::receive(packet);
+            let mut telemetry = state.telemetry();
+            telemetry.record_microphone_packet();
+            if let Some(latency_ns) = latency_ns {
+                telemetry.record_microphone_latency(latency_ns);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn client_times(times: &FrameTimes, clock: ClockOffset) -> ClientTimes {
     let server_ns = |stage: Option<NonZeroI64>| stage.map(|time| clock.to_server_ns(time.get()));
     ClientTimes {
@@ -700,7 +810,7 @@ fn client_times(times: &FrameTimes, clock: ClockOffset) -> ClientTimes {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;
     use std::time::Instant;
 
@@ -709,6 +819,7 @@ mod tests {
     use kestrel_proto::frame::{FrameFlags, FrameMetadata};
     use kestrel_proto::input::{Buttons, ControllerInput, ControllerPose};
     use kestrel_proto::{Fov, Hand, Pose, PoseFlags, Velocity};
+    use kestrel_session_link::ToSession;
     use kestrel_transport::{
         Client, ClientConfig, ClientEvent, ClientKeys, ClientReceivers, XrClock,
     };
@@ -950,6 +1061,44 @@ mod tests {
         assert_eq!(headset.address.ip(), client.local_udp_addr().ip());
     }
 
+    #[test]
+    fn kestrel_server_turns_the_headsets_microphone_on_and_off() {
+        let keys = paired_keys();
+        let mut config = server_config(loopback(), keys.server.clone());
+        config.capabilities.audio = AudioSet::MICROPHONE;
+        let server = Arc::new(Mutex::new(Server::bind(config).expect("server binds")));
+        let address = server.lock().unwrap().local_addr();
+        let mut config = client_config(address, &keys);
+        config.capabilities.audio = AudioSet::MICROPHONE;
+        let (client, receivers) = Client::connect(config).expect("client starts");
+        let (mut daemon, session_end) = UnixStream::pair().expect("socket pair");
+        let mut send = |message| {
+            daemon
+                .write_all(&kestrel_session_link::encode(&message))
+                .expect("the session reads the link");
+        };
+        send(ToSession::Pairing { on: false });
+        let link = SessionLink::new(session_end);
+        link.serve_pairing(Arc::clone(&server))
+            .expect("the link thread starts");
+        let options = StreamOptions {
+            microphone: true,
+            ..StreamOptions::default()
+        };
+        let listening = Listening {
+            server,
+            link: Some(link),
+        };
+        let _stream = Stream::start(listening, options, &AtomicBool::new(false), || {})
+            .expect("stream starts");
+        wait_for_connected(&receivers);
+        assert!(client.microphone_on());
+        send(ToSession::Microphone { on: false });
+        wait_until("the microphone to turn off", || !client.microphone_on());
+        send(ToSession::Microphone { on: true });
+        wait_until("the microphone to turn on", || client.microphone_on());
+    }
+
     static CLOSED_STOPPED: AtomicBool = AtomicBool::new(false);
 
     #[test]
@@ -1082,7 +1231,7 @@ mod tests {
             }
         );
         assert_eq!(
-            settings(&config, StreamOptions::default()),
+            settings(&config, StreamOptions::default(), None),
             Settings {
                 codec: Some(Codec::H265),
                 view_size: Some(ViewSize {
@@ -1092,6 +1241,7 @@ mod tests {
                 refresh_millihertz: Some(90_000),
                 bitrate_bps: Some(50_000_000),
                 bitrate_mode: Some(BitrateMode::Adaptive),
+                microphone: None,
             }
         );
     }

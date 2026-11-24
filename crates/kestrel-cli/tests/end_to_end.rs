@@ -90,6 +90,7 @@ fn stand_in_session() {
             refresh_millihertz: Some(90_000),
             bitrate_bps: Some(10_000_000),
             bitrate_mode: Some(BitrateMode::Fixed),
+            microphone: None,
         })
         .expect("session starts");
     link.report(&FromSession::Streaming { headset });

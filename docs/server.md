@@ -57,12 +57,13 @@ The daemon binds the `listen` setting and waits until a connection is pending on
 | `KESTREL_NAME` | The `name` setting |
 | `KESTREL_UDP_PORT` | The `udp-port` setting |
 | `KESTREL_ADVERTISE_UDP_PORT` | The `advertised-udp-port` setting, unset if empty |
+| `KESTREL_MICROPHONE` | The `microphone` setting, `on` or `off` |
 
 The session accepts headsets on the listener with `Server::from_listener`, so the pending connection reaches it, and so do reconnects during its grace period. The daemon does not watch the listener while a session runs, and starts the next session when one is pending after the last one exited. A session runs as [session.md](session.md) describes: it waits for a headset, streams to it, and exits when the stream ends. A headset that fails to pair leaves the session waiting for the next one.
 
 If the program cannot be started, the daemon closes the pending connections, so the headset fails at once instead of timing out, and sets `LastError`. If the session exits with a status other than 0 or a signal other than the daemon's SIGTERM, `LastError` names it. After a failure within 5 s of the start, the daemon waits 5 s before it starts another. `StopSession`, revoking the streaming headset and stopping the daemon send the session SIGTERM, and SIGKILL 10 s later if it is still running.
 
-Settings apply to the next session. A new `listen` address is bound once no session runs.
+Settings apply to the next session, except `microphone`, which the daemon also passes to a running session over the link. A new `listen` address is bound once no session runs.
 
 ### Link
 
@@ -73,6 +74,7 @@ Each side writes one JSON object per line. The daemon's first message is always 
 | Daemon | `pairing` | `on` | Turn pairing on or off. Off turns away the requests without a code. |
 | Daemon | `code` | `request`, `code` | The code the user typed for a request |
 | Daemon | `reject` | `request` | Turn the request away |
+| Daemon | `microphone` | `on` | Turn the headset's microphone on or off in the running session |
 | Session | `waiting` | | Listening, no headset streams |
 | Session | `pairing-request` | `request`, `name`, `address` | A headset asked to pair. `request` numbers requests within the session. |
 | Session | `pairing-result` | `request`, `outcome` | `outcome.result` is `paired`, `wrong-code`, `timed-out`, `disconnected` or `failed` with `outcome.detail` |
@@ -150,6 +152,7 @@ The daemon keeps the settings that were set in `settings.json` in the key direct
 | `udp-port` | `0`, any free port | UDP port the session binds |
 | `advertised-udp-port` | empty | UDP port named to headsets instead of the bound one, for port forwarding or relays; `0` clears it |
 | `name` | the host name | Server name shown on the headset, 1 to 255 bytes |
+| `microphone` | `off` | `on` streams the headset's microphone to the "KestrelVR headset microphone" source while a headset that offers it streams ([audio.md](audio.md#microphone)). Off by default, since it records the room around the headset. Takes effect at once, also in a running session. |
 
 ## kestrel
 

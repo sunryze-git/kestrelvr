@@ -11,10 +11,13 @@ use std::time::{Duration, Instant};
 
 use common::{Link, bitstream, metadata, settings, wait_for, wait_for_frame};
 use kestrel_netsim::{Impairment, Stall};
+use kestrel_proto::control::Settings;
 use kestrel_proto::control::{
     AudioSet, Capabilities, CloseReason, Codec, CodecSet, FecSet, TrackingSet,
 };
-use kestrel_proto::feedback::{AudioPlayback, DisplayTiming, FeedbackRecord, FrameTimes};
+use kestrel_proto::feedback::{
+    AudioCapture, AudioPlayback, DisplayTiming, FeedbackRecord, FrameTimes,
+};
 use kestrel_proto::input::{Buttons, ControllerInput, Haptics, HeadPose, InputRecord};
 use kestrel_proto::{Hand, Pose, PoseFlags, Velocity};
 use kestrel_transport::{
@@ -739,6 +742,95 @@ fn audio_needs_the_headsets_agreement() {
         session.server.send_audio(0, 0, &[0; 10]),
         Err(Error::AudioNotAgreed)
     ));
+}
+
+#[test]
+fn microphone_flows_only_while_the_server_turns_it_on() {
+    let link = Link::new(18, |_| {});
+    let mut config = link.client_config();
+    config.capabilities.audio = AudioSet::OUTPUT | AudioSet::MICROPHONE;
+    let (client, receivers) = link.connect(config);
+    let incoming = link.server.accept().expect("client arrives");
+    assert!(incoming.capabilities().audio.contains(AudioSet::MICROPHONE));
+    let (server, events) = incoming.accept(settings()).expect("session starts");
+    wait_for(&receivers.events, "the session", |event| {
+        matches!(event, ClientEvent::Connected { .. }).then_some(())
+    });
+    // A complete Settings without the field leaves the microphone off.
+    assert!(!client.microphone_on());
+    assert!(matches!(
+        client.send_microphone(0, 0, &[0; 10]),
+        Err(Error::MicrophoneOff)
+    ));
+
+    let turn = |on| {
+        server
+            .send_settings(Settings {
+                microphone: Some(on),
+                ..Settings::default()
+            })
+            .expect("settings sent");
+        wait_for(&receivers.events, "the microphone setting", |event| {
+            matches!(event, ClientEvent::Settings(_)).then_some(())
+        });
+        assert_eq!(client.microphone_on(), on);
+    };
+    turn(true);
+    for sequence in 0..20 {
+        let seed = u8::try_from(sequence).expect("few packets");
+        let sent = AudioPacket {
+            sequence,
+            timestamp: sequence * 480,
+            opus: bitstream(60 + usize::from(seed), seed),
+        };
+        client
+            .send_microphone(sent.sequence, sent.timestamp, &sent.opus)
+            .expect("microphone packet sent");
+        let received = wait_for(&events, "the microphone packet", |event| match event {
+            ServerEvent::Microphone(packet) => Some(packet),
+            _ => None,
+        });
+        assert_eq!(received, sent);
+    }
+    let capture = AudioCapture {
+        timestamp: 960,
+        captured: 7_654_321,
+    };
+    client
+        .send_audio_capture(capture)
+        .expect("capture report sent");
+    let received = wait_for(&events, "the capture report", |event| match event {
+        ServerEvent::Feedback(FeedbackRecord::AudioCapture(capture)) => Some(capture),
+        _ => None,
+    });
+    assert_eq!(received, capture);
+
+    turn(false);
+    assert!(matches!(
+        client.send_microphone(20, 9600, &[0; 10]),
+        Err(Error::MicrophoneOff)
+    ));
+}
+
+#[test]
+fn the_microphone_needs_the_headsets_agreement() {
+    let link = Link::new(19, |_| {});
+    let session = link.session();
+    assert!(
+        !session
+            .server
+            .capabilities()
+            .audio
+            .contains(AudioSet::MICROPHONE)
+    );
+    assert!(matches!(
+        session.server.send_settings(Settings {
+            microphone: Some(true),
+            ..Settings::default()
+        }),
+        Err(Error::Settings(_))
+    ));
+    assert!(!session.client.microphone_on());
 }
 
 #[test]

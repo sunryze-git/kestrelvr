@@ -31,6 +31,8 @@ The first run pairs: the client prints `Pairing code: 483 920. Enter it on the P
 | `--no-audio` | Do not play the server's audio, and do not offer audio output to the server. |
 | `--audio-buffer MS` | Play audio this far behind the newest packet, 10 to 500 ms (default 30). More absorbs more network jitter and adds as much delay. |
 | `--audio-output NODE` | Play audio on the PipeWire node with this name instead of the default output. |
+| `--microphone` | Offer the microphone to the server, which records it only while its `microphone` setting is on ([Microphone](#microphone)). |
+| `--microphone-input NODE` | With `--microphone`: record the PipeWire node with this name instead of the default input. |
 
 In the window, dragging with the left mouse button turns the head, on top of `--motion`. The client keeps reconnecting until it is stopped.
 
@@ -127,6 +129,10 @@ Every 5 s while packets arrive, the client logs the buffer level (`buffer_ms`), 
 
 On the Steam Frame inside SLR4, the client reaches the Frame's PipeWire through the `pipewire-0` socket that pressure-vessel shares into the container, with SLR4's libpipewire 1.4.2.
 
+### Microphone
+
+The client offers the microphone in `Hello` only with `--microphone`, so the headset's user decides whether the PC can record it. A `kestrel-mic` thread follows the server's microphone setting ([audio.md](audio.md#microphone)): when the server turns it on, the thread opens a `Capture` stream (application name `KestrelVR`, media role `Communication`) on the default input, or on the node `--microphone-input` names, and logs `the PC turned the microphone on; recording`. It encodes what the stream records into 10 ms Opus packets, sends them with `MicrophoneLink::send`, and sends a capture report each second. When the server turns the microphone off, or the link is lost, it closes the stream and logs `the microphone is off`. Every 5 s while recording it logs the packets sent, the level of the recorded samples in dB below full scale (`rms_dbfs`, `peak_dbfs`) and PipeWire's delay from the device (`input_ms`).
+
 ## Desktop window
 
 winit runs the event loop on the main thread. The render loop runs on its own thread and draws with softbuffer. The window shows the two eyes side by side, scaled to fit, above a status bar with the connection state, the server address, frames per second, mean decode time, latency and missing frames over the last second. Without frames, the middle of the window says what the client is doing: connecting, showing the pairing code to enter on the PC, waiting for the first keyframe, reconnecting after a lost link, or why it stopped.
@@ -163,7 +169,7 @@ Headless against the test server on loopback, release build: 90 presented frames
 
 ## Not done
 
-- Audio on the Android headsets, and the microphone.
+- Audio and the microphone on the Android headsets.
 - The Android binary, which waits for the headsets phase ([architecture.md](architecture.md) section 14).
 - Checking the picture on a Frame's display. SteamVR asked for frames in the 30-minute run, but the images shown were not inspected ([results/phase1-frame.md](results/phase1-frame.md)).
 - The desktop shows no vibration; it only logs it.

@@ -397,6 +397,11 @@ impl Daemon {
             }
             settings::save(&self.settings_path, &settings)
                 .map_err(|error| Error::Failed(format!("{error:#}.")))?;
+            if key == settings::MICROPHONE {
+                state.send(ToSession::Microphone {
+                    on: settings.microphone(),
+                });
+            }
             state.settings = settings;
         }
         info!("setting {key} changed");
@@ -446,6 +451,9 @@ impl Daemon {
             let mut state = self.state();
             let _ = to_session.send(ToSession::Pairing {
                 on: state.pairing.is_some(),
+            });
+            let _ = to_session.send(ToSession::Microphone {
+                on: state.settings.microphone(),
             });
             state.to_session = Some(to_session);
             state.set_session(SessionState::Starting, None, &mut announcements);
@@ -754,4 +762,31 @@ fn result_error(outcome: &PairingOutcome) -> Result<(), Error> {
         PairingResult::Disconnected => Error::Disconnected(message),
         _ => Error::PairingFailed(message),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn session_started_gets_the_microphone_set_after_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = ServerKeys::open(dir.path()).unwrap();
+        let (commands, _commands) = mpsc::unbounded_channel();
+        let daemon = Daemon::new(
+            keys,
+            dir.path().join("settings.json"),
+            Settings::default(),
+            commands,
+        );
+        daemon
+            .set_setting(settings::MICROPHONE, "on")
+            .await
+            .unwrap();
+
+        let (to_session, mut messages) = mpsc::unbounded_channel();
+        daemon.session_started(to_session).await;
+        assert_eq!(messages.try_recv(), Ok(ToSession::Pairing { on: false }));
+        assert_eq!(messages.try_recv(), Ok(ToSession::Microphone { on: true }));
+    }
 }

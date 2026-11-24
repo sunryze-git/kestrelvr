@@ -54,6 +54,9 @@ pub enum ToSession {
     Code { request: u64, code: String },
     /// Turn a request away.
     Reject { request: u64 },
+    /// Turn the headset's microphone on or off for the running session.
+    /// The session starts with the setting from its environment.
+    Microphone { on: bool },
 }
 
 /// What the session tells the daemon.
@@ -165,6 +168,8 @@ pub struct SessionLink {
     socket: UnixStream,
     /// Keeps lines from different threads whole.
     writing: Mutex<()>,
+    /// The daemon's last word on the microphone.
+    microphone: Mutex<Option<bool>>,
 }
 
 impl SessionLink {
@@ -209,7 +214,16 @@ impl SessionLink {
         Arc::new(Self {
             socket,
             writing: Mutex::new(()),
+            microphone: Mutex::new(None),
         })
+    }
+
+    /// Whether the daemon last turned the microphone on or off, or `None`
+    /// if it has not since the session started. The pairing thread
+    /// ([`serve_pairing`](Self::serve_pairing)) reads the daemon's messages.
+    #[must_use]
+    pub fn microphone(&self) -> Option<bool> {
+        *lock(&self.microphone)
     }
 
     /// Tells the daemon `message`. A daemon that went away is logged, not
@@ -341,6 +355,7 @@ impl Pairing {
             ToSession::Reject { request } => {
                 lock(&self.pending).remove(&request);
             }
+            ToSession::Microphone { on } => *lock(&self.link.microphone) = Some(on),
         }
     }
 

@@ -47,6 +47,7 @@ fn messages_are_tagged_json_lines() {
 struct Fixture {
     daemon: UnixStream,
     lines: BufReader<UnixStream>,
+    link: Arc<SessionLink>,
     server: SharedServer,
     server_keys: ServerKeys,
     client_keys: ClientKeys,
@@ -70,13 +71,13 @@ impl Fixture {
         daemon
             .write_all(&encode(&ToSession::Pairing { on }))
             .unwrap();
-        SessionLink::new(session)
-            .serve_pairing(Arc::clone(&server))
-            .unwrap();
+        let link = SessionLink::new(session);
+        link.serve_pairing(Arc::clone(&server)).unwrap();
         let lines = BufReader::new(daemon.try_clone().unwrap());
         Self {
             daemon,
             lines,
+            link,
             server,
             server_keys,
             client_keys,
@@ -196,4 +197,28 @@ fn turning_pairing_off_turns_headsets_away() {
         _ => None,
     });
     assert_eq!(detail.as_deref(), Some("Pairing is off."));
+}
+
+#[test]
+fn the_daemon_turns_the_microphone_on_and_off() {
+    let mut fixture = Fixture::new(false);
+    assert_eq!(fixture.link.microphone(), None);
+    for on in [true, false] {
+        fixture.send(&ToSession::Microphone { on });
+        // Messages are applied in order, so the answer to this one comes
+        // after the microphone changed.
+        fixture.send(&ToSession::Code {
+            request: 1,
+            code: "000000".into(),
+        });
+        assert!(matches!(
+            fixture.receive(),
+            FromSession::PairingResult { .. }
+        ));
+        assert_eq!(fixture.link.microphone(), Some(on));
+    }
+    assert_eq!(
+        encode(&ToSession::Microphone { on: true }),
+        b"{\"type\":\"microphone\",\"on\":true}\n"
+    );
 }

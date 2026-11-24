@@ -1,6 +1,12 @@
 # Audio
 
-`kestrel-audio` carries what the PC plays to the headset ([architecture.md](architecture.md) section 10): Opus packets of 10 ms at 48 kHz in two channels on the audio output stream ([protocol.md](protocol.md) section 5.4). `kestrel-session` captures and sends it ([session.md](session.md#audio)) and `kestrel-client` plays it ([client.md](client.md#audio)). The microphone is not done. Measurements are in [results/phase1-audio.md](results/phase1-audio.md).
+`kestrel-audio` carries what the PC plays to the headset and what the headset's microphone records to the PC ([architecture.md](architecture.md) section 10): Opus packets of 10 ms at 48 kHz in two channels on the audio output and microphone streams ([protocol.md](protocol.md) section 5.4). Both streams use the same packetizer and jitter buffer. For audio output, `kestrel-session` captures and sends ([session.md](session.md#audio)) and `kestrel-client` plays ([client.md](client.md#audio)); for the microphone, the roles swap. Measurements are in [results/phase1-audio.md](results/phase1-audio.md) and [results/phase3-microphone.md](results/phase3-microphone.md).
+
+## Microphone
+
+The microphone is off until the user turns it on with the `microphone` setting of `kestrel-server` (`kestrel config set microphone on`, [server.md](server.md#settings)). A headset microphone records the room, including people who are not playing, and apps on the PC can record the source without asking, so it should run only when the user asked for it. While it is off, the client does not open its input at all, so the headset shows no recording.
+
+The setting reaches the headset as the microphone field of `Settings` ([protocol.md](protocol.md) section 4.9). `kestrel-server` passes it to a new session in `KESTREL_MICROPHONE` and to a running one over the link, and the session sends the headset a `Settings` with the new value. Turning it off stops the headset's recording when that `Settings` arrives, and the PC drops packets that arrive after it was sent. The Linux client offers the microphone in `Hello` only when started with `--microphone`; without it, the setting has no effect on that headset. Recording needs both: the headset's offer and the PC's setting.
 
 ## Opus
 
@@ -29,10 +35,14 @@ The resampler interpolates with a 32-tap windowed sinc (Blackman window, cutoff 
 
 ## PipeWire
 
-The `pipewire` feature adds both devices, through `pipewire` 0.10 (MIT), which generates bindings to libpipewire 0.3 with bindgen at build time and links it dynamically. Each device runs a PipeWire main loop on its own thread; samples move on PipeWire's data thread. Both ask the graph for a 256-sample quantum (`node.latency = 256/48000`) and use 48 kHz stereo `f32`; PipeWire converts what the graph runs at.
+The `pipewire` feature adds the devices, through `pipewire` 0.10 (MIT), which generates bindings to libpipewire 0.3 with bindgen at build time and links it dynamically. Each device runs a PipeWire main loop on its own thread; samples move on PipeWire's data thread. All ask the graph for a 256-sample quantum (`node.latency = 256/48000`) and use 48 kHz stereo `f32`; PipeWire converts what the graph runs at, and fills both channels from a mono microphone.
 
 - `VirtualSink` is a PipeWire stream with the `Audio/Sink` media class: apps see a sink, and the stream's process callback receives what they play, with the graph cycle time. The callback copies samples into a buffer kept for it and may not block, allocate or log. The sink belongs to the process's PipeWire connection, so PipeWire removes it when the process exits, also after `SIGKILL` (checked with the `record` example).
 - `Playback` is a `Stream/Output/Audio` stream with media role `Game`, linked to the default output or to the node named by `target`. The play time of a buffer is the cycle time plus PipeWire's delay to the device and what the stream's resampler holds.
+- `VirtualSource` is a stream with the `Audio/Source` media class: apps see an input device, and the stream's process callback fills each quantum, in the session from a `Playout` (`pull_from`). It sets `node.always-process`, so it runs in every graph cycle while nothing records from it and the jitter buffer behind it keeps its pace. Like the sink, it goes away with the process.
+- `Capture` is a `Stream/Input/Audio` stream with media role `Communication`, linked to the default input or to the node named by `target`. The capture time of a quantum's first sample is the cycle time less PipeWire's delay from the device. With a `target`, it sets `node.dont-fallback`. Without it, WirePlumber links a stream whose target does not exist to the default input, which is a real microphone; with it, WirePlumber removes the stream.
+
+`quantum_queue` hands quanta from the sink's and the capture's callbacks to the encoder's thread: the callback copies each quantum into one of a fixed number of buffers allocated at start, and a quantum that finds none free is dropped. The encoder notices the gap in the times and skips the same number of samples, so the timestamps keep counting time.
 
 The sink does not become the default output. WirePlumber stores the default the user chooses; changing it while streaming would need it restored afterwards, also after a crash of the session, which a process cannot guarantee.
 
@@ -41,7 +51,8 @@ The sink does not become the default output. WirePlumber stores the default the 
 - `tests/allocation.rs` counts allocations around `Playout::pull` through losses, a dry buffer and a restart.
 - Unit tests cover packet timing, the resampler's accuracy, concealment, late packets, buffer restarts, clock drift of ±300 ppm and bursty arrival.
 - `tests/loopback.rs` sends a tone captured in real time from a `kestrel-transport` server to a `Playout` through `kestrel-netsim` relays, for 8 s at 0% and at 2% loss in both directions. The left channel is a steady 440 Hz tone, checked for gaps in each 10 ms window; the right channel is a 1 kHz burst every 500 ms whose onsets give the delay from capture to playback. The test also checks that the client's playback reports give the same delay. These need no device and run with the workspace tests.
-- `tests/pipewire.rs` plays a tone through `Playback` into a `VirtualSink` on the running PipeWire daemon, so it makes no sound. It needs PipeWire with a session manager and is ignored by default:
+- `tests/microphone.rs` does the same in the other direction: the tone is captured on a `kestrel-transport` client and sent with `send_microphone`, and a `Playout` on the server's side plays it out. The client sends a capture report each second, and the test checks that the latency worked out from them and the output's marks, as `kestrel-session` works it out, matches the burst onsets. `tests/common` holds what both tests share, including the check that allows an underrun only where two packets in a row were lost.
+- `tests/pipewire.rs` plays a tone through `Playback` into a `VirtualSink` on the running PipeWire daemon, records a tone from a `VirtualSource` with a `Capture`, and checks that a `Capture` of a node that does not exist records nothing. None of them makes a sound or opens a real microphone. They need PipeWire with a session manager and are ignored by default:
 
   ```sh
   nix develop --command cargo nextest run -p kestrel-audio --features pipewire --run-ignored only
@@ -52,4 +63,12 @@ The sink does not become the default output. WirePlumber stores the default the 
 ```sh
 nix develop --command cargo run --release -p kestrel-audio --features pipewire --example record -- kvr.record 30
 nix develop --command target/release/kestrel-client 127.0.0.1:9770 --headless --audio-output kvr.record
+```
+
+`examples/mouth.rs` measures the microphone path on one PC. It creates a source, `kvr.mouth`, that plays the test signal of the loopback tests, and records the session's microphone source. A desktop client recording the mouth closes the loop, and every 5 s the example prints the delay of each burst from the mouth to the recorder and the level of the tone:
+
+```sh
+nix develop --command cargo run --release -p kestrel-audio --features pipewire --example mouth -- 60
+nix develop --command target/release/kestrel-client 127.0.0.1:9770 --headless --microphone --microphone-input kvr.mouth
+kestrel config set microphone on
 ```

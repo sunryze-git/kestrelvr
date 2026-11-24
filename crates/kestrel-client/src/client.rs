@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use kestrel_decode::{DecodeError, Decoder};
 use kestrel_proto::control::{Codec, Settings};
-use kestrel_proto::feedback::{AudioPlayback, DisplayTiming};
+use kestrel_proto::feedback::{AudioCapture, AudioPlayback, DisplayTiming};
 use kestrel_proto::input::InputRecord;
 use kestrel_transport::{
     AudioPacket, ClientConfig, ClientEvent, CloseCause, Eye, PairingCode, ReassemblyStats,
@@ -94,6 +94,59 @@ impl AudioLink {
     }
 }
 
+/// The microphone stream of a [`Client`], for the platform's audio input
+/// to send from its own thread. Like [`AudioLink`], it does not keep the
+/// client's transport running.
+#[derive(Debug, Clone)]
+pub struct MicrophoneLink {
+    transport: Weak<kestrel_transport::Client>,
+}
+
+impl MicrophoneLink {
+    /// Whether the server wants the microphone now. The microphone stays
+    /// closed while it does not (protocol.md section 4.9).
+    #[must_use]
+    pub fn is_on(&self) -> bool {
+        self.transport
+            .upgrade()
+            .is_some_and(|transport| transport.microphone_on())
+    }
+
+    /// Whether the client has stopped, so nothing more can be sent.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.transport.strong_count() == 0
+    }
+
+    /// Sends one Opus packet of 10 ms in two channels.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the client has stopped, the server has turned the
+    /// microphone off, or the datagram cannot be sent.
+    pub fn send(&self, sequence: u32, timestamp: u32, opus: &[u8]) -> Result<(), Error> {
+        Ok(self
+            .transport()?
+            .send_microphone(sequence, timestamp, opus)?)
+    }
+
+    /// Tells the server when the headset captured a sample, for its latency
+    /// measurement.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the client has stopped or the datagram cannot be sent.
+    pub fn send_capture(&self, capture: AudioCapture) -> Result<(), Error> {
+        Ok(self.transport()?.send_audio_capture(capture)?)
+    }
+
+    fn transport(&self) -> Result<Arc<kestrel_transport::Client>, kestrel_transport::Error> {
+        self.transport
+            .upgrade()
+            .ok_or(kestrel_transport::Error::SessionClosed)
+    }
+}
+
 #[derive(Debug)]
 struct EyeState {
     frames: Arc<Mutex<Receiver<ReceivedFrame>>>,
@@ -153,6 +206,15 @@ impl Client {
             packets,
             transport: Arc::downgrade(&self.transport),
         })
+    }
+
+    /// The microphone stream. Packets are sent only when the capabilities
+    /// in the config include the microphone and the server turns it on.
+    #[must_use]
+    pub fn microphone(&self) -> MicrophoneLink {
+        MicrophoneLink {
+            transport: Arc::downgrade(&self.transport),
+        }
     }
 
     /// The bound UDP address.
@@ -409,6 +471,7 @@ impl Client {
             refresh_millihertz: settings.refresh_millihertz.or(current.refresh_millihertz),
             bitrate_bps: settings.bitrate_bps.or(current.bitrate_bps),
             bitrate_mode: settings.bitrate_mode.or(current.bitrate_mode),
+            microphone: settings.microphone.or(current.microphone),
         };
         if codec_changed {
             for eye in &mut self.eyes {
