@@ -97,6 +97,12 @@ pub fn run(
         telemetry,
         args.snapshot.clone(),
     );
+    if sink.snapshot.is_some() {
+        tracing::warn!(
+            "no snapshot saved: the OpenXR runtime asked for no frame to be rendered after the \
+             frame check, as it does while the session is not visible"
+        );
+    }
     tracing::info!("OpenXR frames: {}", headset.sink.counts());
     match result {
         Err(error) if args.frames.is_none() && session_ended(&error) => {

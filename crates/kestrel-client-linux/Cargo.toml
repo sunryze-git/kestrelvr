@@ -16,6 +16,10 @@ default = ["ffmpeg"]
 # Software decoding with libavcodec, for the desktop. The Steam Frame build
 # leaves it out, since the Steam Linux Runtime has no FFmpeg.
 ffmpeg = ["kestrel-decode/ffmpeg"]
+# Hardware decoding on a V4L2 memory-to-memory decoder, such as the Steam
+# Frame's. With both features, the client falls back to libavcodec where no
+# V4L2 decoder takes the stream.
+v4l2 = ["kestrel-decode/v4l2"]
 
 [dependencies]
 anyhow.workspace = true

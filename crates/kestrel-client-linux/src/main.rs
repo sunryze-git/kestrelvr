@@ -20,6 +20,12 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use clap::{ArgGroup, Parser};
 use kestrel_client::{Client, DecoderFactory, State};
+#[cfg(feature = "ffmpeg")]
+use kestrel_decode::ffmpeg::FfmpegDecoder;
+#[cfg(feature = "v4l2")]
+use kestrel_decode::v4l2::{V4l2Decoder, V4l2Options};
+#[cfg(any(feature = "ffmpeg", feature = "v4l2"))]
+use kestrel_decode::{Codec, DecodeError, Decoder};
 use kestrel_proto::ViewSize;
 use kestrel_proto::control::{Capabilities, CodecSet, FecSet, TrackingSet};
 use kestrel_transport::{ClientConfig, ClientKeys, XrClock, keys};
@@ -171,27 +177,45 @@ fn connect(config: ClientConfig, decoders: DecoderFactory) -> anyhow::Result<Cli
 }
 
 /// The codecs this build decodes and the factory that opens their decoders.
-#[cfg(feature = "ffmpeg")]
+#[cfg(any(feature = "ffmpeg", feature = "v4l2"))]
 #[expect(
     clippy::unnecessary_wraps,
     reason = "a build without a decoder fails here instead"
 )]
 fn decoders() -> anyhow::Result<(CodecSet, DecoderFactory)> {
-    use kestrel_decode::Decoder;
-    use kestrel_decode::ffmpeg::FfmpegDecoder;
-
-    let factory: DecoderFactory = Arc::new(|codec| {
-        FfmpegDecoder::new(codec).map(|decoder| Box::new(decoder) as Box<dyn Decoder>)
-    });
+    let factory: DecoderFactory = Arc::new(open_decoder);
     Ok((CodecSet::H264 | CodecSet::H265, factory))
 }
 
-#[cfg(not(feature = "ffmpeg"))]
+#[cfg(not(any(feature = "ffmpeg", feature = "v4l2")))]
 fn decoders() -> anyhow::Result<(CodecSet, DecoderFactory)> {
     bail!(
         "this kestrel-client was built without a video decoder; build kestrel-client-linux with \
-         the ffmpeg feature"
+         the ffmpeg or v4l2 feature"
     )
+}
+
+#[cfg(all(feature = "v4l2", not(feature = "ffmpeg")))]
+fn open_decoder(codec: Codec) -> Result<Box<dyn Decoder>, DecodeError> {
+    let decoder = V4l2Decoder::open(codec, &V4l2Options::default())?;
+    Ok(Box::new(decoder))
+}
+
+#[cfg(all(feature = "ffmpeg", not(feature = "v4l2")))]
+fn open_decoder(codec: Codec) -> Result<Box<dyn Decoder>, DecodeError> {
+    let decoder = FfmpegDecoder::new(codec)?;
+    Ok(Box::new(decoder))
+}
+
+#[cfg(all(feature = "ffmpeg", feature = "v4l2"))]
+fn open_decoder(codec: Codec) -> Result<Box<dyn Decoder>, DecodeError> {
+    match V4l2Decoder::open(codec, &V4l2Options::default()) {
+        Ok(decoder) => Ok(Box::new(decoder)),
+        Err(error) => {
+            tracing::info!("{error}; decoding with libavcodec");
+            Ok(Box::new(FfmpegDecoder::new(codec)?))
+        }
+    }
 }
 
 /// Prints the pairing code once, when pairing starts.

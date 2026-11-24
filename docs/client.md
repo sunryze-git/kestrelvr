@@ -20,7 +20,7 @@ The first run pairs: the client prints `Pairing code: 483 920. Enter it on the P
 | `--headless` | No window. Prints a summary line every second, with the reassembly counts of that second as left/right pairs. |
 | `--openxr` | Present in the headset through the OpenXR runtime, with head and controller tracking, and print a summary line every second like `--headless`. Conflicts with `--headless` and `--motion`. |
 | `--frames N` | With `--headless` or `--openxr`: exit after the first N frames of each eye. The exit status is nonzero if any of them was not decoded. Gives up after 10 s without frames. |
-| `--snapshot DIR` | With `--frames`: save the last decoded image of each eye as `left.ppm` and `right.ppm` in `DIR`. With `--openxr`, the images are read back from the swapchains. |
+| `--snapshot DIR` | With `--frames`: save the last decoded image of each eye as `left.ppm` and `right.ppm` in `DIR`. With `--openxr`, the images are read back from the swapchains of the next frame the runtime asks to render; if it asks for none, nothing is saved and a warning is logged. |
 | `--stats-json FILE` | One JSON object per frame and eye (JSON Lines): outcome, keyframe flag, the server's display time and the client stage times, all as `XrTime` nanoseconds. Readers must skip lines without an `"eye"` key. Every second and at exit, one such line holds the reassembly counts so far: `{"reassembly":{"left":{"complete":…,"lost":…,"recovered":…},"right":{…}}}`. |
 | `--motion` | Turn the head 0.35 rad to each side over 8 s instead of holding it still. |
 | `--press-buttons` | Press, for the first half of each second in turn: left grip, right grip, left trigger, right trigger, X, Y, A, B. Conflicts with `--openxr`. |
@@ -88,7 +88,7 @@ The renderer samples each picture as a `G8_B8R8_2PLANE_420_UNORM` image through 
 - The core loop keeps a frame until a newer frame of that eye has been presented, and every draw has finished on the GPU when `present` returns, so a buffer goes back to the decoder only after the GPU has finished sampling it.
 - The chroma position and filter of the conversion must be supported both in optimal tiling and with `DRM_FORMAT_MOD_LINEAR`, which the `v4l2` decoder outputs. The midpoint is used where both support it.
 
-`kestrel-client-linux` has an `ffmpeg` feature, on by default, for the libavcodec software decoder. Without it, the binary has no video decoder and exits with an error at start. `cargo xtask frame-build` builds `kestrel-client` without it for the Steam Frame ([frame.md](frame.md)).
+`kestrel-client-linux` has two decoder features. `ffmpeg`, on by default, is the libavcodec software decoder. `v4l2` is the hardware decoder of a V4L2 memory-to-memory device, as on the Steam Frame; it opens the first decoder node that takes the stream's codec. With both, the client uses V4L2 and falls back to libavcodec where no V4L2 decoder opens. Without either, the binary exits with an error at start. `cargo xtask frame-build` builds `kestrel-client` with `v4l2` only for the Steam Frame ([frame.md](frame.md)).
 
 `crates/kestrel-client-linux/tests/openxr.rs` runs `kestrel-client --openxr --frames 60` against `kestrel-test-server` with Monado's service, a simulated headset and the null compositor as the runtime. It checks that head and controller poses reach the server and that the left and right eye images read back from the swapchains differ in tint as the test server's do. It needs a GPU with Vulkan Video H.265 encode and `monado-service`, so it is ignored by default:
 
@@ -102,7 +102,7 @@ The renderer's GPU tests in `crates/kestrel-client/src/xr/renderer.rs` are ignor
 nix develop --command cargo nextest run -p kestrel-client --features openxr --run-ignored only -E 'not test(v4l2)'
 ```
 
-Both pass on RADV with the Khronos validation layer and synchronization validation reporting nothing.
+Both pass on RADV with the Khronos validation layer and synchronization validation reporting nothing. `samples_v4l2_pictures_like_uploaded_copies` needs the Frame's decoder: it decodes `kestrel-probe`'s 2160x2160 clip with the `v4l2` backend, holding the last four pictures as the client does, and draws each picture from its dmabuf for one eye and from a CPU copy of it for the other in the same submission. The two images must match within 1 in every channel. `cargo xtask frame-tests` builds the test binary for the Frame and prints its path ([frame.md](frame.md#test-the-renderer-on-the-frame)).
 
 ## Desktop window
 

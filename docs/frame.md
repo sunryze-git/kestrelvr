@@ -8,7 +8,7 @@ The Frame runs native Linux arm64 programs inside Steam Linux Runtime 4 (SLR4). 
 nix develop --command cargo xtask frame-build
 ```
 
-The first run downloads the pinned SDK sysroot (775 MB, 2.5 GB unpacked) from `repo.steampowered.com` into `target/steamrt4-sdk-arm64/`, checks its SHA-256 and unpacks it. Later runs reuse it. The command builds with `--no-default-features`, which leaves out the client's FFmpeg decoder, since the SLR4 has no FFmpeg. It prints the path of each binary, currently `target/aarch64-unknown-linux-gnu/release/kestrel-probe` and `target/aarch64-unknown-linux-gnu/release/kestrel-client`.
+The first run downloads the pinned SDK sysroot (775 MB, 2.5 GB unpacked) from `repo.steampowered.com` into `target/steamrt4-sdk-arm64/`, checks its SHA-256 and unpacks it. Later runs reuse it. The command builds `kestrel-client-linux` with only its `v4l2` feature, so the client decodes with the Frame's V4L2 decoder and leaves out the default FFmpeg decoder, which the SLR4 lacks. It prints the path of each binary, currently `target/aarch64-unknown-linux-gnu/release/kestrel-probe` and `target/aarch64-unknown-linux-gnu/release/kestrel-client`.
 
 Outside the Nix shell, the build needs `curl`, `sha256sum`, `tar`, an unwrapped `clang`, `ld.lld` and the `aarch64-unknown-linux-gnu` Rust target. Set `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER` if `clang` on `PATH` is a wrapper that adds host library paths, as the Nix one does.
 
@@ -22,7 +22,24 @@ The SLR4 arm64 SDK and Platform runtime ship only the shared Khronos loader, `li
 
 ## Run the client on the Frame
 
-`kestrel-client` is the client of [client.md](client.md). Start it inside SLR4 like the probe, with `--openxr` and the server's address as launch options, for example `%command% --openxr 192.168.1.20:9870`. It has no video decoder in this build, so it cannot show a stream yet; it has not been run on a Frame.
+`kestrel-client` is the client of [client.md](client.md). Start it inside SLR4 like the probe, with `--openxr` and the server's address as launch options, for example `%command% --openxr 192.168.1.20:9870`. It decodes both eyes with the Iris decoder and samples the decoded dmabufs in place ([client.md](client.md#openxr)).
+
+## Test the renderer on the Frame
+
+The renderer's dmabuf path is checked on the Frame by `samples_v4l2_pictures_like_uploaded_copies` ([client.md](client.md#openxr)), a unit test of `kestrel-client` that needs the Iris decoder. Build the test binary for the Frame:
+
+```sh
+nix develop --command cargo xtask frame-tests
+```
+
+Cargo prints the path of the binary, under `target/aarch64-unknown-linux-gnu/release/`. Copy it to the Frame and run the ignored renderer tests inside SLR4:
+
+```sh
+~/.local/share/Steam/steamapps/common/SteamLinuxRuntime_4-arm64/run -- \
+  ./kestrel_client-<hash> --ignored --test-threads 1 --nocapture renderer
+```
+
+SLR4 and SteamOS 0.5.10 ship no Khronos validation layer.
 
 ## Run the probe on the Frame
 
