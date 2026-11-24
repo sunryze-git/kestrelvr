@@ -50,7 +50,8 @@ pub struct PlayoutStats {
     pub concealed: u64,
     /// Times the buffer ran empty while playing.
     pub underruns: u64,
-    /// Dropped to cut the delay after a burst, or skipped over in a gap
+    /// Dropped so that playback starts the target behind the newest
+    /// packet or to cut the delay after a burst, or skipped over in a gap
     /// too long to conceal.
     pub skipped: u64,
     /// Buffered audio ahead of the output, filtered over about 2 s.
@@ -202,15 +203,24 @@ impl Playout {
         self.mark
     }
 
-    /// Starts playback once the target is buffered.
+    /// Starts playback once the target is buffered, the target behind the
+    /// newest packet. Older packets are dropped.
     fn start(&mut self) -> bool {
-        let Some((&first, _)) = self.packets.first_key_value() else {
+        let (Some((&first, _)), Some(newest)) = (self.packets.first_key_value(), self.newest)
+        else {
             return false;
         };
         let next = *self.next.get_or_insert(first);
         if self.level_frames(next) < self.target_frames {
             return false;
         }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let behind = (self.target_frames / PACKET_FRAMES as f64).ceil() as u64;
+        let start = next.max((newest + 1).saturating_sub(behind));
+        let kept = self.packets.split_off(&start);
+        self.stats.skipped += self.packets.len() as u64;
+        self.packets = kept;
+        self.next = Some(start);
         self.playing = true;
         self.level = None;
         true
@@ -289,8 +299,9 @@ impl Playout {
             self.stop();
             return;
         }
-        // The missing packet may still come, so it keeps its turn and the
-        // delay grows by the concealed frame.
+        // A packet that comes after its turn is dropped, so the delay
+        // stays at the target.
+        self.next = Some(next + 1);
         self.conceal();
     }
 
@@ -414,11 +425,9 @@ mod tests {
     fn a_lost_packet_is_concealed_and_a_late_one_dropped() {
         let packets = tone_packets(20);
         let mut playout = Playout::new(TARGET).unwrap();
+        let mut out = vec![0.0; 2 * 480];
         for (sequence, timestamp, opus) in packets.iter().filter(|packet| packet.0 != 6) {
             playout.push(*sequence, *timestamp, opus);
-        }
-        let mut out = vec![0.0; 2 * 480];
-        for _ in 0..10 {
             playout.pull(&mut out, 0);
         }
         let (sequence, timestamp, opus) = &packets[6];
@@ -429,7 +438,7 @@ mod tests {
 
     #[test]
     fn a_dry_buffer_conceals_then_buffers_again() {
-        let packets = tone_packets(8);
+        let packets = tone_packets(16);
         let mut playout = Playout::new(TARGET).unwrap();
         for (sequence, timestamp, opus) in &packets[..4] {
             playout.push(*sequence, *timestamp, opus);
@@ -443,14 +452,16 @@ mod tests {
         assert_eq!(stats.underruns, 1);
         assert_eq!(stats.concealed, u64::from(MAX_UNDERRUN_PACKETS));
 
-        // The packet the buffer waited for kept its turn.
+        // The concealed packets 4 to 6 come late, and playback starts again
+        // the target behind the newest packet, skipping 7 to 12 as the first
+        // start skipped 0.
         for (sequence, timestamp, opus) in &packets[4..] {
             playout.push(*sequence, *timestamp, opus);
         }
         playout.pull(&mut out, 0);
         let stats = playout.stats();
         assert!(stats.playing);
-        assert_eq!((stats.late, stats.skipped), (0, 0));
+        assert_eq!((stats.late, stats.skipped), (3, 7));
     }
 
     #[test]
@@ -520,20 +531,11 @@ mod tests {
     #[test]
     fn bursts_within_the_target_play_without_gaps() {
         let stats = run_clocks(0.0, 30, 2);
-        assert_eq!(
-            (stats.concealed, stats.underruns, stats.skipped),
-            (0, 0, 0),
-            "{stats:?}"
-        );
+        assert_eq!((stats.concealed, stats.underruns), (0, 0), "{stats:?}");
+        // Playback starts the target behind the newest packet, which can
+        // skip the first packet of a burst.
+        assert!(stats.skipped <= 1, "{stats:?}");
         assert!((stats.level_ms - 30.0).abs() < 10.0, "{stats:?}");
-    }
-
-    #[test]
-    fn longer_bursts_grow_the_delay_by_concealment_only() {
-        let stats = run_clocks(0.0, 30, 8);
-        assert_eq!(stats.skipped, 0, "{stats:?}");
-        assert!(stats.underruns <= 8, "{stats:?}");
-        assert!(stats.level_ms < 80.0, "{stats:?}");
     }
 
     #[test]
