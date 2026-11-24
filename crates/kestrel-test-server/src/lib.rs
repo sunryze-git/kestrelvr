@@ -78,7 +78,8 @@ pub struct Config {
     /// Index of a left-eye frame that is sent cut short, so the client has
     /// to ask for a keyframe.
     pub corrupt_frame: Option<u32>,
-    /// Send the haptics records of [`vibration_at`], one each second.
+    /// Send the haptics records of [`vibration_at`] while streaming to a
+    /// client that takes haptics.
     pub vibrate: bool,
     /// The server's key and its paired headsets.
     pub keys: ServerKeys,

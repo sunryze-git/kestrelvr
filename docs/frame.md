@@ -33,7 +33,7 @@ From a terminal, pair once and then run a frame check against `kestrel-session` 
   ./kestrel-client 192.168.1.20:9770 --openxr --frames 900 --snapshot snap --stats-json stats.jsonl
 ```
 
-On SteamOS 0.5.10 with SteamVR running and the headset not worn, the client decoded every frame of both eyes on the hardware at 1.2 ms median, but the OpenXR session stayed `SYNCHRONIZED` and SteamVR asked for no frame to be rendered, so nothing was shown and no snapshot was saved ([results/frame-client.md](results/frame-client.md)). In later runs the session reached `VISIBLE` and `FOCUSED` and frames ended with a projection layer ([results/phase1-frame.md](results/phase1-frame.md)).
+On SteamOS 0.5.10 with SteamVR running and the headset not worn, the client decoded every frame of both eyes on the hardware at 1.2 ms median, but the OpenXR session stayed `SYNCHRONIZED` and SteamVR asked for no frame to be rendered, so nothing was shown and no snapshot was saved ([results/frame-client.md](results/frame-client.md)). In later runs the session reached `VISIBLE` and `FOCUSED` and frames ended with a projection layer ([results/phase1-frame.md](results/phase1-frame.md)). SteamVR ignores controller vibrations while the session is not focused ([results/frame-controllers.md](results/frame-controllers.md)).
 
 ## Test the renderer on the Frame
 
