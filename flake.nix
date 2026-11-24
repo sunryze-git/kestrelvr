@@ -53,6 +53,8 @@
             openxr-loader
             # monado-service with its null compositor, a runtime for `kestrel-client --openxr`
             monado
+            # dbus-daemon, for the private buses of the kestrel-server tests
+            dbus
           ];
           env = {
             LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";

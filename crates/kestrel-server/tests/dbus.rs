@@ -1,0 +1,349 @@
+//! The D-Bus interface of the `kestrel-server` binary on a private bus run
+//! by `dbus-daemon`, with its key directory in a temporary directory.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read};
+use std::net::TcpStream;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use kestrel_dbus::{Error, ServerProxy};
+use kestrel_transport::{PublicKey, ServerKeys};
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
+use tempfile::TempDir;
+use zbus::Connection;
+use zbus::proxy::CacheProperties;
+
+const TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Kills the process when dropped, also when a test fails.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A session bus of its own, so the tests touch neither the user's bus nor
+/// each other.
+struct PrivateBus {
+    address: String,
+    _daemon: Running,
+    _dir: TempDir,
+}
+
+impl PrivateBus {
+    fn start() -> Self {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let config = dir.path().join("bus.conf");
+        fs::write(
+            &config,
+            format!(
+                r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:path={}/bus</listen>
+  <policy context="default">
+    <allow send_destination="*"/>
+    <allow receive_sender="*"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"#,
+                dir.path().display()
+            ),
+        )
+        .expect("bus configuration written");
+        let mut daemon = Running(
+            Command::new("dbus-daemon")
+                .arg(format!("--config-file={}", config.display()))
+                .args(["--nofork", "--print-address=1"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("dbus-daemon starts; it comes with the dev shell"),
+        );
+        let mut address = String::new();
+        BufReader::new(daemon.0.stdout.take().expect("stdout"))
+            .read_line(&mut address)
+            .expect("dbus-daemon prints its address");
+        Self {
+            address: address.trim().to_owned(),
+            _daemon: daemon,
+            _dir: dir,
+        }
+    }
+
+    async fn connect(&self) -> Connection {
+        zbus::connection::Builder::address(self.address.as_str())
+            .build()
+            .await
+            .expect("connected to the private bus")
+    }
+}
+
+/// `kestrel-server` on a private bus, listening on loopback.
+struct Server {
+    process: Child,
+    config: TempDir,
+}
+
+impl Server {
+    fn start(bus: &PrivateBus, session: &Path) -> Self {
+        let config = tempfile::tempdir().expect("temporary directory");
+        fs::write(
+            config.path().join("settings.json"),
+            "{\"listen\": \"127.0.0.1:0\"}",
+        )
+        .expect("settings written");
+        let process = Command::new(env!("CARGO_BIN_EXE_kestrel-server"))
+            .arg("--session")
+            .arg(session)
+            .env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
+            .env("KESTREL_CONFIG_DIR", config.path())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("kestrel-server starts");
+        Self { process, config }
+    }
+
+    fn keys(&self) -> ServerKeys {
+        ServerKeys::open(self.config.path()).expect("key store")
+    }
+
+    /// Stops the daemon as systemd would and returns its log.
+    fn stop(mut self) -> String {
+        let pid = Pid::from_raw(i32::try_from(self.process.id()).expect("pid fits"));
+        kill(pid, Signal::SIGTERM).expect("SIGTERM sent");
+        let status = self.process.wait().expect("kestrel-server exits");
+        let mut log = String::new();
+        if let Some(mut stderr) = self.process.stderr.take() {
+            let _ = stderr.read_to_string(&mut log);
+        }
+        assert!(status.success(), "{status}: {log}");
+        log
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+/// A proxy that reads properties fresh on every call, once the daemon owns
+/// its name.
+async fn proxy(connection: &Connection) -> ServerProxy<'static> {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let proxy = ServerProxy::builder(connection)
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await
+            .expect("proxy");
+        if proxy.version().await.is_ok() {
+            return proxy;
+        }
+        assert!(Instant::now() < deadline, "kestrel-server did not start");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn wait_until<F: Future<Output = bool>>(what: &str, mut done: impl FnMut() -> F) {
+    let deadline = Instant::now() + TIMEOUT;
+    while !done().await {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn settings_are_checked_stored_and_reset() {
+    let bus = PrivateBus::start();
+    let server = Server::start(&bus, Path::new("/nonexistent"));
+    let connection = bus.connect().await;
+    let proxy = proxy(&connection).await;
+
+    let settings = proxy.settings().await.expect("settings");
+    assert_eq!(settings["listen"], "127.0.0.1:0");
+    assert_eq!(settings["udp-port"], "0");
+    proxy
+        .set_setting("advertised-udp-port", "9772")
+        .await
+        .expect("setting changes");
+    assert_eq!(
+        proxy.settings().await.expect("settings")["advertised-udp-port"],
+        "9772"
+    );
+    let stored = fs::read_to_string(server.config.path().join("settings.json")).expect("file");
+    assert!(stored.contains("\"advertised-udp-port\": 9772"), "{stored}");
+
+    let error = proxy.set_setting("udp-port", "port").await.unwrap_err();
+    assert_eq!(
+        error,
+        Error::InvalidSetting("The udp-port setting takes a port number from 0 to 65535.".into())
+    );
+    assert!(matches!(
+        proxy.set_setting("bitrate", "50").await,
+        Err(Error::InvalidSetting(_))
+    ));
+    proxy
+        .reset_setting("advertised-udp-port")
+        .await
+        .expect("setting resets");
+    assert_eq!(
+        proxy.settings().await.expect("settings")["advertised-udp-port"],
+        ""
+    );
+    server.stop();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn devices_are_listed_and_revoked() {
+    let bus = PrivateBus::start();
+    let server = Server::start(&bus, Path::new("/nonexistent"));
+    let keys = server.keys();
+    let frame = PublicKey([0x11; 32]);
+    keys.add_headset(frame, Some("Steam Frame")).expect("added");
+    keys.add_headset(PublicKey([0x22; 32]), None)
+        .expect("added");
+    let connection = bus.connect().await;
+    let proxy = proxy(&connection).await;
+
+    let devices = proxy.devices().await.expect("devices");
+    assert_eq!(devices.len(), 2);
+    assert_eq!(devices[0].name, "Steam Frame");
+    assert_eq!(devices[0].public_key, frame.to_string());
+    assert_eq!(devices[1].name, "");
+
+    proxy
+        .revoke_device(&frame.to_string())
+        .await
+        .expect("revoked");
+    assert!(!keys.is_paired(&frame).expect("readable"));
+    assert!(matches!(
+        proxy.revoke_device(&frame.to_string()).await,
+        Err(Error::NoSuchDevice(_))
+    ));
+    assert!(matches!(
+        proxy.revoke_device("Steam Frame").await,
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(proxy.devices().await.expect("devices").len(), 1);
+    server.stop();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pairing_turns_off_when_its_client_leaves_the_bus() {
+    let bus = PrivateBus::start();
+    let server = Server::start(&bus, Path::new("/nonexistent"));
+    let watcher = bus.connect().await;
+    let proxy = proxy(&watcher).await;
+
+    assert!(matches!(
+        proxy.start_pairing(0).await,
+        Err(Error::InvalidArgument(_))
+    ));
+    proxy.start_pairing(60).await.expect("pairing on");
+    assert!(proxy.pairing().await.expect("pairing"));
+    proxy.stop_pairing().await.expect("pairing off");
+    assert!(!proxy.pairing().await.expect("pairing"));
+
+    let pairer = bus.connect().await;
+    ServerProxy::new(&pairer)
+        .await
+        .expect("proxy")
+        .start_pairing(60)
+        .await
+        .expect("pairing on");
+    assert!(proxy.pairing().await.expect("pairing"));
+    drop(pairer);
+    wait_until("pairing to turn off", || async {
+        !proxy.pairing().await.expect("pairing")
+    })
+    .await;
+
+    proxy.start_pairing(1).await.expect("pairing on");
+    wait_until("the pairing window to close", || async {
+        !proxy.pairing().await.expect("pairing")
+    })
+    .await;
+    server.stop();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn codes_are_checked_before_they_reach_a_session() {
+    let bus = PrivateBus::start();
+    let server = Server::start(&bus, Path::new("/nonexistent"));
+    let connection = bus.connect().await;
+    let proxy = proxy(&connection).await;
+    assert_eq!(
+        proxy.enter_pairing_code(1, "48392").await.unwrap_err(),
+        Error::InvalidCode("A pairing code is six digits, such as 483 920.".into())
+    );
+    assert!(matches!(
+        proxy.enter_pairing_code(1, "483 920").await,
+        Err(Error::NoSuchRequest(_))
+    ));
+    assert!(matches!(
+        proxy.reject_pairing_request(1).await,
+        Err(Error::NoSuchRequest(_))
+    ));
+    assert_eq!(proxy.pairing_requests().await.expect("requests"), []);
+    server.stop();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_session_that_cannot_start_turns_the_headset_away() {
+    let bus = PrivateBus::start();
+    let server = Server::start(&bus, Path::new("/nonexistent/kestrel-session"));
+    let connection = bus.connect().await;
+    let proxy = proxy(&connection).await;
+    assert_eq!(proxy.state().await.expect("state"), "idle");
+    assert_eq!(proxy.last_error().await.expect("error"), "");
+
+    let address = proxy.address().await.expect("address");
+    let mut headset = TcpStream::connect(&address).expect("the daemon listens");
+    headset
+        .set_read_timeout(Some(TIMEOUT))
+        .expect("timeout set");
+    let mut byte = [0];
+    assert_eq!(headset.read(&mut byte).expect("closed, not reset"), 0);
+    let error = proxy.last_error().await.expect("error");
+    assert_eq!(
+        error,
+        "cannot start /nonexistent/kestrel-session: No such file or directory (os error 2)"
+    );
+    assert_eq!(proxy.state().await.expect("state"), "idle");
+    server.stop();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_second_daemon_on_the_bus_refuses_to_start() {
+    let bus = PrivateBus::start();
+    let first = Server::start(&bus, Path::new("/nonexistent"));
+    let connection = bus.connect().await;
+    proxy(&connection).await;
+    let second_config = tempfile::tempdir().expect("temporary directory");
+    let output = Command::new(env!("CARGO_BIN_EXE_kestrel-server"))
+        .env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
+        .env("KESTREL_CONFIG_DIR", second_config.path())
+        .output()
+        .expect("kestrel-server runs");
+    assert!(!output.status.success());
+    assert_eq!(
+        proxy(&connection).await.state().await.expect("state"),
+        "idle"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("is kestrel-server already running?"),
+        "{stderr}"
+    );
+    first.stop();
+}

@@ -14,23 +14,27 @@ ash = { git = "https://github.com/ash-rs/ash", rev = "80e5856982af6651d56337f9a1
 bitflags = "2.13"
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["zeroize"] }
 clap = { version = "4.6", features = ["derive"] }
+command-fds = { version = "0.3", features = ["tokio"] }
 criterion = { version = "0.8", default-features = false }
 curve25519-dalek = "5.0"
 cxx = "1.0"
 fastrand = "2.5"
 ffmpeg-next = { version = "9.1", default-features = false, features = ["format"] }
 font8x8 = { version = "0.3", default-features = false }
+futures-util = { version = "0.3", default-features = false }
 getrandom = "0.4"
 glam = "0.34"
 hkdf = "0.13"
 hmac = "0.13"
 kestrel-audio = { path = "crates/kestrel-audio" }
 kestrel-client = { path = "crates/kestrel-client" }
+kestrel-dbus = { path = "crates/kestrel-dbus" }
 kestrel-decode = { path = "crates/kestrel-decode" }
 kestrel-encode = { path = "crates/kestrel-encode" }
 kestrel-fec = { path = "crates/kestrel-fec" }
 kestrel-netsim = { path = "crates/kestrel-netsim" }
 kestrel-proto = { path = "crates/kestrel-proto" }
+kestrel-session-link = { path = "crates/kestrel-session-link" }
 kestrel-test-server = { path = "crates/kestrel-test-server" }
 kestrel-transport = { path = "crates/kestrel-transport" }
 libc = "0.2"
@@ -48,9 +52,11 @@ snow = { version = "0.10.0", default-features = false, features = ["default-reso
 softbuffer = { version = "0.4", default-features = false, features = ["wayland", "wayland-dlopen", "x11", "x11-dlopen"] }
 tempfile = "3.27"
 thiserror = "2.0"
+tokio = { version = "1.54", features = ["io-std", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "x11"] }
+zbus = { version = "6.5", default-features = false, features = ["tokio", "proxy", "service"] }
 zeroize = "1.9"
 
 [profile.dev.package.reed-solomon-simd]

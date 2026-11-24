@@ -1,7 +1,7 @@
 //! The network side: the transport session of the headset being streamed to
 //! and the thread that applies its events.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::num::NonZeroI64;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,9 +18,10 @@ use kestrel_proto::control::{
 use kestrel_proto::feedback::{FeedbackRecord, FrameTimes};
 use kestrel_proto::input::{Haptics, InputRecord};
 use kestrel_proto::{DEFAULT_PORT, ViewSize};
+use kestrel_session_link::{FromSession, Headset, SessionLink, SharedServer};
 use kestrel_transport::{
     ClockOffset, CloseCause, Error, Eye, Incoming, Server, ServerConfig, ServerEvent, ServerKeys,
-    ServerSession, keys, monotonic_ns, spawn_terminal_pairing,
+    ServerSession, keys, monotonic_ns,
 };
 use tracing::{debug, info, warn};
 
@@ -56,7 +57,8 @@ const IDLE_POLL: Duration = Duration::from_millis(500);
     about = "KestrelVR session: Monado's OpenXR service streaming to one headset"
 )]
 struct Args {
-    /// TCP address headsets connect to. UDP binds the same IP.
+    /// TCP address headsets connect to. UDP binds the same IP. Ignored when
+    /// kestrel-server passes its listener.
     #[arg(long, env = "KESTREL_LISTEN", default_value_t = SocketAddr::from((Ipv4Addr::UNSPECIFIED, DEFAULT_PORT)))]
     listen: SocketAddr,
     /// UDP port to bind; 0 picks a free one.
@@ -66,43 +68,69 @@ struct Args {
     /// forwarding or relays.
     #[arg(long, env = "KESTREL_ADVERTISE_UDP_PORT")]
     advertise_udp_port: Option<u16>,
-    /// Accept a pairing request and read its code from standard input.
-    /// Pairing turns off once a headset has paired.
-    #[arg(long)]
-    pair: bool,
+    /// Server name shown on the headset.
+    #[arg(long, env = "KESTREL_NAME", default_value = "kestrel-session")]
+    name: String,
+}
+
+/// The server headsets connect to, and the link to kestrel-server if it
+/// started this process.
+#[derive(Debug)]
+pub struct Listening {
+    pub server: SharedServer,
+    pub link: Option<Arc<SessionLink>>,
 }
 
 /// Binds the server headsets connect to, as the command line or the
-/// environment says, offering the audio streams in `audio`.
+/// environment says, offering the audio streams in `audio`. When
+/// kestrel-server started the process, the server accepts on the daemon's
+/// listener and the daemon handles pairing.
 ///
 /// # Errors
 ///
-/// Fails if the sockets cannot be bound.
-pub fn bind(audio: AudioSet) -> Result<Server> {
+/// Fails if the sockets cannot be bound or the daemon's descriptors cannot
+/// be used.
+pub fn bind(audio: AudioSet) -> Result<Listening> {
     let keys = ServerKeys::open(&keys::default_dir()?)?;
-    bind_with(&Args::parse(), keys, audio)
+    let linked = SessionLink::from_env().context("cannot use the sockets kestrel-server passed")?;
+    bind_with(&Args::parse(), keys, audio, linked)
 }
 
-fn bind_with(args: &Args, keys: ServerKeys, audio: AudioSet) -> Result<Server> {
+fn bind_with(
+    args: &Args,
+    keys: ServerKeys,
+    audio: AudioSet,
+    linked: Option<(TcpListener, Arc<SessionLink>)>,
+) -> Result<Listening> {
     let mut config = server_config(args.listen, keys);
+    config.name = Some(args.name.clone());
     config.capabilities.audio = audio;
     config.udp_port = args.udp_port;
     config.advertised_udp_port = args.advertise_udp_port;
-    let server = Server::bind(config).with_context(|| {
-        format!(
-            "cannot listen on {} and UDP port {}",
-            args.listen, args.udp_port
-        )
-    })?;
+    let (server, link) = if let Some((listener, link)) = linked {
+        config.pairing_off_detail = "Pairing is off on this PC. Run kestrel pair on the PC.".into();
+        let server = Server::from_listener(listener, config).with_context(|| {
+            format!("cannot bind UDP port {} for kestrel-server", args.udp_port)
+        })?;
+        (server, Some(link))
+    } else {
+        let server = Server::bind(config).with_context(|| {
+            format!(
+                "cannot listen on {} and UDP port {}",
+                args.listen, args.udp_port
+            )
+        })?;
+        (server, None)
+    };
     if let Some(port) = args.advertise_udp_port {
         info!("naming UDP port {port} to headsets");
     }
-    if args.pair {
-        let requests = server.accept_pairing();
-        spawn_terminal_pairing(requests).context("cannot start the pairing thread")?;
-        info!("pairing is on; the code is read from standard input");
+    let server = Arc::new(Mutex::new(server));
+    if let Some(link) = &link {
+        link.serve_pairing(Arc::clone(&server))
+            .context("cannot start the pairing thread")?;
     }
-    Ok(server)
+    Ok(Listening { server, link })
 }
 
 fn server_config(listen: SocketAddr, keys: ServerKeys) -> ServerConfig {
@@ -116,9 +144,8 @@ fn server_config(listen: SocketAddr, keys: ServerKeys) -> ServerConfig {
         },
         keys,
     );
-    config.name = Some("kestrel-session".into());
     config.pairing_off_detail =
-        "Pairing is off on this PC. Start kestrel-session with --pair.".into();
+        "Pairing needs kestrel-server on this PC. Start it and run kestrel pair.".into();
     config
 }
 
@@ -136,7 +163,8 @@ struct StreamState {
     session: RwLock<Arc<ServerSession>>,
     /// Dropped after the session, so that a headset that loses its link can
     /// resume until the stream ends.
-    server: Mutex<Server>,
+    server: SharedServer,
+    link: Option<Arc<SessionLink>>,
     config: StreamConfig,
     /// The first headset's, like `config`.
     identity: HeadsetIdentity,
@@ -151,28 +179,35 @@ struct StreamState {
 }
 
 impl Stream {
-    /// Waits for a headset on `server` and starts streaming to it. The event
-    /// thread calls `stop` once the stream has ended for good, unless
-    /// [`end`](Self::end) was called first.
+    /// Waits for a headset on the server and starts streaming to it. The
+    /// event thread calls `stop` once the stream has ended for good, unless
+    /// [`end`](Self::end) was called first. The session's state goes to
+    /// kestrel-server over the link, if there is one.
     ///
     /// # Errors
     ///
     /// Fails if `cancel` is set before a headset arrives, the server stops,
     /// or the session cannot start.
-    pub fn start(server: Server, cancel: &AtomicBool, stop: fn()) -> Result<Self> {
-        info!(
-            "waiting for a headset on {} (UDP {})",
-            server.local_addr(),
-            server.udp_addr()
-        );
+    pub fn start(listening: Listening, cancel: &AtomicBool, stop: fn()) -> Result<Self> {
+        let Listening { server, link } = listening;
+        {
+            let server = server.lock().unwrap_or_else(PoisonError::into_inner);
+            info!(
+                "waiting for a headset on {} (UDP {})",
+                server.local_addr(),
+                server.udp_addr()
+            );
+        }
+        report(link.as_deref(), &FromSession::Waiting);
         let incoming =
             accept_headset(&server, cancel)?.context("stopped while waiting for a headset")?;
         let config = stream_config(incoming.hello());
         let identity = headset_identity(incoming.hello());
-        let (session, events) = start_streaming(incoming, &config)?;
+        let (session, events) = start_streaming(incoming, &config, link.as_deref())?;
         let state = Arc::new(StreamState {
             session: RwLock::new(Arc::new(session)),
-            server: Mutex::new(server),
+            server,
+            link,
             config,
             identity,
             link_up: AtomicBool::new(true),
@@ -272,11 +307,10 @@ impl StreamState {
     /// Streams to the headset that replaced the current one and returns the
     /// new session's events, or `None` if the stream ends first.
     fn replace_headset(&self) -> Result<Option<Receiver<ServerEvent>>> {
-        let server = self.server.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(incoming) = accept_headset(&server, &self.ending)? else {
+        let Some(incoming) = accept_headset(&self.server, &self.ending)? else {
             return Ok(None);
         };
-        let (session, events) = start_streaming(incoming, &self.config)?;
+        let (session, events) = start_streaming(incoming, &self.config, self.link.as_deref())?;
         *self.session.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(session);
         self.link_up.store(true, Ordering::Relaxed);
         Ok(Some(events))
@@ -284,10 +318,15 @@ impl StreamState {
 }
 
 /// Waits for a headset that decodes H.265. Returns `None` once `give_up` is
-/// set.
-fn accept_headset(server: &Server, give_up: &AtomicBool) -> Result<Option<Incoming>> {
+/// set. The server is locked for one poll at a time, so that the link
+/// thread can turn pairing on and off in between.
+fn accept_headset(server: &Mutex<Server>, give_up: &AtomicBool) -> Result<Option<Incoming>> {
     while !give_up.load(Ordering::Relaxed) {
-        match server.accept_timeout(IDLE_POLL) {
+        let accepted = server
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .accept_timeout(IDLE_POLL);
+        match accepted {
             Ok(Some(incoming)) if incoming.capabilities().codecs.contains(CodecSet::H265) => {
                 return Ok(Some(incoming));
             }
@@ -308,6 +347,7 @@ fn accept_headset(server: &Server, give_up: &AtomicBool) -> Result<Option<Incomi
 fn start_streaming(
     incoming: Incoming,
     config: &StreamConfig,
+    link: Option<&SessionLink>,
 ) -> Result<(ServerSession, Receiver<ServerEvent>)> {
     info!(
         "{} connected from {}; streaming {}x{} per eye at {} Hz",
@@ -321,9 +361,22 @@ fn start_streaming(
         config.eye_height,
         f64::from(config.refresh_millihertz) / 1000.0
     );
-    incoming
+    let headset = Headset {
+        name: incoming.hello().device_name.clone(),
+        address: incoming.peer_addr(),
+        public_key: incoming.client_key(),
+    };
+    let started = incoming
         .accept(settings(config))
-        .context("cannot start the session")
+        .context("cannot start the session")?;
+    report(link, &FromSession::Streaming { headset });
+    Ok(started)
+}
+
+fn report(link: Option<&SessionLink>, message: &FromSession) {
+    if let Some(link) = link {
+        link.report(message);
+    }
 }
 
 /// The headset's eye size, rounded down to even sizes for the encoder, at
@@ -480,6 +533,7 @@ fn handle_event(event: &ServerEvent, state: &StreamState) {
         ServerEvent::LinkLost => {
             info!("link lost; pausing encoding until the headset resumes");
             state.link_up.store(false, Ordering::Relaxed);
+            report(state.link.as_deref(), &FromSession::LinkLost);
         }
         ServerEvent::Resumed => {
             info!("headset resumed");
@@ -487,6 +541,7 @@ fn handle_event(event: &ServerEvent, state: &StreamState) {
                 wanted.store(true, Ordering::Relaxed);
             }
             state.link_up.store(true, Ordering::Relaxed);
+            report(state.link.as_deref(), &FromSession::LinkUp);
         }
         ServerEvent::Input(_)
         | ServerEvent::Feedback(_)
@@ -507,6 +562,8 @@ fn client_times(times: &FrameTimes, clock: ClockOffset) -> ClientTimes {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixStream;
     use std::time::Instant;
 
     use kestrel_netsim::{TcpProxy, UdpProxy};
@@ -565,6 +622,13 @@ mod tests {
         config
     }
 
+    fn unlinked(server: Server) -> Listening {
+        Listening {
+            server: Arc::new(Mutex::new(server)),
+            link: None,
+        }
+    }
+
     fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
         let deadline = Instant::now() + TIMEOUT;
         while !done() {
@@ -604,7 +668,7 @@ mod tests {
         first_config.advertised_udp_port = Some(udp.server_side().port());
         let (first, _first_receivers) = Client::connect(first_config).expect("client starts");
         udp.set_client(first.local_udp_addr());
-        let stream = Stream::start(server, &AtomicBool::new(false), || {
+        let stream = Stream::start(unlinked(server), &AtomicBool::new(false), || {
             REPLACED_STOPPED.store(true, Ordering::Relaxed);
         })
         .expect("stream starts");
@@ -652,13 +716,18 @@ mod tests {
         ])
         .expect("arguments parse");
         let keys = paired_keys();
-        let server =
-            bind_with(&args, keys.server.clone(), AudioSet::empty()).expect("server binds");
-        udp.set_server(server.udp_addr());
+        let listening =
+            bind_with(&args, keys.server.clone(), AudioSet::empty(), None).expect("server binds");
+        let (udp_addr, tcp_addr) = {
+            let server = listening.server.lock().unwrap();
+            (server.udp_addr(), server.local_addr())
+        };
+        udp.set_server(udp_addr);
         let (client, _receivers) =
-            Client::connect(client_config(server.local_addr(), &keys)).expect("client starts");
+            Client::connect(client_config(tcp_addr, &keys)).expect("client starts");
         udp.set_client(client.local_udp_addr());
-        let stream = Stream::start(server, &AtomicBool::new(false), || {}).expect("stream starts");
+        let stream =
+            Stream::start(listening, &AtomicBool::new(false), || {}).expect("stream starts");
         // Clock sync answers are the client's first datagrams.
         wait_until("a clock sync through the relay", || {
             stream.session().clock_offset().is_some()
@@ -678,10 +747,38 @@ mod tests {
                 thread::sleep(Duration::from_millis(100));
                 cancel.store(true, Ordering::Relaxed);
             });
-            Stream::start(server, &cancel, || {}).expect_err("no headset connects")
+            Stream::start(unlinked(server), &cancel, || {}).expect_err("no headset connects")
         });
         assert_eq!(error.to_string(), "stopped while waiting for a headset");
         assert!(waited.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn the_session_reports_its_headset_to_kestrel_server() {
+        let keys = paired_keys();
+        let server =
+            Server::bind(server_config(loopback(), keys.server.clone())).expect("server binds");
+        let (client, receivers) =
+            Client::connect(client_config(server.local_addr(), &keys)).expect("client starts");
+        let (daemon, session_end) = UnixStream::pair().expect("socket pair");
+        let listening = Listening {
+            server: Arc::new(Mutex::new(server)),
+            link: Some(SessionLink::new(session_end)),
+        };
+        let _stream =
+            Stream::start(listening, &AtomicBool::new(false), || {}).expect("stream starts");
+        wait_for_connected(&receivers);
+        let mut lines = BufReader::new(daemon).lines();
+        let mut next = || -> FromSession {
+            kestrel_session_link::decode(&lines.next().expect("a line").expect("readable"))
+                .expect("a message")
+        };
+        assert_eq!(next(), FromSession::Waiting);
+        let FromSession::Streaming { headset } = next() else {
+            panic!("expected the streaming report");
+        };
+        assert_eq!(headset.public_key, keys.client.public_key());
+        assert_eq!(headset.address.ip(), client.local_udp_addr().ip());
     }
 
     static CLOSED_STOPPED: AtomicBool = AtomicBool::new(false);
@@ -693,7 +790,7 @@ mod tests {
             Server::bind(server_config(loopback(), keys.server.clone())).expect("server binds");
         let (client, receivers) =
             Client::connect(client_config(server.local_addr(), &keys)).expect("client starts");
-        let _stream = Stream::start(server, &AtomicBool::new(false), || {
+        let _stream = Stream::start(unlinked(server), &AtomicBool::new(false), || {
             CLOSED_STOPPED.store(true, Ordering::Relaxed);
         })
         .expect("stream starts");
@@ -712,7 +809,8 @@ mod tests {
         let mut config = client_config(server.local_addr(), &keys);
         config.capabilities.tracking = TrackingSet::all();
         let (client, receivers) = Client::connect(config).expect("client starts");
-        let stream = Stream::start(server, &AtomicBool::new(false), || {}).expect("stream starts");
+        let stream =
+            Stream::start(unlinked(server), &AtomicBool::new(false), || {}).expect("stream starts");
         wait_for_connected(&receivers);
         wait_until("a clock sync", || stream.session().clock_offset().is_some());
 

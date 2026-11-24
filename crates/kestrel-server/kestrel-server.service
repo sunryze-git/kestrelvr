@@ -1,0 +1,12 @@
+[Unit]
+Description=KestrelVR server
+Documentation=https://github.com/sunryze-git/kestrelvr/blob/main/docs/server.md
+
+[Service]
+Type=dbus
+BusName=io.github.sunryze_git.KestrelVR
+ExecStart=/usr/bin/kestrel-server
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

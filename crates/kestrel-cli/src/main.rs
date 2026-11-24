@@ -1,0 +1,298 @@
+//! `kestrel`: the command line client of `kestrel-server`. Every command is
+//! one or a few calls on the daemon's D-Bus API (docs/server.md).
+
+mod output;
+mod pair;
+
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use kestrel_dbus::{Device, ServerProxy};
+use zbus::Connection;
+use zbus::proxy::CacheProperties;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "kestrel",
+    version,
+    about = "Control kestrel-server: pair headsets, list them, see the session and change settings",
+    after_help = "Exit status: 0 on success, 1 when the command failed, 2 for a usage error, \
+                  3 when kestrel-server cannot be reached."
+)]
+struct Args {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Show the session, the listening address and pairing.
+    Status {
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Turn pairing on and enter the code a headset shows. The code is read
+    /// from standard input.
+    Pair {
+        /// Seconds to wait for a headset.
+        #[arg(long, default_value_t = 300, value_name = "SECONDS")]
+        timeout: u32,
+    },
+    /// List paired headsets, or unpair one.
+    Devices {
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<DevicesCommand>,
+    },
+    /// Read or change settings. Changes apply to the next session.
+    Config {
+        #[command(subcommand)]
+        action: ConfigCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DevicesCommand {
+    /// Unpair a headset and end its session if it is streaming.
+    Revoke {
+        /// The headset's name, its key, or the first 8 or more digits of its
+        /// key.
+        device: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigCommand {
+    /// Print every setting, or the value of one.
+    Get {
+        key: Option<String>,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change a setting.
+    Set { key: String, value: String },
+    /// Return a setting to its default.
+    Reset { key: String },
+}
+
+/// Why a command failed, with the message for the user.
+#[derive(Debug)]
+pub enum Failure {
+    /// The bus or the daemon cannot be reached.
+    Unreachable(String),
+    Failed(String),
+}
+
+impl Failure {
+    fn exit_code(&self) -> u8 {
+        match self {
+            Self::Failed(_) => 1,
+            Self::Unreachable(_) => 3,
+        }
+    }
+
+    fn message(&self) -> &str {
+        match self {
+            Self::Unreachable(message) | Self::Failed(message) => message,
+        }
+    }
+}
+
+impl From<kestrel_dbus::Error> for Failure {
+    fn from(error: kestrel_dbus::Error) -> Self {
+        let kestrel_dbus::Error::ZBus(error) = error else {
+            return Self::Failed(error.message());
+        };
+        match zbus::fdo::Error::from(error) {
+            zbus::fdo::Error::ServiceUnknown(_) | zbus::fdo::Error::NameHasNoOwner(_) => {
+                Self::Unreachable(
+                    "kestrel-server is not running. Start it with: systemctl --user start kestrel-server"
+                        .into(),
+                )
+            }
+            error => Self::Failed(format!("The call to kestrel-server failed: {error}")),
+        }
+    }
+}
+
+impl From<zbus::Error> for Failure {
+    fn from(error: zbus::Error) -> Self {
+        kestrel_dbus::Error::from(error).into()
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    let args = Args::parse();
+    match run(args.command).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(failure) => {
+            eprintln!("kestrel: {}", failure.message());
+            ExitCode::from(failure.exit_code())
+        }
+    }
+}
+
+async fn run(command: Command) -> Result<(), Failure> {
+    let connection = Connection::session().await.map_err(|error| {
+        Failure::Unreachable(format!("Cannot connect to the session bus: {error}"))
+    })?;
+    let caching = if matches!(command, Command::Pair { .. }) {
+        CacheProperties::Lazily
+    } else {
+        CacheProperties::No
+    };
+    let server = ServerProxy::builder(&connection)
+        .cache_properties(caching)
+        .build()
+        .await?;
+    match command {
+        Command::Status { json } => {
+            let status = output::Status {
+                version: server.version().await?,
+                address: server.address().await?,
+                state: server.state().await?,
+                headset: server.headset().await?,
+                last_error: server.last_error().await?,
+                pairing: server.pairing().await?,
+                pairing_requests: server.pairing_requests().await?,
+                paired_devices: server.devices().await?.len(),
+            };
+            print!(
+                "{}",
+                if json {
+                    output::status_json(&status)
+                } else {
+                    output::status_text(&status)
+                }
+            );
+        }
+        Command::Pair { timeout } => pair::run(&server, timeout).await?,
+        Command::Devices { json, action: None } => {
+            let devices = server.devices().await?;
+            print!(
+                "{}",
+                if json {
+                    output::devices_json(&devices)
+                } else {
+                    output::devices_text(&devices)
+                }
+            );
+        }
+        Command::Devices {
+            action: Some(DevicesCommand::Revoke { device }),
+            ..
+        } => {
+            let devices = server.devices().await?;
+            let found = find_device(&devices, &device)?;
+            server.revoke_device(&found.public_key).await?;
+            println!("Unpaired {}.", output::device_name(&found.name));
+        }
+        Command::Config { action } => config(&server, action).await?,
+    }
+    Ok(())
+}
+
+async fn config(server: &ServerProxy<'_>, action: ConfigCommand) -> Result<(), Failure> {
+    match action {
+        ConfigCommand::Get { key: None, json } => {
+            let settings = server.settings().await?;
+            print!(
+                "{}",
+                if json {
+                    output::settings_json(&settings)
+                } else {
+                    output::settings_text(&settings)
+                }
+            );
+        }
+        ConfigCommand::Get {
+            key: Some(key),
+            json,
+        } => {
+            let mut settings = server.settings().await?;
+            let Some(value) = settings.remove(&key) else {
+                let mut keys: Vec<_> = settings.into_keys().collect();
+                keys.sort();
+                return Err(Failure::Failed(format!(
+                    "There is no setting {key:?}. The settings are {}.",
+                    keys.join(", ")
+                )));
+            };
+            if json {
+                println!("{}", serde_json::Value::String(value));
+            } else {
+                println!("{value}");
+            }
+        }
+        ConfigCommand::Set { key, value } => server.set_setting(&key, &value).await?,
+        ConfigCommand::Reset { key } => server.reset_setting(&key).await?,
+    }
+    Ok(())
+}
+
+/// The paired headset `query` names: by full key, by name, or by a key
+/// prefix of at least 8 digits.
+fn find_device(devices: &[Device], query: &str) -> Result<Device, Failure> {
+    let query = query.trim();
+    if let Some(device) = devices
+        .iter()
+        .find(|device| device.public_key.eq_ignore_ascii_case(query))
+    {
+        return Ok(device.clone());
+    }
+    let mut named = devices.iter().filter(|device| device.name == query);
+    match (named.next(), named.next()) {
+        (Some(device), None) => return Ok(device.clone()),
+        (Some(_), Some(_)) => {
+            return Err(Failure::Failed(format!(
+                "Several paired headsets are named {query:?}. Revoke one by its key, as \
+                 kestrel devices lists it."
+            )));
+        }
+        (None, _) => {}
+    }
+    let prefix = query.to_ascii_lowercase();
+    if prefix.len() >= 8 {
+        let mut matching = devices
+            .iter()
+            .filter(|device| device.public_key.starts_with(&prefix));
+        if let (Some(device), None) = (matching.next(), matching.next()) {
+            return Ok(device.clone());
+        }
+    }
+    Err(Failure::Failed(format!(
+        "No paired headset matches {query:?}. Run kestrel devices to list them."
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(key_digit: char, name: &str) -> Device {
+        Device {
+            public_key: key_digit.to_string().repeat(64),
+            name: name.into(),
+            paired_at: "2026-11-23T10:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn devices_are_found_by_key_name_or_prefix() {
+        let devices = [device('a', "Steam Frame"), device('b', "Quest")];
+        let found = |query: &str| find_device(&devices, query).map(|device| device.name);
+        assert_eq!(found(&"B".repeat(64)).unwrap(), "Quest");
+        assert_eq!(found("Steam Frame").unwrap(), "Steam Frame");
+        assert_eq!(found("aaaaaaaa").unwrap(), "Steam Frame");
+        assert!(found("aaaa").is_err());
+        assert!(found("Pico").is_err());
+        let twins = [device('a', "Frame"), device('b', "Frame")];
+        let error = find_device(&twins, "Frame").unwrap_err();
+        assert!(error.message().contains("Several"), "{error:?}");
+    }
+}

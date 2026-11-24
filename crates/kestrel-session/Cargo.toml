@@ -19,6 +19,7 @@ kestrel-audio = { workspace = true, features = ["pipewire"] }
 glam.workspace = true
 kestrel-encode.workspace = true
 kestrel-proto.workspace = true
+kestrel-session-link.workspace = true
 kestrel-transport.workspace = true
 libc.workspace = true
 nix = { workspace = true, features = ["signal"] }

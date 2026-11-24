@@ -1,0 +1,340 @@
+//! Pairs the desktop client with `kestrel-server` through `kestrel pair` on
+//! loopback, then lists, inspects and revokes it with the CLI. Every program
+//! runs as its own process on a private bus. The daemon's session program is
+//! this test binary in the role of [`stand_in_session`], which pairs and
+//! accepts the headset like kestrel-session but streams nothing, so no GPU
+//! or Monado build is needed.
+//!
+//! `kestrel-server` and `kestrel-client` must be built next to `kestrel`, as
+//! `cargo nextest run --workspace` and `cargo build --workspace` do.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use kestrel_proto::ViewSize;
+use kestrel_proto::control::{
+    AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, Settings, TrackingSet,
+};
+use kestrel_session_link::{FromSession, Headset, SessionLink};
+use kestrel_transport::{ClientKeys, Server, ServerConfig, ServerEvent, ServerKeys, keys};
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
+use serde_json::Value;
+use tempfile::TempDir;
+
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Set in the environment of the stand-in session.
+const STAND_IN: &str = "KESTREL_TEST_STAND_IN";
+
+/// Not a test of its own: `kestrel-server` runs this test binary filtered to
+/// this function as its session program, with [`STAND_IN`] set.
+#[test]
+fn stand_in_session() {
+    if std::env::var_os(STAND_IN).is_none() {
+        return;
+    }
+    let (listener, link) = SessionLink::from_env()
+        .expect("usable descriptors")
+        .expect("started by kestrel-server");
+    let keys = ServerKeys::open(&keys::default_dir().expect("key directory")).expect("keys");
+    let mut config = ServerConfig::new(
+        listener.local_addr().expect("listener address"),
+        Capabilities {
+            codecs: CodecSet::H265,
+            fec: FecSet::REED_SOLOMON_GF16,
+            tracking: TrackingSet::empty(),
+            audio: AudioSet::empty(),
+        },
+        keys,
+    );
+    config.name = std::env::var("KESTREL_NAME").ok();
+    let server = Arc::new(Mutex::new(
+        Server::from_listener(listener, config).expect("server starts"),
+    ));
+    link.serve_pairing(Arc::clone(&server))
+        .expect("pairing thread");
+    link.report(&FromSession::Waiting);
+    let incoming = loop {
+        let accepted = server
+            .lock()
+            .expect("server lock")
+            .accept_timeout(Duration::from_millis(100))
+            .expect("server runs");
+        if let Some(incoming) = accepted {
+            break incoming;
+        }
+    };
+    let headset = Headset {
+        name: incoming.hello().device_name.clone(),
+        address: incoming.peer_addr(),
+        public_key: incoming.client_key(),
+    };
+    let (_session, events) = incoming
+        .accept(Settings {
+            codec: Some(Codec::H265),
+            view_size: Some(ViewSize {
+                width: 1832,
+                height: 1920,
+            }),
+            refresh_millihertz: Some(90_000),
+            bitrate_bps: Some(10_000_000),
+            bitrate_mode: Some(BitrateMode::Fixed),
+        })
+        .expect("session starts");
+    link.report(&FromSession::Streaming { headset });
+    for event in events {
+        if matches!(event, ServerEvent::Closed(_)) {
+            break;
+        }
+    }
+    std::process::exit(0);
+}
+
+/// Kills the process when dropped, also when the test fails.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A program built next to this package's `kestrel`.
+fn sibling(name: &str) -> PathBuf {
+    let path = Path::new(env!("CARGO_BIN_EXE_kestrel")).with_file_name(name);
+    assert!(
+        path.exists(),
+        "{} is missing; build the workspace first (cargo build --workspace)",
+        path.display()
+    );
+    path
+}
+
+fn start_bus(dir: &Path) -> (Running, String) {
+    let config = dir.join("bus.conf");
+    fs::write(
+        &config,
+        format!(
+            r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:path={}/bus</listen>
+  <policy context="default">
+    <allow send_destination="*"/>
+    <allow receive_sender="*"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"#,
+            dir.display()
+        ),
+    )
+    .expect("bus configuration written");
+    let mut bus = Running(
+        Command::new("dbus-daemon")
+            .arg(format!("--config-file={}", config.display()))
+            .args(["--nofork", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("dbus-daemon starts; it comes with the dev shell"),
+    );
+    let mut address = String::new();
+    BufReader::new(bus.0.stdout.take().expect("stdout"))
+        .read_line(&mut address)
+        .expect("dbus-daemon prints its address");
+    (bus, address.trim().to_owned())
+}
+
+/// The `kestrel` CLI on the private bus.
+struct Cli {
+    bus: String,
+}
+
+impl Cli {
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kestrel"));
+        command.env("DBUS_SESSION_BUS_ADDRESS", &self.bus);
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command().args(args).output().expect("kestrel runs")
+    }
+
+    fn json(&self, args: &[&str]) -> Value {
+        let output = self.run(args);
+        assert!(output.status.success(), "kestrel {args:?}: {output:?}");
+        serde_json::from_slice(&output.stdout).expect("JSON output")
+    }
+
+    fn wait_for_status(&self, what: &str, done: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let output = self.run(&["status", "--json"]);
+            if output.status.success() {
+                let status = serde_json::from_slice(&output.stdout).expect("JSON output");
+                if done(&status) {
+                    return status;
+                }
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// Starts `kestrel-server` with its session program set to the stand-in
+/// and returns it with the address it listens on.
+fn start_server(cli: &Cli, config_dir: &Path, script_dir: &Path) -> (Running, SocketAddr) {
+    fs::write(
+        config_dir.join("settings.json"),
+        "{\"listen\": \"127.0.0.1:0\", \"name\": \"Test PC\"}",
+    )
+    .expect("settings written");
+    let session = script_dir.join("stand-in-session");
+    fs::write(
+        &session,
+        format!(
+            "#!/bin/sh\nexec '{}' --exact stand_in_session --nocapture\n",
+            std::env::current_exe().expect("test binary").display()
+        ),
+    )
+    .expect("session script written");
+    fs::set_permissions(&session, fs::Permissions::from_mode(0o700)).expect("executable");
+    let server = Running(
+        Command::new(sibling("kestrel-server"))
+            .arg("--session")
+            .arg(&session)
+            .env("DBUS_SESSION_BUS_ADDRESS", &cli.bus)
+            .env("KESTREL_CONFIG_DIR", config_dir)
+            .env(STAND_IN, "1")
+            .spawn()
+            .expect("kestrel-server starts"),
+    );
+    let status = cli.wait_for_status("kestrel-server", |status| {
+        status["address"]
+            .as_str()
+            .is_some_and(|address| !address.is_empty())
+    });
+    assert_eq!(status["state"], "idle");
+    let address: SocketAddr = status["address"]
+        .as_str()
+        .and_then(|address| address.parse().ok())
+        .expect("a socket address");
+    assert_eq!(address.ip(), Ipv4Addr::LOCALHOST);
+    (server, address)
+}
+
+/// Runs `kestrel pair` and `kestrel-client --pair`, types the client's code
+/// into `kestrel pair` and returns the client, which goes on to stream.
+fn pair(cli: &Cli, address: SocketAddr, client_dir: &Path) -> Running {
+    let mut pair = Running(
+        cli.command()
+            .arg("pair")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("kestrel pair starts"),
+    );
+    let mut pair_output = BufReader::new(pair.0.stdout.take().expect("stdout"));
+    let mut line = String::new();
+    pair_output
+        .read_line(&mut line)
+        .expect("kestrel pair prints");
+    assert_eq!(
+        line,
+        format!(
+            "Pairing is on for 5 minutes. On the headset, connect to this PC on port {} and \
+             choose to pair.\n",
+            address.port()
+        )
+    );
+
+    let mut client = Running(
+        Command::new(sibling("kestrel-client"))
+            .arg(address.to_string())
+            .args(["--pair", "--headless", "--no-audio"])
+            .env("KESTREL_CONFIG_DIR", client_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("kestrel-client starts"),
+    );
+    line.clear();
+    BufReader::new(client.0.stdout.take().expect("stdout"))
+        .read_line(&mut line)
+        .expect("the client prints its code");
+    let code = line
+        .strip_prefix("Pairing code: ")
+        .and_then(|rest| rest.strip_suffix(". Enter it on the PC.\n"))
+        .unwrap_or_else(|| {
+            let mut stderr = String::new();
+            let _ = client
+                .0
+                .stderr
+                .as_mut()
+                .expect("stderr")
+                .read_to_string(&mut stderr);
+            panic!("unexpected client output {line:?}: {stderr}")
+        });
+
+    let mut stdin = pair.0.stdin.take().expect("stdin");
+    writeln!(stdin, "{code}").expect("code typed");
+    let mut rest = String::new();
+    pair_output
+        .read_to_string(&mut rest)
+        .expect("kestrel pair output");
+    let status = pair.0.wait().expect("kestrel pair exits");
+    assert_eq!(
+        rest,
+        "Pairing request from Desktop client (127.0.0.1). Enter the code shown on the headset: \
+         Paired with Desktop client.\n"
+    );
+    assert!(status.success(), "{status}");
+    client
+}
+
+#[test]
+fn kestrel_pair_pairs_the_desktop_client_and_revoke_unpairs_it() {
+    let dirs: [TempDir; 3] = std::array::from_fn(|_| tempfile::tempdir().expect("temporary dir"));
+    let [bus_dir, server_dir, client_dir] = &dirs;
+    let (_bus, bus) = start_bus(bus_dir.path());
+    let cli = Cli { bus };
+    let (mut server, address) = start_server(&cli, server_dir.path(), bus_dir.path());
+    let client = pair(&cli, address, client_dir.path());
+
+    let client_key = ClientKeys::open(client_dir.path())
+        .expect("client keys")
+        .public_key()
+        .to_string();
+    let devices = cli.json(&["devices", "--json"]);
+    assert_eq!(devices[0]["name"], "Desktop client");
+    assert_eq!(devices[0]["public_key"], client_key.as_str());
+    let status = cli.wait_for_status("the stream", |status| status["state"] == "streaming");
+    assert_eq!(status["headset"]["public_key"], client_key.as_str());
+    assert_eq!(status["pairing"], false);
+
+    // A client that stays would reconnect and start another session.
+    drop(client);
+    let revoked = cli.run(&["devices", "revoke", "Desktop client"]);
+    assert!(revoked.status.success(), "{revoked:?}");
+    assert_eq!(revoked.stdout, b"Unpaired Desktop client.\n");
+    let status = cli.wait_for_status("the session to end", |status| status["state"] == "idle");
+    assert_eq!(status["last_error"], "");
+    assert_eq!(cli.json(&["devices", "--json"]), Value::Array(Vec::new()));
+
+    let pid = Pid::from_raw(i32::try_from(server.0.id()).expect("pid fits"));
+    kill(pid, Signal::SIGTERM).expect("SIGTERM sent");
+    let status = server.0.wait().expect("kestrel-server exits");
+    assert!(status.success(), "{status}");
+}
