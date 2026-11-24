@@ -71,8 +71,16 @@ pub struct DmabufPlane {
     pub stride: u32,
 }
 
+/// `DRM_FORMAT_NV12`: 8-bit 4:2:0, a luma plane and an interleaved chroma plane.
+pub const DRM_FORMAT_NV12: u32 = u32::from_le_bytes(*b"NV12");
+/// `DRM_FORMAT_P010`: NV12's layout with 16-bit samples, 10 bits used.
+pub const DRM_FORMAT_P010: u32 = u32::from_le_bytes(*b"P010");
+/// `DRM_FORMAT_MOD_LINEAR`: rows of pixels, no tiling or compression.
+pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+
 /// Decoded picture in a dmabuf, importable as Vulkan external memory.
-#[derive(Debug)]
+///
+/// A decoder may write into the buffer again once the `Dmabuf` is dropped.
 pub struct Dmabuf {
     /// Buffer file descriptor.
     pub fd: OwnedFd,
@@ -82,6 +90,33 @@ pub struct Dmabuf {
     pub modifier: u64,
     /// Plane layout.
     pub planes: Vec<DmabufPlane>,
+    /// Hands the buffer back to the decoder when dropped.
+    pub(crate) _release: Option<Box<dyn Send>>,
+}
+
+impl Dmabuf {
+    /// Describes a buffer that nothing writes into while the value lives.
+    #[must_use]
+    pub fn new(fd: OwnedFd, fourcc: u32, modifier: u64, planes: Vec<DmabufPlane>) -> Self {
+        Self {
+            fd,
+            fourcc,
+            modifier,
+            planes,
+            _release: None,
+        }
+    }
+}
+
+impl fmt::Debug for Dmabuf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Dmabuf")
+            .field("fd", &self.fd)
+            .field("fourcc", &self.fourcc)
+            .field("modifier", &self.modifier)
+            .field("planes", &self.planes)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Reference to an `AHardwareBuffer`, importable as Vulkan external memory.

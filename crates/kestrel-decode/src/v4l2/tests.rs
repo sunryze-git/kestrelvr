@@ -2,6 +2,7 @@
 
 use super::fake::{CORRUPT, FakeDevice, NO_PICTURE, OUTPUT_BUFFER_SIZE, nv12};
 use super::*;
+use crate::{DRM_FORMAT_NV12, DRM_FORMAT_P010};
 
 const IDR: [u8; 7] = [0, 0, 0, 1, 19 << 1, 1, 0xaa];
 const TRAIL: [u8; 7] = [0, 0, 0, 1, 1 << 1, 1, 0xaa];
@@ -90,10 +91,7 @@ fn keyframe_configures_capture_and_returns_a_dmabuf() {
         .map(|plane| (plane.offset, plane.stride))
         .collect();
     assert_eq!(layout, [(0, 1920), (1920 * 1920, 1920)]);
-    assert_eq!(
-        machine.device.capture_requests,
-        [4 + u32::try_from(RENDERER_FRAMES).unwrap()]
-    );
+    assert_eq!(machine.device.capture_requests, [4 + RENDERER_FRAMES]);
 }
 
 #[test]
@@ -105,34 +103,50 @@ fn each_access_unit_returns_its_own_frame() {
     }
 }
 
-#[test]
-fn frames_the_renderer_drops_are_taken_back() {
-    let mut machine = machine(FakeDevice::default());
-    decode(&mut machine, 1, &IDR);
-    // Never recycled: the decoder must still not run out of buffers.
-    for frame_id in 2..100 {
-        assert_eq!(decode(&mut machine, frame_id, &TRAIL), [frame_id]);
-    }
-    let held = machine
+fn held_buffers(machine: &Machine<FakeDevice>) -> usize {
+    machine
         .capture
         .as_ref()
         .unwrap()
         .buffers
         .iter()
-        .filter(|buffer| matches!(buffer.state, BufferState::Held { .. }))
-        .count();
-    assert_eq!(held, usize::try_from(RENDERER_FRAMES).unwrap());
-    assert_eq!(machine.device.queued_capture(), 4);
+        .filter(|buffer| buffer.state == BufferState::Held)
+        .count()
 }
 
 #[test]
-fn recycled_frames_return_their_buffer_at_once() {
+fn dropped_frames_return_their_buffer() {
     let mut machine = machine(FakeDevice::default());
     let mut output = Vec::new();
     machine.decode(&unit(1, &IDR), &mut output).unwrap();
     let queued = machine.device.queued_capture();
-    machine.recycle(&output.pop().unwrap());
+    drop(output);
+    machine.requeue_released();
     assert_eq!(machine.device.queued_capture(), queued + 1);
+    assert_eq!(held_buffers(&machine), 0);
+}
+
+#[test]
+fn held_frames_keep_their_buffer_while_newer_ones_come_out() {
+    let mut machine = machine(FakeDevice::default());
+    let mut held = Vec::new();
+    machine.decode(&unit(1, &IDR), &mut held).unwrap();
+    machine.decode(&unit(2, &TRAIL), &mut held).unwrap();
+    machine.decode(&unit(3, &TRAIL), &mut held).unwrap();
+    // The fake panics if a buffer is queued while a frame still holds it.
+    for frame_id in 4..100 {
+        assert_eq!(decode(&mut machine, frame_id, &TRAIL), [frame_id]);
+    }
+    machine.requeue_released();
+    assert_eq!(held_buffers(&machine), 3);
+
+    drop(held);
+    machine.requeue_released();
+    assert_eq!(held_buffers(&machine), 0);
+    assert_eq!(
+        machine.device.queued_capture(),
+        4 + RENDERER_FRAMES as usize
+    );
 }
 
 #[test]
@@ -274,7 +288,8 @@ fn resolution_change_rebuilds_the_capture_queue() {
 
     // A frame from the old queue is not requeued into the new one.
     let queued = machine.device.queued_capture();
-    machine.recycle(&old_frames.pop().unwrap());
+    drop(old_frames);
+    machine.requeue_released();
     assert_eq!(machine.device.queued_capture(), queued);
     assert_eq!(decode(&mut machine, 4, &TRAIL), [4]);
 }
