@@ -515,7 +515,7 @@ Audio playback ties a sample of the audio output stream (section 5.4) to the tim
 | 0 | 4 | timestamp of a sample, as in section 5.4 |
 | 4 | 8 | when the headset's audio output plays that sample, `XrTime` |
 
-While it plays audio, the client sends one at least once a second, for a sample it has just handed to its audio output. The server compares the time with when it captured that sample to measure audio latency.
+While it plays audio, the client sends one at least once a second, for a sample it has just handed to its audio output. Timestamps count decoded samples, and Opus delays decoded audio by the encoder's lookahead, so the sample played at timestamp `t` is the one the server captured at `t` minus its encoder's lookahead. The server compares the play time with that capture time to measure audio latency.
 
 ## 8. Clock sync
 
