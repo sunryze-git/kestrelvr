@@ -36,7 +36,7 @@ Five more runs of the microphone test at each loss rate gave onset delays of 38.
 - While the setting was off, the client opened no input: `pw-link -l` showed no link to `kestrel-client`.
 - The session logged `turned the headset's microphone on` 11 ms after the daemon logged the change, and the client logged `recording` 28 ms after that. `pw-link -l` then showed `kvr.mouth` linked to `kestrel-client` and `kestrelvr.microphone` to the recorder.
 - `config set microphone off` at 15:04:01.691: the session sent the change 3 ms after the daemon, and the client closed its input 6 ms later. No link to `kvr.mouth` remained.
-- The client sent 500 packets per 5 s. The session concealed none, and had no late or skipped packet and no underrun in 5,297 packets.
+- The client sent 500 packets per 5 s. The session's last buffer report, 53 s after the microphone turned on, counted 5,297 packets received, none concealed, late or skipped, and no underrun. The 5 s window that ended at `off` added 500 packets, 5,797 in all, with no buffer report after it.
 - The recorder received the tone at an RMS of 0.1774 against 0.1768 for a 0.25 sine.
 - The buffer level rose from 23.5 ms to 30.0 ms over the first 40 s as the rate correction settled, from -654 ppm to -1 or -2 ppm.
 - Over the same time, the burst delay from the mouth to the recorder rose from 35.7 ms to 42.5 ms and the session's `microphone_latency` from 35.1 ms to 42.5 ms. Once settled, the two agreed within 0.1 ms: 30 ms of buffer, 10 ms of packetization and 2.5 ms of Opus lookahead, with no device delay on either side.
