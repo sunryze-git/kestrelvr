@@ -93,11 +93,7 @@ impl Session {
         let heading = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         heading.append(&indicator);
         heading.append(&title);
-        let description = gtk::Label::builder()
-            .xalign(0.0)
-            .wrap(true)
-            .css_classes(["dim-label"])
-            .build();
+        let description = gtk::Label::builder().xalign(0.0).wrap(true).build();
         let pair = gtk::Button::builder()
             .label("Pair a _Headset")
             .use_underline(true)
@@ -172,7 +168,7 @@ fn error_group() -> (adw::PreferencesGroup, adw::ActionRow) {
         .title("Last error")
         .use_markup(false)
         .subtitle_selectable(true)
-        .css_classes(["error"])
+        .css_classes(["property"])
         .build();
     row.add_prefix(&gtk::Image::from_icon_name("dialog-warning-symbolic"));
     let group = adw::PreferencesGroup::new();

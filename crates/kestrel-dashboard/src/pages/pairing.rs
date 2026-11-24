@@ -44,11 +44,7 @@ impl PairingPage {
             .css_classes(["title-1"])
             .accessible_role(gtk::AccessibleRole::Heading)
             .build();
-        let description = gtk::Label::builder()
-            .xalign(0.0)
-            .wrap(true)
-            .css_classes(["dim-label"])
-            .build();
+        let description = gtk::Label::builder().xalign(0.0).wrap(true).build();
         let start = gtk::Button::builder()
             .label("St_art Pairing")
             .use_underline(true)
