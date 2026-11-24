@@ -64,6 +64,7 @@ impl LatencyStrip {
             .row_spacing(6)
             .margin_top(10)
             .homogeneous(true)
+            .can_focus(false)
             .build();
         let mut legend = Vec::new();
         for index in 0..SEGMENT_ALPHA.len() {
@@ -83,13 +84,6 @@ impl LatencyStrip {
             legend_box.insert(&item, -1);
             legend.push(label);
         }
-        // The legend's items are not interactive.
-        let mut child = legend_box.first_child();
-        while let Some(item) = child {
-            item.set_focusable(false);
-            child = item.next_sibling();
-        }
-
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.append(&total);
         root.append(&caption);
