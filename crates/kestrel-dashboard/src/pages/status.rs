@@ -7,7 +7,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use kestrel_dbus::{SessionState, telemetry};
 
-use super::ValueRow;
+use super::{ValueRow, set_description};
 use crate::bridge::{Command, Snapshot};
 use crate::format;
 use crate::latency::LatencyStrip;
@@ -265,9 +265,7 @@ impl StageRow {
         };
         let median = format::milliseconds(median);
         let p99 = format!("p99 {}", format::milliseconds(p99));
-        self.row.upcast_ref::<gtk::Widget>().update_property(&[
-            gtk::accessible::Property::Description(&format!("Median {median}, {p99}")),
-        ]);
+        set_description(&self.row, &format!("Median {median}, {p99}"));
         self.median.set_label(&median);
         self.p99.set_label(&p99);
     }

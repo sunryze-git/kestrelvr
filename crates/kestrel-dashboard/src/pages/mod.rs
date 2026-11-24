@@ -35,9 +35,16 @@ impl ValueRow {
     fn set(&self, text: &str) {
         if self.value.label() != text {
             self.value.set_label(text);
-            self.row
-                .upcast_ref::<gtk::Widget>()
-                .update_property(&[gtk::accessible::Property::Description(text)]);
+            set_description(&self.row, text);
         }
     }
+}
+
+/// Sets the accessible description of `row`. `AdwActionRow` points its
+/// description at its subtitle, and GTK prefers that relation to the
+/// description property, so the relation goes.
+fn set_description(row: &adw::ActionRow, text: &str) {
+    let row = row.upcast_ref::<gtk::Widget>();
+    row.reset_relation(gtk::AccessibleRelation::DescribedBy);
+    row.update_property(&[gtk::accessible::Property::Description(text)]);
 }
