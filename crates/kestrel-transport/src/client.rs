@@ -99,6 +99,11 @@ pub struct ClientConfig {
     /// The server address as the user entered it. The server's key is
     /// stored under it. Defaults to `server` as text.
     pub server_address: String,
+    /// The key of a paired server, when the client found it other than by
+    /// `server_address`, such as by the fingerprint a discovered server
+    /// advertises. Without it, the key stored under `server_address` is
+    /// used.
+    pub server_key: Option<PublicKey>,
     /// Pair with the server on the first connection. The code arrives as
     /// [`ClientEvent::PairingCode`] for the user to type on the PC.
     pub pair: bool,
@@ -131,6 +136,7 @@ impl ClientConfig {
             clock: XrClock::monotonic(),
             keys,
             server_address: server.to_string(),
+            server_key: None,
             pair: false,
         }
     }
@@ -219,7 +225,10 @@ impl Client {
     /// server and [`ClientConfig::pair`] is not set, the UDP socket cannot
     /// be bound, or a thread cannot be started.
     pub fn connect(config: ClientConfig) -> Result<(Self, ClientReceivers), Error> {
-        let stored_key = config.keys.server_key(&config.server_address)?;
+        let stored_key = match config.server_key {
+            Some(key) => Some(key),
+            None => config.keys.server_key(&config.server_address)?,
+        };
         if stored_key.is_none() && !config.pair {
             return Err(Error::NotPaired {
                 address: config.server_address,
