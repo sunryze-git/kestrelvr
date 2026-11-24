@@ -10,13 +10,13 @@
 | `3dbf662` | The queue signal counts only once the one-way delay has stayed more than 10 ms above its least for 70 ms. Before, one group 15 ms above it was enough. |
 | `39d9265` | Before the cut and the growth limit apply, the received rate is scaled up by the share of the allowed rate the server sent. A stream that uses the whole rate is cut to 85% of the received rate as before; a stream the app keeps below it is cut to 85% of its current rate and grows back to the most. |
 | `29edd69` | The encoder takes the most bitrate even when it is within 1/32 of it, and the most send rate maps to exactly the most bitrate. Before, a rate that grew back left the encoder at 48.9 Mbit/s per eye. |
-| this branch | `--bitrate-mode`, `adaptive` or `fixed`, replaces `--adaptive-bitrate`, and `adaptive` is the default. The most parity is 0.5 in adaptive mode and the least, 0.1, in fixed mode. |
+| `14987ef` | `--bitrate-mode`, `adaptive` or `fixed`, replaces `--adaptive-bitrate`, and `adaptive` is the default. The most parity is 0.5 in adaptive mode and the least, 0.1, in fixed mode. |
 
 ## Setup
 
 As in [phase2-frame.md](phase2-frame.md): `hello_xr` on the PC against `kestrel-session` (`RelWithDebInfo`), `kestrel-client --openxr --no-audio --frames 5400` inside SLR4 on the Frame, connected directly over Wi-Fi without the relay, H.265 at 2160x2160 per eye and 90 Hz, 50 Mbit/s per eye, pacing 0.25. The client binary was built from this branch with `cargo xtask frame-build`, named `kestrel-client`. Nobody wore the headset, so SteamVR kept the session `SYNCHRONIZED`, and missing frames (lost in reassembly or not decodable for a missing reference) are counted instead of corrupted refreshes. The Frame was on Wi-Fi 7 at 5745 MHz, 80 MHz wide, -49 to -50 dBm, 648.5 or 720.6 Mbit/s receive PHY rate (`iw dev wlan0 link` before each run).
 
-The Frame runs used a session that also logged each delta of the trend line and each cut at debug level, which the code on this branch does not have. The baseline runs used `3a92b5d`; the final runs used the code of `29edd69` with the `--bitrate-mode` change. Each run started with a 1-minute load average of 0.08 to 3.56 on 16 threads and stayed under 4.3; the session sent 89.7 fps or more in every 5 s window after the first.
+The Frame runs used a session that also logged each delta of the trend line and each cut at debug level, which the code on this branch does not have. The baseline runs used `3a92b5d`; the final runs used the code of `14987ef`. Each run started with a 1-minute load average of 0.08 to 3.56 on 16 threads and stayed under 4.3; the session sent 89.7 fps or more in every 5 s window after the first.
 
 ## Which signal cut the rate on Wi-Fi
 
@@ -53,7 +53,7 @@ Twelve 60 s runs with the changes, 15:58 to 16:13 UTC, fixed and adaptive altern
 
 ## Loopback
 
-`cargo xtask loopback` on all profiles, three 60 s runs with seeds 1 to 3, as in [phase2-transport.md](phase2-transport.md), pacing 0.25, from `29edd69` with the `--bitrate-mode` change. Three configurations: the old defaults (`--bitrate-mode fixed`, parity 0.1), adaptive bitrate with parity fixed at 0.1 (`--max-parity 0.1`), and the new defaults (adaptive bitrate, parity 0.1 to 0.5). Corrupted is the share of display refreshes frozen, means with the least and greatest run; counts add both eyes. Cuts are delay cuts per run with their causes. Load average at the start of each run: 0.22 to 2.16.
+`cargo xtask loopback` on all profiles, three 60 s runs with seeds 1 to 3, as in [phase2-transport.md](phase2-transport.md), pacing 0.25, with the code of `14987ef` (`29edd69-dirty` in the JSON). Three configurations: the old defaults (`--bitrate-mode fixed`, parity 0.1), adaptive bitrate with parity fixed at 0.1 (`--max-parity 0.1`), and the new defaults (adaptive bitrate, parity 0.1 to 0.5). Corrupted is the share of display refreshes frozen, means with the least and greatest run; counts add both eyes. Cuts are delay cuts per run with their causes. Load average at the start of each run: 0.22 to 2.16.
 
 ### Padded frames
 
@@ -111,7 +111,7 @@ Padded `bottleneck` with adaptive bitrate and parity 0.1, three runs each. The `
 | queue above 12 ms for 100 ms | 2.49 (2.36 to 2.64) | 269.3 | 31 | 293 | 11.0, 17.0 | 16.11/26.73 |
 | the same, received rate not scaled | 2.17 (1.86 to 2.51) | 234 | 43 | 401 | 15.7, 12.7 | 15.55/24.70 |
 | queue above 10 ms for 70 ms | 1.69 (1.57 to 1.87) | 182.7 | 29 | 284 | 1.0, 24.0 | 15.70/23.86 |
-| `29edd69` (as the second row of the table above) | 1.81 (1.61 to 2.03) | 195.3 | 16 | 170 | 0, 25 | 15.49/22.60 |
+| `14987ef` (as the second row of the table above) | 1.81 (1.61 to 2.03) | 195.3 | 16 | 170 | 0, 25 | 15.49/22.60 |
 
 The first try, 12 ms for 100 ms, removed every queue cut on the Frame in three runs but let the queue sit higher on the bottleneck, where most frozen refreshes are late frames. Turning the scaling of the received rate off in a temporary build did not bring it back, so the persistence was the cause. 10 ms for 70 ms kept the bottleneck within the old controller's range in one set of three runs and within 0.2 points of its mean in the next, and replayed over the Frame's baseline deltas it cut once in eight runs. [phase2-transport.md](phase2-transport.md) had 1.89% (1.81 to 2.03) for the same profile and settings with the old controller.
 
