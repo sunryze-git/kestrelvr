@@ -107,7 +107,7 @@ nix develop --command build/session/kestrel-session --listen 127.0.0.1:9770 --ud
 nix develop --command target/release/kestrel-client <arguments the relay printed> --headless
 ```
 
-The session names the relay's UDP port to the client, and the client names the relay's other UDP port to the session, so datagrams in both directions pass through the relay. `--both-directions` impairs both; without it, only datagrams from the session are impaired. The relay prints how many datagrams it forwarded and dropped in each direction.
+The session names the relay's UDP port to the client, and the client names the relay's other UDP port to the session, so datagrams in both directions pass through the relay. `--both-directions` impairs both; without it, only datagrams from the session are impaired. The relay prints how many datagrams it forwarded and dropped in each direction. `--stall-ms 170 --stall-period-ms 270` holds every datagram for the first 170 ms of each 270 ms and then releases them at once, like the Wi-Fi stalls in [results/phase1-frame.md](results/phase1-frame.md).
 
 ## Telemetry
 

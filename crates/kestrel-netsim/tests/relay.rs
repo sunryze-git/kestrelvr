@@ -2,7 +2,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
-use kestrel_netsim::{BurstLoss, Impairment, TcpProxy, UdpProxy};
+use kestrel_netsim::{BurstLoss, Impairment, Stall, TcpProxy, UdpProxy};
 
 const TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -136,6 +136,41 @@ fn delay_and_jitter_hold_datagrams_back() {
             "took {elapsed:?}"
         );
     }
+}
+
+#[test]
+fn a_stall_releases_held_datagrams_together_and_in_order() {
+    let pair = pair(6);
+    pair.proxy.set_downstream(Impairment {
+        stall: Some(Stall {
+            period: Duration::from_secs(60),
+            length: Duration::from_millis(100),
+        }),
+        ..Impairment::default()
+    });
+    let stalled = Instant::now();
+    for n in 0_u32..50 {
+        pair.server
+            .send_to(&n.to_le_bytes(), pair.proxy.server_side())
+            .expect("send");
+    }
+    let mut buf = [0; 4];
+    for n in 0_u32..50 {
+        pair.client.recv(&mut buf).expect("arrives");
+        assert_eq!(u32::from_le_bytes(buf), n);
+    }
+    let elapsed = stalled.elapsed();
+    assert!(
+        (Duration::from_millis(100)..Duration::from_millis(150)).contains(&elapsed),
+        "took {elapsed:?}"
+    );
+    // After the stall the link is clear until the next period.
+    let sent = Instant::now();
+    pair.server
+        .send_to(b"next", pair.proxy.server_side())
+        .expect("send");
+    pair.client.recv(&mut buf).expect("arrives");
+    assert!(sent.elapsed() < Duration::from_millis(50));
 }
 
 #[test]

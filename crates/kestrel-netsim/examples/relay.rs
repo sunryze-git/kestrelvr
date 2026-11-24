@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use kestrel_netsim::{BurstLoss, Impairment, TcpProxy, UdpProxy};
+use kestrel_netsim::{BurstLoss, Impairment, Stall, TcpProxy, UdpProxy};
 
 #[derive(Parser)]
 struct Args {
@@ -37,6 +37,13 @@ struct Args {
     /// Largest extra random delay, in milliseconds.
     #[arg(long, default_value_t = 0)]
     jitter_ms: u64,
+    /// Hold every datagram for this many milliseconds at the start of each
+    /// stall period, then release them at once.
+    #[arg(long, default_value_t = 0, requires = "stall_period_ms")]
+    stall_ms: u64,
+    /// Milliseconds from the start of one stall to the next.
+    #[arg(long, requires = "stall_ms")]
+    stall_period_ms: Option<u64>,
     /// Impair datagrams from the client to the server as well.
     #[arg(long)]
     both_directions: bool,
@@ -64,6 +71,10 @@ impl Args {
             burst,
             delay: Duration::from_millis(self.delay_ms),
             jitter: Duration::from_millis(self.jitter_ms),
+            stall: self.stall_period_ms.map(|period_ms| Stall {
+                period: Duration::from_millis(period_ms),
+                length: Duration::from_millis(self.stall_ms),
+            }),
         }
     }
 }
