@@ -20,6 +20,7 @@ pub struct StatusPage {
     error: (adw::PreferencesGroup, adw::ActionRow),
     latency: Latency,
     stats: Vec<StatGroup>,
+    stream_settings: StreamSettings,
     pc: Pc,
 }
 
@@ -29,6 +30,7 @@ impl StatusPage {
         let error = error_group();
         let latency = Latency::new();
         let stats = stat_groups();
+        let stream_settings = StreamSettings::new();
         let pc = Pc::new(context);
         let page = adw::PreferencesPage::new();
         page.add(&session.group);
@@ -37,6 +39,7 @@ impl StatusPage {
         for stats in &stats {
             page.add(&stats.group);
         }
+        page.add(&stream_settings.group);
         page.add(&pc.group);
         Rc::new(Self {
             page,
@@ -44,6 +47,7 @@ impl StatusPage {
             error,
             latency,
             stats,
+            stream_settings,
             pc,
         })
     }
@@ -61,6 +65,7 @@ impl StatusPage {
         for stats in &self.stats {
             stats.update(&snapshot.telemetry);
         }
+        self.stream_settings.update(&snapshot.stream_settings);
         self.pc.update(snapshot);
     }
 }
@@ -351,6 +356,55 @@ impl StatGroup {
             }
         }
         self.group.set_visible(shown);
+    }
+}
+
+/// The settings the stream runs with, shown while a headset streams.
+#[derive(Debug)]
+struct StreamSettings {
+    group: adw::PreferencesGroup,
+    rows: Vec<(&'static str, ValueRow)>,
+}
+
+impl StreamSettings {
+    const TITLES: [&str; 6] = [
+        "Codec",
+        "Eye size",
+        "Refresh rate",
+        "Bitrate",
+        "Pacing",
+        "Parity",
+    ];
+
+    fn new() -> Self {
+        let group = adw::PreferencesGroup::builder()
+            .title("Stream Settings")
+            .description("The headset can change these during the stream.")
+            .build();
+        let rows = Self::TITLES
+            .into_iter()
+            .map(|title| {
+                let row = ValueRow::new(title);
+                group.add(&row.row);
+                (title, row)
+            })
+            .collect();
+        Self { group, rows }
+    }
+
+    fn update(&self, values: &HashMap<String, String>) {
+        let shown = format::stream_settings(values);
+        for (title, row) in &self.rows {
+            let value = shown
+                .iter()
+                .find(|(shown_title, _)| shown_title == title)
+                .map(|(_, value)| value);
+            row.row.set_visible(value.is_some());
+            if let Some(value) = value {
+                row.set(value);
+            }
+        }
+        self.group.set_visible(!shown.is_empty());
     }
 }
 

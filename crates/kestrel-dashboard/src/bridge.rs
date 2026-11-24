@@ -37,6 +37,7 @@ pub struct Snapshot {
     pub devices: Vec<Device>,
     pub settings: BTreeMap<String, String>,
     pub telemetry: HashMap<String, f64>,
+    pub stream_settings: HashMap<String, String>,
 }
 
 /// What the worker tells the UI.
@@ -256,6 +257,7 @@ async fn read_snapshot(server: &ServerProxy<'_>) -> zbus::Result<Snapshot> {
         devices: server.devices().await?,
         settings: server.settings().await?.into_iter().collect(),
         telemetry: server.telemetry().await?,
+        stream_settings: server.stream_settings().await?,
     })
 }
 
@@ -271,6 +273,7 @@ async fn update(server: &ServerProxy<'_>, snapshot: &mut Snapshot, name: &str) -
         "Devices" => snapshot.devices = server.devices().await?,
         "Settings" => snapshot.settings = server.settings().await?.into_iter().collect(),
         "Telemetry" => snapshot.telemetry = server.telemetry().await?,
+        "StreamSettings" => snapshot.stream_settings = server.stream_settings().await?,
         _ => {}
     }
     Ok(())
