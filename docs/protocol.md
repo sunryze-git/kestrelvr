@@ -253,10 +253,10 @@ After `SessionAccept`, the server sends `Settings` with every field set. Packet 
 | 1 | codec, from the table in 4.5 | `u8` |
 | 2 | per-eye stream size | `view_size` |
 | 3 | display refresh rate, millihertz | `u32` |
-| 4 | bitrate in bit/s: fixed, or the upper bound when adaptive | `u64` |
+| 4 | bitrate of each video stream in bit/s: fixed, or the upper bound when adaptive | `u64` |
 | 5 | bitrate mode: 0 fixed, 1 adaptive | `u8` |
 
-The server is authoritative. `Settings` states what is in effect; the codec is always one from the `Welcome` codec set. The client sends `SettingsRequest` when the user changes a setting on the headset, and the server answers with `Settings` showing what it applied, which may differ from the request.
+The server is authoritative. `Settings` states what is in effect; the codec is always one from the `Welcome` codec set. In adaptive mode the server sets each stream's bitrate below the bound from the client's feedback (section 7) and sends no `Settings` for those changes. The client sends `SettingsRequest` when the user changes a setting on the headset, and the server answers with `Settings` showing what it applied, which may differ from the request.
 
 ### 4.10 Keepalive
 
@@ -339,7 +339,7 @@ Ids `0x10` to `0x1f` are media streams and use the shard header. Ids `0x20` to `
 | 26 | `H - 26` | extension, skipped |
 | `H` | rest | shard payload |
 
-Shards `0` to `k - 1` of a block are data shards and `k` to `k + m - 1` are parity shards. A datagram with `k = 0` or a shard index of `k + m` or more is dropped. Without FEC, `m` is 0.
+Shards `0` to `k - 1` of a block are data shards and `k` to `k + m - 1` are parity shards. A datagram with `k = 0` or a shard index of `k + m` or more is dropped. Without FEC, `m` is 0. The server chooses `m` for each block, so it may differ between blocks and frames.
 
 From version 1.1, the server sends the shards of a frame in order: block by block, and within a block by shard index. Each therefore has a higher packet counter than the shards before it. A shard that has not arrived when a later shard of the same frame has is lost, unless the network reorders datagrams. A client that has seen datagrams arrive out of counter order allows for that reordering before it counts such a shard as lost. It relies on the order only when the server's version is 1.1 or later.
 
@@ -499,7 +499,7 @@ Loss report:
 
 Bit `j` of bitmap byte `i`, least significant bit first, is set if packet counter `highest - 1 - (8i + j)` was received. The client picks `n` to cover the packets since its previous report.
 
-Receive times: `n` entries of packet counter `u64` and client receive time `_us`, for a sample of datagrams. The server uses them with the send timestamps for delay-gradient congestion control. Loss report and receive times have variable length, so they cannot grow; the receive times length must be a multiple of 12.
+Receive times: `n` entries of packet counter `u64` and client receive time `_us`, for a sample of datagrams. The server uses them with the send timestamps for delay-gradient congestion control, so the sample should cover every frame; `kestrel-transport` reports every fourth media datagram, timed when the socket returned it. Loss report and receive times have variable length, so they cannot grow; the receive times length must be a multiple of 12.
 
 Frame times record when one frame passed each client stage. A time of 0 means the frame did not reach that stage.
 

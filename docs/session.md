@@ -116,7 +116,12 @@ libpipewire finds the PipeWire socket in `$XDG_RUNTIME_DIR`. A session started w
 | `--udp-port PORT` | `KESTREL_UDP_PORT` | UDP port to bind instead of a free one. |
 | `--advertise-udp-port PORT` | `KESTREL_ADVERTISE_UDP_PORT` | Name this UDP port to headsets instead of the bound one, for port forwarding or relays. |
 | `--pair` | | Accept one pairing request and read its code from standard input. |
-| `--pad-frames` | `KESTREL_PAD_FRAMES` | Pad every frame with a filler data NAL unit to the bitrate's share of one frame, 69,444 bytes at 50 Mbit/s and 90 Hz, as RADV's CBR does before `kestrel-encode` removes it ([encode.md](encode.md)). `hello_xr` frames are about 6 KB at 2160x2160, while Beat Saber's averaged up to 79 KB over 5 s ([results/phase1-beatsaber.md](results/phase1-beatsaber.md)), and the number of shards per frame decides what loss and FEC do to it. Frames already larger, such as keyframes, are left as they are. |
+| `--bitrate MBIT` | `KESTREL_BITRATE` | Each eye's bitrate in Mbit/s (default 50), or with `--adaptive-bitrate` the most the congestion controller allows. |
+| `--adaptive-bitrate` | `KESTREL_ADAPTIVE_BITRATE` | Set each eye's encoder to the bitrate the congestion controller allows, between `--min-bitrate` and `--bitrate` ([architecture.md](architecture.md) section 6). Off by default until the controller has been measured on Wi-Fi. |
+| `--min-bitrate MBIT` | `KESTREL_MIN_BITRATE` | Each eye's least bitrate in Mbit/s with `--adaptive-bitrate` (default 10). |
+| `--pacing SHARE` | `KESTREL_PACING` | Share of the frame interval, 0 to 1, over which a frame of the bitrate's per-frame size is sent. A smaller frame takes proportionally less time and a larger one, such as a keyframe, the same time. 0, the default until pacing has been measured, sends each frame at once. The encoder thread sends its eye's frame, so its encode time plus the spread must stay under the frame interval, or the next frame starts late. |
+| `--min-parity RATIO`, `--max-parity RATIO` | `KESTREL_MIN_PARITY`, `KESTREL_MAX_PARITY` | Least and most parity shards per data shard. Between them each block gets the parity the loss the headset reports calls for; equal values fix it. Both are 0.1 by default until adaptive parity has been measured. |
+| `--pad-frames` | `KESTREL_PAD_FRAMES` | Pad every frame with a filler data NAL unit to the encoder bitrate's share of one frame, 69,444 bytes at 50 Mbit/s and 90 Hz, as RADV's CBR does before `kestrel-encode` removes it ([encode.md](encode.md)). `hello_xr` frames are about 6 KB at 2160x2160, while Beat Saber's averaged up to 79 KB over 5 s ([results/phase1-beatsaber.md](results/phase1-beatsaber.md)), and the number of shards per frame decides what loss and FEC do to it. Frames already larger, such as keyframes, are left as they are. |
 | | `KESTREL_CONFIG_DIR` | Key store directory instead of `$XDG_CONFIG_HOME/kestrelvr`. Session and client may share one, since their files differ. |
 
 ### Impaired links
@@ -151,6 +156,8 @@ Every 5 s the session logs p50 and p99 in milliseconds of each stage, frames per
 
 `audio_packets` counts the audio packets sent in the window. Client times are converted with the clock sync offset. Windows without frames or audio are not logged.
 
+A second line, `stream rate`, follows each window: `bitrate_mbit_per_s`, each eye's encoder bitrate averaged over the window's frames; `send_mbit_per_s`, the send rate the congestion controller allows, headers and parity included; `received_mbit_per_s`, the rate the client received over the last 0.5 s; `loss_percent`, the share of the server's datagrams lost over the last second; `parity`, the parity ratio of a frame of the bitrate's size at that loss; and `decreases`, how often the delay gradient has lowered the send rate in this connection. The controller runs in fixed bitrate mode too, but only `--adaptive-bitrate` applies its rate.
+
 ## Measurements
 
 One run on an RX 9070 XT (RADV, Mesa 26.3.1): `hello_xr` against the session, and `kestrel-client --headless --motion --frames 2700` on the same machine, paired beforehand, which turns the head so that every frame changes. Each eye has 2701 frame records: 2699 presented and 2 superseded at startup. The session's second 5 s window:
@@ -180,7 +187,7 @@ One 30 s run: `hello_xr` against the session, and `kestrel-client --headless --m
 
 - A second encode queue where the hardware has one is used, but on RADV both eyes share one, which costs about 1.5 ms per frame.
 - Only the first projection layer is streamed. Other layers, views that do not fill their swapchain image, and swapchains of another size are dropped with a warning logged once. There is no layer squashing, foveation or compute pass of KestrelVR's own.
-- `SettingsRequested` and bitrate changes while streaming.
+- `SettingsRequested`.
 - The controllers have no `XR_EXT_palm_pose` or grip surface pose.
 - After `Error::Timeout` the encoder's GPU work may still read the image, but `layer_commit` releases it anyway.
 - The sink is not made the default output while a headset streams ([audio.md](audio.md#pipewire)), and there is no microphone source.
