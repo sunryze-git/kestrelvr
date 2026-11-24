@@ -6,9 +6,10 @@ use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use kestrel_decode::v4l2::{DRM_FORMAT_NV12, V4l2Decoder, V4l2Options};
+use kestrel_decode::v4l2::{V4l2Decoder, V4l2Options};
 use kestrel_decode::{
-    AccessUnit, Codec, DecodeError, DecodedFrame, Decoder, Dmabuf, DmabufPlane, FrameStorage,
+    AccessUnit, Codec, DRM_FORMAT_NV12, DecodeError, DecodedFrame, Decoder, Dmabuf, DmabufPlane,
+    FrameStorage,
 };
 use nix::sys::mman::{MapFlags, ProtFlags, mmap, munmap};
 use nix::unistd::{Whence, lseek};

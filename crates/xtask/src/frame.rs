@@ -28,37 +28,18 @@ const PACKAGES: [(&str, &str); 2] = [
 
 pub fn build() -> Result<()> {
     let target_dir = target_dir();
-    let sysroot = sysroot(&target_dir)?;
-    let sysroot = sysroot
-        .to_str()
-        .context("the sysroot path is not valid UTF-8")?;
-
-    let link_args = [
-        "--target=aarch64-linux-gnu".to_owned(),
-        format!("--sysroot={sysroot}"),
-        "-fuse-ld=lld".to_owned(),
-        // Nixpkgs patches clang to leave out the default dynamic linker.
-        "-Wl,--dynamic-linker=/lib/ld-linux-aarch64.so.1".to_owned(),
-    ];
-    let rustflags = link_args
-        .map(|arg| format!("-Clink-arg={arg}"))
-        .join("\x1f");
-
-    let mut cargo = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
-    // The default features include the client's FFmpeg decoder, and the Steam Linux Runtime
-    // has no FFmpeg.
-    cargo
-        .args([
-            "build",
-            "--release",
-            "--no-default-features",
-            "--target",
-            TARGET,
-        ])
-        .env("CARGO_ENCODED_RUSTFLAGS", rustflags);
-    if env::var_os(LINKER_VAR).is_none() {
-        cargo.env(LINKER_VAR, "clang");
-    }
+    let mut cargo = cargo(&target_dir)?;
+    // The client decodes with the Frame's V4L2 decoder. Its default FFmpeg decoder is left out,
+    // since the Steam Linux Runtime has no FFmpeg.
+    cargo.args([
+        "build",
+        "--release",
+        "--no-default-features",
+        "--features",
+        "kestrel-client-linux/v4l2",
+        "--target",
+        TARGET,
+    ]);
     for (package, _) in PACKAGES {
         cargo.args(["--package", package]);
     }
@@ -75,6 +56,52 @@ pub fn build() -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Builds the unit tests of `kestrel-client` with its OpenXR renderer, whose
+/// ignored tests include one that needs the Frame's decoder. Cargo prints the
+/// path of the test binary.
+pub fn build_tests() -> Result<()> {
+    let mut cargo = cargo(&target_dir())?;
+    cargo.args([
+        "test",
+        "--release",
+        "--no-run",
+        "--package",
+        "kestrel-client",
+        "--features",
+        "openxr",
+        "--lib",
+        "--target",
+        TARGET,
+    ]);
+    run(&mut cargo)
+}
+
+/// A cargo command that links against the SDK sysroot.
+fn cargo(target_dir: &Path) -> Result<Command> {
+    let sysroot = sysroot(target_dir)?;
+    let sysroot = sysroot
+        .to_str()
+        .context("the sysroot path is not valid UTF-8")?;
+
+    let link_args = [
+        "--target=aarch64-linux-gnu".to_owned(),
+        format!("--sysroot={sysroot}"),
+        "-fuse-ld=lld".to_owned(),
+        // Nixpkgs patches clang to leave out the default dynamic linker.
+        "-Wl,--dynamic-linker=/lib/ld-linux-aarch64.so.1".to_owned(),
+    ];
+    let rustflags = link_args
+        .map(|arg| format!("-Clink-arg={arg}"))
+        .join("\x1f");
+
+    let mut cargo = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    cargo.env("CARGO_ENCODED_RUSTFLAGS", rustflags);
+    if env::var_os(LINKER_VAR).is_none() {
+        cargo.env(LINKER_VAR, "clang");
+    }
+    Ok(cargo)
 }
 
 fn target_dir() -> PathBuf {

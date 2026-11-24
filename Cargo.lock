@@ -1279,6 +1279,7 @@ dependencies = [
  "kestrel-netsim",
  "kestrel-proto",
  "kestrel-transport",
+ "nix",
  "openxr",
  "tempfile",
  "thiserror 2.0.21",

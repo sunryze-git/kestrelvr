@@ -2,18 +2,22 @@
 //!
 //! Each eye's picture lives in a `G8_B8R8_2PLANE_420_UNORM` image that the
 //! fragment shader samples through a `VkSamplerYcbcrConversion`. Frames in
-//! system memory, from the `ffmpeg` decoder, are copied into it through a
-//! staging buffer. A frame is drawn with one submission that the CPU waits
-//! for, so every buffer and image can be reused right after.
+//! system memory, from the `ffmpeg` decoder, are copied into an image of the
+//! renderer's through a staging buffer. Frames in dmabufs, from the `v4l2`
+//! decoder, are sampled where the decoder wrote them ([`Imports`]). A frame is
+//! drawn with one submission that the CPU waits for, so every buffer and
+//! image can be reused, and every dmabuf handed back to its decoder, right
+//! after.
 
 use std::io::Cursor;
 use std::ptr::NonNull;
 use std::time::Duration;
 
 use ash::vk::{self, TaggedStructure as _};
-use kestrel_decode::{DecodedFrame, FrameStorage, Nv12Planes};
+use kestrel_decode::{DRM_FORMAT_MOD_LINEAR, DecodedFrame, FrameStorage, Nv12Planes};
 
 use super::gpu::Gpu;
+use super::import::{self, Imports};
 use super::sink::EyeImage;
 use super::{Call as _, Error};
 
@@ -26,7 +30,7 @@ use super::{Call as _, Error};
 const VERTEX_SHADER: &[u8] = include_bytes!("shaders/eye.vert.spv");
 const FRAGMENT_SHADER: &[u8] = include_bytes!("shaders/eye.frag.spv");
 
-const PICTURE_FORMAT: vk::Format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
+pub(crate) const PICTURE_FORMAT: vk::Format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
 
 /// How long a frame's GPU work may take before the renderer gives up.
 const GPU_TIMEOUT: Duration = Duration::from_secs(1);
@@ -68,6 +72,20 @@ pub(crate) struct Renderer {
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     textures: [Option<Texture>; 2],
+    /// Whether an eye's descriptor set points at its texture's view.
+    texture_bound: [bool; 2],
+    /// `None` where the GPU cannot import dmabufs.
+    imports: Option<Imports>,
+}
+
+/// Where an eye's picture is sampled from in a draw.
+#[derive(Debug, Clone, Copy)]
+enum Source {
+    /// The eye's texture, after copying the staged picture into it if
+    /// `copy` is set.
+    Texture { copy: bool },
+    /// An imported dmabuf, by its index in [`Imports`].
+    Dmabuf(usize),
 }
 
 /// One eye's picture on the GPU and the staging buffer it is copied through.
@@ -111,6 +129,8 @@ impl Renderer {
             pipeline_layout: vk::PipelineLayout::null(),
             pipeline: vk::Pipeline::null(),
             textures: [None, None],
+            texture_bound: [false; 2],
+            imports: None,
         };
         // On failure, dropping `renderer` destroys what was created.
         renderer.create(gpu)?;
@@ -136,7 +156,8 @@ impl Renderer {
         self.fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
             .call("vkCreateFence")?;
 
-        let (chroma_offset, filter) = picture_sampling(gpu)?;
+        let sampling = picture_sampling(gpu)?;
+        let (chroma_offset, filter) = (sampling.chroma_offset, sampling.filter);
         let conversion_info = vk::SamplerYcbcrConversionCreateInfo::default()
             .format(PICTURE_FORMAT)
             .ycbcr_model(vk::SamplerYcbcrModelConversion::YCBCR_709)
@@ -147,6 +168,9 @@ impl Renderer {
         // SAFETY: `conversion_info` is valid and the device enables samplerYcbcrConversion.
         self.conversion = unsafe { device.create_sampler_ycbcr_conversion(&conversion_info, None) }
             .call("vkCreateSamplerYcbcrConversion")?;
+        if gpu.imports_dmabufs {
+            self.imports = Some(Imports::new(gpu, self.conversion, sampling.features));
+        }
         let mut conversion = vk::SamplerYcbcrConversionInfo::default().conversion(self.conversion);
         let sampler_info = vk::SamplerCreateInfo::default()
             .mag_filter(filter)
@@ -282,13 +306,12 @@ impl Renderer {
     ) -> Result<Option<[EyeImage; 2]>, Error> {
         // Everything that can fail on the host happens before recording, so a
         // failure never leaves the command buffer recording.
-        let mut copies = [false; 2];
+        let mut sources = [None; 2];
         for (eye, picture) in pictures.iter().enumerate() {
             if let Some(picture) = picture {
-                copies[eye] = self.stage(eye, *picture)?;
+                sources[eye] = Some(self.prepare(eye, *picture)?);
             }
         }
-        let shown = [0, 1].map(|eye| pictures[eye].is_some() && self.textures[eye].is_some());
         let read_backs = if read_back {
             Some(self.read_back_buffers(targets)?)
         } else {
@@ -296,8 +319,16 @@ impl Renderer {
         };
 
         let drawn = self
-            .record(copies, shown, targets, read_backs.as_ref())
+            .record(sources, targets, read_backs.as_ref())
             .and_then(|()| self.submit_and_wait());
+        if drawn.is_ok()
+            && let Some(imports) = &mut self.imports
+        {
+            imports.finish_draw(sources.into_iter().filter_map(|source| match source {
+                Some(Source::Dmabuf(index)) => Some(index),
+                _ => None,
+            }));
+        }
         let images = read_backs.map(|buffers| {
             let images = drawn.as_ref().ok().map(|()| {
                 buffers
@@ -315,32 +346,45 @@ impl Renderer {
 
     fn record(
         &self,
-        copies: [bool; 2],
-        shown: [bool; 2],
+        sources: [Option<Source>; 2],
         targets: [Target; 2],
         read_backs: Option<&[ReadBack; 2]>,
     ) -> Result<(), Error> {
         let device = &self.device;
+        let command_buffer = self.command_buffer;
         let begin_info = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         // SAFETY: the previous submission finished, so the buffer is not in use.
-        unsafe { device.begin_command_buffer(self.command_buffer, &begin_info) }
+        unsafe { device.begin_command_buffer(command_buffer, &begin_info) }
             .call("vkBeginCommandBuffer")?;
-        for (texture, copy) in self.textures.iter().zip(copies) {
-            if let (Some(texture), true) = (texture, copy) {
-                // SAFETY: the command buffer is recording and the GPU is idle.
-                unsafe { texture.record_copy(device, self.command_buffer) };
+        for (eye, source) in sources.iter().enumerate() {
+            match (source, &self.textures[eye], &self.imports) {
+                (Some(Source::Texture { copy: true }), Some(texture), _) => {
+                    // SAFETY: the command buffer is recording and the GPU is idle.
+                    unsafe { texture.record_copy(device, command_buffer) };
+                }
+                (Some(Source::Dmabuf(index)), _, Some(imports)) => {
+                    // SAFETY: the command buffer is recording on the renderer's queue.
+                    unsafe { imports.record_acquire(command_buffer, *index) };
+                }
+                _ => {}
             }
         }
         for (eye, target) in targets.iter().enumerate() {
-            self.record_draw(eye, *target, shown[eye]);
+            self.record_draw(eye, *target, sources[eye].is_some());
+        }
+        for source in sources {
+            if let (Some(Source::Dmabuf(index)), Some(imports)) = (source, &self.imports) {
+                // SAFETY: the command buffer is recording, after the acquire and the draws.
+                unsafe { imports.record_release(command_buffer, index) };
+            }
         }
         for (buffer, target) in read_backs.into_iter().flatten().zip(targets) {
             // SAFETY: the command buffer is recording, after the draws.
-            unsafe { buffer.record_copy(device, self.command_buffer, target) };
+            unsafe { buffer.record_copy(device, command_buffer, target) };
         }
         // SAFETY: the command buffer is recording.
-        unsafe { device.end_command_buffer(self.command_buffer) }.call("vkEndCommandBuffer")
+        unsafe { device.end_command_buffer(command_buffer) }.call("vkEndCommandBuffer")
     }
 
     fn submit_and_wait(&self) -> Result<(), Error> {
@@ -366,16 +410,67 @@ impl Renderer {
         }
     }
 
-    /// Copies `picture` into the eye's staging buffer if it differs from the
+    /// Makes `picture` ready to sample for `eye` and points the eye's
+    /// descriptor set at it.
+    fn prepare(&mut self, eye: usize, picture: Picture<'_>) -> Result<Source, Error> {
+        let frame = picture.frame;
+        match &frame.storage {
+            FrameStorage::Cpu(planes) => {
+                let copy = self.stage(eye, picture, planes)?;
+                if !self.texture_bound[eye] {
+                    let view = self.textures[eye]
+                        .as_ref()
+                        .expect("staging creates the texture")
+                        .view;
+                    self.write_descriptor(eye, view);
+                    self.texture_bound[eye] = true;
+                }
+                Ok(Source::Texture { copy })
+            }
+            FrameStorage::Dmabuf(dmabuf) => {
+                let imports = self.imports.as_mut().ok_or_else(|| {
+                    Error::Unsupported(
+                        "the headset GPU cannot sample decoded dmabufs; it lacks one of \
+                         VK_KHR_external_memory_fd, VK_EXT_external_memory_dma_buf, \
+                         VK_EXT_image_drm_format_modifier and VK_EXT_queue_family_foreign"
+                            .to_owned(),
+                    )
+                })?;
+                let index = imports.import(frame, dmabuf)?;
+                let view = imports.view(index);
+                self.write_descriptor(eye, view);
+                self.texture_bound[eye] = false;
+                Ok(Source::Dmabuf(index))
+            }
+            _ => Err(Error::Unsupported(
+                "the OpenXR renderer shows frames in system memory or dmabufs".to_owned(),
+            )),
+        }
+    }
+
+    fn write_descriptor(&self, eye: usize, view: vk::ImageView) {
+        let image_info = [vk::DescriptorImageInfo::default()
+            .image_view(view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let write = vk::WriteDescriptorSet::default()
+            .dst_set(self.sets[eye])
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&image_info);
+        // SAFETY: no submitted command buffer uses the set; each draw waits for the GPU.
+        unsafe { self.device.update_descriptor_sets(&[write], &[]) };
+    }
+
+    /// Copies `planes` into the eye's staging buffer if they differ from the
     /// picture in the eye's texture, creating the texture at the picture's
     /// size. Returns whether the copy into the texture must be recorded.
-    fn stage(&mut self, eye: usize, picture: Picture<'_>) -> Result<bool, Error> {
+    fn stage(
+        &mut self,
+        eye: usize,
+        picture: Picture<'_>,
+        planes: &Nv12Planes,
+    ) -> Result<bool, Error> {
         let frame = picture.frame;
-        let FrameStorage::Cpu(planes) = &frame.storage else {
-            return Err(Error::Unsupported(
-                "the OpenXR renderer only shows frames decoded into system memory".to_owned(),
-            ));
-        };
         let extent = vk::Extent2D {
             width: frame.width,
             height: frame.height,
@@ -394,18 +489,8 @@ impl Renderer {
             if let Some(old) = self.textures[eye].take() {
                 old.destroy(&self.device);
             }
-            let texture = Texture::new(self, extent, staging_len)?;
-            let image_info = [vk::DescriptorImageInfo::default()
-                .image_view(texture.view)
-                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-            let write = vk::WriteDescriptorSet::default()
-                .dst_set(self.sets[eye])
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&image_info);
-            // SAFETY: no submitted command buffer uses the set; each draw waits for the GPU.
-            unsafe { self.device.update_descriptor_sets(&[write], &[]) };
-            self.textures[eye] = Some(texture);
+            self.textures[eye] = Some(Texture::new(self, extent, staging_len)?);
+            self.texture_bound[eye] = false;
         }
         let texture = self.textures[eye]
             .as_mut()
@@ -591,6 +676,8 @@ impl Drop for Renderer {
         for texture in self.textures.iter_mut().filter_map(Option::take) {
             texture.destroy(device);
         }
+        // The imported images use the conversion destroyed below.
+        self.imports = None;
         // SAFETY: every draw waits for its submission, so the GPU uses none of these objects.
         // Null handles are ignored.
         unsafe {
@@ -934,33 +1021,46 @@ pub(crate) const TARGET_FORMATS: [vk::Format; 4] = [
     vk::Format::B8G8R8A8_UNORM,
 ];
 
+/// How pictures are sampled.
+struct Sampling {
+    chroma_offset: vk::ChromaLocation,
+    filter: vk::Filter,
+    /// The format features this needs of every sampled image.
+    features: vk::FormatFeatureFlags,
+}
+
 /// The chroma sample position and filter the GPU supports for the picture
-/// format. The encoder averages each 2x2 block, so its chroma sits at the
-/// midpoint; cosited samples shift chroma by a quarter pixel.
-fn picture_sampling(gpu: &Gpu) -> Result<(vk::ChromaLocation, vk::Filter), Error> {
+/// format, in optimal tiling and, where it imports dmabufs, in the linear
+/// layout the `v4l2` decoder outputs. The encoder averages each 2x2 block,
+/// so its chroma sits at the midpoint; cosited samples shift chroma by a
+/// quarter pixel.
+fn picture_sampling(gpu: &Gpu) -> Result<Sampling, Error> {
     // SAFETY: `physical_device` belongs to `instance`.
-    let features = unsafe {
+    let optimal = unsafe {
         gpu.instance
             .get_physical_device_format_properties(gpu.physical_device, PICTURE_FORMAT)
     }
     .optimal_tiling_features;
     let required = vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::TRANSFER_DST;
+    let linear = gpu
+        .imports_dmabufs
+        .then(|| linear_modifier_features(gpu))
+        .flatten();
+    let features = optimal & linear.unwrap_or(optimal);
     let chroma_offset = if features.contains(vk::FormatFeatureFlags::MIDPOINT_CHROMA_SAMPLES) {
         vk::ChromaLocation::MIDPOINT
     } else if features.contains(vk::FormatFeatureFlags::COSITED_CHROMA_SAMPLES) {
         vk::ChromaLocation::COSITED_EVEN
     } else {
-        vk::ChromaLocation::default()
-    };
-    if !features.contains(required)
-        || !features.intersects(
-            vk::FormatFeatureFlags::MIDPOINT_CHROMA_SAMPLES
-                | vk::FormatFeatureFlags::COSITED_CHROMA_SAMPLES,
-        )
-    {
         return Err(Error::Unsupported(format!(
             "the headset GPU cannot sample NV12 images through a Y'CbCr conversion (format \
-             features {features:?})"
+             features {optimal:?}, linear {linear:?})"
+        )));
+    };
+    if !optimal.contains(required) {
+        return Err(Error::Unsupported(format!(
+            "the headset GPU cannot copy into and sample NV12 images (format features \
+             {optimal:?})"
         )));
     }
     let filter = if features
@@ -970,20 +1070,61 @@ fn picture_sampling(gpu: &Gpu) -> Result<(vk::ChromaLocation, vk::Filter), Error
     } else {
         vk::Filter::NEAREST
     };
-    Ok((chroma_offset, filter))
+    let mut needed = vk::FormatFeatureFlags::SAMPLED_IMAGE
+        | if chroma_offset == vk::ChromaLocation::MIDPOINT {
+            vk::FormatFeatureFlags::MIDPOINT_CHROMA_SAMPLES
+        } else {
+            vk::FormatFeatureFlags::COSITED_CHROMA_SAMPLES
+        };
+    if filter == vk::Filter::LINEAR {
+        needed |= vk::FormatFeatureFlags::SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER;
+    }
+    Ok(Sampling {
+        chroma_offset,
+        filter,
+        features: needed,
+    })
+}
+
+/// The picture format's features with `DRM_FORMAT_MOD_LINEAR`, if the GPU
+/// lists that modifier for it.
+fn linear_modifier_features(gpu: &Gpu) -> Option<vk::FormatFeatureFlags> {
+    import::modifier_properties(&gpu.instance, gpu.physical_device)
+        .into_iter()
+        .find(|properties| properties.drm_format_modifier == DRM_FORMAT_MOD_LINEAR)
+        .map(|properties| properties.drm_format_modifier_tiling_features)
 }
 
 /// How many descriptors the implementation uses for one combined image
 /// sampler of the picture format; descriptor pools must count them all.
 fn combined_image_sampler_descriptor_count(gpu: &Gpu) -> Result<u32, Error> {
-    let format_info = vk::PhysicalDeviceImageFormatInfo2::default()
+    let optimal = image_sampler_descriptor_count(gpu, None)?;
+    if !gpu.imports_dmabufs {
+        return Ok(optimal);
+    }
+    // The linear layout may be missing, which the first import reports.
+    let linear = image_sampler_descriptor_count(gpu, Some(DRM_FORMAT_MOD_LINEAR)).unwrap_or(1);
+    Ok(optimal.max(linear))
+}
+
+/// The descriptor count for optimal tiling, or for `modifier`.
+fn image_sampler_descriptor_count(gpu: &Gpu, modifier: Option<u64>) -> Result<u32, Error> {
+    let mut modifier_info = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
+        .drm_format_modifier(modifier.unwrap_or_default())
+        .sharing_mode(vk::SharingMode::EXCLUSIVE);
+    let mut format_info = vk::PhysicalDeviceImageFormatInfo2::default()
         .format(PICTURE_FORMAT)
         .ty(vk::ImageType::TYPE_2D)
         .tiling(vk::ImageTiling::OPTIMAL)
-        .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST);
+        .usage(vk::ImageUsageFlags::SAMPLED);
+    if modifier.is_some() {
+        format_info = format_info
+            .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+            .push(&mut modifier_info);
+    }
     let mut ycbcr = vk::SamplerYcbcrConversionImageFormatProperties::default();
     let mut properties = vk::ImageFormatProperties2::default().push(&mut ycbcr);
-    // SAFETY: the structures are valid for writing.
+    // SAFETY: the structures are valid for reading and writing.
     unsafe {
         gpu.instance.get_physical_device_image_format_properties2(
             gpu.physical_device,
@@ -1050,8 +1191,11 @@ fn shader_module(device: &ash::Device, spirv: &[u8]) -> Result<vk::ShaderModule,
 #[cfg(test)]
 mod tests {
     use std::io::ErrorKind;
+    use std::os::fd::{FromRawFd as _, OwnedFd};
     use std::process::Command;
     use std::time::Instant;
+
+    use kestrel_decode::{DRM_FORMAT_NV12, Dmabuf, DmabufPlane};
 
     use super::*;
 
@@ -1181,6 +1325,7 @@ mod tests {
         image: vk::Image,
         memory: vk::DeviceMemory,
         view: vk::ImageView,
+        extent: vk::Extent2D,
     }
 
     impl TestTarget {
@@ -1217,7 +1362,16 @@ mod tests {
                     image,
                     memory,
                     view,
+                    extent,
                 }
+            }
+        }
+
+        fn target(&self) -> Target {
+            Target {
+                image: self.image,
+                view: self.view,
+                extent: self.extent,
             }
         }
 
@@ -1231,69 +1385,422 @@ mod tests {
         }
     }
 
+    /// Checks that `image`, drawn into a target of `format`, shows the four
+    /// quadrants of [`quadrant_frame`].
+    fn assert_quadrants(image: &EyeImage, format: vk::Format) {
+        assert_eq!((image.width, image.height), (64, 48));
+        let pixel = |x: u32, y: u32| {
+            let at = 3 * (y * image.width + x) as usize;
+            [image.rgb[at], image.rgb[at + 1], image.rgb[at + 2]]
+        };
+        // A UNORM target stores linear values in 8 bits, which loses precision in the
+        // shadows.
+        let tolerance = if matches!(
+            format,
+            vk::Format::R8G8B8A8_SRGB | vk::Format::B8G8R8A8_SRGB
+        ) {
+            2.0
+        } else {
+            8.0
+        };
+        for (index, (x, y)) in [(16, 12), (48, 12), (16, 36), (48, 36)]
+            .into_iter()
+            .enumerate()
+        {
+            let expected = bt709_rgb(QUADRANTS[index]);
+            for (got, expected) in pixel(x, y).iter().zip(expected) {
+                assert!(
+                    (f32::from(*got) - expected).abs() <= tolerance,
+                    "{format:?} quadrant {index}: got {got:?}, expected {expected:?}"
+                );
+            }
+        }
+    }
+
+    const TEST_EXTENT: vk::Extent2D = vk::Extent2D {
+        width: 64,
+        height: 48,
+    };
+
     #[test]
     #[ignore = "needs a GPU with Vulkan 1.3"]
     fn draws_nv12_pictures_as_bt709_colour() {
         let gpu = Gpu::standalone().expect("a Vulkan 1.3 GPU");
-        let extent = vk::Extent2D {
-            width: 64,
-            height: 48,
-        };
         for format in TARGET_FORMATS {
             let mut renderer = Renderer::new(&gpu, format).expect("renderer");
-            let targets = [0, 1].map(|_| TestTarget::new(&renderer, format, extent));
+            let test_targets = [0, 1].map(|_| TestTarget::new(&renderer, format, TEST_EXTENT));
             let frame = quadrant_frame(128, 96);
-            let images = renderer
+            let picture = Picture {
+                frame: &frame,
+                is_new: true,
+            };
+            let [left, right] = renderer
                 .draw(
-                    [
-                        Some(Picture {
-                            frame: &frame,
-                            is_new: true,
-                        }),
-                        None,
-                    ],
-                    [0, 1].map(|eye| Target {
-                        image: targets[eye].image,
-                        view: targets[eye].view,
-                        extent,
-                    }),
+                    [Some(picture), None],
+                    test_targets.each_ref().map(TestTarget::target),
                     true,
                 )
                 .expect("draw")
                 .expect("read back");
-            let [left, right] = &images;
-            assert_eq!((left.width, left.height), (64, 48));
-            let pixel = |image: &EyeImage, x: u32, y: u32| {
-                let at = 3 * (y * image.width + x) as usize;
-                [image.rgb[at], image.rgb[at + 1], image.rgb[at + 2]]
-            };
-            // A UNORM target stores linear values in 8 bits, which loses precision in the
-            // shadows.
-            let tolerance = if matches!(
-                format,
-                vk::Format::R8G8B8A8_SRGB | vk::Format::B8G8R8A8_SRGB
-            ) {
-                2.0
-            } else {
-                8.0
-            };
-            for (index, (x, y)) in [(16, 12), (48, 12), (16, 36), (48, 36)]
-                .into_iter()
-                .enumerate()
-            {
-                let expected = bt709_rgb(QUADRANTS[index]);
-                let got = pixel(left, x, y);
-                for (got, expected) in got.iter().zip(expected) {
-                    assert!(
-                        (f32::from(*got) - expected).abs() <= tolerance,
-                        "{format:?} quadrant {index}: got {got:?}, expected {expected:?}"
-                    );
-                }
-            }
+            assert_quadrants(&left, format);
             assert!(right.rgb.iter().all(|&value| value == 0), "{format:?}");
-            for target in targets {
+            for target in test_targets {
                 target.destroy(&gpu.device);
             }
+        }
+    }
+
+    /// Host-visible memory exported as a dmabuf, standing in for a V4L2
+    /// CAPTURE buffer.
+    struct ExportedBuffer {
+        buffer: vk::Buffer,
+        memory: vk::DeviceMemory,
+        external_memory_fd: ash::khr::external_memory_fd::Device,
+    }
+
+    impl ExportedBuffer {
+        fn new(gpu: &Gpu, renderer: &Renderer, len: usize) -> Self {
+            let device = &gpu.device;
+            let mut external = vk::ExternalMemoryBufferCreateInfo::default()
+                .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+            let info = vk::BufferCreateInfo::default()
+                .size(len as u64)
+                .usage(vk::BufferUsageFlags::TRANSFER_SRC)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .push(&mut external);
+            // SAFETY: test setup with valid create infos on an idle device.
+            unsafe {
+                let buffer = device.create_buffer(&info, None).expect("vkCreateBuffer");
+                let requirements = device.get_buffer_memory_requirements(buffer);
+                let memory_type = renderer
+                    .memory_type(
+                        &requirements,
+                        vk::MemoryPropertyFlags::HOST_VISIBLE
+                            | vk::MemoryPropertyFlags::HOST_COHERENT,
+                    )
+                    .expect("host-visible memory");
+                let mut export = vk::ExportMemoryAllocateInfo::default()
+                    .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+                let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
+                let allocate_info = vk::MemoryAllocateInfo::default()
+                    .allocation_size(requirements.size)
+                    .memory_type_index(memory_type)
+                    .push(&mut export)
+                    .push(&mut dedicated);
+                let memory = device
+                    .allocate_memory(&allocate_info, None)
+                    .expect("vkAllocateMemory");
+                device
+                    .bind_buffer_memory(buffer, memory, 0)
+                    .expect("vkBindBufferMemory");
+                Self {
+                    buffer,
+                    memory,
+                    external_memory_fd: ash::khr::external_memory_fd::Device::load(
+                        &gpu.instance,
+                        device,
+                    ),
+                }
+            }
+        }
+
+        fn write(&self, device: &ash::Device, bytes: &[u8]) {
+            // SAFETY: the memory is host visible, coherent and at least `bytes` long, and no
+            // GPU work uses it.
+            unsafe {
+                let mapped = device
+                    .map_memory(self.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+                    .expect("vkMapMemory");
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.cast(), bytes.len());
+                device.unmap_memory(self.memory);
+            }
+        }
+
+        /// A new file descriptor for the dmabuf, as each decoded frame has.
+        fn fd(&self) -> OwnedFd {
+            let info = vk::MemoryGetFdInfoKHR::default()
+                .memory(self.memory)
+                .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+            // SAFETY: the memory was allocated for export as a dmabuf.
+            let raw =
+                unsafe { self.external_memory_fd.get_memory_fd(&info) }.expect("vkGetMemoryFdKHR");
+            // SAFETY: vkGetMemoryFdKHR returns a new descriptor the caller owns.
+            unsafe { OwnedFd::from_raw_fd(raw) }
+        }
+
+        fn destroy(self, device: &ash::Device) {
+            // SAFETY: the renderer waited for its last draw.
+            unsafe {
+                device.destroy_buffer(self.buffer, None);
+                device.free_memory(self.memory, None);
+            }
+        }
+    }
+
+    /// The quadrant picture laid out as the Iris decoder writes it: rows
+    /// padded to `stride` and chroma after `coded_height` luma rows.
+    fn padded_nv12(width: u32, height: u32, stride: u32, coded_height: u32) -> Vec<u8> {
+        let FrameStorage::Cpu(planes) = quadrant_frame(width, height).storage else {
+            unreachable!("quadrant frames are in system memory");
+        };
+        let (width, height, stride) = (width as usize, height as usize, stride as usize);
+        let chroma_offset = stride * coded_height as usize;
+        let mut bytes = vec![0; chroma_offset + stride * coded_height as usize / 2];
+        for row in 0..height {
+            bytes[row * stride..][..width].copy_from_slice(&planes.y[row * width..][..width]);
+        }
+        for row in 0..height / 2 {
+            bytes[chroma_offset + row * stride..][..width]
+                .copy_from_slice(&planes.uv[row * width..][..width]);
+        }
+        bytes
+    }
+
+    fn dmabuf_frame(frame_id: u64, fd: OwnedFd, stride: u32, coded_height: u32) -> DecodedFrame {
+        DecodedFrame {
+            frame_id,
+            timestamp_us: 0,
+            width: 128,
+            height: 96,
+            decode_start: Instant::now(),
+            decode_end: Instant::now(),
+            storage: FrameStorage::Dmabuf(Dmabuf::new(
+                fd,
+                DRM_FORMAT_NV12,
+                DRM_FORMAT_MOD_LINEAR,
+                vec![
+                    DmabufPlane { offset: 0, stride },
+                    DmabufPlane {
+                        offset: stride * coded_height,
+                        stride,
+                    },
+                ],
+            )),
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU with Vulkan 1.3 that imports dmabufs"]
+    fn samples_nv12_dmabufs_in_place() {
+        let gpu = Gpu::standalone().expect("a Vulkan 1.3 GPU");
+        assert!(gpu.imports_dmabufs, "the GPU cannot import dmabufs");
+        let format = vk::Format::R8G8B8A8_SRGB;
+        let mut renderer = Renderer::new(&gpu, format).expect("renderer");
+        let test_targets = [0, 1].map(|_| TestTarget::new(&renderer, format, TEST_EXTENT));
+        let (stride, coded_height) = (256, 128);
+        let bytes = padded_nv12(128, 96, stride, coded_height);
+        let exported = ExportedBuffer::new(&gpu, &renderer, bytes.len());
+        exported.write(&gpu.device, &bytes);
+
+        // Two frames in the same buffer, each with its own descriptor, share one import.
+        for frame_id in 1..=2 {
+            let frame = dmabuf_frame(frame_id, exported.fd(), stride, coded_height);
+            let picture = Picture {
+                frame: &frame,
+                is_new: true,
+            };
+            let [left, right] = renderer
+                .draw(
+                    [None, Some(picture)],
+                    test_targets.each_ref().map(TestTarget::target),
+                    true,
+                )
+                .expect("draw")
+                .expect("read back");
+            assert!(left.rgb.iter().all(|&value| value == 0));
+            assert_quadrants(&right, format);
+            assert_eq!(renderer.imports.as_ref().map(Imports::len), Some(1));
+        }
+
+        for _ in 0..=import::IDLE_DRAWS {
+            renderer
+                .draw(
+                    [None, None],
+                    test_targets.each_ref().map(TestTarget::target),
+                    false,
+                )
+                .expect("draw");
+        }
+        assert_eq!(renderer.imports.as_ref().map(Imports::len), Some(0));
+
+        drop(renderer);
+        exported.destroy(&gpu.device);
+        for target in test_targets {
+            target.destroy(&gpu.device);
+        }
+    }
+
+    /// 60 frames of H.265 Main at 2160x2160 with an IDR every 30, the clip
+    /// `kestrel-probe --decode` checks the decoder with.
+    #[cfg(target_os = "linux")]
+    const CLIP: &[u8] = include_bytes!("../../../kestrel-probe/assets/decode-test.h265");
+
+    /// Splits an H.265 Annex B stream before each access unit delimiter.
+    #[cfg(target_os = "linux")]
+    fn access_units(stream: &[u8]) -> Vec<&[u8]> {
+        let mut starts: Vec<usize> = stream
+            .windows(4)
+            .enumerate()
+            .filter(|(_, window)| window[..3] == [0, 0, 1] && (window[3] >> 1) & 0x3f == 35)
+            .map(|(index, _)| index)
+            .collect();
+        starts.push(stream.len());
+        starts
+            .windows(2)
+            .map(|pair| &stream[pair[0]..pair[1]])
+            .collect()
+    }
+
+    /// Copies the visible rows of an NV12 dmabuf into system memory, read
+    /// through a CPU mapping bracketed by `DMA_BUF_IOCTL_SYNC`.
+    #[cfg(target_os = "linux")]
+    fn read_nv12(frame: &DecodedFrame) -> Nv12Planes {
+        use std::num::NonZeroUsize;
+        use std::os::fd::{AsFd as _, AsRawFd as _};
+
+        use nix::sys::mman::{MapFlags, ProtFlags, mmap, munmap};
+        use nix::unistd::{Whence, lseek};
+
+        #[repr(C)]
+        struct DmaBufSync {
+            flags: u64,
+        }
+        nix::ioctl_write_ptr!(dma_buf_sync, b'b', 0, DmaBufSync);
+        const SYNC_READ: u64 = 1;
+        const SYNC_END: u64 = 1 << 2;
+
+        let FrameStorage::Dmabuf(dmabuf) = &frame.storage else {
+            panic!("expected a dmabuf");
+        };
+        let size = lseek(dmabuf.fd.as_fd(), 0, Whence::SeekEnd).expect("dmabuf size");
+        let length = NonZeroUsize::new(usize::try_from(size).unwrap()).expect("a non-empty dmabuf");
+        let sync = |flags| {
+            let sync = DmaBufSync { flags };
+            // SAFETY: `DmaBufSync` matches `struct dma_buf_sync`.
+            unsafe { dma_buf_sync(dmabuf.fd.as_raw_fd(), &raw const sync) }
+                .expect("DMA_BUF_IOCTL_SYNC");
+        };
+        // SAFETY: maps the whole buffer read-only and unmaps it below.
+        let address = unsafe {
+            mmap(
+                None,
+                length,
+                ProtFlags::PROT_READ,
+                MapFlags::MAP_SHARED,
+                dmabuf.fd.as_fd(),
+                0,
+            )
+        }
+        .expect("mmap");
+        sync(SYNC_READ);
+        // SAFETY: the mapping is readable for `length` bytes until it is unmapped below.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(address.as_ptr().cast::<u8>(), length.get()) };
+        let width = frame.width as usize;
+        let rows = |plane: &DmabufPlane, count: usize| {
+            (0..count)
+                .flat_map(|row| {
+                    let start = plane.offset as usize + row * plane.stride as usize;
+                    bytes[start..start + width].iter().copied()
+                })
+                .collect::<Vec<u8>>()
+        };
+        let planes = Nv12Planes {
+            y: rows(&dmabuf.planes[0], frame.height as usize),
+            uv: rows(&dmabuf.planes[1], frame.height as usize / 2),
+            y_stride: width,
+            uv_stride: width,
+        };
+        sync(SYNC_READ | SYNC_END);
+        // SAFETY: nothing borrows the mapping any more.
+        unsafe { munmap(address, length.get()) }.expect("munmap");
+        planes
+    }
+
+    /// Decodes the probe's clip with the V4L2 decoder and draws each picture
+    /// twice in one submission: sampled from its dmabuf for the left eye, and
+    /// uploaded from a CPU copy for the right. Both must give the same image.
+    /// The last eight pictures stay held, the most the decoder's buffers
+    /// allow, so it cycles through its buffers with only the driver's minimum
+    /// queued.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs a V4L2 H.265 decoder and a GPU that imports its dmabufs, as on the Steam Frame"]
+    fn samples_v4l2_pictures_like_uploaded_copies() {
+        use kestrel_decode::v4l2::{V4l2Decoder, V4l2Options};
+        use kestrel_decode::{AccessUnit, Codec, Decoder as _};
+
+        let gpu = Gpu::standalone().expect("a Vulkan 1.3 GPU");
+        assert!(gpu.imports_dmabufs, "the GPU cannot import dmabufs");
+        let format = vk::Format::R8G8B8A8_SRGB;
+        let mut renderer = Renderer::new(&gpu, format).expect("renderer");
+        let extent = vk::Extent2D {
+            width: 1080,
+            height: 1080,
+        };
+        let test_targets = [0, 1].map(|_| TestTarget::new(&renderer, format, extent));
+        let targets = test_targets.each_ref().map(TestTarget::target);
+        let mut decoder =
+            V4l2Decoder::open(Codec::H265, &V4l2Options::default()).expect("a V4L2 decoder");
+        let mut frames = Vec::new();
+        let mut held = std::collections::VecDeque::new();
+        let mut compared = 0;
+        for (frame_id, data) in (0..).zip(access_units(CLIP)) {
+            let unit = AccessUnit {
+                frame_id,
+                timestamp_us: 0,
+                data,
+            };
+            decoder.decode(&unit, &mut frames).expect("decode");
+            for frame in frames.drain(..) {
+                let copy = DecodedFrame {
+                    storage: FrameStorage::Cpu(read_nv12(&frame)),
+                    ..frame
+                };
+                let [sampled, uploaded] = renderer
+                    .draw(
+                        [&frame, &copy].map(|frame| {
+                            Some(Picture {
+                                frame,
+                                is_new: true,
+                            })
+                        }),
+                        targets,
+                        true,
+                    )
+                    .expect("draw")
+                    .expect("read back");
+                let largest_difference = sampled
+                    .rgb
+                    .iter()
+                    .zip(&uploaded.rgb)
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max();
+                assert!(
+                    largest_difference <= Some(1),
+                    "frame {}: the dmabuf and its copy differ by up to {largest_difference:?}",
+                    frame.frame_id
+                );
+                assert!(sampled.rgb.iter().any(|&value| value != 0));
+                compared += 1;
+                held.push_back(frame);
+                if held.len() > 8
+                    && let Some(oldest) = held.pop_front()
+                {
+                    decoder.recycle(oldest);
+                }
+            }
+        }
+        let imports = renderer.imports.as_ref().map_or(0, Imports::len);
+        eprintln!("compared {compared} pictures; {imports} dmabufs imported");
+        assert_eq!(compared, 60);
+        // At least the nine frames held or being drawn at a time are in different buffers, and
+        // each buffer is imported once.
+        assert!((9..=compared / 2).contains(&imports), "{imports} imports");
+
+        drop(renderer);
+        for target in test_targets {
+            target.destroy(&gpu.device);
         }
     }
 }

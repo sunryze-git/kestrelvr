@@ -97,6 +97,9 @@ pub fn run(
         telemetry,
         args.snapshot.clone(),
     );
+    if sink.snapshot.is_some() {
+        tracing::warn!("no snapshot saved: no frame was drawn since the request");
+    }
     tracing::info!("OpenXR frames: {}", headset.sink.counts());
     match result {
         Err(error) if args.frames.is_none() && session_ended(&error) => {

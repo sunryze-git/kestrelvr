@@ -15,29 +15,23 @@ mod ioctl;
 #[cfg(test)]
 mod tests;
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd as _, OwnedFd};
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use self::device::{
-    CaptureFormat, Command, Dequeued, Device, DeviceError, DoneBuffer, Event, PIX_FMT_H264,
-    PIX_FMT_HEVC, PIX_FMT_NV12, PIX_FMT_P010, Queue, Wait,
+    CaptureFormat, Command, Dequeued, Device, DeviceError, DoneBuffer, Event, ExportedBuffer,
+    PIX_FMT_H264, PIX_FMT_HEVC, PIX_FMT_NV12, PIX_FMT_P010, Queue, Wait,
 };
 pub use self::ioctl::DeviceInfo;
 use self::ioctl::IoctlDevice;
 use crate::{
-    AccessUnit, Codec, DecodeError, DecodedFrame, Decoder, Dmabuf, DmabufPlane, FrameStorage,
-    contains_keyframe,
+    AccessUnit, Codec, DRM_FORMAT_MOD_LINEAR, DecodeError, DecodedFrame, Decoder, Dmabuf,
+    DmabufPlane, FrameStorage, contains_keyframe,
 };
-
-/// `DRM_FORMAT_NV12`, which has the same code as `V4L2_PIX_FMT_NV12`.
-pub const DRM_FORMAT_NV12: u32 = PIX_FMT_NV12;
-/// `DRM_FORMAT_P010`, which has the same code as `V4L2_PIX_FMT_P010`.
-pub const DRM_FORMAT_P010: u32 = PIX_FMT_P010;
-/// `DRM_FORMAT_MOD_LINEAR`.
-pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 
 /// Bitstream buffers. Decoding is synchronous, so one is in flight at a time
 /// unless the decoder holds input.
@@ -46,11 +40,13 @@ const OUTPUT_BUFFERS: u32 = 4;
 /// Smallest bitstream buffer requested; WiVRn uses the same floor.
 const MIN_OUTPUT_BUFFER_SIZE: u32 = 4 << 20;
 
-/// Decoded frames the renderer may hold at once: the one on screen, the one
-/// waiting to be presented and one in composition, plus one spare. A frame
-/// the renderer neither recycles nor holds among the newest this many is
-/// taken back, since dropping a frame must be safe.
-const RENDERER_FRAMES: u64 = 4;
+/// CAPTURE buffers allocated beyond the driver's minimum, for decoded frames
+/// the renderer holds: `kestrel-client` keeps up to four per eye waiting for
+/// their display time, one on screen and one on its way back, and its worker
+/// delivers a new frame before it recycles the one that frame superseded. The
+/// last two buffers are margin. While the renderer holds more, the decoder
+/// waits for buffers.
+const RENDERER_FRAMES: u32 = 8;
 
 /// CAPTURE buffers the driver needs queued when it does not report
 /// `V4L2_CID_MIN_BUFFERS_FOR_CAPTURE`; the Iris driver's default.
@@ -94,9 +90,8 @@ impl Default for V4l2Options {
 /// decoded returns one frame per call. A decoder that holds pictures back
 /// until more input arrives is detected, and calls then return as soon as
 /// the held picture comes out. Frames are [`FrameStorage::Dmabuf`]s with two planes
-/// in one buffer and a linear modifier. The renderer must finish with a frame
-/// before four newer frames of the same decoder are returned, whether or not
-/// it calls [`Decoder::recycle`].
+/// in one buffer and a linear modifier. A frame's buffer goes back to the
+/// driver when the frame is recycled or dropped, and not before.
 pub struct V4l2Decoder {
     machine: Machine<IoctlDevice>,
 }
@@ -144,7 +139,8 @@ impl Decoder for V4l2Decoder {
     }
 
     fn recycle(&mut self, frame: DecodedFrame) {
-        self.machine.recycle(&frame);
+        drop(frame);
+        self.machine.requeue_released();
     }
 }
 
@@ -177,11 +173,16 @@ struct Machine<D: Device> {
     free_output: Vec<usize>,
     output_count: usize,
     capture: Option<CaptureQueue>,
+    /// Counts CAPTURE queue setups, so a buffer released after its queue
+    /// was rebuilt is not requeued.
+    capture_generation: u64,
+    /// Frames hand their CAPTURE buffer back through this channel when
+    /// dropped.
+    release: Sender<Released>,
+    released: Receiver<Released>,
     /// Access units queued and not yet returned, oldest first.
     pending: VecDeque<Pending>,
     next_sequence: u64,
-    /// Frames handed out so far; orders held CAPTURE buffers by age.
-    delivered: u64,
     /// Newer access units queued when the last picture came out. A decoder
     /// that holds pictures back is not waited for.
     output_delay: usize,
@@ -213,11 +214,33 @@ struct CaptureBuffer {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BufferState {
     Queued,
-    /// Handed to the renderer as the `delivered`th frame.
-    Held {
-        frame_id: u64,
-        delivered: u64,
-    },
+    /// Handed to the renderer in a frame that has not been dropped yet.
+    Held,
+}
+
+/// A CAPTURE buffer whose frame was dropped.
+#[derive(Debug)]
+struct Released {
+    capture_generation: u64,
+    index: usize,
+}
+
+/// Sends a CAPTURE buffer back to its decoder when the frame holding it is
+/// dropped.
+struct ReleaseOnDrop {
+    channel: Sender<Released>,
+    capture_generation: u64,
+    index: usize,
+}
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        // A decoder that is gone has freed its buffers.
+        let _ = self.channel.send(Released {
+            capture_generation: self.capture_generation,
+            index: self.index,
+        });
+    }
 }
 
 struct Pending {
@@ -259,15 +282,18 @@ impl<D: Device> Machine<D> {
             ));
         }
         device.stream_on(Queue::Output)?;
+        let (release, released) = mpsc::channel();
         Ok(Self {
             device,
             codec,
             free_output: (0..output_count).collect(),
             output_count,
             capture: None,
+            capture_generation: 0,
+            release,
+            released,
             pending: VecDeque::new(),
             next_sequence: 1,
-            delivered: 0,
             output_delay: 0,
             awaiting_keyframe: true,
             resolution_change: false,
@@ -285,9 +311,8 @@ impl<D: Device> Machine<D> {
         let result = self.decode_unit(unit, output);
         if matches!(result, Err(DecodeError::NeedKeyframe { .. })) {
             // The caller drops every frame in flight when it asks for an IDR.
-            for frame in output.drain(first_new..).collect::<Vec<_>>() {
-                self.recycle(&frame);
-            }
+            output.truncate(first_new);
+            self.requeue_released();
         }
         result
     }
@@ -385,34 +410,29 @@ impl<D: Device> Machine<D> {
         Ok(())
     }
 
-    fn recycle(&mut self, frame: &DecodedFrame) {
-        if !matches!(frame.storage, FrameStorage::Dmabuf(_)) {
-            return;
-        }
-        // The newest match, should a frame id repeat after a flush.
-        let Some(index) = self.capture.as_ref().and_then(|capture| {
-            (0..capture.buffers.len())
-                .filter_map(|index| match capture.buffers[index].state {
-                    BufferState::Held {
-                        frame_id,
-                        delivered,
-                    } if frame_id == frame.frame_id => Some((delivered, index)),
-                    _ => None,
-                })
-                .max()
-                .map(|(_, index)| index)
-        }) else {
-            // From a CAPTURE queue that has since been rebuilt, or already
-            // taken back.
-            return;
-        };
-        if let Err(error) = self.requeue(index) {
+    /// Requeues the CAPTURE buffers of frames dropped since the last call.
+    fn requeue_released(&mut self) {
+        if let Err(error) = self.try_requeue_released() {
             tracing::warn!("cannot return a V4L2 CAPTURE buffer: {error}");
         }
     }
 
+    fn try_requeue_released(&mut self) -> Result<(), DecodeError> {
+        while let Ok(released) = self.released.try_recv() {
+            let held = self.capture.as_ref().is_some_and(|capture| {
+                released.capture_generation == self.capture_generation
+                    && capture.buffers[released.index].state == BufferState::Held
+            });
+            if held {
+                self.requeue(released.index)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Takes everything the device has ready without blocking.
     fn service(&mut self, output: &mut Vec<DecodedFrame>) -> Result<(), DecodeError> {
+        self.try_requeue_released()?;
         while let Some(event) = self.device.dequeue_event()? {
             if event == Event::ResolutionChange {
                 if self.capture.is_some() {
@@ -510,11 +530,7 @@ impl<D: Device> Machine<D> {
         let fd = capture.buffers[index].fd.try_clone().map_err(|error| {
             DecodeError::Backend(format!("cannot duplicate a dmabuf descriptor: {error}"))
         })?;
-        self.delivered += 1;
-        capture.buffers[index].state = BufferState::Held {
-            frame_id: pending.frame_id,
-            delivered: self.delivered,
-        };
+        capture.buffers[index].state = BufferState::Held;
         output.push(DecodedFrame {
             frame_id: pending.frame_id,
             timestamp_us: pending.timestamp_us,
@@ -536,21 +552,13 @@ impl<D: Device> Machine<D> {
                         stride: capture.stride,
                     },
                 ],
+                _release: Some(Box::new(ReleaseOnDrop {
+                    channel: self.release.clone(),
+                    capture_generation: self.capture_generation,
+                    index,
+                })),
             }),
         });
-        let stale: Vec<usize> = capture
-            .buffers
-            .iter()
-            .enumerate()
-            .filter(|(_, buffer)| {
-                matches!(buffer.state, BufferState::Held { delivered, .. }
-                    if delivered + RENDERER_FRAMES <= self.delivered)
-            })
-            .map(|(index, _)| index)
-            .collect();
-        for index in stale {
-            self.requeue(index)?;
-        }
         Ok(())
     }
 
@@ -594,15 +602,15 @@ impl<D: Device> Machine<D> {
             tracing::debug!("{error}; assuming {DEFAULT_MIN_CAPTURE_BUFFERS}");
             DEFAULT_MIN_CAPTURE_BUFFERS
         });
-        #[expect(clippy::cast_possible_truncation, reason = "RENDERER_FRAMES is 4")]
         let exported = self
             .device
-            .request_capture_buffers(min_buffers + RENDERER_FRAMES as u32)?;
+            .request_capture_buffers(min_buffers + RENDERER_FRAMES)?;
         if exported.is_empty() {
             return Err(DecodeError::Backend(
                 "the V4L2 decoder allocated no CAPTURE buffers".to_owned(),
             ));
         }
+        ensure_distinct_inodes(&exported)?;
         let stride = format.bytes_per_line;
         let chroma_offset = stride.checked_mul(format.height);
         let needed = chroma_offset
@@ -623,7 +631,9 @@ impl<D: Device> Machine<D> {
             )));
         }
         let count = exported.len();
+        self.capture_generation += 1;
         self.capture = Some(CaptureQueue {
+            // V4L2 and DRM share the codes of NV12 and P010.
             drm_fourcc: format.fourcc,
             width,
             height,
@@ -728,6 +738,25 @@ impl<D: Device> Machine<D> {
         self.awaiting_keyframe = true;
         DecodeError::NeedKeyframe { frame_id, reason }
     }
+}
+
+/// `kestrel-client` tells dmabufs apart by inode, which a kernel that gives
+/// them all one inode would make every frame look like the first.
+fn ensure_distinct_inodes(buffers: &[ExportedBuffer]) -> Result<(), DecodeError> {
+    let mut seen = HashSet::new();
+    for buffer in buffers {
+        let stat = nix::sys::stat::fstat(buffer.fd.as_fd()).map_err(|error| {
+            DecodeError::Backend(format!("cannot stat a V4L2 CAPTURE dmabuf: {error}"))
+        })?;
+        if !seen.insert((stat.st_dev, stat.st_ino)) {
+            return Err(DecodeError::Backend(
+                "the kernel gives two V4L2 CAPTURE dmabufs the same inode, so frames cannot be \
+                 told apart by buffer; use a kernel that numbers each dmabuf"
+                    .to_owned(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl<D: Device> Drop for Machine<D> {

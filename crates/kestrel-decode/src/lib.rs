@@ -14,7 +14,10 @@ pub mod ffmpeg;
 pub mod v4l2;
 
 pub use annexb::contains_keyframe;
-pub use frame::{DecodedFrame, Dmabuf, DmabufPlane, FrameStorage, HardwareBuffer, Nv12Planes};
+pub use frame::{
+    DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_NV12, DRM_FORMAT_P010, DecodedFrame, Dmabuf, DmabufPlane,
+    FrameStorage, HardwareBuffer, Nv12Planes,
+};
 
 /// Video codecs the decoders accept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
