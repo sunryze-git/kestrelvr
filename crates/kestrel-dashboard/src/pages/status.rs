@@ -98,7 +98,7 @@ impl Session {
             .css_classes(["dim-label"])
             .build();
         let pair = gtk::Button::builder()
-            .label("_Pair a Headset")
+            .label("Pair a _Headset")
             .use_underline(true)
             .css_classes(["pill", "suggested-action"])
             .build();
@@ -110,7 +110,7 @@ impl Session {
             }
         });
         let end = gtk::Button::builder()
-            .label("_End Session")
+            .label("E_nd Session")
             .use_underline(true)
             .tooltip_text("Disconnect the headset. A new session starts when it connects again.")
             .css_classes(["pill"])

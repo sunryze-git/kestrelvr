@@ -49,7 +49,7 @@ impl PairingPage {
             .css_classes(["dim-label"])
             .build();
         let start = gtk::Button::builder()
-            .label("_Start Pairing")
+            .label("St_art Pairing")
             .use_underline(true)
             .css_classes(["pill", "suggested-action"])
             .build();

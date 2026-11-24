@@ -24,7 +24,7 @@ pub struct DevicesPage {
 impl DevicesPage {
     pub fn new(context: &Context) -> Rc<Self> {
         let pair = gtk::Button::builder()
-            .label("_Pair a Headset")
+            .label("Pair a _Headset")
             .use_underline(true)
             .halign(gtk::Align::Center)
             .css_classes(["pill", "suggested-action"])
