@@ -73,8 +73,8 @@ struct Args {
     /// The session's `--pacing`.
     #[arg(long)]
     pacing: Option<f32>,
-    /// The session's `--bitrate-mode`, `adaptive` or `fixed`.
-    #[arg(long, value_name = "MODE")]
+    /// The session's `--bitrate-mode`.
+    #[arg(long, value_name = "MODE", value_parser = ["adaptive", "fixed"])]
     bitrate_mode: Option<String>,
     /// The session's `--min-parity`.
     #[arg(long)]
