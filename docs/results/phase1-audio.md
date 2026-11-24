@@ -61,6 +61,8 @@ The client's stream links into a spatializer filter chain SteamOS put in front o
 
 The 31.3 ms output delay is the Frame's own path through SteamOS's filter chains to the speaker; the jitter buffer adds 30 ms and packetization and lookahead 12.5 ms. In the two 5 s windows where video showed a Wi-Fi stall (`commit_to_presented` p99 of 38 and 42 ms), audio latency was 78.9 and 76.1 ms.
 
+After the audio callbacks were made free of allocation and blocking, a 115 s run on the same setup (clean CMake build, `cargo xtask frame-build`, the client headless inside SLR4, tone played for two stretches) received 11,514 packets, concealed 4 in 4 underruns (all dropped as late), held the buffer at 30.0 to 32.3 ms with the rate between -1 and +231 ppm, and reported the same 31.3 ms output delay. `audio_latency` was 77.3 ms median over 24 windows, 71.4 to 90.0 ms. Video ran at 90 fps for the last minute only: `hello_xr` was started late.
+
 An earlier build kept a concealed packet's turn for it when the buffer ran dry, so each stall raised the delay by the stall's length. In that run the delay went from 76 ms to 104 ms after a stall and took 25 s to return. The current build drops packets that come after their turn instead.
 
 ## Not measured
