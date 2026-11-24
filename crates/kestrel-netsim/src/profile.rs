@@ -75,11 +75,34 @@ impl Profile {
         },
     };
 
-    pub const ALL: [Self; 4] = [
+    /// A link fast enough for the stream whose queue is shorter than one
+    /// padded frame of both eyes sent at once, about 150 KB. It drops what a
+    /// burst puts above 50 KB and passes a frame spread over a few
+    /// milliseconds.
+    pub const SHALLOW_QUEUE: Self = Self {
+        name: "shallow-queue",
+        description: "200 Mbit/s from server to client with a 2 ms drop-tail queue, 2 ms \
+                      delay in both directions",
+        downstream: Impairment {
+            rate_limit: Some(RateLimit {
+                bits_per_second: 200_000_000,
+                queue: Duration::from_millis(2),
+            }),
+            delay: BOTTLENECK_DELAY,
+            ..NONE
+        },
+        upstream: Impairment {
+            delay: BOTTLENECK_DELAY,
+            ..NONE
+        },
+    };
+
+    pub const ALL: [Self; 5] = [
         Self::CLEAN,
         Self::LOSS,
         Self::LOSS_AND_BURSTS,
         Self::BOTTLENECK,
+        Self::SHALLOW_QUEUE,
     ];
 
     /// The profile called `name`.
