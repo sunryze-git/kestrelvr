@@ -181,7 +181,6 @@ impl Reassembler {
             payload: payload.to_vec(),
         };
         let frame = &mut stream.pending[position];
-        frame.note_arrival(header);
         let decoder = &mut frame.decoder;
         match decoder.push(shard) {
             Ok(Some(bytes)) => {
@@ -193,6 +192,7 @@ impl Reassembler {
                 stream.complete(eye, frame_index, bytes, at, deadline, out);
             }
             Ok(None) => {
+                frame.note_arrival(header);
                 let settled = stream.settled;
                 if self.shards_in_order
                     && let Some(lost) = stream.oldest(|frame| frame.cannot_complete(settled))
