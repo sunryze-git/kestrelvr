@@ -55,6 +55,10 @@
             monado
             # dbus-daemon, for the private buses of the kestrel-server tests
             dbus
+            # kestrel-dashboard, and the icons it uses when run from the shell
+            gtk4
+            libadwaita
+            adwaita-icon-theme
           ];
           env = {
             LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";

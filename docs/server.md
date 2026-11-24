@@ -1,6 +1,6 @@
 # Server
 
-`kestrel-server` is the long-lived daemon of [architecture.md](architecture.md) section 4. It listens for headsets, advertises itself over mDNS if the user turns that on, starts `kestrel-session` when one connects, owns pairing, the list of paired headsets and the settings, and tracks the session's state. All of it is on a D-Bus API on the session bus. The `kestrel` CLI is a client of that API, and so will be the dashboard. The daemon holds no Vulkan device and links neither Monado nor an encoder.
+`kestrel-server` is the long-lived daemon of [architecture.md](architecture.md) section 4. It listens for headsets, advertises itself over mDNS if the user turns that on, starts `kestrel-session` when one connects, owns pairing, the list of paired headsets and the settings, and tracks the session's state. All of it is on a D-Bus API on the session bus. The `kestrel` CLI and the dashboard ([dashboard.md](dashboard.md)) are clients of that API. The daemon holds no Vulkan device and links neither Monado nor an encoder.
 
 | Crate | Job |
 |---|---|
@@ -82,6 +82,7 @@ Each side writes one JSON object per line. The daemon's first message is always 
 | Session | `pairing-result` | `request`, `outcome` | `outcome.result` is `paired`, `wrong-code`, `timed-out`, `disconnected` or `failed` with `outcome.detail` |
 | Session | `streaming` | `headset` with `name`, `address`, `public_key` | A headset authenticated and the session streams to it |
 | Session | `link-lost`, `link-up` | | The headset's link was lost or resumed |
+| Session | `telemetry` | The fields of `kestrel_session_link::Telemetry` | The stream's statistics over the last second, sent about once a second while a headset streams or its link is lost |
 
 The session writes with `MSG_NOSIGNAL`, because the C++ `main` of `kestrel-session` does not ignore SIGPIPE. If the daemon closes the link, the session turns pairing off and keeps streaming.
 
@@ -137,8 +138,30 @@ All are read-only and announce changes with `PropertiesChanged`, except `Version
 | `PairingRequests` | `a(tss)` | Id, device name and address of each request that waits for a code |
 | `Devices` | `a(sss)` | Public key, device name and pairing time (RFC 3339, UTC) of each paired headset, read from `headsets.json` |
 | `Settings` | `a{ss}` | Every setting and its current value |
+| `Telemetry` | `a{sd}` | The stream's statistics over the last second ([Telemetry](#telemetry)); empty unless `State` is `streaming` or `link-lost` |
 
 Device names are empty when the headset sent none.
+
+### Telemetry
+
+The session measures the stream as [session.md](session.md#telemetry) describes and sends the daemon a summary of each second. The daemon sets `Telemetry` to it, so the property changes about once a second while a headset streams, and `PropertiesChanged` carries the new value; a summary equal to the last one is not announced. A key is left out when the second had no sample for it, for example decode times before the headset's first feedback.
+
+| Key | Value |
+|---|---|
+| `frame-rate` | Frames sent per second, per eye |
+| `video-mbps` | Video sent for both eyes in Mbit/s, before headers and parity |
+| `encoder-mbps` | Each eye's encoder bitrate in Mbit/s, averaged over the second's frames |
+| `send-rate-mbps` | The send rate the congestion controller allows in Mbit/s, headers and parity included |
+| `received-mbps` | The rate the headset received over the last 0.5 s in Mbit/s |
+| `loss-percent` | Share of the session's datagrams lost over the last second |
+| `parity` | Parity shards per data shard for a frame of the bitrate's size |
+| `rate-decreases` | Times the congestion controller lowered the send rate since the headset connected |
+| `recovery-requests` | Recovery requests from the headset since the session started streaming |
+| `recovery-frames` | Frames sent that reference an older frame than the one before them, to recover from a loss, since the session started streaming |
+| `keyframes` | Keyframes sent for both eyes since the session started streaming |
+| `STAGE-p50-ms`, `STAGE-p99-ms` | Median and 99th percentile of a stage in milliseconds |
+
+The stages are those of the session's log, with both eyes' encodes as one: `commit-to-encode`, `encode`, `gpu-encode`, `send`, `commit-to-sent`, `commit-to-received`, `decode`, `commit-to-decoded`, `commit-to-presented` and `audio`. Over one second at 90 Hz a stage has about 180 samples, so its p99 is close to the slowest frame. `kestrel_dbus::telemetry` has the key names.
 
 ### Signals
 
@@ -168,13 +191,16 @@ The daemon keeps the settings that were set in `settings.json` in the key direct
 
 | Command | Effect |
 |---|---|
-| `kestrel status [--json]` | Session state, listening address, key fingerprint, pairing and the number of paired headsets |
+| `kestrel status [--json] [--watch]` | Session state, listening address, key fingerprint, pairing with each waiting request, the number of paired headsets and, while a headset streams, its statistics. `--watch` prints it again on each change, about once a second while a headset streams; with `--json`, one object per line |
 | `kestrel pair [--timeout SECONDS]` | Turns pairing on (5 minutes by default), prompts for the code of each request and exits once a headset has paired |
+| `kestrel pair stop` | Turns pairing off and turns away the waiting requests |
+| `kestrel pair reject ID` | Turns away a request, by the number `kestrel status` shows |
 | `kestrel devices [--json]` | Lists paired headsets with their pairing time and key |
 | `kestrel devices revoke DEVICE` | Unpairs a headset named by its name, its key or at least 8 leading digits of its key |
 | `kestrel config get [KEY] [--json]` | Prints every setting, or one value |
 | `kestrel config set KEY VALUE` | Changes a setting |
 | `kestrel config reset KEY` | Returns a setting to its default |
+| `kestrel disconnect` | Ends the session; a streaming headset disconnects |
 | `kestrel doctor [--json]` | Checks that this PC can stream ([below](#kestrel-doctor)) |
 
 The exit status is 0 on success, 1 when the command or a doctor check failed, 2 for a usage error and 3 when the session bus or `kestrel-server` cannot be reached. Errors go to standard error as `kestrel: ` and the daemon's message. A pairing session looks like this:
@@ -187,6 +213,25 @@ Paired with Steam Frame.
 ```
 
 `kestrel pair` reads codes from standard input, so a script can pipe one in. A malformed code prompts again; a wrong code ends that request and waits for the next.
+
+While a headset streams, `kestrel status` adds its statistics:
+
+```
+$ kestrel status
+Session:     streaming to Steam Frame at 10.26.0.80:41000
+Listening:   0.0.0.0:9770
+Fingerprint: c6380a4426eaac917ecd5106ff622781
+Pairing:     off
+Paired:      1 headset
+
+Video:    90.0 fps per eye, 41.2 Mbit/s
+Network:  43.0 Mbit/s received, 0.50% loss, parity 0.10, rate lowered once
+Recovery: 3 requests, 1 recovery frame, 2 keyframes
+
+Latency                p50 ms    p99 ms
+encode                   1.60      3.10
+commit to presented      9.55     14.00
+```
 
 ## kestrel doctor
 
@@ -215,7 +260,6 @@ The checks run in the `kestrel` process, in the `kestrel-doctor` crate, so they 
 
 - Runtime switching: the active OpenXR runtime and `openvrpaths.vrpath` are not set on session start (architecture.md section 4).
 - The PipeWire sink belongs to the session, not the daemon, so it goes away between sessions.
-- Session telemetry (stage latencies, frame rate, bitrate) is logged by the session and not on the API.
-- A D-Bus activation file and the dashboard.
+- A D-Bus activation file.
 - `kestrel doctor` does not check Mesa codec builds apart from H.265 encode, the NVIDIA driver version and power profile, or the pressure-vessel variables of architecture.md section 13, and cannot read nftables, iptables or ufw rules without root.
 - A session that started for a headset that did not pair keeps waiting for the next headset; the daemon does not stop idle sessions.

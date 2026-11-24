@@ -1,0 +1,87 @@
+# Dashboard
+
+`kestrel-dashboard` is the desktop client of `kestrel-server` ([server.md](server.md)), in GTK 4 with libadwaita through `gtk4-rs` ([architecture.md](architecture.md) section 16). It uses the same D-Bus API as the `kestrel` CLI, and every control that acts on the daemon is also a `kestrel` command. Copy Key and `--page` only affect the desktop: `kestrel devices --json` prints the keys. Closing it does not stop the session.
+
+![The status page while a headset streams](images/dashboard-status.png)
+
+The image shows `hello_xr` streaming to the headless desktop client on the same PC. It was taken before the latency bar's lighter segments were darkened for contrast, so they look lighter than in the current build.
+
+## Running
+
+Start `kestrel-server` first ([server.md](server.md#running)), then:
+
+```sh
+nix develop --command cargo run -p kestrel-dashboard
+nix develop --command cargo run -p kestrel-dashboard -- --page pairing
+```
+
+`--page` opens `status`, `pairing`, `devices` or `settings`. A second start raises the window that is already open, on the page it names. The dashboard needs GTK 4.16, libadwaita 1.6 and GLib 2.80 or later.
+
+To add it to the desktop's application menu with a build from this tree:
+
+```sh
+nix develop --command cargo build --release -p kestrel-dashboard
+install -Dm755 target/release/kestrel-dashboard ~/.local/bin/kestrel-dashboard
+install -Dm644 crates/kestrel-dashboard/data/io.github.sunryze_git.KestrelVR.Dashboard.desktop -t ~/.local/share/applications
+install -Dm644 crates/kestrel-dashboard/data/io.github.sunryze_git.KestrelVR.Dashboard.svg -t ~/.local/share/icons/hicolor/scalable/apps
+```
+
+The desktop file's "Pair a Headset" action opens the pairing page. The application id, `io.github.sunryze_git.KestrelVR.Dashboard`, names the desktop file and the icon, which a Wayland compositor matches to the window.
+
+## Pages
+
+| Page | Shows | Controls | `kestrel` command |
+|---|---|---|---|
+| Status | What the session does, the last error, and while a headset streams, its statistics: the median frame from commit to composited split into encode and send, network, decode, and wait and composite; each stage's median and 99th percentile; frame rate, bitrates, loss, parity and recovery counts. Then the listening address, pairing, the number of paired headsets and the daemon's version | Pair a Headset, End Session | `kestrel status --watch`, `kestrel pair`, `kestrel disconnect` |
+| Pairing | Whether pairing is on, and each request that waits for its code | Start Pairing, Stop Pairing, a code entry and Reject for each request | `kestrel pair`, `kestrel pair stop`, `kestrel pair reject ID` |
+| Devices | The paired headsets with their pairing time and key, and which one streams | Copy Key, Unpair, after a confirmation | `kestrel devices`, `kestrel devices revoke DEVICE` |
+| Settings | Every setting the daemon has ([server.md](server.md#settings)) | Apply a new value with Enter or the apply button, Reset to Default | `kestrel config set KEY VALUE`, `kestrel config reset KEY` |
+
+The statistics come from the `Telemetry` property ([server.md](server.md#telemetry)) and change about once a second. Medians of different stages do not add up exactly, so each segment of the bar is the difference between two medians, and 0 when the later median is the smaller one.
+
+Pairing from the dashboard stays on for 5 minutes, as with `kestrel pair`, and turns off sooner when a headset pairs or when the dashboard closes. The daemon turns pairing off when the client that turned it on leaves the bus. A pairing request waits 2 minutes for its code.
+
+When a control fails, the daemon's error message appears as a toast at the bottom of the window. A call that gets no answer within 25 s fails with a message that says so.
+
+Other states take the whole window:
+
+| State | Window |
+|---|---|
+| Connecting to the daemon | A spinner |
+| `kestrel-server` not on the bus | How to start it, with a button that copies the command. The window connects when the daemon starts, and returns here when it stops |
+| `kestrel-server` on the bus but not answering within 25 s | How to restart it, with a button that copies the command. The window keeps asking |
+| No session bus | The error, and that the dashboard has to run in a desktop session |
+
+With no headset paired, the status page says so and offers Pair a Headset, and so does the devices page.
+
+## Keyboard
+
+| Keys | Action |
+|---|---|
+| Alt+1 to Alt+4 | Status, Pairing, Devices, Settings |
+| Alt and the underlined letter | The page or button with that letter. Where several buttons share it, such as Reject on two requests, it moves the focus between them |
+| Ctrl+W | Close the window |
+| Ctrl+Q | Quit |
+
+While the pairing page is open, the first pairing request to arrive takes the focus, so its code can be typed at once. Each new request is also sent to screen readers as an announcement, whichever page is open. Rows read their values to screen readers through their accessible description, and the latency bar has a text description of its segments.
+
+## Code
+
+`crates/kestrel-dashboard`:
+
+| File | Job |
+|---|---|
+| `bridge.rs` | The D-Bus connection: a worker thread runs zbus on a tokio runtime, waits for the daemon, mirrors its properties and runs the UI's commands. Events reach the GTK main loop over an `async-channel` that `glib::spawn_future_local` reads |
+| `window.rs` | The window, its states and the toasts |
+| `pages/` | One file per page |
+| `latency.rs` | The latency bar and its legend |
+| `format.rs` | The text the pages show, with its tests |
+| `data/` | The desktop file and the icon |
+
+The crate links the system GTK, so it builds only where GTK 4 and libadwaita are installed, as in the dev shell. Crates without native dependencies still build and test with plain `cargo test -p`.
+
+## Not done
+
+- On KDE Plasma the dashboard looks like a GNOME app: libadwaita does not follow the Breeze style ([spikes/dashboard-toolkit.md](spikes/dashboard-toolkit.md)).
+- No screen reader has been run against it. The accessible names, descriptions, states and announcements were read from the AT-SPI tree with a script, and the keyboard was driven with `wtype`, in a headless sway session against `kestrel-server` on a private bus.
+- The screenshots come from that session, so they show libadwaita's defaults rather than the desktop's accent colour and fonts settings.

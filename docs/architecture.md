@@ -313,7 +313,7 @@ Rust is the default. A part is written in C++ only when C++ is clearly the bette
 
 ### Crate layout
 
-The layout below is the plan. `kestrel-telemetry`, `kestrel-dashboard`, `kestrel-client-android` and `patches/monado/` do not exist yet; stage telemetry lives in `kestrel-session`.
+The layout below is the plan. `kestrel-telemetry`, `kestrel-client-android` and `patches/monado/` do not exist yet; stage telemetry lives in `kestrel-session`.
 
 ```
 crates/
@@ -341,7 +341,7 @@ server/monado/         C++ Monado integration layer, session main and CMake top 
 patches/monado/        local Monado patches
 ```
 
-Rule: only `server/monado/`, `kestrel-session` and the platform backends need native SDKs. Everything else builds and tests with plain `cargo test` on any Linux machine, so the build and test loop stays fast for both human contributors and AI agents.
+Rule: only `server/monado/`, `kestrel-session`, `kestrel-dashboard` (GTK 4 and libadwaita) and the platform backends need native SDKs. Everything else builds and tests with plain `cargo test` on any Linux machine, so the build and test loop stays fast for both human contributors and AI agents.
 
 ### Standards
 
@@ -443,6 +443,8 @@ Status: the harness and the baseline are in. `cargo xtask loopback` streams `hel
 - Exit: on a scripted loss profile (for example 1% random loss plus bursts), fewer visibly corrupted frames than the IDR-request baseline, measured on the same harness.
 
 ### Phase 3: usability
+
+Status: `kestrel-dashboard` shows the session, pairs, lists and unpairs headsets and changes settings, with a CLI command for each control ([dashboard.md](dashboard.md)). The session reports its stage latencies, rates, loss, parity and recovery counts to `kestrel-server` every second, which shows them in the `Telemetry` property and `kestrel status` ([server.md](server.md#telemetry)). The dashboard ran against a loopback stream of `hello_xr`. Its keyboard use was driven with `wtype` and its accessibility tree read over AT-SPI; no screen reader has been run against it.
 
 - `kestrel-dashboard` desktop GUI on the same D-Bus API as the CLI, in GTK 4 with libadwaita.
 - Headset UI: a lobby the client draws as an OpenXR quad layer outside a stream. It lists PCs found over mDNS or entered by address, shows the pairing code, the connection state and why a connection failed, and holds a few settings such as refresh rate and bitrate. It goes through the same design review as the dashboard.

@@ -165,6 +165,8 @@ Every 5 s the session logs p50 and p99 in milliseconds of each stage, frames per
 
 `audio_packets` counts the audio packets sent in the window. Client times are converted with the clock sync offset. Windows without frames or audio are not logged.
 
+Every second the session also sends kestrel-server the same stages over that second, with both eyes' encodes as one, and the rates, loss, parity and recovery counts as a `telemetry` message on the link ([server.md](server.md#telemetry)). The event thread checks for a due second after each event and at least every 0.5 s, so a second can run up to 1.5 s when no feedback arrives; the rates use its real length.
+
 A second line, `stream rate`, follows each window: `bitrate_mbit_per_s`, each eye's encoder bitrate averaged over the window's frames; `send_mbit_per_s`, the send rate the congestion controller allows, headers and parity included; `received_mbit_per_s`, the rate the client received over the last 0.5 s; `loss_percent`, the share of the server's datagrams lost over the last second; `parity`, the parity ratio of a frame of the bitrate's size at that loss; `decreases`, how often the delay gradient has lowered the send rate in this connection; and `causes`, how often each signal lowered it: `trend` for the delay gradient's trend line, `queue` for a one-way delay that stayed 10 ms above its least for 70 ms, and `loss` for loss above 10%. A decrease both delay signals called for counts for each. The controller runs in fixed mode too, but only adaptive mode applies its rate.
 
 ## Measurements

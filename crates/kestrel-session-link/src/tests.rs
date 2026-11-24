@@ -42,6 +42,32 @@ fn messages_are_tagged_json_lines() {
     );
 }
 
+#[test]
+fn telemetry_is_flat_with_its_latencies_in_a_list() {
+    let telemetry = FromSession::Telemetry(Telemetry {
+        frame_rate: 90.0,
+        encoder_mbps: Some(50.0),
+        recovery_requests: 2,
+        latency: vec![StageLatency {
+            stage: Stage::CommitToDecoded,
+            p50_ms: 4.5,
+            p99_ms: 6.25,
+        }],
+        ..Telemetry::default()
+    });
+    let line = encode(&telemetry);
+    let text = std::str::from_utf8(&line).unwrap();
+    assert!(
+        text.starts_with("{\"type\":\"telemetry\",\"frame_rate\":90.0,"),
+        "{text}"
+    );
+    assert!(
+        text.contains("{\"stage\":\"commit-to-decoded\",\"p50_ms\":4.5,\"p99_ms\":6.25}"),
+        "{text}"
+    );
+    assert_eq!(decode::<FromSession>(text.trim_end()).unwrap(), telemetry);
+}
+
 /// The daemon's end of a link, and a transport server whose pairing the
 /// session's end serves.
 struct Fixture {

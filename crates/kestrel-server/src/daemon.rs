@@ -2,15 +2,17 @@
 //! D-Bus interface and the supervisor change it through [`Daemon`], which
 //! announces each change on the bus.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
+use kestrel_dbus::telemetry;
 use kestrel_dbus::{Device, Error, OBJECT_PATH, PairingRequest, PairingResult, SessionState};
 use kestrel_proto::control::ProtocolVersion;
 use kestrel_proto::discovery::{Advertisement, Fingerprint};
-use kestrel_session_link::{FromSession, Headset, PairingOutcome, ToSession};
+use kestrel_session_link::{FromSession, Headset, PairingOutcome, Telemetry, ToSession};
 use kestrel_transport::{PairingCode, PublicKey, ServerKeys};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
@@ -61,6 +63,8 @@ struct State {
     last_request: u64,
     /// Messages for the running session.
     to_session: Option<mpsc::UnboundedSender<ToSession>>,
+    /// The `Telemetry` property.
+    telemetry: HashMap<String, f64>,
 }
 
 #[derive(Debug)]
@@ -92,6 +96,7 @@ enum Change {
     PairingRequests,
     Devices,
     Settings,
+    Telemetry,
 }
 
 /// A signal to emit after the state is unlocked.
@@ -148,6 +153,7 @@ impl Daemon {
                 requests: Vec::new(),
                 last_request: 0,
                 to_session: None,
+                telemetry: HashMap::new(),
             }),
             keys,
             settings_path,
@@ -222,8 +228,12 @@ impl Daemon {
             .collect())
     }
 
-    pub fn setting_values(&self) -> std::collections::HashMap<String, String> {
+    pub fn setting_values(&self) -> HashMap<String, String> {
         self.state().settings.values()
+    }
+
+    pub fn telemetry(&self) -> HashMap<String, f64> {
+        self.state().telemetry.clone()
     }
 
     /// Opens or extends the pairing window for `seconds`. `owner` leaving
@@ -536,6 +546,18 @@ impl Daemon {
                 FromSession::PairingResult { request, outcome } => {
                     state.pairing_finished(request, outcome, &mut announcements);
                 }
+                FromSession::Telemetry(live) => {
+                    if matches!(
+                        state.session,
+                        SessionState::Streaming | SessionState::LinkLost
+                    ) {
+                        let telemetry = telemetry_values(&live);
+                        if state.telemetry != telemetry {
+                            state.telemetry = telemetry;
+                            announcements.change(Change::Telemetry);
+                        }
+                    }
+                }
             }
         }
         self.announce(announcements).await;
@@ -644,6 +666,7 @@ impl Daemon {
                 Change::PairingRequests => interface.pairing_requests_changed(emitter).await,
                 Change::Devices => interface.devices_changed(emitter).await,
                 Change::Settings => interface.settings_changed(emitter).await,
+                Change::Telemetry => interface.telemetry_changed(emitter).await,
             };
             if let Err(error) = sent {
                 debug!("cannot announce a property change: {error}");
@@ -672,6 +695,11 @@ impl State {
         if self.headset != headset {
             self.headset = headset;
             announcements.change(Change::Headset);
+        }
+        let streams = matches!(session, SessionState::Streaming | SessionState::LinkLost);
+        if !streams && !self.telemetry.is_empty() {
+            self.telemetry.clear();
+            announcements.change(Change::Telemetry);
         }
         if session == SessionState::Streaming && !self.last_error.is_empty() {
             self.last_error.clear();
@@ -773,6 +801,40 @@ fn no_such_request(id: u64) -> Error {
     ))
 }
 
+/// The `Telemetry` property for statistics from the session.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "counts stay far below 2^52 within a session"
+)]
+fn telemetry_values(live: &Telemetry) -> HashMap<String, f64> {
+    let count = |count: u64| Some(count as f64);
+    let values = [
+        (telemetry::FRAME_RATE, Some(live.frame_rate)),
+        (telemetry::VIDEO_MBPS, Some(live.video_mbps)),
+        (telemetry::ENCODER_MBPS, live.encoder_mbps),
+        (telemetry::SEND_RATE_MBPS, live.send_rate_mbps),
+        (telemetry::RECEIVED_MBPS, live.received_mbps),
+        (telemetry::LOSS_PERCENT, live.loss_percent),
+        (telemetry::PARITY, Some(live.parity)),
+        (telemetry::RATE_DECREASES, count(live.rate_decreases)),
+        (telemetry::RECOVERY_REQUESTS, count(live.recovery_requests)),
+        (telemetry::RECOVERY_FRAMES, count(live.recovery_frames)),
+        (telemetry::KEYFRAMES, count(live.keyframes)),
+    ];
+    let latencies = live.latency.iter().flat_map(|stage| {
+        let name = stage.stage.name();
+        [
+            (telemetry::p50_key(name), stage.p50_ms),
+            (telemetry::p99_key(name), stage.p99_ms),
+        ]
+    });
+    values
+        .into_iter()
+        .filter_map(|(key, value)| Some((key.to_owned(), value?)))
+        .chain(latencies)
+        .collect()
+}
+
 /// The `PairingFinished` result and message for `outcome`.
 fn describe(outcome: &PairingOutcome) -> (PairingResult, String) {
     match outcome {
@@ -808,7 +870,51 @@ fn result_error(outcome: &PairingOutcome) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
+    use kestrel_session_link::{Stage, StageLatency};
+
     use super::*;
+
+    #[test]
+    fn telemetry_keys_leave_out_what_was_not_measured() {
+        let live = Telemetry {
+            frame_rate: 89.9,
+            received_mbps: Some(41.5),
+            keyframes: 4,
+            latency: vec![StageLatency {
+                stage: Stage::CommitToPresented,
+                p50_ms: 9.5,
+                p99_ms: 14.0,
+            }],
+            ..Telemetry::default()
+        };
+        let values = telemetry_values(&live);
+        assert_eq!(values["frame-rate"], 89.9);
+        assert_eq!(values["received-mbps"], 41.5);
+        assert_eq!(values["keyframes"], 4.0);
+        assert_eq!(values["commit-to-presented-p50-ms"], 9.5);
+        assert_eq!(values["commit-to-presented-p99-ms"], 14.0);
+        assert!(!values.contains_key("encoder-mbps"));
+        assert!(!values.contains_key("decode-p50-ms"));
+        assert_eq!(values.len(), 11 - 3 + 2);
+    }
+
+    #[test]
+    fn every_session_stage_is_a_documented_api_stage() {
+        let stages = [
+            Stage::CommitToEncode,
+            Stage::Encode,
+            Stage::GpuEncode,
+            Stage::Send,
+            Stage::CommitToSent,
+            Stage::CommitToReceived,
+            Stage::Decode,
+            Stage::CommitToDecoded,
+            Stage::CommitToPresented,
+            Stage::Audio,
+        ];
+        let names: Vec<&str> = stages.into_iter().map(Stage::name).collect();
+        assert_eq!(names, telemetry::STAGES);
+    }
 
     #[tokio::test]
     async fn session_started_gets_the_microphone_set_after_spawn() {

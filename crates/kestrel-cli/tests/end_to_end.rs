@@ -22,7 +22,7 @@ use kestrel_proto::ViewSize;
 use kestrel_proto::control::{
     AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, Settings, TrackingSet,
 };
-use kestrel_session_link::{FromSession, Headset, SessionLink};
+use kestrel_session_link::{FromSession, Headset, SessionLink, Telemetry};
 use kestrel_transport::{ClientKeys, Server, ServerConfig, ServerEvent, ServerKeys, keys};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
@@ -94,6 +94,11 @@ fn stand_in_session() {
         })
         .expect("session starts");
     link.report(&FromSession::Streaming { headset });
+    link.report(&FromSession::Telemetry(Telemetry {
+        frame_rate: 90.0,
+        keyframes: 2,
+        ..Telemetry::default()
+    }));
     for event in events {
         if matches!(event, ServerEvent::Closed(_)) {
             break;
@@ -327,6 +332,23 @@ fn kestrel_pair_pairs_the_desktop_client_and_revoke_unpairs_it() {
     let status = cli.wait_for_status("the stream", |status| status["state"] == "streaming");
     assert_eq!(status["headset"]["public_key"], client_key.as_str());
     assert_eq!(status["pairing"], false);
+    cli.wait_for_status("the statistics", |status| {
+        status["telemetry"]["frame-rate"] == 90.0
+    });
+    let mut watch = Running(
+        cli.command()
+            .args(["status", "--watch", "--json"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("kestrel status --watch starts"),
+    );
+    let mut line = String::new();
+    BufReader::new(watch.0.stdout.take().expect("stdout"))
+        .read_line(&mut line)
+        .expect("kestrel status --watch prints");
+    let watched: Value = serde_json::from_str(&line).expect("one JSON object per line");
+    assert_eq!(watched["telemetry"]["keyframes"], 2.0);
+    drop(watch);
 
     // A client that stays would reconnect and start another session.
     drop(client);

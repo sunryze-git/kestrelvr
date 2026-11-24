@@ -113,6 +113,11 @@ impl ServerInterface {
         self.daemon.setting_values()
     }
 
+    #[zbus(property)]
+    fn telemetry(&self) -> HashMap<String, f64> {
+        self.daemon.telemetry()
+    }
+
     #[zbus(signal)]
     pub async fn pairing_requested(
         emitter: &SignalEmitter<'_>,

@@ -1,0 +1,435 @@
+//! The status page: what the session does, its live statistics, and the
+//! daemon's address, pairing and headsets.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use adw::prelude::*;
+use kestrel_dbus::{SessionState, telemetry};
+
+use super::{ValueRow, set_description};
+use crate::bridge::{Command, Snapshot};
+use crate::format;
+use crate::latency::LatencyStrip;
+use crate::window::Context;
+
+#[derive(Debug)]
+pub struct StatusPage {
+    page: adw::PreferencesPage,
+    session: Session,
+    error: (adw::PreferencesGroup, adw::ActionRow),
+    latency: Latency,
+    stats: Vec<StatGroup>,
+    pc: Pc,
+}
+
+impl StatusPage {
+    pub fn new(context: &Context) -> Rc<Self> {
+        let session = Session::new(context);
+        let error = error_group();
+        let latency = Latency::new();
+        let stats = stat_groups();
+        let pc = Pc::new(context);
+        let page = adw::PreferencesPage::new();
+        page.add(&session.group);
+        page.add(&error.0);
+        page.add(&latency.group);
+        for stats in &stats {
+            page.add(&stats.group);
+        }
+        page.add(&pc.group);
+        Rc::new(Self {
+            page,
+            session,
+            error,
+            latency,
+            stats,
+            pc,
+        })
+    }
+
+    pub fn widget(&self) -> &gtk::Widget {
+        self.page.upcast_ref()
+    }
+
+    pub fn update(&self, snapshot: &Snapshot) {
+        self.session.update(snapshot);
+        let (group, row) = &self.error;
+        group.set_visible(!snapshot.last_error.is_empty());
+        row.set_subtitle(&snapshot.last_error);
+        self.latency.update(&snapshot.telemetry);
+        for stats in &self.stats {
+            stats.update(&snapshot.telemetry);
+        }
+        self.pc.update(snapshot);
+    }
+}
+
+/// The headline: what the session does, and what to do next.
+#[derive(Debug)]
+struct Session {
+    group: adw::PreferencesGroup,
+    indicator: gtk::Box,
+    title: gtk::Label,
+    description: gtk::Label,
+    actions: gtk::Box,
+    pair: gtk::Button,
+    end: gtk::Button,
+}
+
+impl Session {
+    fn new(context: &Context) -> Self {
+        let indicator = gtk::Box::builder()
+            .valign(gtk::Align::Center)
+            .css_classes(["session-indicator"])
+            .accessible_role(gtk::AccessibleRole::Presentation)
+            .build();
+        let title = gtk::Label::builder()
+            .xalign(0.0)
+            .wrap(true)
+            .css_classes(["title-1"])
+            .accessible_role(gtk::AccessibleRole::Heading)
+            .build();
+        let heading = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        heading.append(&indicator);
+        heading.append(&title);
+        let description = gtk::Label::builder().xalign(0.0).wrap(true).build();
+        let pair = gtk::Button::builder()
+            .label("Pair a _Headset")
+            .use_underline(true)
+            .css_classes(["pill", "suggested-action"])
+            .build();
+        pair.connect_clicked({
+            let context = context.clone();
+            move |_| {
+                context.bridge.send(Command::StartPairing);
+                context.show_page("pairing");
+            }
+        });
+        let end = gtk::Button::builder()
+            .label("E_nd Session")
+            .use_underline(true)
+            .tooltip_text("Disconnect the headset. A new session starts when it connects again.")
+            .css_classes(["pill"])
+            .build();
+        end.connect_clicked({
+            let context = context.clone();
+            move |_| context.bridge.send(Command::StopSession)
+        });
+        let actions = gtk::Box::builder()
+            .spacing(12)
+            .margin_top(18)
+            .halign(gtk::Align::Start)
+            .build();
+        actions.append(&pair);
+        actions.append(&end);
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        column.append(&heading);
+        column.append(&description);
+        column.append(&actions);
+        let group = adw::PreferencesGroup::new();
+        group.add(&column);
+        Self {
+            group,
+            indicator,
+            title,
+            description,
+            actions,
+            pair,
+            end,
+        }
+    }
+
+    fn update(&self, snapshot: &Snapshot) {
+        let (title, description) = format::session_headline(snapshot);
+        self.title.set_label(&title);
+        self.description.set_label(&description);
+        let state = snapshot.state.parse().ok();
+        for (class, on) in [
+            ("live", state == Some(SessionState::Streaming)),
+            ("lost", state == Some(SessionState::LinkLost)),
+        ] {
+            if on {
+                self.indicator.add_css_class(class);
+            } else {
+                self.indicator.remove_css_class(class);
+            }
+        }
+        let pair = snapshot.devices.is_empty() && !snapshot.pairing;
+        let end = state.is_some_and(|state| state != SessionState::Idle);
+        self.pair.set_visible(pair);
+        self.end.set_visible(end);
+        self.actions.set_visible(pair || end);
+    }
+}
+
+fn error_group() -> (adw::PreferencesGroup, adw::ActionRow) {
+    let row = adw::ActionRow::builder()
+        .title("Last error")
+        .use_markup(false)
+        .subtitle_selectable(true)
+        .css_classes(["property"])
+        .build();
+    row.add_prefix(&gtk::Image::from_icon_name("dialog-warning-symbolic"));
+    let group = adw::PreferencesGroup::new();
+    group.add(&row);
+    (group, row)
+}
+
+/// The median frame's breakdown, and every stage on request.
+#[derive(Debug)]
+struct Latency {
+    group: adw::PreferencesGroup,
+    strip: LatencyStrip,
+    stages: Vec<StageRow>,
+}
+
+impl Latency {
+    fn new() -> Self {
+        let strip = LatencyStrip::new();
+        let expander = adw::ExpanderRow::builder()
+            .title("Stages")
+            .subtitle("Median and 99th percentile of each stage over the last second")
+            .build();
+        let stages: Vec<StageRow> = format::STAGE_LABELS
+            .iter()
+            .map(|(stage, label)| {
+                let row = StageRow::new(stage, label);
+                expander.add_row(&row.row);
+                row
+            })
+            .collect();
+        let list = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .margin_top(18)
+            .css_classes(["boxed-list"])
+            .build();
+        list.append(&expander);
+        let group = adw::PreferencesGroup::builder().title("Latency").build();
+        group.add(strip.widget());
+        group.add(&list);
+        Self {
+            group,
+            strip,
+            stages,
+        }
+    }
+
+    fn update(&self, values: &HashMap<String, f64>) {
+        let breakdown = format::breakdown(values);
+        self.group.set_visible(breakdown.is_some());
+        if let Some(breakdown) = breakdown {
+            self.strip.set(breakdown);
+        }
+        for stage in &self.stages {
+            stage.set(format::latency(values, stage.stage));
+        }
+    }
+}
+
+#[derive(Debug)]
+struct StageRow {
+    stage: &'static str,
+    row: adw::ActionRow,
+    median: gtk::Label,
+    p99: gtk::Label,
+}
+
+impl StageRow {
+    fn new(stage: &'static str, label: &str) -> Self {
+        let median = gtk::Label::builder()
+            .xalign(1.0)
+            .css_classes(["numeric", "stat-column"])
+            .build();
+        let p99 = gtk::Label::builder()
+            .xalign(1.0)
+            .css_classes(["numeric", "stat-column", "dim-label"])
+            .build();
+        let row = adw::ActionRow::builder().title(label).build();
+        row.add_suffix(&median);
+        row.add_suffix(&p99);
+        Self {
+            stage,
+            row,
+            median,
+            p99,
+        }
+    }
+
+    fn set(&self, latency: Option<(f64, f64)>) {
+        self.row.set_visible(latency.is_some());
+        let Some((median, p99)) = latency else {
+            return;
+        };
+        let median = format::milliseconds(median);
+        let p99 = format!("p99 {}", format::milliseconds(p99));
+        set_description(&self.row, &format!("Median {median}, {p99}"));
+        self.median.set_label(&median);
+        self.p99.set_label(&p99);
+    }
+}
+
+/// A group of statistics, shown while the last second has any of them.
+#[derive(Debug)]
+struct StatGroup {
+    group: adw::PreferencesGroup,
+    stats: Vec<Stat>,
+}
+
+/// A statistic: its row, its key and how to show its value.
+#[derive(Debug)]
+struct Stat {
+    row: ValueRow,
+    key: &'static str,
+    show: fn(f64) -> String,
+}
+
+/// A statistic's title, key and how to show its value.
+type StatSpec = (&'static str, &'static str, fn(f64) -> String);
+
+fn stat_groups() -> Vec<StatGroup> {
+    vec![
+        StatGroup::new(
+            "Stream",
+            [
+                ("Frame rate", telemetry::FRAME_RATE, per_eye_fps),
+                ("Video sent", telemetry::VIDEO_MBPS, format::mbps),
+                ("Encoder bitrate", telemetry::ENCODER_MBPS, per_eye_mbps),
+            ],
+        ),
+        StatGroup::new(
+            "Network",
+            [
+                (
+                    "Received by the headset",
+                    telemetry::RECEIVED_MBPS,
+                    format::mbps,
+                ),
+                ("Send rate allowed", telemetry::SEND_RATE_MBPS, format::mbps),
+                ("Loss", telemetry::LOSS_PERCENT, percent),
+                ("Parity", telemetry::PARITY, parity),
+                ("Send rate lowered", telemetry::RATE_DECREASES, times),
+            ],
+        ),
+        StatGroup::new(
+            "Recovery",
+            [
+                (
+                    "Recovery requests",
+                    telemetry::RECOVERY_REQUESTS,
+                    format::count,
+                ),
+                ("Recovery frames", telemetry::RECOVERY_FRAMES, format::count),
+                ("Keyframes", telemetry::KEYFRAMES, format::count),
+            ],
+        ),
+    ]
+}
+
+impl StatGroup {
+    fn new<const N: usize>(title: &str, stats: [StatSpec; N]) -> Self {
+        let group = adw::PreferencesGroup::builder().title(title).build();
+        let stats = stats
+            .into_iter()
+            .map(|(title, key, show)| {
+                let row = ValueRow::new(title);
+                group.add(&row.row);
+                Stat { row, key, show }
+            })
+            .collect();
+        Self { group, stats }
+    }
+
+    fn update(&self, values: &HashMap<String, f64>) {
+        let mut shown = false;
+        for stat in &self.stats {
+            let value = values.get(stat.key);
+            stat.row.row.set_visible(value.is_some());
+            if let Some(value) = value {
+                stat.row.set(&(stat.show)(*value));
+                shown = true;
+            }
+        }
+        self.group.set_visible(shown);
+    }
+}
+
+/// The daemon's address, pairing, headsets and version.
+#[derive(Debug)]
+struct Pc {
+    group: adw::PreferencesGroup,
+    address: ValueRow,
+    pairing: ValueRow,
+    devices: ValueRow,
+    version: ValueRow,
+}
+
+impl Pc {
+    fn new(context: &Context) -> Self {
+        let address = ValueRow::new("Listening on");
+        let pairing = ValueRow::new("Pairing");
+        let devices = ValueRow::new("Paired headsets");
+        let version = ValueRow::new("kestrel-server version");
+        for (row, page) in [(&pairing, "pairing"), (&devices, "devices")] {
+            row.row.set_activatable(true);
+            row.row
+                .add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+            row.row.connect_activated({
+                let context = context.clone();
+                move |_| context.show_page(page)
+            });
+        }
+        let group = adw::PreferencesGroup::builder().title("This PC").build();
+        for row in [&address, &pairing, &devices, &version] {
+            group.add(&row.row);
+        }
+        Self {
+            group,
+            address,
+            pairing,
+            devices,
+            version,
+        }
+    }
+
+    fn update(&self, snapshot: &Snapshot) {
+        self.address.set(if snapshot.address.is_empty() {
+            "Not listening"
+        } else {
+            &snapshot.address
+        });
+        self.pairing
+            .set(&match (snapshot.pairing, snapshot.requests.len()) {
+                (false, _) => "Off".to_owned(),
+                (true, 0) => "On".to_owned(),
+                (true, 1) => "On, 1 request waits".to_owned(),
+                (true, count) => format!("On, {count} requests wait"),
+            });
+        self.devices.set(&snapshot.devices.len().to_string());
+        self.version.set(&snapshot.version);
+    }
+}
+
+fn per_eye_fps(fps: f64) -> String {
+    format!("{fps:.1} fps per eye")
+}
+
+fn per_eye_mbps(mbps: f64) -> String {
+    format!("{} per eye", format::mbps(mbps))
+}
+
+fn percent(loss: f64) -> String {
+    format!("{loss:.2}%")
+}
+
+fn parity(ratio: f64) -> String {
+    format!("{:.0}% of data shards", ratio * 100.0)
+}
+
+fn times(count: f64) -> String {
+    match count {
+        count if count < 0.5 => "Never".to_owned(),
+        count if count < 1.5 => "Once".to_owned(),
+        count => format!("{count:.0} times"),
+    }
+}

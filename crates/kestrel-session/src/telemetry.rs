@@ -1,9 +1,11 @@
-//! Per-frame stage timestamps and a periodic latency summary in the log.
+//! Per-frame stage timestamps, a periodic latency summary in the log, and
+//! the statistics the session sends kestrel-server about once a second.
 
 use std::fmt;
 use std::time::Duration;
 
-use kestrel_transport::{Eye, ServerSession};
+use kestrel_session_link::{Stage, StageLatency};
+use kestrel_transport::{CongestionState, Eye, ServerSession};
 use tracing::info;
 
 use crate::microphone;
@@ -12,12 +14,16 @@ use crate::pacing::SentFrame;
 /// How often the summary is logged.
 const REPORT_INTERVAL_NS: u64 = 5_000_000_000;
 
+/// How often statistics go to kestrel-server.
+const LIVE_INTERVAL_NS: u64 = 1_000_000_000;
+
 /// Sent frames remembered per eye, to match client feedback by frame index.
 /// Feedback arrives within a few frames, so this covers well over a second.
 const SENT_FRAMES: usize = 256;
 
-/// Samples per series that fit a window without growing: both eyes at 120 Hz.
-const WINDOW_SAMPLES: usize = 2 * 120 * 5;
+/// Samples per series that fit a second without growing: both eyes at
+/// 120 Hz.
+const SAMPLES_PER_SECOND: usize = 2 * 120;
 
 /// When one eye of one frame passed each server stage, on the monotonic
 /// clock in nanoseconds.
@@ -30,6 +36,9 @@ pub struct EyeFrame {
     /// The display time the app rendered the frame for.
     pub display_ns: u64,
     pub keyframe: bool,
+    /// The frame references an older frame than the one before it, to
+    /// recover from a loss.
+    pub recovers: bool,
     pub encode_start_ns: u64,
     pub encode_end_ns: u64,
     /// The last datagram of the frame was sent.
@@ -53,10 +62,40 @@ pub struct ClientTimes {
     pub composited_ns: Option<u64>,
 }
 
-/// Collects stage times and logs their percentiles every five seconds.
+/// The congestion controller's view of the link, for the statistics.
+#[derive(Debug, Clone, Copy)]
+pub struct LinkState {
+    pub congestion: Option<CongestionState>,
+    pub parity: f32,
+}
+
+impl LinkState {
+    #[must_use]
+    pub fn of(session: &ServerSession) -> Self {
+        Self {
+            congestion: session.congestion(),
+            parity: session.parity_ratio(),
+        }
+    }
+}
+
+/// Collects stage times, logs their percentiles every five seconds and
+/// summarizes them for kestrel-server every second.
 #[derive(Debug)]
 pub struct Telemetry {
-    window_start_ns: u64,
+    log: Window,
+    live: Window,
+    recovery_requests: u64,
+    recovery_frames: u64,
+    keyframes: u64,
+    /// Recently sent frames by frame index, a ring per eye.
+    sent: [[Option<(u32, SentFrame)>; SENT_FRAMES]; 2],
+}
+
+/// Stage times and counts over one window. Durations are in nanoseconds.
+#[derive(Debug)]
+struct Window {
+    start_ns: u64,
     frames: u32,
     bytes: u64,
     /// Sum of the encoder bitrate of every eye frame in the window.
@@ -78,58 +117,27 @@ pub struct Telemetry {
     /// From the headset capturing a sample to the microphone source
     /// playing it.
     microphone_latency: Vec<u64>,
-    /// Recently sent frames by frame index, a ring per eye.
-    sent: [[Option<(u32, SentFrame)>; SENT_FRAMES]; 2],
 }
 
 impl Telemetry {
     #[must_use]
     pub fn new(now_ns: u64) -> Self {
-        let samples = || Vec::with_capacity(WINDOW_SAMPLES);
         Self {
-            window_start_ns: now_ns,
-            frames: 0,
-            bytes: 0,
-            bitrate_sum: 0,
-            eye_frames: 0,
-            commit_to_encode: samples(),
-            encode: [samples(), samples()],
-            gpu_encode: samples(),
-            send: samples(),
-            commit_to_sent: samples(),
-            commit_to_received: samples(),
-            decode: samples(),
-            commit_to_decoded: samples(),
-            commit_to_presented: samples(),
-            audio_packets: 0,
-            audio_latency: Vec::new(),
-            microphone_packets: 0,
-            microphone_latency: Vec::new(),
+            log: Window::new(now_ns, SAMPLES_PER_SECOND * 5),
+            live: Window::new(now_ns, SAMPLES_PER_SECOND),
+            recovery_requests: 0,
+            recovery_frames: 0,
+            keyframes: 0,
             sent: [[None; SENT_FRAMES]; 2],
         }
     }
 
     pub fn record(&mut self, frame: &EyeFrame) {
-        let eye = frame.eye as usize;
-        if frame.eye == Eye::Left {
-            self.frames += 1;
-        }
-        self.bytes += frame.bytes as u64;
-        self.bitrate_sum += frame.bitrate_bps;
-        self.eye_frames += 1;
-        self.commit_to_encode
-            .push(frame.encode_start_ns.saturating_sub(frame.commit_ns));
-        self.encode[eye].push(frame.encode_end_ns.saturating_sub(frame.encode_start_ns));
-        if let Some(gpu) = frame.gpu_encode {
-            self.gpu_encode
-                .push(u64::try_from(gpu.as_nanos()).unwrap_or(u64::MAX));
-        }
-        self.send
-            .push(frame.send_done_ns.saturating_sub(frame.encode_end_ns));
-        self.commit_to_sent
-            .push(frame.send_done_ns.saturating_sub(frame.commit_ns));
-
-        self.sent[eye][frame.frame_index as usize % SENT_FRAMES] = Some((
+        self.log.record(frame);
+        self.live.record(frame);
+        self.keyframes += u64::from(frame.keyframe);
+        self.recovery_frames += u64::from(frame.recovers);
+        self.sent[frame.eye as usize][frame.frame_index as usize % SENT_FRAMES] = Some((
             frame.frame_index,
             SentFrame {
                 commit_ns: frame.commit_ns.cast_signed(),
@@ -141,46 +149,40 @@ impl Telemetry {
 
     /// Records the client's stage times for a frame, from its feedback.
     pub fn record_client(&mut self, eye: Eye, frame_index: u32, times: ClientTimes) {
-        if let (Some(start), Some(end)) = (times.decode_start_ns, times.decode_end_ns) {
-            self.decode.push(end.saturating_sub(start));
-        }
-        let Some(commit_ns) = self.commit_ns(eye, frame_index) else {
-            return;
-        };
-        if let Some(received_ns) = times.received_ns {
-            self.commit_to_received
-                .push(received_ns.saturating_sub(commit_ns));
-        }
-        if let Some(decoded_ns) = times.decode_end_ns {
-            self.commit_to_decoded
-                .push(decoded_ns.saturating_sub(commit_ns));
-        }
-        if let Some(composited_ns) = times.composited_ns {
-            self.commit_to_presented
-                .push(composited_ns.saturating_sub(commit_ns));
-        }
+        let commit_ns = self.commit_ns(eye, frame_index);
+        self.log.record_client(times, commit_ns);
+        self.live.record_client(times, commit_ns);
     }
 
     /// Counts one audio packet sent.
     pub fn record_audio_packet(&mut self) {
-        self.audio_packets += 1;
+        self.log.audio_packets += 1;
+        self.live.audio_packets += 1;
     }
 
     /// Records the time from the sink receiving a sample to the headset
     /// playing it, from a playback report.
     pub fn record_audio_latency(&mut self, latency_ns: u64) {
-        self.audio_latency.push(latency_ns);
+        self.log.audio_latency.push(latency_ns);
+        self.live.audio_latency.push(latency_ns);
     }
 
     /// Counts one microphone packet received.
     pub fn record_microphone_packet(&mut self) {
-        self.microphone_packets += 1;
+        self.log.microphone_packets += 1;
+        self.live.microphone_packets += 1;
     }
 
     /// Records the time from the headset capturing a sample to the
     /// microphone source playing it.
     pub fn record_microphone_latency(&mut self, latency_ns: u64) {
-        self.microphone_latency.push(latency_ns);
+        self.log.microphone_latency.push(latency_ns);
+        self.live.microphone_latency.push(latency_ns);
+    }
+
+    /// Counts one recovery request from the headset.
+    pub fn record_recovery_request(&mut self) {
+        self.recovery_requests += 1;
     }
 
     /// The frame of `eye` with `frame_index`, if it was sent recently.
@@ -201,15 +203,122 @@ impl Telemetry {
     /// logged; for the others `log_rate` gets each eye's mean encoder
     /// bitrate.
     pub fn report_if_due(&mut self, now_ns: u64, log_rate: impl FnOnce(Option<u64>)) {
-        let elapsed_ns = now_ns.saturating_sub(self.window_start_ns);
+        let elapsed_ns = now_ns.saturating_sub(self.log.start_ns);
         if elapsed_ns < REPORT_INTERVAL_NS {
             return;
         }
-        if self.frames > 0 || self.audio_packets > 0 || self.microphone_packets > 0 {
-            self.log(elapsed_ns);
-            log_rate(self.mean_bitrate_bps());
+        if self.log.frames > 0 || self.log.audio_packets > 0 || self.log.microphone_packets > 0 {
+            self.log.log(elapsed_ns);
+            log_rate(self.log.mean_bitrate_bps());
         }
-        self.window_start_ns = now_ns;
+        self.log.clear(now_ns);
+    }
+
+    /// The statistics of the last second, and a new window, once a second
+    /// has passed since the last call that returned them.
+    pub fn live_if_due(
+        &mut self,
+        now_ns: u64,
+        link: impl FnOnce() -> LinkState,
+    ) -> Option<kestrel_session_link::Telemetry> {
+        let elapsed_ns = now_ns.saturating_sub(self.live.start_ns);
+        if elapsed_ns < LIVE_INTERVAL_NS {
+            return None;
+        }
+        let link = link();
+        let window = &mut self.live;
+        let (frame_rate, video_mbps) = window.rates(elapsed_ns);
+        let congestion = link.congestion;
+        let telemetry = kestrel_session_link::Telemetry {
+            frame_rate,
+            video_mbps,
+            encoder_mbps: window.mean_bitrate_bps().map(mbit),
+            send_rate_mbps: congestion.map(|state| mbit(state.target_bps)),
+            received_mbps: congestion.and_then(|state| state.received_bps.map(mbit)),
+            loss_percent: congestion.map(|state| state.loss * 100.0),
+            parity: f64::from(link.parity),
+            rate_decreases: congestion.map_or(0, |state| state.decreases),
+            recovery_requests: self.recovery_requests,
+            recovery_frames: self.recovery_frames,
+            keyframes: self.keyframes,
+            latency: window.latency(),
+        };
+        window.clear(now_ns);
+        Some(telemetry)
+    }
+}
+
+impl Window {
+    fn new(now_ns: u64, capacity: usize) -> Self {
+        let samples = || Vec::with_capacity(capacity);
+        Self {
+            start_ns: now_ns,
+            frames: 0,
+            bytes: 0,
+            bitrate_sum: 0,
+            eye_frames: 0,
+            commit_to_encode: samples(),
+            encode: [samples(), samples()],
+            gpu_encode: samples(),
+            send: samples(),
+            commit_to_sent: samples(),
+            commit_to_received: samples(),
+            decode: samples(),
+            commit_to_decoded: samples(),
+            commit_to_presented: samples(),
+            audio_packets: 0,
+            audio_latency: Vec::new(),
+            microphone_packets: 0,
+            microphone_latency: Vec::new(),
+        }
+    }
+
+    fn record(&mut self, frame: &EyeFrame) {
+        if frame.eye == Eye::Left {
+            self.frames += 1;
+        }
+        self.bytes += frame.bytes as u64;
+        self.bitrate_sum += frame.bitrate_bps;
+        self.eye_frames += 1;
+        self.commit_to_encode
+            .push(frame.encode_start_ns.saturating_sub(frame.commit_ns));
+        self.encode[frame.eye as usize]
+            .push(frame.encode_end_ns.saturating_sub(frame.encode_start_ns));
+        if let Some(gpu) = frame.gpu_encode {
+            self.gpu_encode
+                .push(u64::try_from(gpu.as_nanos()).unwrap_or(u64::MAX));
+        }
+        self.send
+            .push(frame.send_done_ns.saturating_sub(frame.encode_end_ns));
+        self.commit_to_sent
+            .push(frame.send_done_ns.saturating_sub(frame.commit_ns));
+    }
+
+    /// Records the client's stage times for a frame committed at
+    /// `commit_ns`, if it is known.
+    fn record_client(&mut self, times: ClientTimes, commit_ns: Option<u64>) {
+        if let (Some(start), Some(end)) = (times.decode_start_ns, times.decode_end_ns) {
+            self.decode.push(end.saturating_sub(start));
+        }
+        let Some(commit_ns) = commit_ns else {
+            return;
+        };
+        if let Some(received_ns) = times.received_ns {
+            self.commit_to_received
+                .push(received_ns.saturating_sub(commit_ns));
+        }
+        if let Some(decoded_ns) = times.decode_end_ns {
+            self.commit_to_decoded
+                .push(decoded_ns.saturating_sub(commit_ns));
+        }
+        if let Some(composited_ns) = times.composited_ns {
+            self.commit_to_presented
+                .push(composited_ns.saturating_sub(commit_ns));
+        }
+    }
+
+    fn clear(&mut self, now_ns: u64) {
+        self.start_ns = now_ns;
         self.frames = 0;
         self.bytes = 0;
         self.bitrate_sum = 0;
@@ -239,18 +348,48 @@ impl Telemetry {
         (self.eye_frames > 0).then(|| self.bitrate_sum / u64::from(self.eye_frames))
     }
 
+    /// Frames per second and Mbit/s of video over `elapsed_ns`.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "frame counts and byte totals over five seconds fit an f64"
+    )]
+    fn rates(&self, elapsed_ns: u64) -> (f64, f64) {
+        let seconds = elapsed_ns as f64 / 1e9;
+        (
+            f64::from(self.frames) / seconds,
+            self.bytes as f64 * 8.0 / seconds / 1e6,
+        )
+    }
+
+    /// p50 and p99 of each stage with samples, both eyes' encodes as one.
+    fn latency(&mut self) -> Vec<StageLatency> {
+        let mut encode = [self.encode[0].as_slice(), self.encode[1].as_slice()].concat();
+        [
+            (Stage::CommitToEncode, &mut self.commit_to_encode),
+            (Stage::Encode, &mut encode),
+            (Stage::GpuEncode, &mut self.gpu_encode),
+            (Stage::Send, &mut self.send),
+            (Stage::CommitToSent, &mut self.commit_to_sent),
+            (Stage::CommitToReceived, &mut self.commit_to_received),
+            (Stage::Decode, &mut self.decode),
+            (Stage::CommitToDecoded, &mut self.commit_to_decoded),
+            (Stage::CommitToPresented, &mut self.commit_to_presented),
+            (Stage::Audio, &mut self.audio_latency),
+        ]
+        .into_iter()
+        .filter_map(|(stage, samples)| {
+            let (p50, p99) = Percentiles::of(samples).0?;
+            Some(StageLatency {
+                stage,
+                p50_ms: millis(p50),
+                p99_ms: millis(p99),
+            })
+        })
+        .collect()
+    }
+
     fn log(&mut self, elapsed_ns: u64) {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "frame counts and byte totals over five seconds fit an f64"
-        )]
-        let (fps, mbps) = {
-            let seconds = elapsed_ns as f64 / 1e9;
-            (
-                f64::from(self.frames) / seconds,
-                self.bytes as f64 * 8.0 / seconds / 1e6,
-            )
-        };
+        let (fps, mbps) = self.rates(elapsed_ns);
         info!(
             fps = format_args!("{fps:.1}"),
             mbit_per_s = format_args!("{mbps:.2}"),
@@ -271,6 +410,22 @@ impl Telemetry {
             "stream timing, p50/p99 in ms"
         );
     }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "bitrates are far below 2^52 bit/s"
+)]
+fn mbit(bps: u64) -> f64 {
+    bps as f64 / 1e6
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "durations below an hour are exact enough in an f64"
+)]
+fn millis(ns: u64) -> f64 {
+    ns as f64 / 1e6
 }
 
 /// Logs the congestion controller's state: `bitrate_bps`, each eye's mean
@@ -357,6 +512,7 @@ mod tests {
             commit_ns,
             display_ns: commit_ns + 20_000_000,
             keyframe: false,
+            recovers: false,
             encode_start_ns: commit_ns + 100_000,
             encode_end_ns: commit_ns + 2_000_000,
             send_done_ns: commit_ns + 2_500_000,
@@ -408,11 +564,11 @@ mod tests {
         telemetry.record(&frame(Eye::Left, wrapped, 2_000_000));
         telemetry.record_client(Eye::Left, 7, decoded(8_000_000, 9_000_000));
 
-        assert_eq!(telemetry.commit_to_decoded, [8_000_000]);
-        assert_eq!(telemetry.commit_to_received, [3_000_000]);
-        assert_eq!(telemetry.commit_to_presented, [9_000_000]);
-        assert_eq!(telemetry.decode, [1_200_000, 500_000, 1_000_000]);
-        assert_eq!(telemetry.frames, 2);
+        assert_eq!(telemetry.log.commit_to_decoded, [8_000_000]);
+        assert_eq!(telemetry.log.commit_to_received, [3_000_000]);
+        assert_eq!(telemetry.log.commit_to_presented, [9_000_000]);
+        assert_eq!(telemetry.log.decode, [1_200_000, 500_000, 1_000_000]);
+        assert_eq!(telemetry.log.frames, 2);
     }
 
     #[test]
@@ -420,11 +576,90 @@ mod tests {
         let mut telemetry = Telemetry::new(0);
         telemetry.record(&frame(Eye::Left, 1, 1_000_000));
         telemetry.report_if_due(REPORT_INTERVAL_NS - 1, |_| {});
-        assert_eq!(telemetry.frames, 1);
+        assert_eq!(telemetry.log.frames, 1);
         telemetry.report_if_due(REPORT_INTERVAL_NS, |_| {});
-        assert_eq!(telemetry.frames, 0);
-        assert_eq!(telemetry.commit_to_sent, Vec::<u64>::new());
+        assert_eq!(telemetry.log.frames, 0);
+        assert_eq!(telemetry.log.commit_to_sent, Vec::<u64>::new());
         telemetry.record_client(Eye::Left, 1, decoded(4_000_000, 5_000_000));
-        assert_eq!(telemetry.commit_to_decoded, [4_000_000]);
+        assert_eq!(telemetry.log.commit_to_decoded, [4_000_000]);
+    }
+
+    fn link_state() -> LinkState {
+        LinkState {
+            congestion: Some(CongestionState {
+                target_bps: 120_000_000,
+                received_bps: Some(98_000_000),
+                loss: 0.0025,
+                decreases: 3,
+                causes: kestrel_transport::CutCauses::default(),
+            }),
+            parity: 0.1,
+        }
+    }
+
+    #[test]
+    fn live_statistics_cover_one_second_and_count_recoveries_throughout() {
+        let mut telemetry = Telemetry::new(0);
+        for index in 0..90 {
+            let commit_ns = u64::from(index) * 11_000_000;
+            for eye in [Eye::Left, Eye::Right] {
+                let mut eye_frame = frame(eye, index, commit_ns);
+                eye_frame.keyframe = index == 0;
+                eye_frame.recovers = index == 40 && eye == Eye::Right;
+                telemetry.record(&eye_frame);
+            }
+            telemetry.record_client(
+                Eye::Left,
+                index,
+                decoded(commit_ns + 3_000_000, commit_ns + 4_000_000),
+            );
+        }
+        telemetry.record_recovery_request();
+        assert_eq!(telemetry.live_if_due(999_999_999, || unreachable!()), None);
+
+        let live = telemetry
+            .live_if_due(LIVE_INTERVAL_NS, link_state)
+            .expect("a second has passed");
+        assert!((live.frame_rate - 90.0).abs() < 1e-9);
+        assert!((live.video_mbps - 14.4).abs() < 1e-9);
+        assert_eq!(live.encoder_mbps, Some(50.0));
+        assert_eq!(live.send_rate_mbps, Some(120.0));
+        assert_eq!(live.received_mbps, Some(98.0));
+        assert_eq!(live.loss_percent, Some(0.25));
+        assert_eq!(live.rate_decreases, 3);
+        assert_eq!(
+            (live.recovery_requests, live.recovery_frames, live.keyframes),
+            (1, 1, 2)
+        );
+        let stages: Vec<Stage> = live.latency.iter().map(|stage| stage.stage).collect();
+        assert_eq!(
+            stages,
+            [
+                Stage::CommitToEncode,
+                Stage::Encode,
+                Stage::GpuEncode,
+                Stage::Send,
+                Stage::CommitToSent,
+                Stage::Decode,
+                Stage::CommitToDecoded,
+            ]
+        );
+        assert_eq!(
+            live.latency[6],
+            StageLatency {
+                stage: Stage::CommitToDecoded,
+                p50_ms: 4.0,
+                p99_ms: 4.0,
+            }
+        );
+
+        let quiet = telemetry
+            .live_if_due(2 * LIVE_INTERVAL_NS, link_state)
+            .expect("another second has passed");
+        assert!(quiet.frame_rate.abs() < f64::EPSILON);
+        assert_eq!(quiet.encoder_mbps, None);
+        assert_eq!(quiet.latency, []);
+        assert_eq!(quiet.keyframes, 2);
+        assert_eq!(telemetry.log.frames, 90);
     }
 }

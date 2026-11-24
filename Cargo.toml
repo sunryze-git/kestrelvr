@@ -9,7 +9,9 @@ repository = "https://github.com/sunryze-git/kestrelvr"
 publish = false
 
 [workspace.dependencies]
+adw = { package = "libadwaita", version = "0.9", features = ["gio_v2_80", "v1_6"] }
 anyhow = "1.0"
+async-channel = "2.5"
 ash = { git = "https://github.com/ash-rs/ash", rev = "80e5856982af6651d56337f9a10e46308145c2d2" }
 bitflags = "2.13"
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["zeroize"] }
@@ -24,6 +26,7 @@ font8x8 = { version = "0.3", default-features = false }
 futures-util = { version = "0.3", default-features = false }
 getrandom = "0.4"
 glam = "0.34"
+gtk = { package = "gtk4", version = "0.11", features = ["v4_16"] }
 hkdf = "0.13"
 hmac = "0.13"
 kestrel-audio = { path = "crates/kestrel-audio" }
