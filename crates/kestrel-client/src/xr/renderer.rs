@@ -1180,7 +1180,7 @@ pub(crate) fn color_range() -> vk::ImageSubresourceRange {
     }
 }
 
-fn shader_module(device: &ash::Device, spirv: &[u8]) -> Result<vk::ShaderModule, Error> {
+pub(crate) fn shader_module(device: &ash::Device, spirv: &[u8]) -> Result<vk::ShaderModule, Error> {
     let code = ash::util::read_spv(&mut Cursor::new(spirv))
         .expect("the checked-in SPIR-V is a whole number of words");
     let info = vk::ShaderModuleCreateInfo::default().code(&code);
@@ -1189,7 +1189,7 @@ fn shader_module(device: &ash::Device, spirv: &[u8]) -> Result<vk::ShaderModule,
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::ErrorKind;
     use std::os::fd::{FromRawFd as _, OwnedFd};
     use std::process::Command;
@@ -1201,7 +1201,17 @@ mod tests {
 
     #[test]
     fn spirv_matches_source() {
-        for (name, spirv) in [("eye.vert", VERTEX_SHADER), ("eye.frag", FRAGMENT_SHADER)] {
+        check_spirv(
+            &[("eye.vert", VERTEX_SHADER), ("eye.frag", FRAGMENT_SHADER)],
+            "src/xr/renderer.rs",
+        );
+    }
+
+    /// Compiles each shader in `src/xr/shaders` and checks that its
+    /// checked-in SPIR-V matches. `module` holds the command that
+    /// regenerates them.
+    pub(crate) fn check_spirv(shaders: &[(&str, &[u8])], module: &str) {
+        for (name, spirv) in shaders {
             let source = format!("{}/src/xr/shaders/{name}", env!("CARGO_MANIFEST_DIR"));
             let output = std::env::temp_dir()
                 .join(format!("kestrel-client-{name}-{}.spv", std::process::id()));
@@ -1226,9 +1236,8 @@ mod tests {
             let compiled = std::fs::read(&output).expect("glslangValidator wrote its output");
             std::fs::remove_file(&output).expect("the output file can be removed");
             assert!(
-                compiled == spirv,
-                "src/xr/shaders/{name}.spv is stale; regenerate it with the command in \
-                 src/xr/renderer.rs"
+                compiled == *spirv,
+                "src/xr/shaders/{name}.spv is stale; regenerate it with the command in {module}"
             );
         }
     }
