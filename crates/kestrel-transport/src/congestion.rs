@@ -11,7 +11,8 @@
 //! receives; a flat one lets the rate grow by 8% a second. A queue that
 //! filled faster than the line could show stays full with a flat delay, so
 //! a one-way delay more than [`QUEUE_LIMIT_US`] above the least of the last
-//! 10 s counts as overuse too, as does loss above 10%.
+//! 10 s for [`QUEUE_PERSIST_US`] counts as overuse too, as does loss above
+//! 10%.
 
 use std::collections::VecDeque;
 
@@ -53,10 +54,18 @@ const THRESHOLD_MAX_STEP_MS: f64 = 100.0;
 /// How long the trend must stay above the threshold to count as overuse.
 const OVERUSE_TIME_MS: f64 = 10.0;
 
-/// Queueing delay that counts as overuse whatever the trend. A frame paced
-/// over a quarter of the frame interval at the link's rate queues for up to
-/// three quarters of that interval, 8.3 ms at 90 Hz.
-const QUEUE_LIMIT_US: i64 = 15_000;
+/// Queueing delay that counts as overuse whatever the trend, once it has
+/// lasted [`QUEUE_PERSIST_US`]. A frame paced over a quarter of the frame
+/// interval at the link's rate queues for up to three quarters of that
+/// interval, 8.3 ms at 90 Hz.
+const QUEUE_LIMIT_US: i64 = 10_000;
+
+/// How long the queueing delay must stay above [`QUEUE_LIMIT_US`]. On the
+/// Steam Frame's Wi-Fi, which carried the full rate, the delay rose above the
+/// limit 174 times in 8 minutes, by up to 59 ms, and stayed above it this
+/// long 3 times (results/phase2-adaptive-bitrate.md). A queue the send rate
+/// fills stays.
+const QUEUE_PERSIST_US: i64 = 70_000;
 
 /// The least one-way delay is kept per bucket of this length, over
 /// [`BASE_BUCKETS`] buckets, so that clock drift between the two sides ages
@@ -385,6 +394,9 @@ struct Trendline {
     verdict: Option<Usage>,
     /// The signals that showed overuse since the rate last moved.
     overuse: Overuse,
+    /// Arrival of the first group of the current run of groups whose
+    /// queueing delay is above [`QUEUE_LIMIT_US`].
+    queue_above_since_us: Option<i64>,
 }
 
 /// Which delay signals showed overuse.
@@ -410,12 +422,13 @@ impl Trendline {
             usage: Usage::Normal,
             verdict: None,
             overuse: Overuse::default(),
+            queue_above_since_us: None,
         }
     }
 
-    /// Takes the next group's delta and its queueing delay. A queue above
-    /// [`QUEUE_LIMIT_US`] is overuse unless it shrank since the group before,
-    /// as it does after a keyframe.
+    /// Takes the next group's delta and its queueing delay. A queue that
+    /// stayed above [`QUEUE_LIMIT_US`] for [`QUEUE_PERSIST_US`] is overuse
+    /// unless it shrank since the group before.
     #[allow(clippy::cast_precision_loss)]
     fn update(&mut self, delta: &Delta, queue_us: i64) {
         let ms = |us: i64| us as f64 / 1000.0;
@@ -435,7 +448,12 @@ impl Trendline {
         };
         self.detect(trend, ms(delta.send_us), now_ms);
         let draining = delta.arrival_us < delta.send_us;
-        if queue_us > QUEUE_LIMIT_US && !draining {
+        self.queue_above_since_us =
+            (queue_us > QUEUE_LIMIT_US).then(|| self.queue_above_since_us.unwrap_or(delta.at_us));
+        let queue_persists = self
+            .queue_above_since_us
+            .is_some_and(|since| delta.at_us - since >= QUEUE_PERSIST_US);
+        if queue_persists && !draining {
             self.usage = Usage::Overusing;
             self.overuse.queue = true;
         }
@@ -925,6 +943,40 @@ mod tests {
             );
         }
         assert_eq!(trendline.usage, Usage::Overusing);
+    }
+
+    #[test]
+    fn a_queue_is_overuse_only_once_it_stays() {
+        let flat = |trendline: &mut Trendline, group: i64, queue_us: i64| {
+            trendline.update(
+                &Delta {
+                    send_us: 11_000,
+                    arrival_us: 11_000,
+                    at_us: group * 11_000,
+                    delay_us: 2_000 + queue_us,
+                },
+                queue_us,
+            );
+            trendline.overuse.queue
+        };
+        let mut trendline = Trendline::new();
+        for group in 0..20 {
+            assert!(!flat(&mut trendline, group, 1_000));
+        }
+        // Wi-Fi holds a group back for 30 ms, then delivers the rest.
+        assert!(!flat(&mut trendline, 20, 30_000));
+        for group in 21..40 {
+            assert!(!flat(&mut trendline, group, 1_000));
+        }
+        // A full queue stays.
+        let mut first = None;
+        for group in 40..80 {
+            if flat(&mut trendline, group, 20_000) {
+                first.get_or_insert(group);
+            }
+        }
+        let after_us = (first.expect("overuse") - 40) * 11_000;
+        assert!((QUEUE_PERSIST_US..QUEUE_PERSIST_US + 11_000).contains(&after_us));
     }
 
     #[test]
