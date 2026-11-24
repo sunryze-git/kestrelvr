@@ -277,6 +277,7 @@ impl Worker {
                     commit_ns: job.commit_ns,
                     display_ns: job.display_time_ns,
                     keyframe,
+                    recovers,
                     encode_start_ns,
                     encode_end_ns,
                     send_done_ns: monotonic_ns(),

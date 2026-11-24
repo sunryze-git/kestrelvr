@@ -1,14 +1,17 @@
 //! The D-Bus interface of the `kestrel-server` binary on a private bus run
 //! by `dbus-daemon`, with its key directory in a temporary directory.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::net::TcpStream;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use kestrel_dbus::{Error, ServerProxy};
+use kestrel_dbus::{Error, ServerProxy, telemetry};
+use kestrel_session_link::{FromSession, Headset, Stage, StageLatency, Telemetry, encode};
 use kestrel_transport::{PublicKey, ServerKeys};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
@@ -346,4 +349,84 @@ async fn a_second_daemon_on_the_bus_refuses_to_start() {
         "{stderr}"
     );
     first.stop();
+}
+
+/// A session program that reports a streaming headset and one second of
+/// statistics over the link, waits for the file `stream-ended` in `dir`,
+/// reports that it waits for a headset again, and waits to be stopped.
+fn streaming_session(dir: &Path) -> std::path::PathBuf {
+    let headset = Headset {
+        name: Some("Steam Frame".into()),
+        address: "127.0.0.1:41000".parse().expect("address"),
+        public_key: PublicKey([0x33; 32]),
+    };
+    let telemetry = Telemetry {
+        frame_rate: 90.0,
+        video_mbps: 41.2,
+        loss_percent: Some(0.5),
+        recovery_requests: 3,
+        latency: vec![StageLatency {
+            stage: Stage::CommitToDecoded,
+            p50_ms: 4.75,
+            p99_ms: 6.5,
+        }],
+        ..Telemetry::default()
+    };
+    let mut lines = Vec::new();
+    for message in [
+        FromSession::Waiting,
+        FromSession::Streaming { headset },
+        FromSession::Telemetry(telemetry),
+    ] {
+        lines.extend(encode(&message));
+    }
+    let lines = String::from_utf8(lines).expect("JSON is UTF-8");
+    let script = dir.join("session");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s' '{lines}' >&4\n\
+             while [ ! -e '{ended}' ]; do sleep 0.05; done\n\
+             printf '%s' '{waiting}' >&4\n\
+             exec sleep 60\n",
+            ended = dir.join("stream-ended").display(),
+            waiting = String::from_utf8(encode(&FromSession::Waiting)).expect("JSON is UTF-8"),
+        ),
+    )
+    .expect("script written");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("executable");
+    script
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn telemetry_follows_the_streaming_session() {
+    let bus = PrivateBus::start();
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let server = Server::start(&bus, &streaming_session(dir.path()));
+    let connection = bus.connect().await;
+    let proxy = proxy(&connection).await;
+    assert_eq!(proxy.telemetry().await.expect("telemetry"), HashMap::new());
+
+    let _headset =
+        TcpStream::connect(proxy.address().await.expect("address")).expect("the daemon listens");
+    wait_until("the statistics", || async {
+        !proxy.telemetry().await.expect("telemetry").is_empty()
+    })
+    .await;
+    assert_eq!(proxy.state().await.expect("state"), "streaming");
+    let values = proxy.telemetry().await.expect("telemetry");
+    assert_eq!(values[telemetry::FRAME_RATE], 90.0);
+    assert_eq!(values[telemetry::LOSS_PERCENT], 0.5);
+    assert_eq!(values[telemetry::RECOVERY_REQUESTS], 3.0);
+    assert_eq!(values[&telemetry::p50_key("commit-to-decoded")], 4.75);
+    assert!(!values.contains_key(telemetry::ENCODER_MBPS));
+
+    fs::write(dir.path().join("stream-ended"), "").expect("file written");
+    wait_until("the stream to end", || async {
+        proxy.state().await.expect("state") == "waiting"
+    })
+    .await;
+    assert_eq!(proxy.telemetry().await.expect("telemetry"), HashMap::new());
+    server.stop();
 }

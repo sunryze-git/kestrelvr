@@ -57,7 +57,7 @@ pub enum ToSession {
 }
 
 /// What the session tells the daemon.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum FromSession {
     /// Listening, with no headset streaming.
@@ -80,6 +80,86 @@ pub enum FromSession {
     LinkLost,
     /// The headset resumed.
     LinkUp,
+    /// The stream's statistics over the last second, sent about once a
+    /// second while a headset streams or its link is lost.
+    Telemetry(Telemetry),
+}
+
+/// The stream's statistics over about one second. Latencies are in
+/// milliseconds and rates in Mbit/s; `None` means the window had no
+/// samples.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Telemetry {
+    /// Frames sent per second, per eye.
+    pub frame_rate: f64,
+    /// Video sent for both eyes, before headers and parity.
+    pub video_mbps: f64,
+    /// Each eye's encoder bitrate, averaged over the window's frames.
+    pub encoder_mbps: Option<f64>,
+    /// The send rate the congestion controller allows, headers and parity
+    /// included.
+    pub send_rate_mbps: Option<f64>,
+    /// The rate the headset received over the last 0.5 s.
+    pub received_mbps: Option<f64>,
+    /// Share of the session's datagrams lost over the last second.
+    pub loss_percent: Option<f64>,
+    /// Parity shards per data shard for a frame of the bitrate's size.
+    pub parity: f64,
+    /// Times the congestion controller lowered the send rate, since the
+    /// headset connected.
+    pub rate_decreases: u64,
+    /// Recovery requests from the headset since the stream started.
+    pub recovery_requests: u64,
+    /// Frames sent that reference an older frame than the one before
+    /// them, to recover from a loss, since the stream started.
+    pub recovery_frames: u64,
+    /// Keyframes sent since the stream started, both eyes.
+    pub keyframes: u64,
+    pub latency: Vec<StageLatency>,
+}
+
+/// p50 and p99 of one stage, in milliseconds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StageLatency {
+    pub stage: Stage,
+    pub p50_ms: f64,
+    pub p99_ms: f64,
+}
+
+/// A stage of the frame path whose time the session measures
+/// ([docs/session.md](../../../docs/session.md), "Telemetry").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Stage {
+    CommitToEncode,
+    Encode,
+    GpuEncode,
+    Send,
+    CommitToSent,
+    CommitToReceived,
+    Decode,
+    CommitToDecoded,
+    CommitToPresented,
+    Audio,
+}
+
+impl Stage {
+    /// The name in JSON and on the D-Bus API.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::CommitToEncode => "commit-to-encode",
+            Self::Encode => "encode",
+            Self::GpuEncode => "gpu-encode",
+            Self::Send => "send",
+            Self::CommitToSent => "commit-to-sent",
+            Self::CommitToReceived => "commit-to-received",
+            Self::Decode => "decode",
+            Self::CommitToDecoded => "commit-to-decoded",
+            Self::CommitToPresented => "commit-to-presented",
+            Self::Audio => "audio",
+        }
+    }
 }
 
 /// How a pairing request ended.

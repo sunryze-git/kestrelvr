@@ -103,6 +103,63 @@ impl FromStr for SessionState {
     }
 }
 
+/// Keys of the `Telemetry` property, each a number. A key is missing when
+/// the last second had no sample for it, and the property is empty while
+/// no headset streams.
+pub mod telemetry {
+    /// Frames sent per second, per eye.
+    pub const FRAME_RATE: &str = "frame-rate";
+    /// Video sent for both eyes in Mbit/s, before headers and parity.
+    pub const VIDEO_MBPS: &str = "video-mbps";
+    /// Each eye's encoder bitrate in Mbit/s.
+    pub const ENCODER_MBPS: &str = "encoder-mbps";
+    /// The send rate the congestion controller allows in Mbit/s, headers
+    /// and parity included.
+    pub const SEND_RATE_MBPS: &str = "send-rate-mbps";
+    /// The rate the headset received in Mbit/s.
+    pub const RECEIVED_MBPS: &str = "received-mbps";
+    /// Share of datagrams lost over the last second, in percent.
+    pub const LOSS_PERCENT: &str = "loss-percent";
+    /// Parity shards per data shard.
+    pub const PARITY: &str = "parity";
+    /// Times the congestion controller lowered the send rate since the
+    /// headset connected.
+    pub const RATE_DECREASES: &str = "rate-decreases";
+    /// Recovery requests from the headset since the stream started.
+    pub const RECOVERY_REQUESTS: &str = "recovery-requests";
+    /// Frames sent to recover from a loss since the stream started.
+    pub const RECOVERY_FRAMES: &str = "recovery-frames";
+    /// Keyframes sent for both eyes since the stream started.
+    pub const KEYFRAMES: &str = "keyframes";
+
+    /// The stages whose latency the session measures, in frame order, with
+    /// audio last. Each has a `-p50-ms` and a `-p99-ms` key.
+    pub const STAGES: [&str; 10] = [
+        "commit-to-encode",
+        "encode",
+        "gpu-encode",
+        "send",
+        "commit-to-sent",
+        "commit-to-received",
+        "decode",
+        "commit-to-decoded",
+        "commit-to-presented",
+        "audio",
+    ];
+
+    /// The key of the median latency of `stage`.
+    #[must_use]
+    pub fn p50_key(stage: &str) -> String {
+        format!("{stage}-p50-ms")
+    }
+
+    /// The key of the 99th percentile latency of `stage`.
+    #[must_use]
+    pub fn p99_key(stage: &str) -> String {
+        format!("{stage}-p99-ms")
+    }
+}
+
 /// How a pairing request ended, as `PairingFinished` names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairingResult {
@@ -239,6 +296,11 @@ pub trait Server {
     /// Every setting with its current value.
     #[zbus(property)]
     fn settings(&self) -> zbus::Result<std::collections::HashMap<String, String>>;
+
+    /// The stream's statistics over the last second, updated about once a
+    /// second. The keys are in [`telemetry`].
+    #[zbus(property)]
+    fn telemetry(&self) -> zbus::Result<std::collections::HashMap<String, f64>>;
 
     #[zbus(signal)]
     fn pairing_requested(&self, id: u64, name: String, address: String) -> zbus::Result<()>;

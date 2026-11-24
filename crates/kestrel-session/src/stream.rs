@@ -29,7 +29,7 @@ use tracing::{debug, info, warn};
 use crate::ffi::{HeadsetIdentity, StreamConfig};
 use crate::pacing::HeadsetTiming;
 use crate::pose::Motion;
-use crate::telemetry::{self, ClientTimes, Telemetry};
+use crate::telemetry::{self, ClientTimes, LinkState, Telemetry};
 use crate::{HEAD_POSES, audio, controllers, frame_pacer, recovery};
 
 /// Eye size when the headset reports none: the Quest 2's.
@@ -579,9 +579,17 @@ fn handle_events(mut events: Receiver<ServerEvent>, state: &Weak<StreamState>) -
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return ControlFlow::Continue(()),
         }
-        state.telemetry().report_if_due(monotonic_ns(), |bitrate| {
-            telemetry::log_rate(&state.session(), bitrate);
-        });
+        let now_ns = monotonic_ns();
+        let live = {
+            let mut telemetry = state.telemetry();
+            telemetry.report_if_due(now_ns, |bitrate| {
+                telemetry::log_rate(&state.session(), bitrate);
+            });
+            telemetry.live_if_due(now_ns, || LinkState::of(&state.session()))
+        };
+        if let Some(live) = live {
+            report(state.link.as_deref(), &FromSession::Telemetry(live));
+        }
     }
 }
 
@@ -658,6 +666,7 @@ fn handle_event(event: &ServerEvent, state: &StreamState) {
             reference,
         } => {
             info!("{eye:?} eye asked to recover at frame {frame_index:?} from {reference:?}");
+            state.telemetry().record_recovery_request();
             state.wanted[*eye as usize]
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -948,6 +957,11 @@ mod tests {
         };
         assert_eq!(headset.public_key, keys.client.public_key());
         assert_eq!(headset.address.ip(), client.local_udp_addr().ip());
+        let FromSession::Telemetry(telemetry) = next() else {
+            panic!("expected statistics within a second or so");
+        };
+        assert!(telemetry.frame_rate.abs() < f64::EPSILON, "{telemetry:?}");
+        assert_eq!(telemetry.keyframes, 0);
     }
 
     static CLOSED_STOPPED: AtomicBool = AtomicBool::new(false);
