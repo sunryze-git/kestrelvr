@@ -30,3 +30,7 @@ workspace = true
 [[example]]
 name = "record"
 required-features = ["pipewire"]
+
+[[example]]
+name = "mouth"
+required-features = ["pipewire"]
