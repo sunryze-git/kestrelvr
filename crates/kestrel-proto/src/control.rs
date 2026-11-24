@@ -388,7 +388,7 @@ trait Body: Sized {
 }
 
 impl Hello {
-    const AUDIO: u16 = 8;
+    const AUDIO: u16 = 9;
 }
 
 impl Body for Hello {
@@ -1029,7 +1029,7 @@ mod tests {
     }
 
     #[test]
-    fn audio_set_is_field_8_of_hello_and_6_of_welcome() {
+    fn audio_set_is_field_9_of_hello_and_6_of_welcome() {
         let capabilities = Capabilities {
             codecs: CodecSet::H265,
             fec: FecSet::empty(),
@@ -1045,6 +1045,7 @@ mod tests {
                 height: 2,
             },
             refresh_rates_millihertz: Vec::new(),
+            vendor_id: None,
         }));
         let welcome = encode(&ControlMessage::Welcome(Welcome {
             version: ProtocolVersion::CURRENT,
@@ -1056,7 +1057,7 @@ mod tests {
                 .windows(8)
                 .any(|record| record == [tag, 0, 4, 0, 1, 0, 0, 0])
         };
-        assert!(has_record(&hello, 8));
+        assert!(has_record(&hello, 9));
         assert!(has_record(&welcome, 6));
     }
 
