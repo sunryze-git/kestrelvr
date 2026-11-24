@@ -264,7 +264,6 @@ pub fn settings_json(settings: &HashMap<String, String>) -> String {
     line(&json!(sorted))
 }
 
-/// Rows of a label and a value, the values aligned.
 /// The default OpenXR runtime's name for messages.
 pub fn runtime_name(runtime: &OpenXrRuntime) -> &str {
     if runtime.kestrel {
@@ -314,6 +313,7 @@ pub fn runtime(runtime: &OpenXrRuntime, json: bool) -> String {
     text
 }
 
+/// Rows of a label and a value, the values aligned.
 fn table(rows: &[(String, String)]) -> String {
     let width = rows.iter().map(|(label, _)| label.len()).max().unwrap_or(0) + 2;
     let mut text = String::new();
