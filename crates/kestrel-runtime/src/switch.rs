@@ -178,9 +178,12 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), SwitchError> {
         file.sync_all()?;
         fs::rename(&temp, path)
     };
-    write().map_err(|source| SwitchError::Write {
-        path: path.to_owned(),
-        source,
+    write().map_err(|source| {
+        let _ = fs::remove_file(&temp);
+        SwitchError::Write {
+            path: path.to_owned(),
+            source,
+        }
     })
 }
 
@@ -194,9 +197,12 @@ fn replace_with_symlink(path: &Path, target: &Path) -> Result<(), SwitchError> {
         symlink(target, &temp)?;
         fs::rename(&temp, path)
     };
-    replace().map_err(|source| SwitchError::Write {
-        path: path.to_owned(),
-        source,
+    replace().map_err(|source| {
+        let _ = fs::remove_file(&temp);
+        SwitchError::Write {
+            path: path.to_owned(),
+            source,
+        }
     })
 }
 
@@ -368,5 +374,15 @@ mod tests {
             Err(SwitchError::NoConfigHome)
         ));
         assert!(fs::symlink_metadata(fixture.user_file()).is_err());
+    }
+
+    #[test]
+    fn a_failed_replace_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let occupied = dir.path().join("active_runtime.json");
+        fs::create_dir_all(occupied.join("entry")).unwrap();
+        assert!(write_file(&occupied, b"{}").is_err());
+        assert!(replace_with_symlink(&occupied, &dir.path().join("target.json")).is_err());
+        assert!(fs::symlink_metadata(temporary(&occupied)).is_err());
     }
 }
