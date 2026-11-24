@@ -191,7 +191,7 @@ The daemon keeps the settings that were set in `settings.json` in the key direct
 
 | Command | Effect |
 |---|---|
-| `kestrel status [--json] [--watch]` | Session state, listening address, key fingerprint, pairing with each waiting request, the number of paired headsets and, while a headset streams, its statistics. `--watch` prints it again on each change, about once a second while a headset streams; with `--json`, one object per line |
+| `kestrel status [--json] [--watch]` | Session state, listening address, key fingerprint, pairing with each waiting request, the number of paired headsets, whether the `microphone` setting is on and, while a headset streams, its statistics. `--watch` prints it again on each change, about once a second while a headset streams; with `--json`, one object per line |
 | `kestrel pair [--timeout SECONDS]` | Turns pairing on (5 minutes by default), prompts for the code of each request and exits once a headset has paired |
 | `kestrel pair stop` | Turns pairing off and turns away the waiting requests |
 | `kestrel pair reject ID` | Turns away a request, by the number `kestrel status` shows |
@@ -223,6 +223,7 @@ Listening:   0.0.0.0:9770
 Fingerprint: c6380a4426eaac917ecd5106ff622781
 Pairing:     off
 Paired:      1 headset
+Microphone:  off
 
 Video:    90.0 fps per eye, 41.2 Mbit/s
 Network:  43.0 Mbit/s received, 0.50% loss, parity 0.10, rate lowered once

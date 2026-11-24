@@ -332,6 +332,7 @@ fn kestrel_pair_pairs_the_desktop_client_and_revoke_unpairs_it() {
     let status = cli.wait_for_status("the stream", |status| status["state"] == "streaming");
     assert_eq!(status["headset"]["public_key"], client_key.as_str());
     assert_eq!(status["pairing"], false);
+    assert_eq!(status["microphone"], false);
     cli.wait_for_status("the statistics", |status| {
         status["telemetry"]["frame-rate"] == 90.0
     });

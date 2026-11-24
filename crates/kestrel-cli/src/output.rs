@@ -19,6 +19,8 @@ pub struct Status {
     pub pairing: bool,
     pub pairing_requests: Vec<PairingRequest>,
     pub paired_devices: usize,
+    /// Whether the `microphone` setting is on.
+    pub microphone: bool,
     /// The `Telemetry` property.
     pub telemetry: HashMap<String, f64>,
 }
@@ -81,6 +83,10 @@ pub fn status_text(status: &Status) -> String {
         ));
     }
     rows.push(("Paired".to_owned(), paired));
+    rows.push((
+        "Microphone".to_owned(),
+        if status.microphone { "on" } else { "off" }.to_owned(),
+    ));
     if !status.last_error.is_empty() {
         rows.push(("Last error".to_owned(), status.last_error.clone()));
     }
@@ -189,6 +195,7 @@ pub fn status_json(status: &Status) -> String {
         "pairing": status.pairing,
         "pairing_requests": requests,
         "paired_devices": status.paired_devices,
+        "microphone": status.microphone,
         "last_error": status.last_error,
         "telemetry": status.telemetry.iter().collect::<std::collections::BTreeMap<_, _>>(),
     }))
@@ -294,6 +301,7 @@ mod tests {
                 address: "10.26.0.81:5000".into(),
             }],
             paired_devices: 1,
+            microphone: false,
             telemetry: HashMap::new(),
         }
     }
@@ -307,7 +315,8 @@ mod tests {
              Fingerprint: c6380a4426eaac917ecd5106ff622781\n\
              Pairing:     on, 1 request waits for its code\n\
              Request 4:   a headset at 10.26.0.81:5000\n\
-             Paired:      1 headset\n"
+             Paired:      1 headset\n\
+             Microphone:  off\n"
         );
         let idle = Status {
             state: "idle".into(),
@@ -324,6 +333,7 @@ mod tests {
              Fingerprint: c6380a4426eaac917ecd5106ff622781\n\
              Pairing:     off\n\
              Paired:      1 headset\n\
+             Microphone:  off\n\
              Last error:  kestrel-session exited with status 1\n"
         );
     }
@@ -361,6 +371,7 @@ mod tests {
              Fingerprint: c6380a4426eaac917ecd5106ff622781\n\
              Pairing:     off\n\
              Paired:      1 headset\n\
+             Microphone:  off\n\
              \n\
              Video:    90.0 fps per eye, 41.2 Mbit/s\n\
              Network:  43.0 Mbit/s received, 0.50% loss, parity 0.10, rate lowered once\n\

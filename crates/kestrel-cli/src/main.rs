@@ -252,6 +252,11 @@ async fn read_status(server: &ServerProxy<'_>) -> Result<output::Status, Failure
         pairing: server.pairing().await?,
         pairing_requests: server.pairing_requests().await?,
         paired_devices: server.devices().await?.len(),
+        microphone: server
+            .settings()
+            .await?
+            .get("microphone")
+            .is_some_and(|value| value == "on"),
         telemetry: server.telemetry().await?,
     })
 }
