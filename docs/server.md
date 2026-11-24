@@ -8,6 +8,7 @@
 | `kestrel-cli` | The `kestrel` binary |
 | `kestrel-dbus` | The API: bus names, the types of arguments and properties, error names, and `ServerProxy` for clients |
 | `kestrel-session-link` | The private channel between the daemon and the session it starts |
+| `kestrel-doctor` | The checks of `kestrel doctor` |
 
 ## Running
 
@@ -86,7 +87,7 @@ The session writes with `MSG_NOSIGNAL`, because the C++ `main` of `kestrel-sessi
 
 While the daemon listens and the `advertise` setting is `on`, it advertises the PC as `_kestrelvr._udp` with the record of [protocol.md](protocol.md) section 10: the `name` setting, the protocol version, the fingerprint of `server.key` and the UDP port when `udp-port` or `advertised-udp-port` fixes one. A change to the listener or to one of those settings replaces the advertisement, and stopping the daemon withdraws it with goodbye packets.
 
-The responder is the `mdns-sd` crate (0.22, MIT OR Apache-2.0), in the daemon's process, so no Avahi is needed. It binds UDP port 5353 with `SO_REUSEPORT` and runs next to Avahi; the record's own host name, `kestrelvr-` and 8 hex digits of the fingerprint, keeps it from contesting the host name Avahi publishes. With `listen` on `0.0.0.0`, each IPv4 interface answers with its own address; with one address, only that address is advertised, on its interface. A headset finds the PC only if the PC's firewall lets in UDP port 5353 from the headset's network. If the advertisement cannot start, the daemon logs it and keeps listening; headsets can still connect by address.
+The responder is the `mdns-sd` crate (0.22, MIT OR Apache-2.0), in the daemon's process, so the daemon does not need Avahi. It binds UDP port 5353 with `SO_REUSEPORT` and runs next to Avahi; the record's own host name, `kestrelvr-` and 8 hex digits of the fingerprint, keeps it from contesting the host name Avahi publishes. With `listen` on `0.0.0.0`, each IPv4 interface answers with its own address; with one address, only that address is advertised, on its interface. A headset finds the PC only if the PC's firewall lets in UDP port 5353 from the headset's network. If the advertisement cannot start, the daemon logs it and keeps listening; headsets can still connect by address.
 
 ## Pairing
 
@@ -171,8 +172,9 @@ The daemon keeps the settings that were set in `settings.json` in the key direct
 | `kestrel config get [KEY] [--json]` | Prints every setting, or one value |
 | `kestrel config set KEY VALUE` | Changes a setting |
 | `kestrel config reset KEY` | Returns a setting to its default |
+| `kestrel doctor [--json]` | Checks that this PC can stream ([below](#kestrel-doctor)) |
 
-The exit status is 0 on success, 1 when the command failed, 2 for a usage error and 3 when the session bus or `kestrel-server` cannot be reached. Errors go to standard error as `kestrel: ` and the daemon's message. A pairing session looks like this:
+The exit status is 0 on success, 1 when the command or a doctor check failed, 2 for a usage error and 3 when the session bus or `kestrel-server` cannot be reached. Errors go to standard error as `kestrel: ` and the daemon's message. A pairing session looks like this:
 
 ```
 $ kestrel pair
@@ -183,10 +185,27 @@ Paired with Steam Frame.
 
 `kestrel pair` reads codes from standard input, so a script can pipe one in. A malformed code prompts again; a wrong code ends that request and waits for the next.
 
+## kestrel doctor
+
+`kestrel doctor` runs each check below and prints `pass`, `warn` or `fail` with a one-line reason, and under each check that did not pass, a one-line fix. `--json` prints an array of objects with `id`, `title`, `status`, `reason` and `fix`. It changes nothing on the system.
+
+| Id | Checks |
+|---|---|
+| `vulkan` | ICD manifests where the Vulkan loader looks for them (or `VK_DRIVER_FILES`), and the GPUs the loader finds; CPU renderers are left out |
+| `h265-encode` | Per GPU: `VK_KHR_video_queue`, `VK_KHR_video_encode_queue` and `VK_KHR_video_encode_h265`, a queue family that encodes H.265, and `vkGetPhysicalDeviceVideoCapabilitiesKHR` for the H.265 Main 8-bit 4:2:0 profile `kestrel-encode` uses. A GPU that cannot encode fails only if no GPU can. The GPU marked as used is the one `kestrel-session` would pick among those that encode, a discrete one first. |
+| `firewall` | With firewalld running, `firewall-cmd --query-port` for the TCP port of `listen`, the `udp-port` and UDP 5353. ufw and other firewalls need root to read, so they get a warning that names the ports to open. With `udp-port` at 0 the fix asks for a fixed port. |
+| `mdns` | That `kestrel-server` runs, listens and has `advertise` on, then browses for 3 s for an advertisement with the daemon's `Fingerprint`. Seen from the PC itself, this does not show that the headset's network gets it. |
+| `pipewire` | A connection to PipeWire's socket, `PIPEWIRE_REMOTE` (default `pipewire-0`) in `PIPEWIRE_RUNTIME_DIR` or `XDG_RUNTIME_DIR` |
+| `openxr-runtime` | The manifest the OpenXR loader would use (`XR_RUNTIME_JSON`, else `openxr/1/active_runtime.json` in `XDG_CONFIG_HOME`, `XDG_CONFIG_DIRS` and `/etc`), that its library exists, and whether it is `libopenxr_kestrel.so` |
+| `openvr-runtime` | The first `runtime` in `~/.config/openvr/openvrpaths.vrpath`: that it has `bin/linux64/vrclient.so`, and whether its path names xrizer or OpenComposite |
+
+The checks run in the `kestrel` process, in the `kestrel-doctor` crate, so they work while the daemon is down; only the mDNS and firewall checks read the daemon's settings, and without the daemon the firewall check uses the defaults. They are not on the D-Bus API: the daemon keeps Vulkan out of its process (architecture.md section 4), and the Vulkan checks load it; the dashboard can link `kestrel-doctor` the same way. `KESTREL_MDNS_PORT` changes the port the mDNS check browses on, as it does for the daemon.
+
 ## Tests
 
 - `crates/kestrel-server/tests/dbus.rs` starts `kestrel-server` on a private bus from `dbus-daemon` (in the dev shell) and checks settings, devices, the pairing window, code checks, a session program that cannot start, a second daemon, and the mDNS advertisement, browsed on a port of its own.
 - `crates/kestrel-cli/tests/end_to_end.rs` runs `kestrel-server`, `kestrel pair` and `kestrel-client --pair` as separate processes on loopback and a private bus, then lists, inspects and revokes the headset with `kestrel`. The daemon's session program is the test binary itself, which pairs and accepts the headset through `kestrel-session-link` and `kestrel-transport` but streams nothing, so the test needs no GPU. It needs the workspace's binaries built, as `cargo nextest run --workspace` does.
+- `crates/kestrel-cli/tests/end_to_end.rs` also runs `kestrel doctor --json` without and with a daemon on a private bus and mDNS port, and checks the `mdns` check. `crates/kestrel-doctor` tests the other checks against files in temporary directories.
 - `crates/kestrel-session-link` tests pairing through the link against a transport server and client.
 
 ## Not done
@@ -194,5 +213,6 @@ Paired with Steam Frame.
 - Runtime switching: the active OpenXR runtime and `openvrpaths.vrpath` are not set on session start (architecture.md section 4).
 - The PipeWire sink belongs to the session, not the daemon, so it goes away between sessions.
 - Session telemetry (stage latencies, frame rate, bitrate) is logged by the session and not on the API.
-- `kestrel doctor`, a D-Bus activation file and the dashboard.
+- A D-Bus activation file and the dashboard.
+- `kestrel doctor` does not check Mesa codec builds apart from H.265 encode, the NVIDIA driver version and power profile, or the pressure-vessel variables of architecture.md section 13, and cannot read nftables, iptables or ufw rules without root.
 - A session that started for a headset that did not pair keeps waiting for the next headset; the daemon does not stop idle sessions.

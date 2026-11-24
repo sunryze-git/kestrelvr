@@ -117,7 +117,7 @@ KestrelVR is a Monado-based OpenXR runtime. The server-side integration is a Mon
 
 Follow WiVRn's split, because it isolates Monado's process-global state per session:
 
-- `kestrel-server`: long-lived user service. Handles discovery, pairing, config, audio devices and runtime switching, and exposes all of it on a D-Bus API. Holds no Vulkan device. It listens for headsets and starts `kestrel-session` with the listening socket when one connects ([server.md](server.md)). Pairing, settings, session status and the session start are done; discovery, audio devices and runtime switching are not.
+- `kestrel-server`: long-lived user service. Handles discovery, pairing, config, audio devices and runtime switching, and exposes all of it on a D-Bus API. Holds no Vulkan device. It listens for headsets and starts `kestrel-session` with the listening socket when one connects ([server.md](server.md)). Pairing, settings, session status, the session start and mDNS discovery are done; audio devices and runtime switching are not.
 - `kestrel` (CLI) and `kestrel-dashboard` (desktop GUI) are both clients of that D-Bus API. They have the same capabilities, so anything the dashboard does can be scripted, and the dashboard can be closed without affecting a session.
 - `kestrel-session`: spawned per headset connection. Runs Monado's IPC server, the compositor stage, encoders and the streaming core in one process, so the compositor to encoder hop shares one `VkDevice`. The app to compositor hop still crosses a process boundary (Monado IPC swapchains and sync primitives). Cross-process semaphore and sync-fd behavior on NVIDIA proprietary is unverified and is checked once NVIDIA hardware is available.
 
@@ -178,7 +178,7 @@ QUIC was considered for control and for datagram media. It was not chosen for th
 
 ### Discovery and pairing
 
-- Advertise over mDNS (`_kestrelvr._udp`) for convenience, but never require it.
+- Advertise over mDNS (`_kestrelvr._udp`, [protocol.md](protocol.md) section 10) for convenience, but never require it. The advertisement carries a fingerprint of the PC's key, so a headset finds its stored key after the PC's address changes.
 - Baseline (phase 1): manual host entry on the headset. The headset shows a short pairing code and the user enters it on the PC (`kestrel pair`, [server.md](server.md#pairing)), so no headset camera access is needed.
 - A QR code shown by the server is a later convenience. It needs per-vendor camera or passthrough access on the headset (on Quest this is a vendor permission, not OpenXR), so it is gated per headset.
 - Paired devices store each other's public keys and reconnect without prompts.
@@ -329,6 +329,7 @@ crates/
   kestrel-dbus         the D-Bus API: names, types, errors and the client proxy
   kestrel-session-link channel between kestrel-server and the session it starts
   kestrel-cli          binary: `kestrel` command line client
+  kestrel-doctor       the checks behind `kestrel doctor`
   kestrel-dashboard    binary: desktop GUI client
   kestrel-client       headset client core
   kestrel-client-android, kestrel-client-linux   thin platform binaries
@@ -403,7 +404,7 @@ Codec patents: Mesa's default `all_free` build excludes H.264 and H.265 encode, 
 - **Server:** Nix flake (first, since it is the development environment), AUR, then Flatpak. The Flatpak must document which features it cannot provide (`uinput` forwarding, as WiVRn found). A systemd user unit runs `kestrel-server` (`crates/kestrel-server/kestrel-server.service`).
 - **Steam Frame client:** an ARM64 build cross-compiled against the pinned Steam Linux Runtime 4 SDK sysroot (`cargo xtask frame-build`, see [frame.md](frame.md)), shipped as an archive the user adds as a non-Steam game. A Steam store listing later; WiVRn's experience shows it needs a store video and release automation.
 - **Android clients:** from phase 4, a signed APK on GitHub releases. A Meta Horizon Store listing is optional, since Meta stops accepting new Quest 2 app submissions after December 2027.
-- **`kestrel doctor`:** checks Vulkan ICDs and video encode capabilities per GPU, codec availability in Mesa, NVIDIA driver version and power-state profile, firewall ports, mDNS reachability, PipeWire, active runtime JSON, pressure-vessel variables, and xrizer/OpenComposite presence. Most of ALVR's Linux troubleshooting page is detectable this way.
+- **`kestrel doctor`:** checks Vulkan ICDs and video encode capabilities per GPU, codec availability in Mesa, NVIDIA driver version and power-state profile, firewall ports, mDNS reachability, PipeWire, active runtime JSON, pressure-vessel variables, and xrizer/OpenComposite presence. Most of ALVR's Linux troubleshooting page is detectable this way. The Vulkan, H.265 encode, firewall, mDNS, PipeWire, OpenXR runtime and OpenVR runtime checks are written ([server.md](server.md#kestrel-doctor)); the other checks are still to be written.
 
 ## 14. Roadmap
 

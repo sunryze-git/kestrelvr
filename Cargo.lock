@@ -1405,6 +1405,7 @@ dependencies = [
  "clap",
  "futures-util",
  "kestrel-dbus",
+ "kestrel-doctor",
  "kestrel-proto",
  "kestrel-session-link",
  "kestrel-transport",
@@ -1474,6 +1475,19 @@ dependencies = [
  "nix 0.32.0",
  "thiserror 2.0.21",
  "tracing",
+]
+
+[[package]]
+name = "kestrel-doctor"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "kestrel-encode",
+ "kestrel-proto",
+ "mdns-sd",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
