@@ -1,0 +1,760 @@
+{
+  "commit": "5287454-dirty",
+  "pad_frames": true,
+  "profiles": [
+    {
+      "description": "no impairment",
+      "name": "clean"
+    },
+    {
+      "description": "1% random loss in both directions",
+      "name": "loss-1"
+    },
+    {
+      "description": "1% random loss plus bursts that drop another 1%, 8 datagrams long on average, in both directions",
+      "name": "loss-1-bursts"
+    },
+    {
+      "description": "100 Mbit/s from server to client with a 20 ms drop-tail queue, 2 ms delay in both directions",
+      "name": "bottleneck"
+    }
+  ],
+  "refresh_hz": 90,
+  "runs": [
+    {
+      "client_exit": 0,
+      "client_to_server": {
+        "dropped": 0,
+        "forwarded": 33037,
+        "forwarded_bytes": 5314872,
+        "queue_full": 0
+      },
+      "commit_to_decoded_ms": {
+        "p50": 9.48,
+        "p99": 11.98
+      },
+      "corrupted_percent": 0.3333333333333333,
+      "keyframe_requests": 0,
+      "left": {
+        "broken": 0,
+        "corrupted": 20,
+        "frames": 5400,
+        "frozen": 20,
+        "keyframes": 1,
+        "lost": 0,
+        "presented": 5380,
+        "reassembly": {
+          "complete": 5400,
+          "lost": 0,
+          "recovered": 0
+        },
+        "refreshes": 5400,
+        "skipped": 0,
+        "superseded": 20,
+        "undecodable": 0
+      },
+      "load_average": 3.63,
+      "profile": "clean",
+      "right": {
+        "broken": 0,
+        "corrupted": 16,
+        "frames": 5400,
+        "frozen": 16,
+        "keyframes": 1,
+        "lost": 0,
+        "presented": 5384,
+        "reassembly": {
+          "complete": 5400,
+          "lost": 0,
+          "recovered": 0
+        },
+        "refreshes": 5400,
+        "skipped": 0,
+        "superseded": 16,
+        "undecodable": 0
+      },
+      "seed": 1,
+      "server_to_client": {
+        "dropped": 0,
+        "forwarded": 692057,
+        "forwarded_bytes": 858809988,
+        "queue_full": 0
+      },
+      "session_mbit_per_s": 100.0
+    },
+    {
+      "client_exit": 0,
+      "client_to_server": {
+        "dropped": 0,
+        "forwarded": 33037,
+        "forwarded_bytes": 5314873,
+        "queue_full": 0
+      },
+      "commit_to_decoded_ms": {
+        "p50": 9.33,
+        "p99": 11.62
+      },
+      "corrupted_percent": 0.2962962962962963,
+      "keyframe_requests": 0,
+      "left": {
+        "broken": 0,
+        "corrupted": 17,
+        "frames": 5400,
+        "frozen": 17,
+        "keyframes": 1,
+        "lost": 0,
+        "presented": 5383,
+        "reassembly": {
+          "complete": 5400,
+          "lost": 0,
+          "recovered": 0
+        },
+        "refreshes": 5400,
+        "skipped": 0,
+        "superseded": 17,
+        "undecodable": 0
+      },
+      "load_average": 3.67,
+      "profile": "clean",
+      "right": {
+        "broken": 0,
+        "corrupted": 15,
+        "frames": 5400,
+        "frozen": 15,
+        "keyframes": 1,
+        "lost": 0,
+        "presented": 5385,
+        "reassembly": {
+          "complete": 5400,
+          "lost": 0,
+          "recovered": 0
+        },
+        "refreshes": 5400,
+        "skipped": 0,
+        "superseded": 15,
+        "undecodable": 0
+      },
+      "seed": 2,
+      "server_to_client": {
+        "dropped": 0,
+        "forwarded": 692057,
+        "forwarded_bytes": 858809988,
+        "queue_full": 0
+      },
+      "session_mbit_per_s": 100.0
+    },
+    {
+      "client_exit": 0,
+      "client_to_server": {
+        "dropped": 0,
+        "forwarded": 33037,
+        "forwarded_bytes": 5314872,
+        "queue_full": 0
+      },
+      "commit_to_decoded_ms": {
+        "p50": 9.35,
+        "p99": 11.66
+      },
+      "corrupted_percent": 0.2962962962962963,
+      "keyframe_requests": 0,
+      "left": {
+        "broken": 0,
+        "corrupted": 13,
+        "frames": 5400,
+        "frozen": 13,
+        "keyframes": 1,
+        "lost": 0,
+        "presented": 5387,
+        "reassembly": {
+          "complete": 5400,
+          "lost": 0,
+          "recovered": 0
+        },
+        "refreshes": 5400,
+        "skipped": 0,
+        "superseded": 13,
+        "undecodable": 0
+      },
+      "load_average": 4.41,
+      "profile": "clean",
+      "right": {
+        "broken": 0,
+        "corrupted": 19,
+        "frames": 5400,
+        "frozen": 19,
+        "keyframes": 1,
+        "lost": 0,
+        "presented": 5381,
+        "reassembly": {
+          "complete": 5400,
+          "lost": 0,
+          "recovered": 0
+        },
+        "refreshes": 5400,
+        "skipped": 0,
+        "superseded": 19,
+        "undecodable": 0
+      },
+      "seed": 3,
+      "server_to_client": {
+        "dropped": 0,
+        "forwarded": 692057,
+        "forwarded_bytes": 858809988,
+        "queue_full": 0
+      },
+      "session_mbit_per_s": 100.0
+    },
+    {
+      "client_exit": 0,
+      "client_to_server": {
+        "dropped": 337,
+        "forwarded": 33001,
+        "forwarded_bytes": 5311137,
+        "queue_full": 0
+      },
+      "commit_to_decoded_ms": {
+        "p50": 9.42,
+        "p99": 12.21
+      },
+      "corrupted_percent": 3.0759516507306515,
+      "keyframe_requests": 0,
+      "left": {
+        "broken": 0,
+        "corrupted": 175,
+        "frames": 5400,
+        "frozen": 175,
+        "keyframes": 1,
+        "lost": 0,
+        "presented": 5368,
+        "reassembly": {
+          "complete": 2972,
+          "lost": 0,
+          "recovered": 2428
+        },
+        "refreshes": 5543,
+        "skipped": 0,
+        "superseded": 32,
+        "undecodable": 0
+      },
+      "load_average": 4.77,
+      "profile": "loss-1",
+      "right": {
+        "broken": 0,
+        "corrupted": 166,
+        "frames": 5400,
+        "frozen": 166,
+        "keyframes": 1,
+        "lost": 0,
+        "presented": 5377,
+        "reassembly": {
+          "complete": 3027,
+          "lost": 0,
+          "recovered": 2373
+        },
+        "refreshes": 5543,
+        "skipped": 0,
+        "superseded": 23,
+        "undecodable": 0
+      },
+      "seed": 1,
+      "server_to_client": {
+        "dropped": 6924,
+        "forwarded": 685149,
+        "forwarded_bytes": 850214574,
+        "queue_full": 0
+      },
+      "session_mbit_per_s": 99.99
+    },
+    {
+      "client_exit": 0,
+      "client_to_server": {
+        "dropped": 354,
+        "forwarded": 34451,
+        "forwarded_bytes": 5592978,
+        "queue_full": 0
+      },
+      "commit_to_decoded_ms": {
+        "p50": 9.57,
+        "p99": 12.41
+      },
+      "corrupted_percent": 17.70783277270543,
+      "keyframe_requests": 0,
+      "left": {
+        "broken": 0,
+        "corrupted": 1072,
+        "frames": 5400,
+        "frozen": 1072,
+        "keyframes": 1,
+        "lost": 0,
+        "presented": 5171,
+        "reassembly": {
+          "complete": 2997,
+          "lost": 0,
+          "recovered": 2403
+        },
+        "refreshes": 6243,
+        "skipped": 0,
+        "superseded": 229,
+        "undecodable": 0
+      },
+      "load_average": 8.33,
+      "profile": "loss-1",
+      "right": {
+        "broken": 0,
+        "corrupted": 1139,
+        "frames": 5400,
+        "frozen": 1139,
+        "keyframes": 1,
+        "lost": 0,
+        "presented": 5104,
+        "reassembly": {
+          "complete": 3009,
+          "lost": 0,
+          "recovered": 2391
+        },
+        "refreshes": 6243,
+        "skipped": 0,
+        "superseded": 296,
+        "undecodable": 0
+      },
+      "seed": 2,
+      "server_to_client": {
+        "dropped": 6960,
+        "forwarded": 685190,
+        "forwarded_bytes": 850182282,
+        "queue_full": 0
+      },
+      "session_mbit_per_s": 99.89
+    },
+    {
+      "client_exit": 0,
+      "client_to_server": {
+        "dropped": 350,
+        "forwarded": 34737,
+        "forwarded_bytes": 5649176,
+        "queue_full": 0
+      },
+      "commit_to_decoded_ms": {
+        "p50": 9.55,
+        "p99": 11.99
+      },
+      "corrupted_percent": 19.656308851224104,
+      "keyframe_requests": 0,
+      "left": {
+        "broken": 0,
+        "corrupted": 1263,
+        "frames": 5400,
+        "frozen": 1263,
+        "keyframes": 1,
+        "lost": 0,
+        "presented": 5109,
+        "reassembly": {
+          "complete": 3035,
+          "lost": 0,
+          "recovered": 2365
+        },
+        "refreshes": 6372,
+        "skipped": 0,
+        "superseded": 291,
+        "undecodable": 0
+      },
+      "load_average": 12.39,
+      "profile": "loss-1",
+      "right": {
+        "broken": 0,
+        "corrupted": 1242,
+        "frames": 5400,
+        "frozen": 1242,
+        "keyframes": 1,
+        "lost": 0,
+        "presented": 5130,
+        "reassembly": {
+          "complete": 3044,
+          "lost": 0,
+          "recovered": 2356
+        },
+        "refreshes": 6372,
+        "skipped": 0,
+        "superseded": 270,
+        "undecodable": 0
+      },
+      "seed": 3,
+      "server_to_client": {
+        "dropped": 6851,
+        "forwarded": 685313,
+        "forwarded_bytes": 850310928,
+        "queue_full": 0
+      },
+      "session_mbit_per_s": 78.1
+    },
+    {
+      "client_exit": 1,
+      "client_to_server": {
+        "dropped": 598,
+        "forwarded": 31814,
+        "forwarded_bytes": 5147343,
+        "queue_full": 0
+      },
+      "commit_to_decoded_ms": {
+        "p50": 9.17,
+        "p99": 11.63
+      },
+      "corrupted_percent": 6.305555555555555,
+      "keyframe_requests": 440,
+      "left": {
+        "broken": 0,
+        "corrupted": 292,
+        "frames": 5400,
+        "frozen": 292,
+        "keyframes": 209,
+        "lost": 263,
+        "presented": 5108,
+        "reassembly": {
+          "complete": 2813,
+          "lost": 215,
+          "recovered": 2372
+        },
+        "refreshes": 5400,
+        "skipped": 0,
+        "superseded": 29,
+        "undecodable": 0
+      },
+      "load_average": 14.68,
+      "profile": "loss-1-bursts",
+      "right": {
+        "broken": 0,
+        "corrupted": 389,
+        "frames": 5400,
+        "frozen": 389,
+        "keyframes": 218,
+        "lost": 352,
+        "presented": 5011,
+        "reassembly": {
+          "complete": 2730,
+          "lost": 236,
+          "recovered": 2434
+        },
+        "refreshes": 5400,
+        "skipped": 0,
+        "superseded": 37,
+        "undecodable": 0
+      },
+      "seed": 1,
+      "server_to_client": {
+        "dropped": 13843,
+        "forwarded": 678214,
+        "forwarded_bytes": 841633866,
+        "queue_full": 0
+      },
+      "session_mbit_per_s": 100.0
+    },
+    {
+      "client_exit": 1,
+      "client_to_server": {
+        "dropped": 741,
+        "forwarded": 31949,
+        "forwarded_bytes": 5178858,
+        "queue_full": 0
+      },
+      "commit_to_decoded_ms": {
+        "p50": 9.28,
+        "p99": 11.64
+      },
+      "corrupted_percent": 9.022013713460844,
+      "keyframe_requests": 432,
+      "left": {
+        "broken": 0,
+        "corrupted": 482,
+        "frames": 5400,
+        "frozen": 482,
+        "keyframes": 197,
+        "lost": 303,
+        "presented": 5060,
+        "reassembly": {
+          "complete": 2825,
+          "lost": 209,
+          "recovered": 2366
+        },
+        "refreshes": 5542,
+        "skipped": 0,
+        "superseded": 37,
+        "undecodable": 0
+      },
+      "load_average": 7.22,
+      "profile": "loss-1-bursts",
+      "right": {
+        "broken": 0,
+        "corrupted": 518,
+        "frames": 5400,
+        "frozen": 518,
+        "keyframes": 220,
+        "lost": 335,
+        "presented": 5024,
+        "reassembly": {
+          "complete": 2712,
+          "lost": 231,
+          "recovered": 2457
+        },
+        "refreshes": 5542,
+        "skipped": 0,
+        "superseded": 41,
+        "undecodable": 0
+      },
+      "seed": 2,
+      "server_to_client": {
+        "dropped": 14071,
+        "forwarded": 678002,
+        "forwarded_bytes": 841347648,
+        "queue_full": 0
+      },
+      "session_mbit_per_s": 99.88
+    },
+    {
+      "client_exit": 1,
+      "client_to_server": {
+        "dropped": 584,
+        "forwarded": 31955,
+        "forwarded_bytes": 5166339,
+        "queue_full": 0
+      },
+      "commit_to_decoded_ms": {
+        "p50": 9.24,
+        "p99": 11.61
+      },
+      "corrupted_percent": 5.347890451517395,
+      "keyframe_requests": 382,
+      "left": {
+        "broken": 0,
+        "corrupted": 275,
+        "frames": 5400,
+        "frozen": 275,
+        "keyframes": 199,
+        "lost": 252,
+        "presented": 5129,
+        "reassembly": {
+          "complete": 2842,
+          "lost": 206,
+          "recovered": 2352
+        },
+        "refreshes": 5404,
+        "skipped": 0,
+        "superseded": 19,
+        "undecodable": 0
+      },
+      "load_average": 7.19,
+      "profile": "loss-1-bursts",
+      "right": {
+        "broken": 0,
+        "corrupted": 303,
+        "frames": 5400,
+        "frozen": 303,
+        "keyframes": 175,
+        "lost": 257,
+        "presented": 5101,
+        "reassembly": {
+          "complete": 2813,
+          "lost": 184,
+          "recovered": 2403
+        },
+        "refreshes": 5404,
+        "skipped": 0,
+        "superseded": 42,
+        "undecodable": 0
+      },
+      "seed": 3,
+      "server_to_client": {
+        "dropped": 13246,
+        "forwarded": 678812,
+        "forwarded_bytes": 842365728,
+        "queue_full": 0
+      },
+      "session_mbit_per_s": 100.0
+    },
+    {
+      "client_exit": 1,
+      "client_to_server": {
+        "dropped": 0,
+        "forwarded": 24767,
+        "forwarded_bytes": 4490104,
+        "queue_full": 0
+      },
+      "commit_to_decoded_ms": {
+        "p50": 20.35,
+        "p99": 23.78
+      },
+      "corrupted_percent": 77.25761772853186,
+      "keyframe_requests": 1489,
+      "left": {
+        "broken": 0,
+        "corrupted": 3506,
+        "frames": 5414,
+        "frozen": 3506,
+        "keyframes": 645,
+        "lost": 3505,
+        "presented": 1909,
+        "reassembly": {
+          "complete": 3661,
+          "lost": 1755,
+          "recovered": 0
+        },
+        "refreshes": 5415,
+        "skipped": 0,
+        "superseded": 0,
+        "undecodable": 0
+      },
+      "load_average": 5.45,
+      "profile": "bottleneck",
+      "right": {
+        "broken": 0,
+        "corrupted": 4861,
+        "frames": 5414,
+        "frozen": 4861,
+        "keyframes": 355,
+        "lost": 4860,
+        "presented": 554,
+        "reassembly": {
+          "complete": 1773,
+          "lost": 3641,
+          "recovered": 1
+        },
+        "refreshes": 5415,
+        "skipped": 0,
+        "superseded": 0,
+        "undecodable": 0
+      },
+      "seed": 1,
+      "server_to_client": {
+        "dropped": 87603,
+        "forwarded": 606888,
+        "forwarded_bytes": 753028884,
+        "queue_full": 87603
+      },
+      "session_mbit_per_s": 99.98
+    },
+    {
+      "client_exit": 1,
+      "client_to_server": {
+        "dropped": 0,
+        "forwarded": 24625,
+        "forwarded_bytes": 4480478,
+        "queue_full": 0
+      },
+      "commit_to_decoded_ms": {
+        "p50": 20.85,
+        "p99": 24.78
+      },
+      "corrupted_percent": 78.70711914422722,
+      "keyframe_requests": 1553,
+      "left": {
+        "broken": 0,
+        "corrupted": 3893,
+        "frames": 5410,
+        "frozen": 3893,
+        "keyframes": 625,
+        "lost": 3880,
+        "presented": 1529,
+        "reassembly": {
+          "complete": 3295,
+          "lost": 2111,
+          "recovered": 9
+        },
+        "refreshes": 5422,
+        "skipped": 0,
+        "superseded": 1,
+        "undecodable": 0
+      },
+      "load_average": 3.64,
+      "profile": "bottleneck",
+      "right": {
+        "broken": 0,
+        "corrupted": 4642,
+        "frames": 5413,
+        "frozen": 4642,
+        "keyframes": 453,
+        "lost": 4633,
+        "presented": 780,
+        "reassembly": {
+          "complete": 2240,
+          "lost": 3170,
+          "recovered": 4
+        },
+        "refreshes": 5422,
+        "skipped": 0,
+        "superseded": 0,
+        "undecodable": 0
+      },
+      "seed": 2,
+      "server_to_client": {
+        "dropped": 87133,
+        "forwarded": 607231,
+        "forwarded_bytes": 753456096,
+        "queue_full": 87133
+      },
+      "session_mbit_per_s": 99.99
+    },
+    {
+      "client_exit": 1,
+      "client_to_server": {
+        "dropped": 0,
+        "forwarded": 24890,
+        "forwarded_bytes": 4503259,
+        "queue_full": 0
+      },
+      "commit_to_decoded_ms": {
+        "p50": 21.77,
+        "p99": 30.69
+      },
+      "corrupted_percent": 76.06049428255257,
+      "keyframe_requests": 1521,
+      "left": {
+        "broken": 0,
+        "corrupted": 3574,
+        "frames": 5401,
+        "frozen": 3574,
+        "keyframes": 661,
+        "lost": 3553,
+        "presented": 1848,
+        "reassembly": {
+          "complete": 3519,
+          "lost": 1880,
+          "recovered": 2
+        },
+        "refreshes": 5422,
+        "skipped": 0,
+        "superseded": 0,
+        "undecodable": 0
+      },
+      "load_average": 5.95,
+      "profile": "bottleneck",
+      "right": {
+        "broken": 0,
+        "corrupted": 4674,
+        "frames": 5402,
+        "frozen": 4674,
+        "keyframes": 411,
+        "lost": 4653,
+        "presented": 748,
+        "reassembly": {
+          "complete": 2101,
+          "lost": 3296,
+          "recovered": 7
+        },
+        "refreshes": 5422,
+        "skipped": 0,
+        "superseded": 1,
+        "undecodable": 0
+      },
+      "seed": 3,
+      "server_to_client": {
+        "dropped": 85941,
+        "forwarded": 606887,
+        "forwarded_bytes": 753036084,
+        "queue_full": 85941
+      },
+      "session_mbit_per_s": 99.86
+    }
+  ],
+  "seconds": 60,
+  "server": "kestrel-session with hello_xr",
+  "size": "2160x2160"
+}

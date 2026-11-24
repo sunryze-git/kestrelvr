@@ -319,7 +319,7 @@ crates/
   kestrel-proto        wire types, versioning, (de)serialization; no I/O
   kestrel-fec          Reed-Solomon blocks (reed-solomon-simd); no I/O
   kestrel-transport    sockets, pacing, congestion control, clock sync, crypto, session lifecycle
-  kestrel-netsim       dev-only relays that add loss, delay and jitter or cut the link, for loopback tests
+  kestrel-netsim       dev-only relays that add loss, a rate limit, delay and jitter or cut the link, and the named impairment profiles of the loopback harness
   kestrel-telemetry    per-frame stage timestamps, export and opt-in reports
   kestrel-encode       Encoder trait; vulkan-video and nvenc backends behind features
   kestrel-decode       Decoder trait; mediacodec, v4l2 and ffmpeg backends behind features
@@ -433,6 +433,8 @@ Status: the server and a desktop client stream `hello_xr` end to end on one mach
 
 ### Phase 2: transport
 
+Status: the harness and the baseline are in. `cargo xtask loopback` streams `hello_xr` from `kestrel-session` to a headless client through each `kestrel-netsim` profile and counts the refreshes the client showed frozen or from a broken reference chain, the visibly corrupted frames of the exit criterion ([client.md](client.md)). [results/phase2-baseline.md](results/phase2-baseline.md) has the IDR-request numbers on each profile.
+
 - FEC, pacing, delay-gradient congestion control, reference-frame recovery and intra refresh.
 - Exit: on a scripted loss profile (for example 1% random loss plus bursts), fewer visibly corrupted frames than the IDR-request baseline, measured on the same harness.
 
@@ -460,7 +462,7 @@ Status: the server and a desktop client stream `hello_xr` end to end on one mach
 
 ## 15. Testing
 
-- The loopback harness with `kestrel-netsim` impairment profiles is the regression gate for transport changes.
+- The loopback harness with `kestrel-netsim` impairment profiles (`cargo xtask loopback`) is the regression gate for transport changes.
 - A headset smoke test per supported headset OS version, run before each release, to catch firmware-update breakage (WiVRn #560, #826).
 - Per-vendor GPU runners (self-hosted) for encoder tests, starting with AMD.
 

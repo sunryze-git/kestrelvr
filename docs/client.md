@@ -71,7 +71,7 @@ Every frame index of each eye gets one `FrameRecord`, which the application take
 
 `Client::display_stats` counts what each eye showed at each display refresh, from the first refresh that showed a frame in either eye:
 
-- `refreshes`: display refreshes, including those the render loop missed. A missed refresh shows as a gap of more than one period between two predicted display times.
+- `refreshes`: display refreshes. Those the render loop missed count too. A missed refresh shows as a gap of more than one period between two predicted display times.
 - `frozen`: refreshes that showed the eye's previous frame again, or nothing if it has shown none, because no new frame was due. Missed refreshes count as frozen.
 - `broken`: refreshes that showed a new frame decoded after a frame of its eye since the last keyframe was not decoded. The stream has one reference picture, the previous frame, so such a frame can show errors from the missing reference. Each record carries this as `reference_broken`.
 
