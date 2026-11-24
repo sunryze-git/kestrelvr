@@ -8,6 +8,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use kestrel_dbus::PairingRequest;
 
+use super::holds_focus;
 use crate::bridge::{Command, PAIRING_SECONDS, Snapshot};
 use crate::format;
 use crate::window::Context;
@@ -120,25 +121,32 @@ impl PairingPage {
         }
         *self.port.borrow_mut() = format::port(&snapshot.address);
         self.show_state(snapshot.pairing);
+        let toggle_focused = holds_focus(&self.start) || holds_focus(&self.stop);
         self.start.set_visible(!snapshot.pairing);
         self.stop.set_visible(snapshot.pairing);
+        if toggle_focused {
+            self.toggle().grab_focus();
+        }
         self.requests_group
             .set_visible(snapshot.pairing || !snapshot.requests.is_empty());
         self.no_requests.set_visible(snapshot.requests.is_empty());
 
         let mut rows = self.requests.borrow_mut();
+        let is_open = |id: u64| snapshot.requests.iter().any(|request| request.id == id);
+        // GTK would move the focus of a removed row on its own, possibly to
+        // another page, so it moves to the next request first.
+        if rows
+            .iter()
+            .any(|(id, row)| !is_open(*id) && holds_focus(&row.row))
+        {
+            match rows.iter().find(|(id, _)| is_open(**id)) {
+                Some((_, row)) => row.row.grab_focus(),
+                None => self.toggle().grab_focus(),
+            };
+        }
         rows.retain(|id, row| {
-            let open = snapshot.requests.iter().any(|request| request.id == *id);
+            let open = is_open(*id);
             if !open {
-                // GTK would move the focus of a removed row on its own,
-                // possibly to another page.
-                if row
-                    .row
-                    .state_flags()
-                    .contains(gtk::StateFlags::FOCUS_WITHIN)
-                {
-                    self.page.grab_focus();
-                }
                 self.requests_group.remove(&row.row);
             }
             open
@@ -152,6 +160,15 @@ impl PairingPage {
                 }
                 rows.insert(request.id, row);
             }
+        }
+    }
+
+    /// The pairing button on show: Start Pairing or Stop Pairing.
+    fn toggle(&self) -> &gtk::Button {
+        if self.stop.get_visible() {
+            &self.stop
+        } else {
+            &self.start
         }
     }
 

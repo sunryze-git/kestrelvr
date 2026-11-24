@@ -48,3 +48,12 @@ fn set_description(row: &adw::ActionRow, text: &str) {
     row.reset_relation(gtk::AccessibleRelation::DescribedBy);
     row.update_property(&[gtk::accessible::Property::Description(text)]);
 }
+
+/// Whether the window's focus is on `widget` or inside it.
+fn holds_focus(widget: &impl IsA<gtk::Widget>) -> bool {
+    let widget = widget.upcast_ref::<gtk::Widget>();
+    widget
+        .root()
+        .and_then(|root| root.focus())
+        .is_some_and(|focus| focus == *widget || focus.is_ancestor(widget))
+}

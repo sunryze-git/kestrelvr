@@ -6,6 +6,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use kestrel_dbus::Device;
 
+use super::holds_focus;
 use crate::bridge::{Command, Snapshot};
 use crate::format;
 use crate::window::Context;
@@ -14,6 +15,7 @@ use crate::window::Context;
 pub struct DevicesPage {
     context: Context,
     stack: gtk::Stack,
+    pair: gtk::Button,
     group: adw::PreferencesGroup,
     rows: RefCell<Vec<adw::ActionRow>>,
     /// What the rows show: the devices and the key of the streaming
@@ -59,6 +61,7 @@ impl DevicesPage {
         Rc::new(Self {
             context: context.clone(),
             stack,
+            pair,
             group,
             rows: RefCell::default(),
             shown: RefCell::default(),
@@ -77,9 +80,8 @@ impl DevicesPage {
         if self.shown.borrow().as_ref() == Some(&shown) {
             return;
         }
-        for row in self.rows.borrow_mut().drain(..) {
-            self.group.remove(&row);
-        }
+        let old_rows = self.rows.take();
+        let focused = old_rows.iter().position(holds_focus);
         for device in &snapshot.devices {
             let row = self.device_row(device, device.public_key == snapshot.headset.public_key);
             self.group.add(&row);
@@ -91,6 +93,17 @@ impl DevicesPage {
             } else {
                 "list"
             });
+        // The new rows take the focus before the old ones go, so GTK does
+        // not move it elsewhere.
+        if let Some(index) = focused {
+            match self.rows.borrow().get(index).or(self.rows.borrow().last()) {
+                Some(row) => row.grab_focus(),
+                None => self.pair.grab_focus(),
+            };
+        }
+        for row in old_rows {
+            self.group.remove(&row);
+        }
         *self.shown.borrow_mut() = Some(shown);
     }
 
