@@ -136,8 +136,7 @@ fn a_wrong_code_fails_on_both_sides_and_is_used_up() {
 fn pairing_needs_the_pc_to_allow_it() {
     let keys = Keys::unpaired();
     let mut config = server_config(&keys);
-    config.pairing_off_detail =
-        "Pairing is off on this PC. Start kestrel-session with --pair.".into();
+    config.pairing_off_detail = "Pairing is off on this PC. Run kestrel pair on the PC.".into();
     let server = Server::bind(config).expect("server binds");
     let mut client = client_config(server.local_addr(), &keys);
     client.pair = true;
@@ -146,7 +145,7 @@ fn pairing_needs_the_pc_to_allow_it() {
         closed(&receivers.events),
         CloseCause::Peer {
             reason: CloseReason::PAIRING_FAILED,
-            detail: Some("Pairing is off on this PC. Start kestrel-session with --pair.".into()),
+            detail: Some("Pairing is off on this PC. Run kestrel pair on the PC.".into()),
         }
     );
 
