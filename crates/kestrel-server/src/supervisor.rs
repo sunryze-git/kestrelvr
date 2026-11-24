@@ -237,6 +237,10 @@ fn spawn(
         .env(LINK_FD_VAR, LINK_FD.to_string())
         .env("KESTREL_NAME", settings.name())
         .env("KESTREL_UDP_PORT", settings.udp_port().to_string())
+        .env(
+            "KESTREL_MICROPHONE",
+            crate::settings::on_off(settings.microphone()),
+        )
         .env_remove("KESTREL_LISTEN")
         .stdin(Stdio::null())
         .kill_on_drop(true);

@@ -397,6 +397,11 @@ impl Daemon {
             }
             settings::save(&self.settings_path, &settings)
                 .map_err(|error| Error::Failed(format!("{error:#}.")))?;
+            if key == settings::MICROPHONE {
+                state.send(ToSession::Microphone {
+                    on: settings.microphone(),
+                });
+            }
             state.settings = settings;
         }
         info!("setting {key} changed");
