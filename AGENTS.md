@@ -52,6 +52,7 @@ Applies to docs, comments, UI text, logs, errors and commit messages.
 - Say the thing once, then stop. Cut any sentence the reader would not miss.
 - Describe how things are now. History belongs in commit messages.
 - Specific over general: name the API, the number, the issue. If a fact is unverified, say so.
+- No paired contrast sentences such as "X does A; Y does B" or "A happens; nothing happens on B". Give each fact its own plain sentence.
 - No em dashes. No marketing words ("seamless", "powerful", "robust", "blazing"). No staged reveals, verdict headers or closing morals. No "Note that", "It's worth noting", "In summary".
 - Headers are labels, not conclusions.
 - Error messages say what failed and what the user can do about it.
