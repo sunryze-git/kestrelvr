@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use kestrel_dbus::telemetry;
-use kestrel_dbus::{Device, Error, OBJECT_PATH, PairingRequest, PairingResult, SessionState};
+use kestrel_dbus::{
+    Device, Error, OBJECT_PATH, OpenXrRuntime, PairingRequest, PairingResult, SessionState,
+};
 use kestrel_proto::control::ProtocolVersion;
 use kestrel_proto::discovery::{Advertisement, Fingerprint};
 use kestrel_session_link::{FromSession, Headset, PairingOutcome, Telemetry, ToSession};
@@ -19,6 +21,7 @@ use tracing::{debug, info, warn};
 use zbus::Connection;
 
 use crate::advertise::Advertiser;
+use crate::runtime::RuntimeSwitch;
 use crate::service::ServerInterface;
 use crate::settings::{self, Settings};
 
@@ -47,6 +50,7 @@ pub struct Daemon {
     commands: mpsc::UnboundedSender<Command>,
     connection: OnceLock<Connection>,
     advertiser: Mutex<Advertiser>,
+    runtime: RuntimeSwitch,
 }
 
 #[derive(Debug)]
@@ -65,6 +69,8 @@ struct State {
     to_session: Option<mpsc::UnboundedSender<ToSession>>,
     /// The `Telemetry` property.
     telemetry: HashMap<String, f64>,
+    /// The `OpenXRRuntime` property.
+    openxr_runtime: OpenXrRuntime,
 }
 
 #[derive(Debug)]
@@ -97,6 +103,7 @@ enum Change {
     Devices,
     Settings,
     Telemetry,
+    OpenXrRuntime,
 }
 
 /// A signal to emit after the state is unlocked.
@@ -140,6 +147,7 @@ impl Daemon {
         settings: Settings,
         commands: mpsc::UnboundedSender<Command>,
         advertiser: Advertiser,
+        runtime: RuntimeSwitch,
     ) -> Self {
         Self {
             state: Mutex::new(State {
@@ -154,12 +162,14 @@ impl Daemon {
                 last_request: 0,
                 to_session: None,
                 telemetry: HashMap::new(),
+                openxr_runtime: runtime.status(),
             }),
             keys,
             settings_path,
             commands,
             connection: OnceLock::new(),
             advertiser: Mutex::new(advertiser),
+            runtime,
         }
     }
 
@@ -234,6 +244,46 @@ impl Daemon {
 
     pub fn telemetry(&self) -> HashMap<String, f64> {
         self.state().telemetry.clone()
+    }
+
+    pub fn openxr_runtime(&self) -> OpenXrRuntime {
+        self.state().openxr_runtime.clone()
+    }
+
+    /// Reads the active OpenXR runtime again and announces a change.
+    pub async fn refresh_openxr_runtime(&self) {
+        let runtime = self.runtime.status();
+        let mut announcements = Announcements::default();
+        {
+            let mut state = self.state();
+            if state.openxr_runtime != runtime {
+                info!(
+                    "the active OpenXR runtime is {}",
+                    if runtime.kestrel {
+                        "KestrelVR's".to_owned()
+                    } else if runtime.manifest.is_empty() {
+                        "not set".to_owned()
+                    } else {
+                        runtime.manifest.clone()
+                    }
+                );
+                state.openxr_runtime = runtime;
+                announcements.change(Change::OpenXrRuntime);
+            }
+        }
+        self.announce(announcements).await;
+    }
+
+    pub async fn make_default_runtime(&self) -> Result<(), Error> {
+        let result = self.runtime.make_default();
+        self.refresh_openxr_runtime().await;
+        result
+    }
+
+    pub async fn restore_previous_runtime(&self) -> Result<(), Error> {
+        let result = self.runtime.restore_previous();
+        self.refresh_openxr_runtime().await;
+        result
     }
 
     /// Opens or extends the pairing window for `seconds`. `owner` leaving
@@ -667,6 +717,7 @@ impl Daemon {
                 Change::Devices => interface.devices_changed(emitter).await,
                 Change::Settings => interface.settings_changed(emitter).await,
                 Change::Telemetry => interface.telemetry_changed(emitter).await,
+                Change::OpenXrRuntime => interface.open_x_r_runtime_changed(emitter).await,
             };
             if let Err(error) = sent {
                 debug!("cannot announce a property change: {error}");
@@ -870,6 +921,8 @@ fn result_error(outcome: &PairingOutcome) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use kestrel_session_link::{Stage, StageLatency};
 
     use super::*;
@@ -929,6 +982,7 @@ mod tests {
             commands,
             // The advertise setting is off, so nothing binds this port.
             Advertiser::new(0),
+            RuntimeSwitch::new(dir.path(), None, Path::new("kestrel-session")),
         );
         daemon
             .set_setting(settings::MICROPHONE, "on")

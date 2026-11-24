@@ -1,6 +1,6 @@
 # Server
 
-`kestrel-server` is the long-lived daemon of [architecture.md](architecture.md) section 4. It listens for headsets, advertises itself over mDNS if the user turns that on, starts `kestrel-session` when one connects, owns pairing, the list of paired headsets and the settings, and tracks the session's state. All of it is on a D-Bus API on the session bus. The `kestrel` CLI and the dashboard ([dashboard.md](dashboard.md)) are clients of that API. The daemon holds no Vulkan device and links neither Monado nor an encoder.
+`kestrel-server` is the long-lived daemon of [architecture.md](architecture.md) section 4. It listens for headsets, advertises itself over mDNS if the user turns that on, starts `kestrel-session` when one connects, owns pairing, the list of paired headsets and the settings, tracks the session's state, and makes KestrelVR the default OpenXR runtime when the user asks. All of it is on a D-Bus API on the session bus. The `kestrel` CLI and the dashboard ([dashboard.md](dashboard.md)) are clients of that API. The daemon holds no Vulkan device and links neither Monado nor an encoder.
 
 | Crate | Job |
 |---|---|
@@ -9,6 +9,7 @@
 | `kestrel-dbus` | The API: bus names, the types of arguments and properties, error names, and `ServerProxy` for clients |
 | `kestrel-session-link` | The private channel between the daemon and the session it starts |
 | `kestrel-doctor` | The checks of `kestrel doctor` |
+| `kestrel-runtime` | Finds the active OpenXR runtime as the loader does, and makes KestrelVR's the user's default |
 
 ## Running
 
@@ -25,6 +26,7 @@ In a second terminal, `cargo run -p kestrel-cli -- status`, or `target/debug/kes
 |---|---|---|
 | `--session PATH` | `KESTREL_SESSION` | Program to start for each headset. Default: `kestrel-session` next to `kestrel-server`, else `kestrel-session` on `PATH`. |
 | `--mdns-port PORT` | `KESTREL_MDNS_PORT` | UDP port of the mDNS advertisement, 5353 by default. Tests use another port to stay off the network's mDNS. |
+| `--runtime-manifest PATH` | `KESTREL_RUNTIME_MANIFEST` | KestrelVR's OpenXR runtime manifest, which `MakeDefaultRuntime` selects ([Runtime switching](#runtime-switching)) |
 | | `KESTREL_CONFIG_DIR` | Key and settings directory instead of `$XDG_CONFIG_HOME/kestrelvr` ([security.md](security.md), "Keys on disk"). The session inherits it. |
 | | `DBUS_SESSION_BUS_ADDRESS` | The bus to serve on. |
 | | `RUST_LOG` | Log filter, `info` by default. Logs go to standard error. |
@@ -92,6 +94,20 @@ While the daemon listens and the `advertise` setting is `on`, it advertises the 
 
 The responder is the `mdns-sd` crate (0.22, MIT OR Apache-2.0), in the daemon's process, so the daemon does not need Avahi. It binds UDP port 5353 with `SO_REUSEPORT` and runs next to Avahi; the record's own host name, `kestrelvr-` and 8 hex digits of the fingerprint, keeps it from contesting the host name Avahi publishes. With `listen` on `0.0.0.0`, each IPv4 interface answers with its own address; with one address, only that address is advertised, on its interface. A headset finds the PC only if the PC's firewall lets in UDP port 5353 from the headset's network. If the advertisement cannot start, the daemon logs it and keeps listening; headsets can still connect by address.
 
+## Runtime switching
+
+OpenXR apps started without `XR_RUNTIME_JSON` load the runtime that `active_runtime.json` selects. The `OpenXRRuntime` property shows whether that is KestrelVR's, and `MakeDefaultRuntime` makes it so when the user asks, from the dashboard's banner or with `kestrel runtime make-default`. Starting or ending a session leaves the runtime alone.
+
+The daemon finds the manifest as the OpenXR loader does: `openxr/1/active_runtime.x86_64.json`, then `openxr/1/active_runtime.json`, in `$XDG_CONFIG_HOME` (or `~/.config`), in each entry of `XDG_CONFIG_DIRS` (or `/etc/xdg`), then in `/etc`. The architecture in the first name is the daemon's own. The runtime is KestrelVR's when its library is `libopenxr_kestrel.so`. The daemon's own `XR_RUNTIME_JSON` does not count, since apps started elsewhere do not see it. It reads the files every 2 s and after each of its own changes, so `OpenXRRuntime` follows changes by other programs within 2 s. WiVRn's server, for example, points the same file at WiVRn while a headset is connected to it and puts the old file back afterwards.
+
+`MakeDefaultRuntime` replaces the user-level file the loader reads first, `active_runtime.x86_64.json` if it exists and `active_runtime.json` otherwise, with a symbolic link to KestrelVR's manifest. The link is created under a temporary name and renamed over the old file. Unless the old file already selects KestrelVR, the daemon first records it in `previous-openxr-runtime.json` in the key directory: the target of a symbolic link, the content of a file, or that there was none. A link stays a link, because the loader resolves a relative `library_path` from the link's target. `RestorePreviousRuntime` writes the recorded link or file back the same way, or removes KestrelVR's link if there was no file, then deletes the record. It fails with `NothingToRestore` when there is no record, and when the user-level file no longer selects KestrelVR because another runtime was chosen after `MakeDefaultRuntime`. Files in `XDG_CONFIG_DIRS` and `/etc` are only read.
+
+KestrelVR's manifest is the first of these that exists:
+
+1. `--runtime-manifest` or `KESTREL_RUNTIME_MANIFEST`.
+2. `openxr_kestrel-dev.json` in the directory of the session program. The session build writes it to `build/session/` with the library's absolute path in the build tree, so a daemon started with `--session build/session/kestrel-session` selects the dev build.
+3. `openxr/1/openxr_kestrel.json` in `$XDG_DATA_HOME` (or `~/.local/share`) and `XDG_DATA_DIRS` (or `/usr/local/share:/usr/share`), where Monado's install rules put the manifest of an installed build.
+
 ## Pairing
 
 The transport runs pairing on the connection that then streams ([protocol.md](protocol.md) section 9), so the session process runs CPace and stores the headset's key. The daemon decides when pairing is on and which code is used:
@@ -119,6 +135,8 @@ Bus name `io.github.sunryze_git.KestrelVR`, object `/io/github/sunryze_git/Kestr
 | `SetSetting` | `s key`, `s value` | `InvalidSetting`, `Failed` |
 | `ResetSetting` | `s key` | `InvalidSetting`, `Failed` |
 | `StopSession` | | |
+| `MakeDefaultRuntime` | | `Failed` |
+| `RestorePreviousRuntime` | | `NothingToRestore`, `Failed` |
 
 `RevokeDevice` removes the headset from `headsets.json` and ends its session if it is the one streaming. `StartPairing` while the window is open restarts its time and makes the caller its owner. Every method returns once its change is made.
 
@@ -139,6 +157,7 @@ All are read-only and announce changes with `PropertiesChanged`, except `Version
 | `Devices` | `a(sss)` | Public key, device name and pairing time (RFC 3339, UTC) of each paired headset, read from `headsets.json` |
 | `Settings` | `a{ss}` | Every setting and its current value |
 | `Telemetry` | `a{sd}` | The stream's statistics over the last second ([Telemetry](#telemetry)); empty unless `State` is `streaming` or `link-lost` |
+| `OpenXRRuntime` | `(bsssb)` | Whether the active OpenXR runtime is KestrelVR's, its name from its manifest, the path of that manifest, the path of KestrelVR's manifest, and whether `RestorePreviousRuntime` has a runtime to return to ([Runtime switching](#runtime-switching)). A path is empty when there is no such file. |
 
 Device names are empty when the headset sent none.
 
@@ -201,6 +220,9 @@ The daemon keeps the settings that were set in `settings.json` in the key direct
 | `kestrel config set KEY VALUE` | Changes a setting |
 | `kestrel config reset KEY` | Returns a setting to its default |
 | `kestrel disconnect` | Ends the session; a streaming headset disconnects |
+| `kestrel runtime [--json]` | The default OpenXR runtime and its manifest, KestrelVR's manifest, and whether an earlier runtime is saved |
+| `kestrel runtime make-default` | Makes KestrelVR the default OpenXR runtime |
+| `kestrel runtime restore` | Returns to the runtime that `make-default` replaced |
 | `kestrel doctor [--json]` | Checks that this PC can stream ([below](#kestrel-doctor)) |
 
 The exit status is 0 on success, 1 when the command or a doctor check failed, 2 for a usage error and 3 when the session bus or `kestrel-server` cannot be reached. Errors go to standard error as `kestrel: ` and the daemon's message. A pairing session looks like this:
@@ -245,21 +267,22 @@ commit to presented      9.55     14.00
 | `firewall` | With firewalld running, `firewall-cmd --query-port` for the TCP port of `listen`, the `udp-port` and UDP 5353. ufw and other firewalls need root to read, so they get a warning that names the ports to open. With `udp-port` at 0 the fix asks for a fixed port. |
 | `mdns` | That `kestrel-server` runs, listens and has `advertise` on, then browses for 3 s for an advertisement with the daemon's `Fingerprint`. Seen from the PC itself, this does not show that the headset's network gets it. |
 | `pipewire` | A connection to PipeWire's socket, `PIPEWIRE_REMOTE` (default `pipewire-0`) in `PIPEWIRE_RUNTIME_DIR` or `XDG_RUNTIME_DIR` |
-| `openxr-runtime` | The manifest the OpenXR loader would use (`XR_RUNTIME_JSON`, else `openxr/1/active_runtime.json` in `XDG_CONFIG_HOME`, `XDG_CONFIG_DIRS` and `/etc`), that its library exists, and whether it is `libopenxr_kestrel.so` |
+| `openxr-runtime` | The manifest the OpenXR loader would use (`XR_RUNTIME_JSON`, else `openxr/1/active_runtime.x86_64.json` or `openxr/1/active_runtime.json` in `XDG_CONFIG_HOME`, `XDG_CONFIG_DIRS` and `/etc`, as [Runtime switching](#runtime-switching) describes), that its library exists, and whether it is `libopenxr_kestrel.so` |
 | `openvr-runtime` | The first `runtime` in `~/.config/openvr/openvrpaths.vrpath`: that it has `bin/linux64/vrclient.so`, and whether its path names xrizer or OpenComposite |
 
 The checks run in the `kestrel` process, in the `kestrel-doctor` crate, so they work while the daemon is down; only the mDNS and firewall checks read the daemon's settings, and without the daemon the firewall check uses the defaults. They are not on the D-Bus API: the daemon keeps Vulkan out of its process (architecture.md section 4), and the Vulkan checks load it; the dashboard can link `kestrel-doctor` the same way. `KESTREL_MDNS_PORT` changes the port the mDNS check browses on, as it does for the daemon.
 
 ## Tests
 
-- `crates/kestrel-server/tests/dbus.rs` starts `kestrel-server` on a private bus from `dbus-daemon` (in the dev shell) and checks settings, devices, the pairing window, code checks, a session program that cannot start, a second daemon, and the mDNS advertisement, browsed on a port of its own.
+- `crates/kestrel-server/tests/dbus.rs` starts `kestrel-server` on a private bus from `dbus-daemon` (in the dev shell), with its home and XDG directories in a temporary directory, and checks settings, devices, the pairing window, code checks, a session program that cannot start, a second daemon, the mDNS advertisement, browsed on a port of its own, and making KestrelVR the default OpenXR runtime and restoring the earlier one.
 - `crates/kestrel-cli/tests/end_to_end.rs` runs `kestrel-server`, `kestrel pair` and `kestrel-client --pair` as separate processes on loopback and a private bus, then lists, inspects and revokes the headset with `kestrel`. The daemon's session program is the test binary itself, which pairs and accepts the headset through `kestrel-session-link` and `kestrel-transport` but streams nothing, so the test needs no GPU. It needs the workspace's binaries built, as `cargo nextest run --workspace` does.
 - `crates/kestrel-cli/tests/end_to_end.rs` also runs `kestrel doctor --json` without and with a daemon on a private bus and mDNS port, and checks the `mdns` check. `crates/kestrel-doctor` tests the other checks against files in temporary directories.
+- `crates/kestrel-cli/tests/end_to_end.rs` runs `kestrel runtime`, `make-default` and `restore` against a daemon with temporary XDG directories, and checks that `kestrel doctor` then passes `openxr-runtime`. `crates/kestrel-runtime` tests the loader's search order, relative library paths, and replacing and restoring a file, a symbolic link and a missing file.
 - `crates/kestrel-session-link` tests pairing through the link against a transport server and client.
 
 ## Not done
 
-- Runtime switching: the active OpenXR runtime and `openvrpaths.vrpath` are not set on session start (architecture.md section 4).
+- The OpenVR runtime. WiVRn (`server/active_runtime.cpp`) rewrites `~/.config/openvr/openvrpaths.vrpath` while a headset is connected, with `runtime` set to an xrizer or OpenComposite directory from its settings or a build-time search path, and puts the old file back on disconnect. KestrelVR has no setting for where xrizer is installed yet, and a lasting switch like `MakeDefaultRuntime` would send OpenVR games to xrizer also when the user plays through SteamVR. The plan is an `xrizer` setting and the same record and restore as for OpenXR.
 - The PipeWire sink and microphone source belong to the session, not the daemon, so they go away between sessions.
 - A D-Bus activation file.
 - A choice of interfaces for the mDNS advertisement. With `listen` on `0.0.0.0` it goes out on every IPv4 interface; `listen` on one address limits it to that interface.

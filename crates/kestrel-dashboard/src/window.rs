@@ -35,9 +35,23 @@ impl Context {
         self.pages.visible_child_name().as_deref() == Some(page)
     }
 
+    /// Shows `title` in a toast. `AdwToast` cuts its own title to one line,
+    /// which hides the fix at the end of a long error message, so the title
+    /// is a wrapping label. libadwaita then announces the toast without its
+    /// text, so the text is announced here.
     pub fn toast(&self, title: &str) {
-        let toast = adw::Toast::builder().title(title).use_markup(false).build();
+        let label = gtk::Label::builder()
+            .label(title)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .xalign(0.0)
+            .css_classes(["heading"])
+            .build();
+        let toast = adw::Toast::builder().custom_title(&label).build();
         self.toasts.add_toast(toast);
+        self.toasts
+            .upcast_ref::<gtk::Widget>()
+            .announce(title, gtk::AccessibleAnnouncementPriority::Medium);
     }
 }
 
@@ -53,6 +67,8 @@ struct Window {
     devices: Rc<DevicesPage>,
     settings: Rc<SettingsPage>,
     pairing_tab: adw::ViewStackPage,
+    /// Offers to make KestrelVR the default OpenXR runtime while it is not.
+    runtime_banner: adw::Banner,
     /// The name of each pairing request seen, by id, for the toast when
     /// it ends; the request may be gone from the snapshot by then.
     request_names: HashMap<u64, String>,
@@ -105,7 +121,8 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
     let missing_command = Rc::new(Cell::new(START_COMMAND));
     views.add_named(&missing_view(&missing, &missing_command), Some("missing"));
     views.add_named(&state_view(&no_bus), Some("no-bus"));
-    let (main, narrow) = main_view(&context);
+    let runtime_banner = runtime_banner(&context);
+    let (main, narrow) = main_view(&context, &runtime_banner);
     views.add_named(&main, Some("main"));
     views.set_visible_child_name("loading");
 
@@ -132,6 +149,7 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
         devices,
         settings,
         pairing_tab,
+        runtime_banner,
         request_names: HashMap::new(),
     };
     glib::spawn_future_local(async move {
@@ -142,9 +160,9 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
     window
 }
 
-/// The header bar with the view switcher over the pages, and the
-/// breakpoint that moves the switcher to the bottom on narrow windows.
-fn main_view(context: &Context) -> (adw::ToolbarView, adw::Breakpoint) {
+/// The header bar with the view switcher and `banner` over the pages, and
+/// the breakpoint that moves the switcher to the bottom on narrow windows.
+fn main_view(context: &Context, banner: &adw::Banner) -> (adw::ToolbarView, adw::Breakpoint) {
     let switcher = adw::ViewSwitcher::builder()
         .stack(&context.pages)
         .policy(adw::ViewSwitcherPolicy::Wide)
@@ -154,6 +172,7 @@ fn main_view(context: &Context) -> (adw::ToolbarView, adw::Breakpoint) {
         .build();
     let view = adw::ToolbarView::new();
     view.add_top_bar(&adw::HeaderBar::builder().title_widget(&switcher).build());
+    view.add_top_bar(banner);
     view.add_bottom_bar(&switcher_bar);
     context.toasts.set_child(Some(&context.pages));
     view.set_content(Some(&context.toasts));
@@ -165,6 +184,17 @@ fn main_view(context: &Context) -> (adw::ToolbarView, adw::Breakpoint) {
     narrow.add_setter(&switcher, "visible", Some(&false.to_value()));
     narrow.add_setter(&switcher_bar, "reveal", Some(&true.to_value()));
     (view, narrow)
+}
+
+fn runtime_banner(context: &Context) -> adw::Banner {
+    let banner = adw::Banner::builder()
+        .title("Kestrel is currently not the default OpenXR runtime.")
+        .use_markup(false)
+        .button_label("_Make Default")
+        .build();
+    let bridge = context.bridge.clone();
+    banner.connect_button_clicked(move |_| bridge.send(Command::MakeDefaultRuntime));
+    banner
 }
 
 fn loading_view() -> adw::ToolbarView {
@@ -254,6 +284,8 @@ impl Window {
                 let waiting = u32::try_from(snapshot.requests.len()).unwrap_or(u32::MAX);
                 self.pairing_tab.set_badge_number(waiting);
                 self.pairing_tab.set_needs_attention(waiting > 0);
+                self.runtime_banner
+                    .set_revealed(!snapshot.openxr_runtime.kestrel);
                 for request in &snapshot.requests {
                     let name = format::device_name(&request.name);
                     if !self.request_names.contains_key(&request.id) {
@@ -310,6 +342,10 @@ impl Window {
                     .toast(&format!("Unpaired {}", format::device_name(name)));
             }
             (Command::StopSession, Ok(())) => self.context.toast("Session ended"),
+            (Command::RestorePreviousRuntime, Ok(())) => {
+                self.context
+                    .toast("Returned to the previous OpenXR runtime");
+            }
             _ => {}
         }
     }

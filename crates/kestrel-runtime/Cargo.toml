@@ -1,0 +1,19 @@
+[package]
+name = "kestrel-runtime"
+version = "0.1.0"
+description = "Finds the active OpenXR runtime as the loader does, and makes KestrelVR's the user's default"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

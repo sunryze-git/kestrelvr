@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 
-use kestrel_dbus::{Device, Headset, PairingRequest, SessionState, telemetry};
+use kestrel_dbus::{Device, Headset, OpenXrRuntime, PairingRequest, SessionState, telemetry};
 use serde_json::{Value, json};
 
 /// What `kestrel status` shows.
@@ -264,6 +264,55 @@ pub fn settings_json(settings: &HashMap<String, String>) -> String {
     line(&json!(sorted))
 }
 
+/// The default OpenXR runtime's name for messages.
+pub fn runtime_name(runtime: &OpenXrRuntime) -> &str {
+    if runtime.kestrel {
+        "KestrelVR"
+    } else if runtime.manifest.is_empty() {
+        "none"
+    } else if runtime.name.is_empty() {
+        "an unnamed runtime"
+    } else {
+        &runtime.name
+    }
+}
+
+pub fn runtime(runtime: &OpenXrRuntime, json: bool) -> String {
+    if json {
+        return line(&json!({
+            "kestrel": runtime.kestrel,
+            "name": runtime.name,
+            "manifest": runtime.manifest,
+            "kestrel_manifest": runtime.kestrel_manifest,
+            "can_restore": runtime.can_restore,
+        }));
+    }
+    let default = if runtime.manifest.is_empty() {
+        "none, so OpenXR apps find no runtime".to_owned()
+    } else {
+        format!("{}, from {}", runtime_name(runtime), runtime.manifest)
+    };
+    let kestrel = if runtime.kestrel_manifest.is_empty() {
+        "not found; build the session or start kestrel-server with --runtime-manifest".to_owned()
+    } else {
+        runtime.kestrel_manifest.clone()
+    };
+    let earlier = if runtime.can_restore {
+        "saved; kestrel runtime restore returns to it"
+    } else {
+        "none saved"
+    };
+    let mut text = table(&[
+        ("OpenXR runtime".to_owned(), default),
+        ("KestrelVR's manifest".to_owned(), kestrel),
+        ("Earlier runtime".to_owned(), earlier.to_owned()),
+    ]);
+    if !runtime.kestrel {
+        text.push_str("\nkestrel runtime make-default makes KestrelVR the default.\n");
+    }
+    text
+}
+
 /// Rows of a label and a value, the values aligned.
 fn table(rows: &[(String, String)]) -> String {
     let width = rows.iter().map(|(label, _)| label.len()).max().unwrap_or(0) + 2;
@@ -433,5 +482,36 @@ mod tests {
             settings_json(&settings),
             "{\"listen\":\"0.0.0.0:9770\",\"name\":\"Desk\"}\n"
         );
+    }
+
+    #[test]
+    fn runtime_names_the_default_and_where_kestrel_is() {
+        let mut runtime = OpenXrRuntime {
+            kestrel: false,
+            name: "SteamVR".into(),
+            manifest: "/home/u/.config/openxr/1/active_runtime.json".into(),
+            kestrel_manifest: String::new(),
+            can_restore: false,
+        };
+        assert_eq!(
+            super::runtime(&runtime, false),
+            "OpenXR runtime:       SteamVR, from /home/u/.config/openxr/1/active_runtime.json\n\
+             KestrelVR's manifest: not found; build the session or start kestrel-server with \
+             --runtime-manifest\n\
+             Earlier runtime:      none saved\n\
+             \n\
+             kestrel runtime make-default makes KestrelVR the default.\n"
+        );
+        runtime.kestrel = true;
+        runtime.kestrel_manifest = "/build/openxr_kestrel-dev.json".into();
+        runtime.can_restore = true;
+        assert_eq!(
+            super::runtime(&runtime, false),
+            "OpenXR runtime:       KestrelVR, from /home/u/.config/openxr/1/active_runtime.json\n\
+             KestrelVR's manifest: /build/openxr_kestrel-dev.json\n\
+             Earlier runtime:      saved; kestrel runtime restore returns to it\n"
+        );
+        runtime.manifest = String::new();
+        assert!(super::runtime(&runtime, false).starts_with("OpenXR runtime:       none, so"));
     }
 }

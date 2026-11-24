@@ -38,6 +38,7 @@ kestrel-encode = { path = "crates/kestrel-encode" }
 kestrel-fec = { path = "crates/kestrel-fec" }
 kestrel-netsim = { path = "crates/kestrel-netsim" }
 kestrel-proto = { path = "crates/kestrel-proto" }
+kestrel-runtime = { path = "crates/kestrel-runtime" }
 kestrel-session-link = { path = "crates/kestrel-session-link" }
 kestrel-test-server = { path = "crates/kestrel-test-server" }
 kestrel-transport = { path = "crates/kestrel-transport" }

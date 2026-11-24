@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 
-use kestrel_dbus::{SessionState, telemetry};
+use kestrel_dbus::{OpenXrRuntime, SessionState, telemetry};
 
 use crate::bridge::Snapshot;
 
@@ -13,6 +13,22 @@ pub fn device_name(name: &str) -> &str {
         "Unnamed headset"
     } else {
         name
+    }
+}
+
+/// The default OpenXR runtime and the manifest that selects it.
+pub fn openxr_runtime(runtime: &OpenXrRuntime) -> String {
+    let name = if runtime.kestrel {
+        "KestrelVR"
+    } else if runtime.name.is_empty() {
+        "Unnamed runtime"
+    } else {
+        &runtime.name
+    };
+    if runtime.manifest.is_empty() {
+        "None, so OpenXR apps find no runtime".to_owned()
+    } else {
+        format!("{name}, from {}", runtime.manifest)
     }
 }
 
@@ -259,5 +275,25 @@ mod tests {
     fn every_stage_has_a_label() {
         let labelled: Vec<&str> = STAGE_LABELS.iter().map(|(stage, _)| *stage).collect();
         assert_eq!(labelled, telemetry::STAGES);
+    }
+
+    #[test]
+    fn the_runtime_is_named_with_its_manifest() {
+        let mut runtime = OpenXrRuntime {
+            name: "SteamVR".into(),
+            manifest: "/home/u/.config/openxr/1/active_runtime.json".into(),
+            ..OpenXrRuntime::default()
+        };
+        assert_eq!(
+            openxr_runtime(&runtime),
+            "SteamVR, from /home/u/.config/openxr/1/active_runtime.json"
+        );
+        runtime.kestrel = true;
+        assert!(openxr_runtime(&runtime).starts_with("KestrelVR, from "));
+        runtime.manifest.clear();
+        assert_eq!(
+            openxr_runtime(&runtime),
+            "None, so OpenXR apps find no runtime"
+        );
     }
 }

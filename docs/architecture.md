@@ -117,13 +117,13 @@ KestrelVR is a Monado-based OpenXR runtime. The server-side integration is a Mon
 
 Follow WiVRn's split, because it isolates Monado's process-global state per session:
 
-- `kestrel-server`: long-lived user service. Handles discovery, pairing, config, audio devices and runtime switching, and exposes all of it on a D-Bus API. Holds no Vulkan device. It listens for headsets and starts `kestrel-session` with the listening socket when one connects ([server.md](server.md)). Pairing, settings, session status, the session start and mDNS discovery are done; audio devices and runtime switching are not.
+- `kestrel-server`: long-lived user service. Handles discovery, pairing, config, audio devices and runtime switching, and exposes all of it on a D-Bus API. Holds no Vulkan device. It listens for headsets and starts `kestrel-session` with the listening socket when one connects ([server.md](server.md)). Pairing, settings, session status, the session start, mDNS discovery and OpenXR runtime switching are done; audio devices and the OpenVR runtime are not.
 - `kestrel` (CLI) and `kestrel-dashboard` (desktop GUI) are both clients of that D-Bus API. They have the same capabilities, so anything the dashboard does can be scripted, and the dashboard can be closed without affecting a session.
 - `kestrel-session`: spawned per headset connection. Runs Monado's IPC server, the compositor stage, encoders and the streaming core in one process, so the compositor to encoder hop shares one `VkDevice`. The app to compositor hop still crosses a process boundary (Monado IPC swapchains and sync primitives). Cross-process semaphore and sync-fd behavior on NVIDIA proprietary is unverified and is checked once NVIDIA hardware is available.
 
 ### Runtime selection
 
-On session start, set the active OpenXR runtime and `openvrpaths.vrpath`; restore the previous values on session end, as WiVRn does. `kestrel doctor` and a `kestrel steam-launch-options` helper print the required `PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1` and filesystem exposure, since missing variables are a recurring packaging bug (WiVRn #1175).
+The user makes KestrelVR the default OpenXR runtime from the dashboard or with `kestrel runtime make-default`, and can return to the runtime it replaced ([server.md](server.md#runtime-switching)). It stays the default between sessions, so an app started before a headset connects still finds KestrelVR. `openvrpaths.vrpath` is not switched yet ([server.md](server.md#not-done)). `kestrel doctor` and a `kestrel steam-launch-options` helper print the required `PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1` and filesystem exposure, since missing variables are a recurring packaging bug (WiVRn #1175).
 
 ### Rejected alternatives
 
@@ -331,6 +331,7 @@ crates/
   kestrel-session-link channel between kestrel-server and the session it starts
   kestrel-cli          binary: `kestrel` command line client
   kestrel-doctor       the checks behind `kestrel doctor`
+  kestrel-runtime      finds the active OpenXR runtime as the loader does and makes KestrelVR's the default
   kestrel-dashboard    binary: desktop GUI client
   kestrel-client       headset client core
   kestrel-client-android, kestrel-client-linux   thin platform binaries
@@ -446,7 +447,7 @@ Status: the harness and the baseline are in. `cargo xtask loopback` streams `hel
 
 Status: `kestrel-dashboard` shows the session, pairs, lists and unpairs headsets and changes settings, with a CLI command for each control ([dashboard.md](dashboard.md)). The session reports its stage latencies, rates, loss, parity and recovery counts to `kestrel-server` every second, which shows them in the `Telemetry` property and `kestrel status` ([server.md](server.md#telemetry)). The dashboard ran against a loopback stream of `hello_xr`. Its keyboard use was driven with `wtype` and its accessibility tree read over AT-SPI; no screen reader has been run against it.
 
-The headset microphone streams to a PipeWire source while the PC's `microphone` setting is on and the client runs with `--microphone` (protocol 1.3, [audio.md](audio.md#microphone)). From capture to the source it took 42.5 ms on one PC and 66.3 to 67.4 ms p50 from the Frame, whose microphone recorded digital silence in that run ([results/phase3-microphone.md](results/phase3-microphone.md)). `kestrel-server` advertises itself over mDNS when the `advertise` setting is on, the Linux client lists PCs with `--discover` and connects by name, and `kestrel doctor` checks GPU encode, the firewall, mDNS, PipeWire and the OpenXR and OpenVR runtimes ([server.md](server.md#discovery)).
+The headset microphone streams to a PipeWire source while the PC's `microphone` setting is on and the client runs with `--microphone` (protocol 1.3, [audio.md](audio.md#microphone)). From capture to the source it took 42.5 ms on one PC and 66.3 to 67.4 ms p50 from the Frame, whose microphone recorded digital silence in that run ([results/phase3-microphone.md](results/phase3-microphone.md)). `kestrel-server` advertises itself over mDNS when the `advertise` setting is on, the Linux client lists PCs with `--discover` and connects by name, and `kestrel doctor` checks GPU encode, the firewall, mDNS, PipeWire and the OpenXR and OpenVR runtimes ([server.md](server.md#discovery)). While KestrelVR is not the default OpenXR runtime, the dashboard shows a banner with a Make Default button; `kestrel runtime make-default` does the same, and `kestrel runtime restore` returns to the runtime it replaced ([server.md](server.md#runtime-switching)). The OpenVR runtime in `openvrpaths.vrpath` is not switched yet.
 
 The session streams every layer apps submit, which overlays such as WayVR need. A frame that is one projection layer filling images of the stream's eye size goes to the encoder in place. Every other frame, including those of an `XR_EXTX_overlay` session without a primary app, is composited with Monado's own compute layer squasher into one image per eye ([session.md](session.md#layers)). With a test app's projection layer and two quads at 2160x2160 per eye, compositing took 0.16 ms of GPU time and 0.05 ms of CPU time per frame on average on an RX 9070 XT, and the quads landed within 1.5 pixels of where the app's views put them, with and without the projection layer. In two loopback runs each, `hello_xr`, which takes the in-place path, took 2.07 to 2.14 ms at p50 to encode the first eye with the compositing code and 2.06 to 2.09 ms without it. Cylinder and equirect2 layers and WayVR itself have not been tested.
 
