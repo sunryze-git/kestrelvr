@@ -156,8 +156,8 @@ mod ffi {
         device_uuid: [u8; 16],
     }
 
-    /// One eye of a committed projection layer: a layer of a swapchain image
-    /// on the session's device.
+    /// One eye of a committed frame: a layer of an app's swapchain image or
+    /// of the compositor's own image, on the session's device.
     #[derive(Debug, Clone, Copy)]
     struct EyeImage {
         image: u64,

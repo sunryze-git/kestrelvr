@@ -29,10 +29,10 @@ The compositor offers apps only the colour formats the encoder reads (8-bit RGBA
 ## Frame path
 
 1. The app renders and calls `xrEndFrame`. `comp_multi`'s waiter thread waits on the app's timeline semaphore or fence on the CPU, then hands the layers to the multi thread, which calls `layer_commit` without a sync handle. The app's writes have completed at this point.
-2. `layer_commit` takes the first projection layer. Each view must cover a whole swapchain image of the stream's eye size. It raises the use count of both images with `xrt_swapchain_inc_image_use` and calls `submit_frame` with each eye's `VkImage`, array layer, format, extent, layout, view pose and FOV, and the predicted display time.
+2. `layer_commit` raises the use count of every swapchain image the frame's layers read with `xrt_swapchain_inc_image_use`. If the frame is one projection layer the encoder can read in place, it calls `submit_frame` with each eye's swapchain image. Otherwise it composites the layers into one image per eye and calls `submit_frame` with those ([Layers](#layers)). `submit_frame` takes each eye's `VkImage`, array layer, format, extent, layout, view pose and FOV, and the predicted display time.
 3. `submit_frame` hands each eye to its encoder thread and blocks until both `Encoder::encode` calls have returned. Each call submits the colour conversion to Monado's main queue under Monado's queue mutex and the encode to an encode queue, then waits for the GPU, so the images are no longer read when `submit_frame` returns.
-4. `layer_commit` lowers the use counts. `xrWaitSwapchainImage` reaches `comp_swapchain`'s `wait_image`, which blocks while an image's use count is above zero, so an app that waits on an image the encoder is reading blocks until the encode is done.
-5. The encoder threads send the bitstreams. The frame metadata holds the display time converted to the headset's clock with the clock sync offset, the eye pose and FOV the app rendered with, the keyframe flag and, for a client of version 1.2 or later, the index of the frame that each other frame references.
+4. `layer_commit` lowers the use counts. `xrWaitSwapchainImage` reaches `comp_swapchain`'s `wait_image`, which blocks while an image's use count is above zero, so an app that waits on an image the encoder or the compositor is reading blocks until the encode is done.
+5. The encoder threads send the bitstreams. The frame metadata holds the display time converted to the headset's clock with the clock sync offset, the eye pose and FOV the frame was rendered for, the keyframe flag and, for a client of version 1.2 or later, the index of the frame that each other frame references.
 
 Synchronization relies on three things:
 
@@ -41,6 +41,32 @@ Synchronization relies on three things:
 - The use count is raised in `layer_commit`, after the app released the image. `comp_swapchain` hands images out in release order and `xrWaitFrame` keeps the app about a frame ahead of the compositor, so the app does not wait on the same image before the count is raised. Nothing enforces this for an app that runs further ahead.
 
 A `hello_xr` run with the Khronos validation layer and synchronization validation on the session reported no errors.
+
+## Layers
+
+`comp_multi` passes `layer_commit` the layers of every visible app in z order: the primary app's first, then those of each overlay session (`XR_EXTX_overlay`) by its `sessionLayersPlacement`. Monado's IPC server makes overlay sessions visible and focused whether or not a primary app runs, and `comp_multi` asks for frames while any session is active, so an overlay streams on its own. `layer_commit` sends each frame down one of two paths.
+
+### In place
+
+The encoders read the app's swapchain images directly when the frame is a single projection layer that:
+
+- has no colour scale and bias (`XR_KHR_composition_layer_color_scale_bias`) and no chroma key,
+- is not flipped (`flip_y`, which OpenGL apps set),
+- fills a swapchain image of the stream's eye size in each view.
+
+Nothing is copied and the squasher is not used. The layer's alpha is ignored, as in the fast path of Monado's own compositor, which also requires the first condition. `hello_xr` takes this path.
+
+### Composited
+
+Every other frame goes through `comp_render_cs_layers` in Monado's `comp_render_cs.c`, the compute layer squasher of Monado's own compositor. `LayerSquasher` (`squasher.cpp`) sets it up with `render_resources` and `render_compute` on the session's device. It draws the projection, quad, cylinder and equirect2 layers in order into two R8G8B8A8 images of the stream's eye size. It applies each layer's sub-image, eye visibility, colour scale and bias, and the `BLEND_TEXTURE_SOURCE_ALPHA` and `UNPREMULTIPLIED_ALPHA` flags. Layers in view space follow the head. Pixels that no layer covers are black, and a frame without layers streams as a black frame, which is what an app that submits no layers asks the headset to show. The session's Monado build leaves out cube and equirect1 layers, so apps cannot submit them.
+
+If the frame has a projection layer, it is rendered for the views of the first one, so that layer is sampled without reprojection and any later projection layer is reprojected to those views. Otherwise it is rendered for the views the head device predicts for the display time, with Monado's default eye distance of 63 mm, as Monado's compositor does. The frame metadata carries the views the frame was rendered for.
+
+The squasher samples sRGB swapchains through sRGB views, blends in linear light and writes sRGB-encoded values. The encoder reads those through an R8G8B8A8_UNORM view and passes them through unchanged. The squasher reads UNORM swapchains as linear colour, as Monado's compositor does. A UNORM swapchain therefore looks darker in place than composited, because the in-place path passes its values to the encoder unchanged. A background of 30 in a UNORM swapchain came out as 96 composited.
+
+The squasher records one command buffer and submits it to Monado's main queue under Monado's queue mutex, with a fence, and does not wait. The encoders' colour conversions go to the same queue after it and start with a barrier on all earlier writes, so they read the finished images. After `submit_frame` returns, `layer_commit` waits on the fence before it lowers the use counts. The fence has signaled by then unless the encoders skipped the frame because the link is down. The next frame reuses the two images, the command buffer and the uniform buffers.
+
+With `XRT_COMPOSITOR_LOG=debug` the session logs the mean and largest CPU and GPU time of the composited frames every 5 s. The CPU time is spent recording and submitting the commands in `layer_commit` before `submit_frame`, so the telemetry's `commit_to_encode` does not include it. The GPU work runs on the main queue ahead of the colour conversions. Whatever of it is still running when an encoder thread starts adds to that eye's `encode_left` or `encode_right`.
 
 ## Events
 
@@ -146,6 +172,26 @@ nix develop --command target/release/kestrel-client <arguments the relay printed
 
 The session names the relay's UDP port to the client, and the client names the relay's other UDP port to the session, so datagrams in both directions pass through the relay. `--both-directions` impairs both; without it, only datagrams from the session are impaired. `--profile NAME` impairs both directions as one of the named `kestrel-netsim` profiles does instead ([results/phase2-baseline.md](results/phase2-baseline.md)). The relay prints how many datagrams it forwarded and dropped in each direction. `--stall-ms 170 --stall-period-ms 270` holds every datagram for the first 170 ms of each 270 ms and then releases them at once, like the Wi-Fi stalls in [results/phase1-frame.md](results/phase1-frame.md).
 
+### Layers test app
+
+`crates/kestrel-session/examples/layers.rs` is an OpenXR app that submits a projection layer and two quads, or with `--overlay` the quads alone from an `XR_EXTX_overlay` session. Its images are fixed patterns, and it prints the views it located and the quads' poses, so a `--snapshot` of the stream shows whether each layer landed where the app put it. `--unorm` makes its swapchains R8G8B8A8_UNORM, and `--frames N` ends it after N frames. Run it in place of `hello_xr`:
+
+```sh
+nix develop --command env XR_RUNTIME_JSON=$PWD/build/session/openxr_kestrel-dev.json \
+  cargo run --release -p kestrel-session --example layers -- --overlay
+```
+
+Started while `hello_xr` or a game runs, `--overlay` draws its quads on top of it.
+
+WayVR has not been run against the session. To try it:
+
+1. Start the session with `XRT_COMPOSITOR_LOG=debug`, and connect a headset or the headless client with `--snapshot`.
+2. Start a game or `hello_xr` with `XR_RUNTIME_JSON` set to the session's manifest, if WayVR should draw over it.
+3. Start WayVR with the same `XR_RUNTIME_JSON`. `kestrel doctor` shows which runtime a program started without it would load.
+4. The session logs `Client N connected` with WayVR's application name, and `Composited N frames` every 5 s while WayVR's panels are in the frame. Its panels should show in the stream, over the game if one runs.
+
+WayVR runs as an overlay over the primary app only if it enables `XR_EXTX_overlay`. Without the extension, WayVR is the primary app.
+
 ## Telemetry
 
 Every 5 s the session logs p50 and p99 in milliseconds of each stage, frames per second and the bitrate of both eyes:
@@ -194,10 +240,23 @@ With pacing, in ten 30 s runs through the netsim relay with and without 1% loss 
 
 One 30 s run: `hello_xr` against the session, and `kestrel-client --headless --motion --press-buttons --frames 2700` on the same machine. `hello_xr` reported its grab action bound to both Touch squeezes, its pose action to both grips and its vibrate action to both haptics, and the snapshots show its hand cubes at the client's grip poses. `hello_xr` vibrates a hand while its squeeze reads above 0.9. Each of the 8 squeezes after `hello_xr` reached the focused state made it vibrate that hand: the session received the app's first vibration 0.71 to 0.95 ms after the squeeze, and the client logged it one 11.1 ms tick after sampling the squeeze. All 332 vibrations fell within a squeeze of the same hand. 7 vibrations ended before the run did; Monado stopped each one 100 to 111 ms after the app's last call, and the client logged each stop. Both eyes decoded all 2700 frames, and in the 5 s windows at 90 fps `submit_frame` to client decode end took 4.9 to 5.7 ms at p50, with 7.8 to 9.1 Mbit/s for both eyes.
 
+### Layers run
+
+On the same machine at 2160x2160 per eye, with `XRT_COMPOSITOR_LOG=debug` and `kestrel-client --headless --snapshot`. Ranges span the session's 5 s windows.
+
+| Run | GPU time, mean | GPU time, largest | CPU time, mean | CPU time, largest |
+|---|---|---|---|---|
+| `layers`: projection and two quads, 30 s | 0.160 to 0.161 ms | 0.174 ms | 0.047 to 0.058 ms | 0.618 ms in the first window, then up to 0.127 ms |
+| `layers --overlay`: two quads, no primary app, 20 s | 0.125 to 0.126 ms | 0.139 ms | 0.042 to 0.045 ms | 0.628 ms in the first window, then up to 0.100 ms |
+
+Both `layers` runs streamed at 90 fps per eye with no missing frames. The eye that reached the encode queue first took 2.14 to 2.19 ms at p50 and the other 4.00 to 4.02 ms, against 2.07 to 2.14 ms and 3.92 to 3.94 ms for `hello_xr` in place. Of a 10 s `hello_xr` run, 3 frames were composited. `hello_xr` submits no layers while its session is not yet visible, which probably accounts for them. The run did not record which frames they were. In the snapshots, the edges of both quads were within 1.5 pixels of where the app's printed views and poses put them in each eye, with and without the projection layer. The half-transparent quad showed as (189, 189, 65) over the left eye's (30, 30, 90) background, and blending at half alpha in linear light predicts (189, 189, 64). `layers --overlay`, started 4 s after `hello_xr`, drew its quads over `hello_xr`'s scene.
+
 ## Not done
 
 - A second encode queue where the hardware has one is used, but on RADV both eyes share one, which costs about 1.5 ms per frame.
-- Only the first projection layer is streamed. Other layers, views that do not fill their swapchain image, and swapchains of another size are dropped with a warning logged once. There is no layer squashing, foveation or compute pass of KestrelVR's own.
+- There is no foveation or compute pass of KestrelVR's own. Composited frames are written by Monado's squasher and then converted by the encoder, two passes where section 5 of [architecture.md](architecture.md) plans one.
+- UNORM swapchains look darker in place than composited ([Composited](#composited)).
+- Cylinder and equirect2 layers have not been tested, and neither has WayVR.
 - `SettingsRequested`.
 - The controllers have no `XR_EXT_palm_pose` or grip surface pose.
 - After `Error::Timeout` the encoder's GPU work may still read the image, but `layer_commit` releases it anyway.

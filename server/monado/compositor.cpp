@@ -1,36 +1,90 @@
 #include "compositor.h"
+#include "squasher.h"
 
 #include "kestrel-session-bridge/lib.h"
 #include "rust/cxx.h"
 
+#include "math/m_api.h"
 #include "multi/comp_multi_interface.h"
 #include "os/os_time.h"
 #include "util/comp_base.h"
 #include "util/comp_swapchain.h"
 #include "util/comp_vulkan.h"
+#include "util/u_debug.h"
 #include "util/u_handles.h"
 #include "util/u_logging.h"
 #include "util/u_pacing.h"
+#include "util/u_time.h"
 #include "vk/vk_helpers.h"
 #include "xrt/xrt_device.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <memory>
+#include <optional>
+#include <type_traits>
+#include <utility>
+#include <vector>
 
 namespace kestrel {
 namespace {
+
+DEBUG_GET_ONCE_LOG_OPTION(compositor_log, "XRT_COMPOSITOR_LOG", U_LOGGING_INFO)
+
+// Time spent compositing, summarized every 5 s at debug level: on the CPU
+// recording and submitting, and on the GPU.
+struct SquashTimes {
+    int64_t window_start_ns;
+    uint32_t frames;
+    int64_t cpu_total_ns;
+    int64_t cpu_max_ns;
+    uint64_t gpu_total_ns;
+    uint64_t gpu_max_ns;
+};
+
+void record_squash_time(SquashTimes &times, int64_t cpu_ns, uint64_t gpu_ns) {
+    const int64_t now_ns = os_monotonic_get_ns();
+    if (times.frames == 0) {
+        times.window_start_ns = now_ns;
+    }
+    ++times.frames;
+    times.cpu_total_ns += cpu_ns;
+    times.cpu_max_ns = std::max(times.cpu_max_ns, cpu_ns);
+    times.gpu_total_ns += gpu_ns;
+    times.gpu_max_ns = std::max(times.gpu_max_ns, gpu_ns);
+    if (now_ns - times.window_start_ns < 5 * int64_t{U_TIME_1S_IN_NS}) {
+        return;
+    }
+    U_LOG_IFL_D(debug_get_log_option_compositor_log(),
+                "Composited %u frames in %.1f s: CPU time mean %.3f ms, max %.3f ms; GPU time "
+                "mean %.3f ms, max %.3f ms",
+                times.frames, time_ns_to_s(now_ns - times.window_start_ns),
+                time_ns_to_ms_f(times.cpu_total_ns / times.frames),
+                time_ns_to_ms_f(times.cpu_max_ns),
+                time_ns_to_ms_f(static_cast<int64_t>(times.gpu_total_ns / times.frames)),
+                time_ns_to_ms_f(static_cast<int64_t>(times.gpu_max_ns)));
+    times = {};
+}
 
 struct Compositor {
     struct comp_base base;
     StreamConfig config;
     xrt_view_config view_config;
     xrt_system_compositor_info sys_info;
+    xrt_device *head;
+    // Owned. A std::unique_ptr would make the struct non-standard-layout,
+    // which compositor() needs.
+    LayerSquasher *squasher;
+    SquashTimes squash_times;
     // Monado's queue mutexes and the swapchain command pool exist.
     bool vulkan_ready;
-    bool warned_layers;
-    bool warned_image;
+    bool warned_views;
+    bool warned_squash;
     bool warned_submit;
 };
+
+static_assert(std::is_standard_layout_v<Compositor>);
 
 Compositor &compositor(xrt_compositor *xc) { return *reinterpret_cast<Compositor *>(xc); }
 
@@ -41,20 +95,61 @@ void warn_once(bool &warned, const char *message) {
     }
 }
 
-// Keeps an app from writing a swapchain image while the encoder reads it:
-// xrWaitSwapchainImage blocks until every use is released.
-class ImageUse {
+// Keeps apps from writing swapchain images while the GPU reads them for this
+// frame: xrWaitSwapchainImage blocks until every use is released.
+class ImageUses {
   public:
-    ImageUse(xrt_swapchain *xsc, uint32_t index) : xsc_(xsc), index_(index) {
-        xrt_swapchain_inc_image_use(xsc_, index_);
+    explicit ImageUses(const comp_layer_accum &layers) {
+        for (uint32_t i = 0; i < layers.layer_count; ++i) {
+            add_layer(layers.layers[i]);
+        }
     }
-    ~ImageUse() { xrt_swapchain_dec_image_use(xsc_, index_); }
-    ImageUse(const ImageUse &) = delete;
-    ImageUse &operator=(const ImageUse &) = delete;
+    explicit ImageUses(const comp_layer &layer) { add_layer(layer); }
+    ~ImageUses() {
+        for (const auto &[xsc, index] : uses_) {
+            xrt_swapchain_dec_image_use(xsc, index);
+        }
+    }
+    ImageUses(const ImageUses &) = delete;
+    ImageUses &operator=(const ImageUses &) = delete;
 
   private:
-    xrt_swapchain *xsc_;
-    uint32_t index_;
+    void add(xrt_swapchain *xsc, uint32_t index) {
+        xrt_swapchain_inc_image_use(xsc, index);
+        uses_.emplace_back(xsc, index);
+    }
+
+    void add_layer(const comp_layer &layer) {
+        const xrt_layer_data &data = layer.data;
+        switch (data.type) {
+        case XRT_LAYER_PROJECTION:
+            for (uint32_t eye = 0; eye < 2; ++eye) {
+                add(layer.sc_array[eye], data.proj.v[eye].sub.image_index);
+            }
+            break;
+        case XRT_LAYER_PROJECTION_DEPTH:
+            for (uint32_t eye = 0; eye < 2; ++eye) {
+                add(layer.sc_array[eye], data.depth.v[eye].sub.image_index);
+                add(layer.sc_array[XRT_MAX_VIEWS + eye], data.depth.d[eye].sub.image_index);
+            }
+            break;
+        case XRT_LAYER_QUAD:
+            add(layer.sc_array[0], data.quad.sub.image_index);
+            break;
+        case XRT_LAYER_CYLINDER:
+            add(layer.sc_array[0], data.cylinder.sub.image_index);
+            break;
+        case XRT_LAYER_EQUIRECT2:
+            add(layer.sc_array[0], data.equirect2.sub.image_index);
+            break;
+        // Monado's squasher does not draw the other types, and apps cannot
+        // submit them: their OpenXR extensions are not built.
+        default:
+            break;
+        }
+    }
+
+    std::vector<std::pair<xrt_swapchain *, uint32_t>> uses_;
 };
 
 const comp_layer *first_projection_layer(const comp_layer_accum &layers) {
@@ -64,6 +159,10 @@ const comp_layer *first_projection_layer(const comp_layer_accum &layers) {
                layer.data.type == XRT_LAYER_PROJECTION_DEPTH;
     });
     return found == end ? nullptr : found;
+}
+
+const xrt_layer_projection_view_data *projection_views(const comp_layer &layer) {
+    return layer.data.type == XRT_LAYER_PROJECTION ? layer.data.proj.v : layer.data.depth.v;
 }
 
 // The encoder reads whole images of the stream's eye size.
@@ -76,10 +175,53 @@ bool fits_stream(const Compositor &c, const struct comp_swapchain &sc, const xrt
            sub.rect.extent.h == height;
 }
 
-EyeImage eye_image(const struct comp_swapchain &sc, const xrt_layer_projection_view_data &view) {
+// The frame's projection layer if the encoder can read it in place: it is the
+// only layer, needs none of the squasher's colour or flip handling, and each
+// view fills a swapchain image of the stream's eye size. Monado's compositor
+// takes the same shortcut and also ignores the layer's alpha.
+const comp_layer *in_place_layer(const Compositor &c, const comp_layer_accum &layers) {
+    if (layers.layer_count != 1) {
+        return nullptr;
+    }
+    const comp_layer &layer = layers.layers[0];
+    const xrt_layer_data &data = layer.data;
+    const xrt_layer_chroma_key_data *chroma_key = nullptr;
+    if (data.type == XRT_LAYER_PROJECTION) {
+        chroma_key = &data.proj.chroma_key;
+    } else if (data.type == XRT_LAYER_PROJECTION_DEPTH) {
+        chroma_key = &data.depth.chroma_key;
+    } else {
+        return nullptr;
+    }
+    if (data.flip_y || (data.flags & XRT_LAYER_COMPOSITION_COLOR_BIAS_SCALE) != 0 ||
+        chroma_key->curve > 0.0F) {
+        return nullptr;
+    }
+    const xrt_layer_projection_view_data *views = projection_views(layer);
+    for (uint32_t eye = 0; eye < 2; ++eye) {
+        if (!fits_stream(c, *comp_swapchain(layer.sc_array[eye]), views[eye].sub)) {
+            return nullptr;
+        }
+    }
+    return &layer;
+}
+
+Pose bridge_pose(const xrt_pose &pose) {
+    return {.orientation = {pose.orientation.x, pose.orientation.y, pose.orientation.z,
+                            pose.orientation.w},
+            .position = {pose.position.x, pose.position.y, pose.position.z}};
+}
+
+Fov bridge_fov(const xrt_fov &fov) {
+    return {.angle_left = fov.angle_left,
+            .angle_right = fov.angle_right,
+            .angle_up = fov.angle_up,
+            .angle_down = fov.angle_down};
+}
+
+EyeImage swapchain_eye_image(const struct comp_swapchain &sc,
+                             const xrt_layer_projection_view_data &view) {
     const xrt_swapchain_create_info &info = sc.vkic.info;
-    const xrt_pose &pose = view.pose;
-    const xrt_fov &fov = view.fov;
     return EyeImage{
         .image = reinterpret_cast<uint64_t>(sc.vkic.images[view.sub.image_index].handle),
         .format = static_cast<int32_t>(info.format),
@@ -89,44 +231,12 @@ EyeImage eye_image(const struct comp_swapchain &sc, const xrt_layer_projection_v
         // Apps release swapchain images in this layout (comp_vk_client.c), and
         // Monado's own compositor samples them without a layout transition.
         .layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-        .pose = {.orientation = {pose.orientation.x, pose.orientation.y, pose.orientation.z,
-                                 pose.orientation.w},
-                 .position = {pose.position.x, pose.position.y, pose.position.z}},
-        .fov = {.angle_left = fov.angle_left,
-                .angle_right = fov.angle_right,
-                .angle_up = fov.angle_up,
-                .angle_down = fov.angle_down},
+        .pose = bridge_pose(view.pose),
+        .fov = bridge_fov(view.fov),
     };
 }
 
-// Streams the first projection layer and drops every other layer.
-void stream_frame(Compositor &c) {
-    const comp_layer_accum &layers = c.base.layer_accum;
-    if (layers.layer_count == 0) {
-        return;
-    }
-    const comp_layer *layer = first_projection_layer(layers);
-    if (layer == nullptr || layers.layer_count > 1) {
-        warn_once(c.warned_layers, "Only a single projection layer is streamed; other layers in "
-                                   "this frame are dropped.");
-    }
-    if (layer == nullptr) {
-        return;
-    }
-    const xrt_layer_projection_view_data *views =
-        layer->data.type == XRT_LAYER_PROJECTION ? layer->data.proj.v : layer->data.depth.v;
-    Frame frame{.eyes = {}, .display_time_ns = layers.data.display_time_ns};
-    for (uint32_t eye = 0; eye < 2; ++eye) {
-        const struct comp_swapchain &sc = *comp_swapchain(layer->sc_array[eye]);
-        if (!fits_stream(c, sc, views[eye].sub)) {
-            warn_once(c.warned_image, "Projection views that do not fill a swapchain image of the "
-                                      "stream's eye size are not streamed.");
-            return;
-        }
-        frame.eyes[eye] = eye_image(sc, views[eye]);
-    }
-    const ImageUse left(layer->sc_array[0], views[0].sub.image_index);
-    const ImageUse right(layer->sc_array[1], views[1].sub.image_index);
+void submit(Compositor &c, const Frame &frame) {
     try {
         // Returns once the GPU has read both images.
         submit_frame(frame);
@@ -135,6 +245,102 @@ void stream_frame(Compositor &c) {
             U_LOG_E("Cannot stream frames: %s", error.what());
             c.warned_submit = true;
         }
+    }
+}
+
+void stream_in_place(Compositor &c, const comp_layer &layer, int64_t display_time_ns) {
+    const xrt_layer_projection_view_data *views = projection_views(layer);
+    Frame frame{.eyes = {}, .display_time_ns = display_time_ns};
+    for (uint32_t eye = 0; eye < 2; ++eye) {
+        frame.eyes[eye] = swapchain_eye_image(*comp_swapchain(layer.sc_array[eye]), views[eye]);
+    }
+    const ImageUses uses(layer);
+    submit(c, frame);
+}
+
+// The views the head device predicts for the display time, as Monado's
+// compositor renders them.
+std::optional<std::array<EyeView, 2>> predicted_views(xrt_device &head, int64_t display_time_ns) {
+    // Monado's default IPD, which its state tracker and compositor use.
+    const xrt_vec3 eye_relation{0.063F, 0.0F, 0.0F};
+    xrt_space_relation head_relation{};
+    std::array<xrt_fov, XRT_MAX_VIEWS> fovs{};
+    std::array<xrt_pose, XRT_MAX_VIEWS> eye_poses{};
+    if (xrt_device_get_view_poses(&head, &eye_relation, display_time_ns, XRT_VIEW_TYPE_STEREO, 2,
+                                  &head_relation, fovs.data(), eye_poses.data()) != XRT_SUCCESS) {
+        return std::nullopt;
+    }
+    std::array<EyeView, 2> views{};
+    for (uint32_t eye = 0; eye < 2; ++eye) {
+        math_pose_transform(&head_relation.pose, &eye_poses[eye], &views[eye].world_pose);
+        views[eye].eye_pose = eye_poses[eye];
+        views[eye].fov = fovs[eye];
+    }
+    return views;
+}
+
+// With a projection layer the frame is rendered for the app's views, so that
+// the squasher samples it without reprojecting it. Without one, for the
+// predicted views.
+std::optional<std::array<EyeView, 2>> eye_views(const Compositor &c,
+                                                const comp_layer_accum &layers) {
+    std::optional<std::array<EyeView, 2>> views =
+        predicted_views(*c.head, layers.data.display_time_ns);
+    const comp_layer *projection = first_projection_layer(layers);
+    if (views && projection != nullptr) {
+        const xrt_layer_projection_view_data *app_views = projection_views(*projection);
+        for (uint32_t eye = 0; eye < 2; ++eye) {
+            (*views)[eye].world_pose = app_views[eye].pose;
+            (*views)[eye].fov = app_views[eye].fov;
+        }
+    }
+    return views;
+}
+
+void stream_composited(Compositor &c, const comp_layer_accum &layers) {
+    const std::optional<std::array<EyeView, 2>> views = eye_views(c, layers);
+    if (!views) {
+        warn_once(c.warned_views, "The head device has no view poses; frames are not streamed.");
+        return;
+    }
+    const ImageUses uses(layers);
+    const int64_t squash_start_ns = os_monotonic_get_ns();
+    if (!c.squasher->squash(layers.layers, layers.layer_count, *views)) {
+        warn_once(c.warned_squash, "Cannot composite the frame's layers; frames that need "
+                                   "compositing are not streamed.");
+        return;
+    }
+    const int64_t squash_cpu_ns = os_monotonic_get_ns() - squash_start_ns;
+    Frame frame{.eyes = {}, .display_time_ns = layers.data.display_time_ns};
+    for (uint32_t eye = 0; eye < 2; ++eye) {
+        frame.eyes[eye] = EyeImage{
+            .image = reinterpret_cast<uint64_t>(c.squasher->image(eye)),
+            // The squasher writes sRGB-encoded values through a UNORM view,
+            // which the encoder passes through unchanged.
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .width = c.config.eye_width,
+            .height = c.config.eye_height,
+            .array_layer = 0,
+            .layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .pose = bridge_pose((*views)[eye].world_pose),
+            .fov = bridge_fov((*views)[eye].fov),
+        };
+    }
+    submit(c, frame);
+    // Returns at once when the encoders have read the images: their reads
+    // wait for all earlier work on the queue.
+    const std::optional<uint64_t> gpu_ns = c.squasher->wait();
+    if (gpu_ns) {
+        record_squash_time(c.squash_times, squash_cpu_ns, *gpu_ns);
+    }
+}
+
+void stream_frame(Compositor &c) {
+    const comp_layer_accum &layers = c.base.layer_accum;
+    if (const comp_layer *layer = in_place_layer(c, layers)) {
+        stream_in_place(c, *layer, layers.data.display_time_ns);
+    } else {
+        stream_composited(c, layers);
     }
 }
 
@@ -186,6 +392,7 @@ xrt_result_t compositor_layer_commit(xrt_compositor *xc, xrt_graphics_sync_handl
 void compositor_destroy(xrt_compositor *xc) {
     Compositor *c = &compositor(xc);
     vk_bundle *vk = &c->base.vk;
+    delete c->squasher;
     if (c->vulkan_ready) {
         comp_swapchain_shared_garbage_collect(&c->base.cscs);
         comp_swapchain_shared_destroy(&c->base.cscs, vk);
@@ -312,6 +519,7 @@ xrt_result_t create_system_compositor(xrt_device *head, const StreamConfig &conf
     iface.get_display_refresh_rate = compositor_get_display_refresh_rate;
     iface.request_display_refresh_rate = compositor_request_display_refresh_rate;
     c->config = config;
+    c->head = head;
     comp_base_init(&c->base);
 
     bool ready = false;
@@ -320,7 +528,15 @@ xrt_result_t create_system_compositor(xrt_device *head, const StreamConfig &conf
     } catch (const rust::Error &error) {
         U_LOG_E("Cannot set up Vulkan for streaming: %s", error.what());
     }
-    if (!ready) {
+    if (ready) {
+        c->squasher = LayerSquasher::create(c->base.vk, *head,
+                                            VkExtent2D{config.eye_width, config.eye_height})
+                          .release();
+        if (c->squasher == nullptr) {
+            U_LOG_E("Cannot set up Monado's layer squasher for compositing frames.");
+        }
+    }
+    if (c->squasher == nullptr) {
         compositor_destroy(&iface);
         return XRT_ERROR_VULKAN;
     }

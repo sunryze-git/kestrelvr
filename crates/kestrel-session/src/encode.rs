@@ -196,10 +196,11 @@ impl Worker {
             self.sent_to = Arc::downgrade(&session);
             self.follow_bitrate(&session);
             let encode_start_ns = monotonic_ns();
-            // SAFETY: the compositor passes a live swapchain image of the
-            // session's device, created with SAMPLED usage, in the layout it
-            // names and owned by the main queue family, which is the
-            // encoder's compute queue. The app's writes have completed, and
+            // SAFETY: the compositor passes a live image of the session's
+            // device, created with SAMPLED usage, in the layout it names and
+            // owned by the main queue family, which is the encoder's compute
+            // queue. The app's writes have completed, and the compositor
+            // submitted its own to that queue before the frame.
             // `EyeEncoders::encode` keeps the image unmodified until this
             // thread reports below that the encode has returned.
             let result = unsafe { self.encoder.encode(&job.input) };

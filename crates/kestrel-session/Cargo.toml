@@ -28,6 +28,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 kestrel-netsim.workspace = true
+openxr.workspace = true
 tempfile.workspace = true
 
 [lints]

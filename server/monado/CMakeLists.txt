@@ -70,14 +70,19 @@ corrosion_add_cxxbridge(kestrel-session-bridge CRATE kestrel_session FILES lib.r
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3)
 
-add_executable(kestrel-session main.cpp instance.cpp hmd.cpp controller.cpp compositor.cpp)
+add_executable(
+    kestrel-session main.cpp instance.cpp hmd.cpp controller.cpp compositor.cpp squasher.cpp
+)
 target_compile_options(kestrel-session PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(
     kestrel-session
     PRIVATE
         kestrel-session-bridge
         PkgConfig::PIPEWIRE
+        aux_math
         aux_os
+        aux_render
+        aux_shaders
         aux_util
         aux_vk
         base

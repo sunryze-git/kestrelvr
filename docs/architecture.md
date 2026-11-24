@@ -448,10 +448,13 @@ Status: `kestrel-dashboard` shows the session, pairs, lists and unpairs headsets
 
 The headset microphone streams to a PipeWire source while the PC's `microphone` setting is on and the client runs with `--microphone` (protocol 1.3, [audio.md](audio.md#microphone)). From capture to the source it took 42.5 ms on one PC and 66.3 to 67.4 ms p50 from the Frame, whose microphone recorded digital silence in that run ([results/phase3-microphone.md](results/phase3-microphone.md)). `kestrel-server` advertises itself over mDNS when the `advertise` setting is on, the Linux client lists PCs with `--discover` and connects by name, and `kestrel doctor` checks GPU encode, the firewall, mDNS, PipeWire and the OpenXR and OpenVR runtimes ([server.md](server.md#discovery)).
 
+The session streams every layer apps submit, which overlays such as WayVR need. A frame that is one projection layer filling images of the stream's eye size goes to the encoder in place. Every other frame, including those of an `XR_EXTX_overlay` session without a primary app, is composited with Monado's own compute layer squasher into one image per eye ([session.md](session.md#layers)). With a test app's projection layer and two quads at 2160x2160 per eye, compositing took 0.16 ms of GPU time and 0.05 ms of CPU time per frame on average on an RX 9070 XT, and the quads landed within 1.5 pixels of where the app's views put them, with and without the projection layer. In two loopback runs each, `hello_xr`, which takes the in-place path, took 2.07 to 2.14 ms at p50 to encode the first eye with the compositing code and 2.06 to 2.09 ms without it. Cylinder and equirect2 layers and WayVR itself have not been tested.
+
 - `kestrel-dashboard` desktop GUI on the same D-Bus API as the CLI, in GTK 4 with libadwaita.
 - Headset UI: a lobby the client draws as an OpenXR quad layer outside a stream. It lists PCs found over mDNS or entered by address, shows the pairing code, the connection state and why a connection failed, and holds a few settings such as refresh rate and bitrate. It goes through the same design review as the dashboard. A spike drew an egui panel with the client's Vulkan device as a quad layer on the Frame, at 0.28 ms of CPU and 0.21 ms of GPU time per frame ([spikes/headset-lobby.md](spikes/headset-lobby.md)).
 - Opt-in latency reports (section 15).
 - Microphone, `kestrel doctor`, Flatpak and AUR packages, mDNS discovery.
+- Layer compositing, so overlays such as WayVR stream alone or over a game.
 - Intel Arc as best-effort through ANV's experimental Vulkan Video encode.
 
 ### Phase 4: features and headsets

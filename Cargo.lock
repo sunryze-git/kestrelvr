@@ -1938,6 +1938,7 @@ dependencies = [
  "kestrel-transport",
  "libc",
  "nix 0.32.0",
+ "openxr",
  "tempfile",
  "tracing",
  "tracing-subscriber",
