@@ -12,7 +12,8 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use clap::{Parser, ValueEnum};
+use clap::builder::BoolishValueParser;
+use clap::{ArgAction, Parser, ValueEnum};
 use kestrel_proto::control::{
     AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, Hello, Settings, TrackingSet,
 };
@@ -106,7 +107,12 @@ struct Args {
     /// Stream the headset's microphone to the "KestrelVR headset
     /// microphone" source. kestrel-server turns it on and off during the
     /// session as its microphone setting changes.
-    #[arg(long, env = "KESTREL_MICROPHONE")]
+    #[arg(
+        long,
+        env = "KESTREL_MICROPHONE",
+        action = ArgAction::SetTrue,
+        value_parser = BoolishValueParser::new()
+    )]
     microphone: bool,
 }
 
