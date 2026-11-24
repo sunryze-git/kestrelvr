@@ -274,6 +274,16 @@ impl Harness {
 
     /// Sends a frame stamped with `display_time`.
     fn send_for(&self, eye: Eye, kind: u8, display_time: i64) -> u32 {
+        self.send_with(eye, kind, display_time, None)
+    }
+
+    /// Sends a delta frame that names the frame it references, as a 1.2
+    /// server does.
+    fn send_referencing(&self, eye: Eye, reference: u32) -> u32 {
+        self.send_with(eye, b'P', XrClock::monotonic().now(), Some(reference))
+    }
+
+    fn send_with(&self, eye: Eye, kind: u8, display_time: i64, reference: Option<u32>) -> u32 {
         let metadata = FrameMetadata {
             display_time,
             view_pose: Pose::default(),
@@ -283,6 +293,7 @@ impl Harness {
             } else {
                 FrameFlags::empty()
             },
+            reference,
         };
         self.session
             .send_frame(eye, &metadata, &[kind; 3000])
@@ -350,7 +361,7 @@ impl Harness {
                 return index;
             }
             let requested = self.events.try_iter().any(|event| {
-                matches!(event, ServerEvent::IdrRequested { eye: requested, .. } if requested == eye)
+                matches!(event, ServerEvent::RecoveryRequested { eye: requested, .. } if requested == eye)
             });
             kind = if requested { b'K' } else { b'P' };
         }
@@ -428,7 +439,9 @@ fn decoder_error_asks_for_a_keyframe_and_recovers() {
     let corrupt = harness.send(Eye::Left, b'X');
     let skipped = harness.send(Eye::Left, b'P');
     let requested = harness.wait_for_server("a keyframe request", |event| match event {
-        ServerEvent::IdrRequested { eye, frame_index } => Some((eye, frame_index)),
+        ServerEvent::RecoveryRequested {
+            eye, frame_index, ..
+        } => Some((eye, frame_index)),
         _ => None,
     });
     assert_eq!(requested, (Eye::Left, Some(corrupt)));
@@ -450,10 +463,12 @@ fn decoder_error_asks_for_a_keyframe_and_recovers() {
         harness.outcome(Eye::Left, corrupt),
         Some(FrameOutcome::Undecodable)
     );
-    assert_eq!(
+    // The worker holds it back, or the transport drops it if it arrives
+    // after the decoder failed.
+    assert!(matches!(
         harness.outcome(Eye::Left, skipped),
-        Some(FrameOutcome::Skipped)
-    );
+        Some(FrameOutcome::Skipped | FrameOutcome::Lost)
+    ));
     assert_eq!(
         harness.outcome(Eye::Left, keyframe),
         Some(FrameOutcome::Presented)
@@ -462,33 +477,83 @@ fn decoder_error_asks_for_a_keyframe_and_recovers() {
 }
 
 #[test]
-fn frames_after_an_undecoded_one_count_as_broken_until_a_keyframe() {
-    let mut harness = Harness::new();
-    let mut send_and_show = |kind| {
+fn frames_after_an_undecoded_one_are_not_decoded_until_a_keyframe() {
+    fn send_and_show(harness: &mut Harness, kind: u8) -> Option<FrameOutcome> {
         let index = harness.send(Eye::Left, kind);
         harness.run_until("the frame", |harness| {
             harness.outcome(Eye::Left, index).is_some()
         });
-        harness
-            .records
-            .iter()
-            .find(|record| record.eye == Eye::Left && record.frame_index == index)
-            .map(|record| (record.outcome, record.reference_broken))
-    };
-    assert_eq!(send_and_show(b'K'), Some((FrameOutcome::Presented, false)));
+        harness.outcome(Eye::Left, index)
+    }
+    let mut harness = Harness::new();
     assert_eq!(
-        send_and_show(b'S'),
-        Some((FrameOutcome::Undecodable, false))
+        send_and_show(&mut harness, b'K'),
+        Some(FrameOutcome::Presented)
     );
-    assert_eq!(send_and_show(b'P'), Some((FrameOutcome::Presented, true)));
-    assert_eq!(send_and_show(b'K'), Some((FrameOutcome::Presented, false)));
-    assert_eq!(send_and_show(b'P'), Some((FrameOutcome::Presented, false)));
+    assert_eq!(
+        send_and_show(&mut harness, b'S'),
+        Some(FrameOutcome::Undecodable)
+    );
+    // The decoder failed, so the transport drops frames until a keyframe.
+    let dropped = harness.send(Eye::Left, b'P');
+    assert_eq!(
+        send_and_show(&mut harness, b'K'),
+        Some(FrameOutcome::Presented)
+    );
+    assert_eq!(
+        send_and_show(&mut harness, b'P'),
+        Some(FrameOutcome::Presented)
+    );
+    let dropped = harness.outcome(Eye::Left, dropped);
+    assert!(
+        matches!(dropped, Some(FrameOutcome::Lost | FrameOutcome::Skipped)),
+        "{dropped:?}"
+    );
     let [left, right] = harness.client.display_stats();
-    assert_eq!(left.broken, 1);
-    assert!(left.refreshes > left.frozen + left.broken, "{left:?}");
+    assert!(left.refreshes > left.frozen, "{left:?}");
     // The right eye has shown nothing since the left showed its first frame.
     assert!(right.refreshes > 0);
-    assert_eq!((right.frozen, right.broken), (right.refreshes, 0));
+    assert_eq!(right.frozen, right.refreshes);
+}
+
+#[test]
+fn a_frame_referencing_an_older_one_recovers_the_stream() {
+    let mut harness = Harness::new();
+    let first = harness.send(Eye::Left, b'K');
+    harness.run_until("the keyframe", |harness| {
+        harness.outcome(Eye::Left, first).is_some()
+    });
+    // A frame that references one the client never received.
+    let unreferenced = harness.send_referencing(Eye::Left, 1000);
+    let (frame_index, reference) =
+        harness.wait_for_server("a recovery request", |event| match event {
+            ServerEvent::RecoveryRequested {
+                eye: Eye::Left,
+                frame_index,
+                reference,
+            } => Some((frame_index, reference)),
+            _ => None,
+        });
+    assert_eq!((frame_index, reference), (Some(unreferenced), Some(first)));
+    let recovery = harness.send_referencing(Eye::Left, first);
+    harness.run_until("the recovery frame", |harness| {
+        harness.outcome(Eye::Left, recovery).is_some()
+            && harness.outcome(Eye::Left, unreferenced).is_some()
+    });
+    assert_eq!(
+        harness.outcome(Eye::Left, unreferenced),
+        Some(FrameOutcome::Lost)
+    );
+    assert_eq!(
+        harness.outcome(Eye::Left, recovery),
+        Some(FrameOutcome::Presented)
+    );
+    let record = harness
+        .records
+        .iter()
+        .find(|record| record.frame_index == recovery && record.eye == Eye::Left)
+        .expect("a record");
+    assert_eq!(record.reference, Some(first));
 }
 
 #[test]

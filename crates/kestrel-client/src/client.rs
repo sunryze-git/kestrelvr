@@ -229,7 +229,6 @@ impl Client {
                 frame.frame_index,
                 FrameOutcome::Presented,
                 &frame.metadata,
-                frame.reference_broken,
                 frame.times,
             ));
             if let (Some(previous), Some(worker)) = (eye.shown.replace(frame), &eye.worker) {
@@ -279,7 +278,6 @@ impl Client {
                 frame.frame_index,
                 FrameOutcome::Superseded,
                 &frame.metadata,
-                frame.reference_broken,
                 frame.times,
             ));
             if let Some(worker) = &self.eyes[index].worker {
@@ -309,8 +307,7 @@ impl Client {
             _ => 0,
         };
         for (eye, frame) in self.eyes.iter_mut().zip(new) {
-            eye.display
-                .add_present(missed, frame.as_ref().map(|frame| frame.reference_broken));
+            eye.display.add_present(missed, frame.is_some());
         }
     }
 

@@ -414,6 +414,7 @@ mod tests {
                 angle_down: -0.8,
             },
             flags: FrameFlags::empty(),
+            reference: None,
         }
     }
 

@@ -373,12 +373,17 @@ pub struct Settings {
     pub bitrate_mode: Option<BitrateMode>,
 }
 
-/// Client to server: the next frame on `stream` should be a keyframe.
+/// Client to server: the client cannot decode `stream` until the server
+/// sends a keyframe or, from minor version 2, a frame that references
+/// `reference`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IdrRequest {
+pub struct RecoveryRequest {
     pub stream: StreamId,
     /// First frame the client could not decode.
     pub frame_index: Option<u32>,
+    /// The last frame the client passed to its decoder, which the server
+    /// may predict the next frame from. Absent asks for a keyframe.
+    pub reference: Option<u32>,
 }
 
 /// Field layout of one message body.
@@ -577,16 +582,18 @@ impl Body for Settings {
     }
 }
 
-impl Body for IdrRequest {
+impl Body for RecoveryRequest {
     fn write(&self, fields: &mut FieldWriter<'_>) -> Result<(), EncodeError> {
         fields.put(1, &self.stream.0)?;
-        fields.put_opt(2, self.frame_index.as_ref())
+        fields.put_opt(2, self.frame_index.as_ref())?;
+        fields.put_opt(3, self.reference.as_ref())
     }
 
     fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError> {
         Ok(Self {
             stream: StreamId(fields.required(1)?),
             frame_index: fields.optional(2)?,
+            reference: fields.optional(3)?,
         })
     }
 }
@@ -614,7 +621,7 @@ pub enum ControlMessage {
     /// Either direction, whenever the sender has sent nothing else for
     /// 500 ms.
     Heartbeat,
-    IdrRequest(IdrRequest),
+    RecoveryRequest(RecoveryRequest),
 }
 
 /// A frame taken off the control stream.
@@ -641,7 +648,7 @@ impl ControlMessage {
     const SETTINGS: u16 = 0x0040;
     const SETTINGS_REQUEST: u16 = 0x0041;
     const HEARTBEAT: u16 = 0x0050;
-    const IDR_REQUEST: u16 = 0x0060;
+    const RECOVERY_REQUEST: u16 = 0x0060;
 
     fn message_type(&self) -> u16 {
         match self {
@@ -660,7 +667,7 @@ impl ControlMessage {
             Self::Settings(_) => Self::SETTINGS,
             Self::SettingsRequest(_) => Self::SETTINGS_REQUEST,
             Self::Heartbeat => Self::HEARTBEAT,
-            Self::IdrRequest(_) => Self::IDR_REQUEST,
+            Self::RecoveryRequest(_) => Self::RECOVERY_REQUEST,
         }
     }
 
@@ -679,7 +686,7 @@ impl ControlMessage {
             Self::SessionAccept(body) => body.write(fields),
             Self::Settings(body) | Self::SettingsRequest(body) => body.write(fields),
             Self::Heartbeat => Ok(()),
-            Self::IdrRequest(body) => body.write(fields),
+            Self::RecoveryRequest(body) => body.write(fields),
         }
     }
 
@@ -704,7 +711,7 @@ impl ControlMessage {
                 fields()?;
                 Self::Heartbeat
             }
-            Self::IDR_REQUEST => Self::IdrRequest(IdrRequest::read(&fields()?)?),
+            Self::RECOVERY_REQUEST => Self::RecoveryRequest(RecoveryRequest::read(&fields()?)?),
             other => return Ok(Received::Unknown(other)),
         };
         Ok(Received::Message(message))
@@ -981,12 +988,15 @@ mod tests {
             settings().prop_map(ControlMessage::Settings),
             settings().prop_map(ControlMessage::SettingsRequest),
             Just(ControlMessage::Heartbeat),
-            (any::<u8>(), any::<Option<u32>>()).prop_map(|(stream, frame_index)| {
-                ControlMessage::IdrRequest(IdrRequest {
-                    stream: StreamId(stream),
-                    frame_index,
-                })
-            }),
+            (any::<u8>(), any::<Option<u32>>(), any::<Option<u32>>()).prop_map(
+                |(stream, frame_index, reference)| {
+                    ControlMessage::RecoveryRequest(RecoveryRequest {
+                        stream: StreamId(stream),
+                        frame_index,
+                        reference,
+                    })
+                }
+            ),
         ]
     }
 
@@ -1026,6 +1036,23 @@ mod tests {
             8, 0, 4, 0, 0xde, 0x28, 0x00, 0x00,
         ];
         assert_eq!(encode(&hello), expected);
+    }
+
+    #[test]
+    fn recovery_request_layout() {
+        let request = ControlMessage::RecoveryRequest(RecoveryRequest {
+            stream: StreamId(0x11),
+            frame_index: Some(9),
+            reference: Some(7),
+        });
+        #[rustfmt::skip]
+        let expected = [
+            23, 0, 0, 0, 0x60, 0,
+            1, 0, 1, 0, 0x11,
+            2, 0, 4, 0, 9, 0, 0, 0,
+            3, 0, 4, 0, 7, 0, 0, 0,
+        ];
+        assert_eq!(encode(&request), expected);
     }
 
     #[test]

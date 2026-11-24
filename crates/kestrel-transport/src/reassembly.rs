@@ -1,5 +1,6 @@
-//! Rebuilds frames from media shards on the client and decides when a stream
-//! needs a keyframe (protocol.md sections 4.11 and 5.3).
+//! Rebuilds frames from media shards on the client, passes on only frames
+//! whose reference the decoder has, and decides when a stream needs a
+//! recovery frame (protocol.md sections 4.11 and 5.3).
 
 use std::num::NonZeroI64;
 use std::time::{Duration, Instant};
@@ -7,7 +8,7 @@ use std::time::{Duration, Instant};
 use kestrel_fec::{Config, DecodeError, Decoder, Shard};
 use kestrel_proto::datagram::ShardHeader;
 use kestrel_proto::feedback::FrameTimes;
-use kestrel_proto::frame::{FrameFlags, FrameMetadata, FramePayload};
+use kestrel_proto::frame::{FrameMetadata, FramePayload};
 
 use crate::{Eye, MAX_BLOCK_SHARDS};
 
@@ -59,7 +60,7 @@ impl ReceivedFrame {
 
 /// What became of one eye's frames in reassembly, counted since the client
 /// started. A frame that reassembles counts once, even if the client then
-/// drops it while waiting for a keyframe.
+/// drops it because the frame it references was not delivered.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ReassemblyStats {
     /// Rebuilt from data shards alone.
@@ -81,22 +82,21 @@ pub(crate) enum Outcome {
         frame_index: u32,
         first_shard_received: i64,
     },
-    /// Send `IdrRequest` for this stream, naming the first frame that could
-    /// not be decoded.
-    RequestIdr {
+    /// Send `RecoveryRequest` for this stream, naming the first frame that
+    /// could not be decoded and the frame the server may reference instead.
+    RequestRecovery {
         eye: Eye,
         frame_index: u32,
+        reference: Option<u32>,
     },
 }
 
 #[derive(Debug)]
 pub(crate) struct Reassembler {
-    /// How long after its first shard a frame may stay incomplete. Also the
-    /// least time between two `IdrRequest`s for one stream.
+    /// How long after its first shard a frame may stay incomplete. Also how
+    /// long an unanswered `RecoveryRequest` waits before it is repeated.
     deadline: Duration,
-    /// The server sends each frame's shards in order (protocol.md section
-    /// 5.2), so a shard missing before later ones of its frame is lost.
-    shards_in_order: bool,
+    server_minor: u16,
     streams: [StreamState; 2],
 }
 
@@ -104,16 +104,16 @@ impl Reassembler {
     pub(crate) fn new(deadline: Duration) -> Self {
         Self {
             deadline,
-            shards_in_order: false,
+            server_minor: 0,
             streams: [StreamState::new(), StreamState::new()],
         }
     }
 
-    /// Forgets every frame, for a new or resumed session with a server that
-    /// does or does not send shards in order. Each stream then waits for a
-    /// keyframe. The counts are kept.
-    pub(crate) fn reset(&mut self, shards_in_order: bool) {
-        self.shards_in_order = shards_in_order;
+    /// Forgets every frame, for a new or resumed session with a server of
+    /// minor version `server_minor`. Each stream then waits for a keyframe.
+    /// The counts are kept.
+    pub(crate) fn reset(&mut self, server_minor: u16) {
+        self.server_minor = server_minor;
         for stream in &mut self.streams {
             *stream = StreamState {
                 stats: stream.stats,
@@ -142,7 +142,7 @@ impl Reassembler {
         {
             return;
         }
-        let deadline = self.deadline;
+        let requests = self.requests();
         let stream = &mut self.streams[eye.index()];
         stream.observe_order(header.counter, at.0);
         let frame_index = header.frame_index;
@@ -161,7 +161,7 @@ impl Reassembler {
             if stream.pending.len() >= MAX_PENDING
                 && let Some(oldest) = stream.oldest(|_| true)
             {
-                stream.fail(eye, oldest, at.0, deadline, out);
+                stream.fail(eye, oldest, at.0, requests, out);
             }
             stream.pending.push(PendingFrame {
                 index: frame_index,
@@ -189,19 +189,22 @@ impl Reassembler {
                 } else {
                     stream.stats.complete += 1;
                 }
-                stream.complete(eye, frame_index, bytes, at, deadline, out);
+                stream.complete(eye, frame_index, bytes, at, requests, out);
             }
             Ok(None) => {
                 frame.note_arrival(header);
                 let settled = stream.settled;
-                if self.shards_in_order
+                // From 1.1 the server sends each frame's shards in order
+                // (protocol.md section 5.2), so a shard missing before later
+                // ones of its frame is lost.
+                if self.server_minor >= 1
                     && let Some(lost) = stream.oldest(|frame| frame.cannot_complete(settled))
                 {
-                    stream.fail(eye, lost, at.0, deadline, out);
+                    stream.fail(eye, lost, at.0, requests, out);
                 }
             }
             Err(DecodeError::Inconsistent(_)) => {
-                stream.fail(eye, frame_index, at.0, deadline, out);
+                stream.fail(eye, frame_index, at.0, requests, out);
             }
             Err(error) => tracing::debug!("dropping a malformed shard: {error}"),
         }
@@ -209,10 +212,10 @@ impl Reassembler {
 
     /// Gives up on frames that passed their deadline.
     pub(crate) fn expire(&mut self, now: Instant, out: &mut Vec<Outcome>) {
-        let deadline = self.deadline;
+        let (deadline, requests) = (self.deadline, self.requests());
         for (eye, stream) in Eye::BOTH.into_iter().zip(&mut self.streams) {
             while let Some(expired) = stream.oldest(|frame| frame.started + deadline <= now) {
-                stream.fail(eye, expired, now, deadline, out);
+                stream.fail(eye, expired, now, requests, out);
             }
         }
     }
@@ -226,17 +229,55 @@ impl Reassembler {
             .min()
     }
 
-    /// The app did not take a delivered frame, so later frames of the stream
-    /// cannot be decoded until a keyframe.
+    /// The app did not take a delivered frame, so its decoder still holds
+    /// the frame `frame_index` references, or nothing for a keyframe.
     pub(crate) fn not_taken(
         &mut self,
         eye: Eye,
         frame_index: u32,
+        reference: Option<u32>,
         now: Instant,
         out: &mut Vec<Outcome>,
     ) {
-        self.streams[eye.index()].request_idr(eye, frame_index, now, self.deadline, out);
+        let requests = self.requests();
+        let stream = &mut self.streams[eye.index()];
+        stream.decodable = reference;
+        stream.request(eye, frame_index, Cause::Lost, now, requests, out);
     }
+
+    /// The app's decoder failed, and the app has asked for a keyframe.
+    /// Frames are dropped until one arrives.
+    pub(crate) fn keyframe_requested(&mut self, eye: Eye, now: Instant) {
+        let stream = &mut self.streams[eye.index()];
+        stream.decodable = None;
+        stream.last_request = Some(now);
+    }
+
+    fn requests(&self) -> Requests {
+        Requests {
+            interval: self.deadline,
+            with_reference: self.server_minor >= 2,
+        }
+    }
+}
+
+/// How a stream asks for recovery.
+#[derive(Debug, Clone, Copy)]
+struct Requests {
+    /// How long an unanswered request waits before it is repeated.
+    interval: Duration,
+    /// The server can recover from a reference frame (protocol 1.2), so
+    /// requests name one, and every lost frame gets its own request.
+    with_reference: bool,
+}
+
+/// Why a frame will not be decoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cause {
+    /// It was not reassembled, or the app did not take it.
+    Lost,
+    /// The frame it references was not delivered.
+    Unreferenced,
 }
 
 #[derive(Debug)]
@@ -244,8 +285,12 @@ struct StreamState {
     pending: Vec<PendingFrame>,
     /// Newest frame delivered or given up on.
     last_finished: Option<u32>,
-    awaiting_keyframe: bool,
-    last_idr_request: Option<Instant>,
+    /// The last frame delivered, if every frame its reference chain needs
+    /// was delivered too. A frame that is not a keyframe is delivered only
+    /// if it references this one.
+    decodable: Option<u32>,
+    /// When the last request since a frame was delivered was sent.
+    last_request: Option<Instant>,
     stats: ReassemblyStats,
     /// Highest packet counter received on the stream.
     newest_counter: Option<u64>,
@@ -329,8 +374,8 @@ impl StreamState {
         Self {
             pending: Vec::new(),
             last_finished: None,
-            awaiting_keyframe: true,
-            last_idr_request: None,
+            decodable: None,
+            last_request: None,
             stats: ReassemblyStats::default(),
             newest_counter: None,
             settled: 0,
@@ -442,24 +487,21 @@ impl StreamState {
         frame_index: u32,
         payload: Vec<u8>,
         (now, xr_now): (Instant, i64),
-        deadline: Duration,
+        requests: Requests,
         out: &mut Vec<Outcome>,
     ) {
         let (first_shard, first_missing) = self.finish(eye, frame_index, out);
         let first_shard_received = first_shard.unwrap_or(xr_now);
         let decoded = FramePayload::decode(&payload)
             .map(|frame| (frame.metadata, payload.len() - frame.bitstream.len()));
-        let usable = match &decoded {
-            Ok((metadata, _)) if metadata.flags.contains(FrameFlags::KEYFRAME) => {
-                self.awaiting_keyframe = false;
-                self.last_idr_request = None;
-                true
-            }
-            Ok(_) => !self.awaiting_keyframe && first_missing.is_none(),
-            Err(_) => false,
-        };
         match decoded {
-            Ok((metadata, bitstream_start)) if usable => {
+            Ok((metadata, bitstream_start))
+                if metadata
+                    .reference_of(frame_index)
+                    .is_none_or(|reference| self.decodable == Some(reference)) =>
+            {
+                self.decodable = Some(frame_index);
+                self.last_request = None;
                 out.push(Outcome::Delivered(ReceivedFrame {
                     eye,
                     frame_index,
@@ -476,8 +518,13 @@ impl StreamState {
                     frame_index,
                     first_shard_received,
                 });
-                let first_undecodable = first_missing.unwrap_or(frame_index);
-                self.request_idr(eye, first_undecodable, now, deadline, out);
+                // Frames between the previous finished one and this one were
+                // not reassembled.
+                let (first_undecodable, cause) = match first_missing {
+                    Some(missing) => (missing, Cause::Lost),
+                    None => (frame_index, Cause::Unreferenced),
+                };
+                self.request(eye, first_undecodable, cause, now, requests, out);
             }
         }
     }
@@ -487,7 +534,7 @@ impl StreamState {
         eye: Eye,
         frame_index: u32,
         now: Instant,
-        deadline: Duration,
+        requests: Requests,
         out: &mut Vec<Outcome>,
     ) {
         let (first_shard, first_missing) = self.finish(eye, frame_index, out);
@@ -499,30 +546,40 @@ impl StreamState {
                 first_shard_received,
             });
         }
-        self.request_idr(
+        self.request(
             eye,
             first_missing.unwrap_or(frame_index),
+            Cause::Lost,
             now,
-            deadline,
+            requests,
             out,
         );
     }
 
-    fn request_idr(
+    /// Asks for recovery, unless a request is outstanding. With a 1.2
+    /// server every lost frame is requested, because the server ignores
+    /// requests it has already answered and the lost frame may have been
+    /// the answer.
+    fn request(
         &mut self,
         eye: Eye,
         frame_index: u32,
+        cause: Cause,
         now: Instant,
-        interval: Duration,
+        requests: Requests,
         out: &mut Vec<Outcome>,
     ) {
-        self.awaiting_keyframe = true;
-        if self
-            .last_idr_request
-            .is_none_or(|last| now.duration_since(last) >= interval)
-        {
-            self.last_idr_request = Some(now);
-            out.push(Outcome::RequestIdr { eye, frame_index });
+        let due = (requests.with_reference && cause == Cause::Lost)
+            || self
+                .last_request
+                .is_none_or(|last| now.duration_since(last) >= requests.interval);
+        if due {
+            self.last_request = Some(now);
+            out.push(Outcome::RequestRecovery {
+                eye,
+                frame_index,
+                reference: self.decodable.filter(|_| requests.with_reference),
+            });
         }
     }
 }
@@ -535,6 +592,7 @@ fn is_newer(a: u32, b: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use kestrel_fec::Encoder;
+    use kestrel_proto::frame::FrameFlags;
     use kestrel_proto::{Fov, Pose};
 
     use super::*;
@@ -542,6 +600,20 @@ mod tests {
     const DEADLINE: Duration = Duration::from_millis(50);
 
     fn shards(frame_index: u32, keyframe: bool, len: usize) -> Vec<(ShardHeader, Vec<u8>)> {
+        frame_shards(frame_index, keyframe, None, len)
+    }
+
+    /// A P frame that names the frame it references, as from a 1.2 server.
+    fn referencing(frame_index: u32, reference: u32, len: usize) -> Vec<(ShardHeader, Vec<u8>)> {
+        frame_shards(frame_index, false, Some(reference), len)
+    }
+
+    fn frame_shards(
+        frame_index: u32,
+        keyframe: bool,
+        reference: Option<u32>,
+        len: usize,
+    ) -> Vec<(ShardHeader, Vec<u8>)> {
         let bitstream: Vec<u8> = (0..len)
             .map(|i| u8::try_from(i % 251).expect("below 251"))
             .collect();
@@ -554,6 +626,7 @@ mod tests {
             } else {
                 FrameFlags::empty()
             },
+            reference,
         };
         let config = Config::new(200, 50).expect("valid");
         let mut payload_bytes = Vec::new();
@@ -605,10 +678,17 @@ mod tests {
             }
         }
 
-        /// A harness for a server that sends shards in order.
+        /// A harness for a 1.1 server, which sends shards in order.
         fn in_order() -> Self {
             let mut harness = Self::new();
-            harness.reassembler.reset(true);
+            harness.reassembler.reset(1);
+            harness
+        }
+
+        /// A harness for a 1.2 server, which recovers from a reference.
+        fn recovering() -> Self {
+            let mut harness = Self::new();
+            harness.reassembler.reset(2);
             harness
         }
 
@@ -657,7 +737,16 @@ mod tests {
             .map(|outcome| match outcome {
                 Outcome::Delivered(frame) => format!("delivered {}", frame.frame_index),
                 Outcome::Dropped { frame_index, .. } => format!("dropped {frame_index}"),
-                Outcome::RequestIdr { frame_index, .. } => format!("idr {frame_index}"),
+                Outcome::RequestRecovery {
+                    frame_index,
+                    reference: None,
+                    ..
+                } => format!("request {frame_index}"),
+                Outcome::RequestRecovery {
+                    frame_index,
+                    reference: Some(reference),
+                    ..
+                } => format!("request {frame_index} from {reference}"),
             })
             .collect()
     }
@@ -683,7 +772,7 @@ mod tests {
         let mut harness = Harness::new();
         assert_eq!(
             summary(&harness.push_all(0, shards(0, false, 500))),
-            ["dropped 0", "idr 0"]
+            ["dropped 0", "request 0"]
         );
         assert_eq!(
             summary(&harness.push_all(10, shards(1, true, 500))),
@@ -696,14 +785,14 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_frame_past_its_deadline_requests_an_idr() {
+    fn incomplete_frame_past_its_deadline_requests_a_keyframe() {
         let mut harness = Harness::new();
         harness.push_all(0, shards(0, true, 500));
         let mut partial = shards(1, false, 3000);
         partial.truncate(5);
         assert!(harness.push_all(10, partial).is_empty());
         assert!(harness.expire(59).is_empty());
-        assert_eq!(summary(&harness.expire(60)), ["dropped 1", "idr 1"]);
+        assert_eq!(summary(&harness.expire(60)), ["dropped 1", "request 1"]);
         assert_eq!(
             harness.reassembler.next_deadline(),
             None,
@@ -721,7 +810,7 @@ mod tests {
         // Frame 2 never arrives at all.
         assert_eq!(
             summary(&harness.push_all(30, shards(3, false, 500))),
-            ["dropped 1", "dropped 3", "idr 1"]
+            ["dropped 1", "dropped 3", "request 1"]
         );
         // Requests are spaced by the deadline while the keyframe is missing.
         assert_eq!(
@@ -730,7 +819,7 @@ mod tests {
         );
         assert_eq!(
             summary(&harness.push_all(80, shards(5, false, 500))),
-            ["dropped 5", "idr 5"]
+            ["dropped 5", "request 5"]
         );
         assert_eq!(
             summary(&harness.push_all(90, shards(6, true, 500))),
@@ -744,10 +833,10 @@ mod tests {
     fn reset_forgets_frames_and_waits_for_a_keyframe() {
         let mut harness = Harness::new();
         harness.push_all(0, shards(7, true, 500));
-        harness.reassembler.reset(false);
+        harness.reassembler.reset(0);
         assert_eq!(
             summary(&harness.push_all(10, shards(3, false, 500))),
-            ["dropped 3", "idr 3"]
+            ["dropped 3", "request 3"]
         );
     }
 
@@ -764,7 +853,7 @@ mod tests {
         partial.truncate(5);
         harness.push_all(20, partial);
         harness.expire(70);
-        harness.reassembler.reset(false);
+        harness.reassembler.reset(0);
         harness.push_all(80, shards(9, true, 500));
         // Frame 11 completes before frame 10.
         let mut overtaken = shards(10, false, 3000);
@@ -804,7 +893,7 @@ mod tests {
         // Shards 0 and 1 and the first after the gap.
         assert_eq!(
             summary(&harness.push_all(10, frame)),
-            ["dropped 1", "idr 1"]
+            ["dropped 1", "request 1"]
         );
         assert!(harness.push_all(11, tail).is_empty());
         let next = harness.send(shards(2, true, 500));
@@ -822,7 +911,7 @@ mod tests {
         let next = harness.send(shards(2, false, 500));
         assert_eq!(
             summary(&harness.push_all(20, next)),
-            ["dropped 1", "dropped 2", "idr 1"]
+            ["dropped 1", "dropped 2", "request 1"]
         );
     }
 
@@ -845,5 +934,125 @@ mod tests {
         assert!(harness.push_all(20, frame).is_empty());
         assert!(harness.push_all(21, late).is_empty());
         assert_eq!(summary(&harness.push_all(22, rest)), ["delivered 2"]);
+    }
+
+    #[test]
+    fn recovery_frame_referencing_the_last_delivered_one_is_delivered() {
+        let mut harness = Harness::recovering();
+        let keyframe = harness.send(shards(0, true, 500));
+        harness.push_all(0, keyframe);
+        let first = harness.send(referencing(1, 0, 500));
+        assert_eq!(summary(&harness.push_all(10, first)), ["delivered 1"]);
+        let mut lost = harness.send(referencing(2, 1, 3000));
+        let parity = usize::from(lost[0].0.parity_shards);
+        lost.drain(2..3 + parity);
+        assert_eq!(
+            summary(&harness.push_all(20, lost)),
+            ["dropped 2", "request 2 from 1"]
+        );
+        // Sent before the request arrived, so it references the lost frame.
+        let next = harness.send(referencing(3, 2, 500));
+        assert_eq!(summary(&harness.push_all(30, next)), ["dropped 3"]);
+        let recovery = harness.send(referencing(4, 1, 500));
+        assert_eq!(summary(&harness.push_all(40, recovery)), ["delivered 4"]);
+        let after = harness.send(referencing(5, 4, 500));
+        assert_eq!(summary(&harness.push_all(50, after)), ["delivered 5"]);
+    }
+
+    #[test]
+    fn every_lost_frame_is_requested_with_a_1_2_server() {
+        let mut harness = Harness::recovering();
+        let keyframe = harness.send(shards(0, true, 500));
+        harness.push_all(0, keyframe);
+        let mut partial = harness.send(shards(1, false, 3000));
+        partial.truncate(5);
+        harness.push_all(10, partial);
+        let next = harness.send(referencing(2, 1, 500));
+        assert_eq!(
+            summary(&harness.push_all(20, next)),
+            ["dropped 1", "dropped 2", "request 1 from 0"]
+        );
+        // The answer is lost as well, and is asked for again at once.
+        let mut answer = harness.send(shards(3, false, 3000));
+        answer.truncate(5);
+        harness.push_all(25, answer);
+        let next = harness.send(referencing(4, 3, 500));
+        assert_eq!(
+            summary(&harness.push_all(30, next)),
+            ["dropped 3", "dropped 4", "request 3 from 0"]
+        );
+        // Frames that only miss their reference are not asked for again
+        // before the deadline.
+        let next = harness.send(referencing(5, 4, 500));
+        assert_eq!(summary(&harness.push_all(40, next)), ["dropped 5"]);
+        let next = harness.send(referencing(6, 5, 500));
+        assert_eq!(
+            summary(&harness.push_all(80, next)),
+            ["dropped 6", "request 6 from 0"]
+        );
+    }
+
+    #[test]
+    fn a_frame_the_app_did_not_take_is_not_a_reference() {
+        let mut harness = Harness::recovering();
+        {
+            let shards = harness.send(shards(0, true, 500));
+            harness.push_all(0, shards)
+        };
+        {
+            let shards = harness.send(referencing(1, 0, 500));
+            harness.push_all(10, shards)
+        };
+        harness
+            .reassembler
+            .not_taken(Eye::Left, 1, Some(0), harness.start, &mut harness.out);
+        assert_eq!(
+            summary(&std::mem::take(&mut harness.out)),
+            ["request 1 from 0"]
+        );
+        assert_eq!(
+            summary(&{
+                let shards = harness.send(referencing(2, 1, 500));
+                harness.push_all(20, shards)
+            }),
+            ["dropped 2"]
+        );
+        assert_eq!(
+            summary(&{
+                let shards = harness.send(referencing(3, 0, 500));
+                harness.push_all(30, shards)
+            }),
+            ["delivered 3"]
+        );
+    }
+
+    #[test]
+    fn after_a_decoder_failure_only_a_keyframe_is_delivered() {
+        let mut harness = Harness::recovering();
+        {
+            let shards = harness.send(shards(0, true, 500));
+            harness.push_all(0, shards)
+        };
+        {
+            let shards = harness.send(referencing(1, 0, 500));
+            harness.push_all(10, shards)
+        };
+        harness
+            .reassembler
+            .keyframe_requested(Eye::Left, harness.start + Duration::from_millis(15));
+        assert_eq!(
+            summary(&{
+                let shards = harness.send(referencing(2, 1, 500));
+                harness.push_all(20, shards)
+            }),
+            ["dropped 2"]
+        );
+        assert_eq!(
+            summary(&{
+                let shards = harness.send(shards(3, true, 500));
+                harness.push_all(30, shards)
+            }),
+            ["delivered 3"]
+        );
     }
 }

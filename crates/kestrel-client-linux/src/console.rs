@@ -96,7 +96,7 @@ fn summary_line(elapsed: Duration, state: &State, interval: &Interval) -> String
     };
     format!(
         "{:>4} s  {state:<12} {:>5.1} fps  decode {:>8}  latency {:>8}  client {:>8}  \
-         presented {}  superseded {}  missing {}  frozen {}/{}  broken {}/{}  complete {}/{}  \
+         presented {}  superseded {}  missing {}  frozen {}/{}  complete {}/{}  \
          recovered {}/{}  lost {}/{}",
         elapsed.as_secs(),
         summary.fps,
@@ -108,8 +108,6 @@ fn summary_line(elapsed: Duration, state: &State, interval: &Interval) -> String
         summary.missing,
         left_display.frozen,
         right_display.frozen,
-        left_display.broken,
-        right_display.broken,
         left.complete,
         right.complete,
         left.recovered,

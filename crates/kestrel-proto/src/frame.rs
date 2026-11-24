@@ -33,6 +33,9 @@ pub struct FrameMetadata {
     pub view_pose: Pose,
     pub fov: Fov,
     pub flags: FrameFlags,
+    /// The frame this one is predicted from, from minor version 2. Without
+    /// it, a frame that is not a keyframe references the frame before it.
+    pub reference: Option<u32>,
 }
 
 impl FrameMetadata {
@@ -40,15 +43,36 @@ impl FrameMetadata {
     const VIEW_POSE: u16 = 2;
     const FOV: u16 = 3;
     const FLAGS: u16 = 4;
+    const REFERENCE: u16 = 5;
     /// Four records with 4-byte headers and 8, 28, 16 and 1 value bytes.
-    const ENCODED_LEN: usize = 4 * 4 + 8 + Pose::LEN + 16 + 1;
+    const REQUIRED_LEN: usize = 4 * 4 + 8 + Pose::LEN + 16 + 1;
+    /// The reference record, 4 header and 4 value bytes.
+    const REFERENCE_LEN: usize = 4 + 4;
+
+    fn encoded_len(&self) -> usize {
+        Self::REQUIRED_LEN + self.reference.map_or(0, |_| Self::REFERENCE_LEN)
+    }
+
+    /// The frame this one references, or `None` for a keyframe.
+    #[must_use]
+    pub fn reference_of(&self, frame_index: u32) -> Option<u32> {
+        if self.flags.contains(FrameFlags::KEYFRAME) {
+            None
+        } else {
+            Some(
+                self.reference
+                    .unwrap_or_else(|| frame_index.wrapping_sub(1)),
+            )
+        }
+    }
 
     fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         let mut fields = FieldWriter::new(out);
         fields.put(Self::DISPLAY_TIME, &self.display_time)?;
         fields.put(Self::VIEW_POSE, &self.view_pose)?;
         fields.put(Self::FOV, &self.fov)?;
-        fields.put(Self::FLAGS, &self.flags)
+        fields.put(Self::FLAGS, &self.flags)?;
+        fields.put_opt(Self::REFERENCE, self.reference.as_ref())
     }
 
     fn decode(body: &[u8]) -> Result<Self, DecodeError> {
@@ -58,6 +82,7 @@ impl FrameMetadata {
             view_pose: fields.required(Self::VIEW_POSE)?,
             fov: fields.required(Self::FOV)?,
             flags: fields.required(Self::FLAGS)?,
+            reference: fields.optional(Self::REFERENCE)?,
         })
     }
 }
@@ -113,7 +138,7 @@ impl<'a> FramePayload<'a> {
     /// Bytes [`encode`](Self::encode) appends: the frame length `F`.
     #[must_use]
     pub fn encoded_len(&self) -> usize {
-        FramePrefix::LEN + FrameMetadata::ENCODED_LEN + self.bitstream.len()
+        FramePrefix::LEN + self.metadata.encoded_len() + self.bitstream.len()
     }
 
     /// Appends the payload. The caller splits it into shards afterwards.
@@ -178,13 +203,17 @@ mod tests {
             strategy::pose(),
             strategy::fov(),
             any::<u8>().prop_map(FrameFlags::from_bits_retain),
+            any::<Option<u32>>(),
         )
-            .prop_map(|(display_time, view_pose, fov, flags)| FrameMetadata {
-                display_time,
-                view_pose,
-                fov,
-                flags,
-            })
+            .prop_map(
+                |(display_time, view_pose, fov, flags, reference)| FrameMetadata {
+                    display_time,
+                    view_pose,
+                    fov,
+                    flags,
+                    reference,
+                },
+            )
     }
 
     #[test]
@@ -194,6 +223,7 @@ mod tests {
             view_pose: Pose::default(),
             fov: Fov::default(),
             flags: FrameFlags::KEYFRAME,
+            reference: None,
         };
         let mut out = Vec::new();
         FramePayload {
@@ -213,6 +243,25 @@ mod tests {
                 block_count: 3
             })
         );
+    }
+
+    #[test]
+    fn reference_is_field_5_and_defaults_to_the_previous_frame() {
+        let mut metadata = FrameMetadata {
+            display_time: 0,
+            view_pose: Pose::default(),
+            fov: Fov::default(),
+            flags: FrameFlags::empty(),
+            reference: None,
+        };
+        assert_eq!(metadata.reference_of(0), Some(u32::MAX));
+        metadata.reference = Some(3);
+        assert_eq!(metadata.reference_of(7), Some(3));
+        let mut out = Vec::new();
+        metadata.encode(&mut out).unwrap();
+        assert_eq!(out[out.len() - 8..], [5, 0, 4, 0, 3, 0, 0, 0]);
+        metadata.flags = FrameFlags::KEYFRAME;
+        assert_eq!(metadata.reference_of(7), None);
     }
 
     #[test]
@@ -242,7 +291,7 @@ mod tests {
         #[test]
         fn unknown_metadata_fields_are_skipped(
             metadata in metadata(),
-            tag in 5u16..,
+            tag in 6u16..,
             value in proptest::collection::vec(any::<u8>(), 0..16),
         ) {
             let mut fields = Vec::new();

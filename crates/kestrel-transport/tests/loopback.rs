@@ -154,7 +154,7 @@ fn stream_frames(session: &common::Session, count: u32, len: usize) -> (u32, u32
             delivered += 1;
         }
         for event in session.events.try_iter() {
-            if let ServerEvent::IdrRequested { eye, .. } = event {
+            if let ServerEvent::RecoveryRequested { eye, .. } = event {
                 assert_eq!(eye, Eye::Left);
                 idr_requests += 1;
                 keyframe = true;
@@ -227,7 +227,9 @@ fn unrecoverable_frame_requests_an_idr() {
     let (mut requested, mut times) = (None, None);
     wait_for(&session.events, "an IDR request and feedback", |event| {
         match event {
-            ServerEvent::IdrRequested { eye, frame_index } => requested = Some((eye, frame_index)),
+            ServerEvent::RecoveryRequested {
+                eye, frame_index, ..
+            } => requested = Some((eye, frame_index)),
             ServerEvent::Feedback(FeedbackRecord::FrameTimes(frame_times))
                 if frame_times.frame_index == lost =>
             {
@@ -291,7 +293,7 @@ fn frames_a_stalled_link_releases_at_once_all_reach_a_slow_decoder() {
     let idr_requests = session
         .events
         .try_iter()
-        .filter(|event| matches!(event, ServerEvent::IdrRequested { .. }))
+        .filter(|event| matches!(event, ServerEvent::RecoveryRequested { .. }))
         .count();
     assert_eq!(idr_requests, 0);
 }
@@ -596,10 +598,12 @@ fn input_feedback_and_haptics_cross_the_link() {
 
     session
         .client
-        .request_idr(Eye::Right, None)
+        .request_keyframe(Eye::Right, None)
         .expect("request sent");
     let requested = wait_for(&session.events, "an IDR request", |event| match event {
-        ServerEvent::IdrRequested { eye, frame_index } => Some((eye, frame_index)),
+        ServerEvent::RecoveryRequested {
+            eye, frame_index, ..
+        } => Some((eye, frame_index)),
         _ => None,
     });
     assert_eq!(requested, (Eye::Right, None));

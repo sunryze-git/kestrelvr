@@ -1,6 +1,7 @@
 //! The network side: the transport session of the headset being streamed to
 //! and the thread that applies its events.
 
+use std::mem;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroI64;
 use std::ops::ControlFlow;
@@ -28,7 +29,7 @@ use crate::ffi::{HeadsetIdentity, StreamConfig};
 use crate::pacing::HeadsetTiming;
 use crate::pose::Motion;
 use crate::telemetry::{ClientTimes, Telemetry};
-use crate::{HEAD_POSES, audio, controllers, frame_pacer};
+use crate::{HEAD_POSES, audio, controllers, frame_pacer, recovery};
 
 /// Eye size when the headset reports none: the Quest 2's.
 const DEFAULT_EYE_SIZE: ViewSize = ViewSize {
@@ -147,6 +148,15 @@ pub struct Stream {
     state: Arc<StreamState>,
 }
 
+/// What the client asked of one eye's next frame.
+#[derive(Debug, Default)]
+pub struct Wanted {
+    /// The client resumed the session, so the frame must be a keyframe.
+    pub keyframe: bool,
+    /// Recovery requests, oldest first.
+    pub requests: Vec<recovery::Request>,
+}
+
 #[derive(Debug)]
 struct StreamState {
     /// The current headset's session. A headset that replaces one waiting
@@ -161,8 +171,8 @@ struct StreamState {
     identity: HeadsetIdentity,
     /// The headset is reachable. Frames are not encoded while it is away.
     link_up: AtomicBool,
-    /// Make the next frame of each eye a keyframe.
-    keyframe_wanted: [AtomicBool; 2],
+    /// What the client asked of each eye's next frame.
+    wanted: [Mutex<Wanted>; 2],
     /// The session is ending on Monado's request, so a closed stream must
     /// not stop Monado again.
     ending: AtomicBool,
@@ -201,7 +211,7 @@ impl Stream {
             options,
             identity,
             link_up: AtomicBool::new(true),
-            keyframe_wanted: [AtomicBool::new(false), AtomicBool::new(false)],
+            wanted: Default::default(),
             ending: AtomicBool::new(false),
             telemetry: Mutex::new(Telemetry::new(monotonic_ns())),
         });
@@ -257,10 +267,14 @@ impl Stream {
         self.state.link_up.load(Ordering::Relaxed)
     }
 
-    /// Whether the next frame of `eye` must be a keyframe. Clears the
-    /// request.
-    pub fn take_keyframe_request(&self, eye: Eye) -> bool {
-        self.state.keyframe_wanted[eye as usize].swap(false, Ordering::Relaxed)
+    /// What the client asked of the next frame of `eye` since the last
+    /// call.
+    pub fn take_wanted(&self, eye: Eye) -> Wanted {
+        mem::take(
+            &mut *self.state.wanted[eye as usize]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
     }
 
     pub fn telemetry(&self) -> MutexGuard<'_, Telemetry> {
@@ -508,9 +522,20 @@ fn handle_event(event: &ServerEvent, state: &StreamState) {
                 state.telemetry().record_audio_latency(latency_ns);
             }
         }
-        ServerEvent::IdrRequested { eye, frame_index } => {
-            info!("{eye:?} eye asked for a keyframe after frame {frame_index:?}");
-            state.keyframe_wanted[*eye as usize].store(true, Ordering::Relaxed);
+        ServerEvent::RecoveryRequested {
+            eye,
+            frame_index,
+            reference,
+        } => {
+            info!("{eye:?} eye asked to recover at frame {frame_index:?} from {reference:?}");
+            state.wanted[*eye as usize]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .requests
+                .push(recovery::Request {
+                    frame_index: *frame_index,
+                    reference: *reference,
+                });
         }
         ServerEvent::LinkLost => {
             info!("link lost; pausing encoding until the headset resumes");
@@ -518,8 +543,11 @@ fn handle_event(event: &ServerEvent, state: &StreamState) {
         }
         ServerEvent::Resumed => {
             info!("headset resumed");
-            for wanted in &state.keyframe_wanted {
-                wanted.store(true, Ordering::Relaxed);
+            for wanted in &state.wanted {
+                wanted
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .keyframe = true;
             }
             state.link_up.store(true, Ordering::Relaxed);
         }
@@ -665,6 +693,7 @@ mod tests {
             view_pose: Pose::default(),
             fov: Fov::default(),
             flags: FrameFlags::KEYFRAME,
+            reference: None,
         };
         let index = stream
             .session()

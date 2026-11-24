@@ -104,6 +104,7 @@ impl ServerConfig {
                 view_pose: Pose::default(),
                 fov: Fov::default(),
                 flags: FrameFlags::empty(),
+                reference: Some(0),
             },
             bitstream: &[],
         };
@@ -111,7 +112,7 @@ impl ServerConfig {
         // section 5.3).
         if !(smallest_frame.encoded_len()..=1400).contains(&self.shard_payload) {
             return Err(Error::Config(
-                "shard payload must be within 76 and 1400 bytes",
+                "shard payload must be within 84 and 1400 bytes",
             ));
         }
         // Keeps k + ceil(k * ratio) below MAX_BLOCK_SHARDS, with one shard to
@@ -362,10 +363,14 @@ pub enum ServerEvent {
     Input(InputRecord),
     Feedback(FeedbackRecord),
     /// The client could not decode a frame of `eye` and drops that eye's
-    /// frames until a keyframe. Make the eye's next frame one.
-    IdrRequested {
+    /// frames until a keyframe or, if `reference` is set, a frame that
+    /// references `reference` alone (protocol.md section 4.11).
+    RecoveryRequested {
         eye: Eye,
+        /// The first frame the client could not decode.
         frame_index: Option<u32>,
+        /// The last frame the client passed to its decoder.
+        reference: Option<u32>,
     },
     /// The user changed a setting on the headset. Answer with
     /// [`ServerSession::send_settings`].
@@ -400,9 +405,10 @@ impl ServerSession {
     }
 
     /// Sends one eye's encoded frame and returns its frame index, which
-    /// feedback and IDR requests refer to. The frame is split into shards
-    /// with parity as configured. While the link is lost the frame is
-    /// dropped.
+    /// feedback and recovery requests refer to. The frame is split into
+    /// shards with parity as configured. The metadata's reference is left
+    /// out for a client older than protocol 1.2. While the link is lost the
+    /// frame is dropped.
     ///
     /// # Errors
     ///
@@ -425,6 +431,9 @@ impl ServerSession {
             metadata: *metadata,
             bitstream,
         };
+        if session.hello.version.minor < 2 {
+            payload.metadata.reference = None;
+        }
         let len = payload.encoded_len();
         payload.block_count =
             u8::try_from(server.fec.block_count(len)).map_err(|_| Error::FrameTooLarge { len })?;
@@ -779,15 +788,15 @@ impl SessionCore {
                 .unwrap_or(LinkEvent::Lost(LinkLoss::Closed));
             match event {
                 LinkEvent::Message(ControlMessage::Heartbeat) => {}
-                LinkEvent::Message(ControlMessage::IdrRequest(request)) => {
-                    match Eye::from_stream(request.stream) {
-                        Some(eye) => self.send_event(ServerEvent::IdrRequested {
+                LinkEvent::Message(ControlMessage::RecoveryRequest(request)) => {
+                    if let Some(eye) = Eye::from_stream(request.stream) {
+                        self.send_event(ServerEvent::RecoveryRequested {
                             eye,
                             frame_index: request.frame_index,
-                        }),
-                        None => {
-                            tracing::debug!("IDR request for unknown stream {}", request.stream);
-                        }
+                            reference: request.reference,
+                        });
+                    } else {
+                        tracing::debug!("recovery request for unknown stream {}", request.stream);
                     }
                 }
                 LinkEvent::Message(ControlMessage::SettingsRequest(settings)) => {

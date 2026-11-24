@@ -13,7 +13,7 @@ use std::{fmt, mem};
 
 use kestrel_decode::{AccessUnit, Codec, DecodeError, DecodedFrame, Decoder};
 use kestrel_proto::feedback::FrameTimes;
-use kestrel_proto::frame::{FrameFlags, FrameMetadata};
+use kestrel_proto::frame::FrameMetadata;
 use kestrel_transport::{Eye, ReceivedFrame, XrClock};
 
 use crate::client::DecoderFactory;
@@ -106,7 +106,7 @@ impl Worker {
                         slot,
                         pending: VecDeque::new(),
                         next_index: None,
-                        references_intact: false,
+                        last_passed: None,
                         first_frame: true,
                         output: Vec::new(),
                     };
@@ -144,7 +144,6 @@ impl Worker {
 struct FrameInfo {
     frame_index: u32,
     metadata: FrameMetadata,
-    reference_broken: bool,
     times: FrameTimes,
 }
 
@@ -157,9 +156,10 @@ struct DecodeLoop {
     /// order: KestrelVR streams have no B-frames.
     pending: VecDeque<FrameInfo>,
     next_index: Option<u32>,
-    /// Whether every frame since the last keyframe was decoded. KestrelVR
-    /// streams have one reference picture, the previous frame.
-    references_intact: bool,
+    /// The last frame passed to the decoder, unless the decoder has failed
+    /// since. A frame that is not a keyframe is decoded only if it
+    /// references this one: KestrelVR streams have one reference picture.
+    last_passed: Option<u32>,
     /// Whether no frame has reached this decoder yet.
     first_frame: bool,
     output: Vec<DecodedFrame>,
@@ -202,15 +202,16 @@ impl DecodeLoop {
         frame: &ReceivedFrame,
     ) -> Result<(), DecodeError> {
         self.record_gap(frame.frame_index);
-        let keyframe = frame.metadata.flags.contains(FrameFlags::KEYFRAME);
-        if keyframe {
-            self.references_intact = true;
-        }
-        // A decoder started mid-stream drops frames until a keyframe without
-        // an error. The keyframe the server sent at the start of the session
-        // may have gone to the decoder this one replaced.
-        if mem::take(&mut self.first_frame) && !keyframe {
+        let reference = frame.metadata.reference_of(frame.frame_index);
+        // A new decoder's first frame must be a keyframe. The keyframe the
+        // server sent at the start of the session may have gone to the
+        // decoder this one replaced.
+        if mem::take(&mut self.first_frame) && reference.is_some() {
             self.request_keyframe(frame.frame_index);
+        }
+        if reference.is_some_and(|reference| self.last_passed != Some(reference)) {
+            self.hold_back(frame);
+            return Ok(());
         }
         if self.pending.len() == MAX_PENDING
             && let Some(oldest) = self.pending.pop_front()
@@ -222,9 +223,9 @@ impl DecodeLoop {
         self.pending.push_back(FrameInfo {
             frame_index: frame.frame_index,
             metadata: frame.metadata,
-            reference_broken: !self.references_intact,
             times,
         });
+        self.last_passed = Some(frame.frame_index);
         let unit = AccessUnit {
             frame_id: frame.frame_index.into(),
             timestamp_us: u64::try_from(frame.metadata.display_time / 1000).unwrap_or(0),
@@ -238,6 +239,7 @@ impl DecodeLoop {
                     self.eye,
                     frame.frame_index
                 );
+                self.last_passed = None;
                 self.request_keyframe(frame.frame_index);
                 // The decoder has dropped every frame it held.
                 let failed = self.pending.pop_back();
@@ -260,10 +262,25 @@ impl DecodeLoop {
         if let Err(error) = self
             .shared
             .transport
-            .request_idr(self.eye, Some(frame_index))
+            .request_keyframe(self.eye, Some(frame_index))
         {
             tracing::debug!("keyframe request not sent: {error}");
         }
+    }
+
+    /// Records a frame whose reference the decoder does not have. The
+    /// transport delivers such a frame only after the decoder failed, and a
+    /// keyframe has been asked for then.
+    fn hold_back(&self, frame: &ReceivedFrame) {
+        let mut record = FrameRecord::new(
+            self.eye,
+            frame.frame_index,
+            FrameOutcome::Skipped,
+            &frame.metadata,
+            frame.frame_times(),
+        );
+        record.reference_broken = true;
+        self.report(Report::Record(record));
     }
 
     /// Records the frames the transport never delivered.
@@ -279,13 +296,13 @@ impl DecodeLoop {
         self.next_index = Some(frame_index.wrapping_add(1));
     }
 
-    fn lost(&mut self, frame_index: u32) {
-        self.references_intact = false;
+    fn lost(&self, frame_index: u32) {
         self.report(Report::Record(FrameRecord {
             eye: self.eye,
             frame_index,
             outcome: FrameOutcome::Lost,
             keyframe: false,
+            reference: None,
             reference_broken: false,
             display_time: None,
             times: FrameTimes {
@@ -339,7 +356,6 @@ impl DecodeLoop {
             metadata: info.metadata,
             decoded,
             times: info.times,
-            reference_broken: info.reference_broken,
             generation: self.generation,
         };
         let replaced: Vec<EyeFrame> = {
@@ -359,7 +375,6 @@ impl DecodeLoop {
                     FrameInfo {
                         frame_index: frame.frame_index,
                         metadata: frame.metadata,
-                        reference_broken: frame.reference_broken,
                         times: frame.times,
                     },
                     FrameOutcome::Superseded,
@@ -378,15 +393,11 @@ impl DecodeLoop {
         } else {
             self.shared.send_frame_times(frame.times);
         }
-        if !outcome.is_decoded() {
-            self.references_intact = false;
-        }
         self.report(Report::Record(FrameRecord::new(
             self.eye,
             frame.frame_index,
             outcome,
             &frame.metadata,
-            frame.reference_broken,
             frame.times,
         )));
     }

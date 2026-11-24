@@ -327,7 +327,9 @@ impl Stream<'_> {
                 ServerEvent::Input(InputRecord::ControllerPose(_)) => {
                     self.report.controller_poses += 1;
                 }
-                ServerEvent::IdrRequested { eye, frame_index } => {
+                ServerEvent::RecoveryRequested {
+                    eye, frame_index, ..
+                } => {
                     tracing::info!("{eye:?} eye asked for a keyframe after frame {frame_index:?}");
                     self.encoders[eye as usize].request_idr();
                     self.report.idr_requests.push((eye, frame_index));
@@ -409,6 +411,7 @@ impl Stream<'_> {
                 } else {
                     FrameFlags::empty()
                 },
+                reference: None,
             };
             let index = self.session.send_frame(eye, &metadata, &bitstream)?;
             if keyframe {

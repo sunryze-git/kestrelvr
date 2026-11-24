@@ -66,6 +66,7 @@ pub fn metadata(display_time: i64, keyframe: bool) -> FrameMetadata {
         } else {
             FrameFlags::empty()
         },
+        reference: None,
     }
 }
 

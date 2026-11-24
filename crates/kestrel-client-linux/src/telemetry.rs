@@ -61,7 +61,6 @@ impl Counts {
                 DisplayStats {
                     refreshes: now.refreshes - earlier.refreshes,
                     frozen: now.frozen - earlier.frozen,
-                    broken: now.broken - earlier.broken,
                 }
             }),
         }
@@ -80,7 +79,6 @@ impl Counts {
             json!({
                 "refreshes": stats.refreshes,
                 "frozen": stats.frozen,
-                "broken": stats.broken,
             })
         };
         let [left, right] = self.reassembly;
@@ -225,6 +223,7 @@ struct JsonRecord {
     frame: u32,
     outcome: &'static str,
     keyframe: bool,
+    reference: Option<u32>,
     reference_broken: bool,
     display_time: Option<i64>,
     first_shard_received: Option<i64>,
@@ -253,6 +252,7 @@ impl From<&FrameRecord> for JsonRecord {
                 FrameOutcome::Lost => "lost",
             },
             keyframe: record.keyframe,
+            reference: record.reference,
             reference_broken: record.reference_broken,
             display_time: record.display_time,
             first_shard_received: time(times.first_shard_received),
@@ -277,6 +277,7 @@ mod tests {
             frame_index,
             outcome,
             keyframe: false,
+            reference: None,
             reference_broken: false,
             display_time: None,
             times: FrameTimes {
@@ -335,41 +336,31 @@ mod tests {
             recovered,
             lost,
         };
-        let display = |refreshes, frozen, broken| DisplayStats {
-            refreshes,
-            frozen,
-            broken,
-        };
-        let counts = |left: [u64; 6], right: [u64; 6]| Counts {
+        let display = |refreshes, frozen| DisplayStats { refreshes, frozen };
+        let counts = |left: [u64; 5], right: [u64; 5]| Counts {
             reassembly: [left, right].map(|[a, b, c, ..]| reassembly(a, b, c)),
-            display: [left, right].map(|[.., a, b, c]| display(a, b, c)),
+            display: [left, right].map(|[.., a, b]| display(a, b)),
         };
         telemetry.since -= SUMMARY_INTERVAL;
         let first = telemetry
-            .summary_due(counts([80, 9, 1, 90, 2, 0], [90, 0, 0, 90, 0, 0]))
+            .summary_due(counts([80, 9, 1, 90, 2], [90, 0, 0, 90, 0]))
             .expect("written")
             .expect("due");
-        assert_eq!(
-            first.counts,
-            counts([80, 9, 1, 90, 2, 0], [90, 0, 0, 90, 0, 0])
-        );
+        assert_eq!(first.counts, counts([80, 9, 1, 90, 2], [90, 0, 0, 90, 0]));
         assert!(
             telemetry
-                .summary_due(counts([81, 9, 1, 91, 2, 0], [91, 0, 0, 91, 0, 0]))
+                .summary_due(counts([81, 9, 1, 91, 2], [91, 0, 0, 91, 0]))
                 .expect("written")
                 .is_none()
         );
         telemetry.since -= SUMMARY_INTERVAL;
         let second = telemetry
-            .summary_due(counts([160, 19, 1, 180, 3, 1], [178, 1, 1, 180, 2, 0]))
+            .summary_due(counts([160, 19, 1, 180, 3], [178, 1, 1, 180, 2]))
             .expect("written")
             .expect("due");
-        assert_eq!(
-            second.counts,
-            counts([80, 10, 0, 90, 1, 1], [88, 1, 1, 90, 2, 0])
-        );
+        assert_eq!(second.counts, counts([80, 10, 0, 90, 1], [88, 1, 1, 90, 2]));
         telemetry
-            .flush(counts([170, 19, 1, 190, 3, 1], [188, 1, 1, 190, 2, 0]))
+            .flush(counts([170, 19, 1, 190, 3], [188, 1, 1, 190, 2]))
             .expect("flushed");
 
         let lines = std::fs::read_to_string(&path).expect("file read");
@@ -378,8 +369,8 @@ mod tests {
         assert_eq!(
             lines.lines().last(),
             Some(concat!(
-                r#"{"display":{"left":{"broken":1,"frozen":3,"refreshes":190},"#,
-                r#""right":{"broken":0,"frozen":2,"refreshes":190}},"#,
+                r#"{"display":{"left":{"frozen":3,"refreshes":190},"#,
+                r#""right":{"frozen":2,"refreshes":190}},"#,
                 r#""reassembly":{"left":{"complete":170,"lost":1,"recovered":19},"#,
                 r#""right":{"complete":188,"lost":1,"recovered":1}}}"#
             ))

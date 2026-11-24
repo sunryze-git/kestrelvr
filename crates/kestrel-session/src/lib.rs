@@ -24,6 +24,7 @@ pub mod controller;
 mod encode;
 mod pacing;
 pub mod pose;
+mod recovery;
 mod stream;
 pub mod telemetry;
 pub mod vulkan;

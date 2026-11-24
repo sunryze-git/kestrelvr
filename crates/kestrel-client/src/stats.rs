@@ -14,7 +14,9 @@ pub enum FrameOutcome {
     Superseded,
     /// The decoder rejected it, and the client asked for a keyframe.
     Undecodable,
-    /// The decoder dropped it while waiting for a keyframe.
+    /// It was not decoded: the decoder dropped it while waiting for a
+    /// keyframe, or the client held it back because the frame it references
+    /// was not decoded.
     Skipped,
     /// It never reached the decoder: the transport could not reassemble it
     /// in time, or the server dropped it while the link was down.
@@ -39,9 +41,10 @@ pub struct FrameRecord {
     /// Whether the server marked it as a keyframe. Unknown, so `false`, for
     /// lost frames.
     pub keyframe: bool,
-    /// Decoded after a frame of its eye since the last keyframe was not, so
-    /// the picture can show errors from the missing reference. `false` for
-    /// frames that were not decoded.
+    /// The frame it references, `None` for keyframes and lost frames.
+    pub reference: Option<u32>,
+    /// Held back from the decoder because the frame it references was not
+    /// decoded, so its picture would show errors.
     pub reference_broken: bool,
     /// The display time the server rendered the frame for, from its
     /// metadata. `None` for lost frames.
@@ -57,7 +60,6 @@ impl FrameRecord {
         frame_index: u32,
         outcome: FrameOutcome,
         metadata: &FrameMetadata,
-        reference_broken: bool,
         times: FrameTimes,
     ) -> Self {
         Self {
@@ -65,7 +67,8 @@ impl FrameRecord {
             frame_index,
             outcome,
             keyframe: metadata.flags.contains(FrameFlags::KEYFRAME),
-            reference_broken: reference_broken && outcome.is_decoded(),
+            reference: metadata.reference_of(frame_index),
+            reference_broken: false,
             display_time: Some(metadata.display_time),
             times,
         }
@@ -110,29 +113,17 @@ pub struct DisplayStats {
     pub refreshes: u64,
     /// Refreshes that showed the eye's previous frame again, or nothing,
     /// because no new one was due, including those the render loop missed.
+    /// The client decodes no frame whose reference is missing, so these are
+    /// the visibly corrupted frames.
     pub frozen: u64,
-    /// Refreshes that showed a new frame whose
-    /// [`reference_broken`](FrameRecord::reference_broken) is set.
-    pub broken: u64,
 }
 
 impl DisplayStats {
-    /// Refreshes that were frozen or broken: the visibly corrupted frames.
-    #[must_use]
-    pub fn corrupted(&self) -> u64 {
-        self.frozen + self.broken
-    }
-
     /// Counts one present that follows `missed` refreshes the render loop
-    /// skipped. `new` is whether it showed a new frame and whether that
-    /// frame's reference is broken.
-    pub(crate) fn add_present(&mut self, missed: u64, new: Option<bool>) {
+    /// skipped. `new` is whether it showed a new frame.
+    pub(crate) fn add_present(&mut self, missed: u64, new: bool) {
         self.refreshes += missed + 1;
-        self.frozen += missed;
-        match new {
-            Some(reference_broken) => self.broken += u64::from(reference_broken),
-            None => self.frozen += 1,
-        }
+        self.frozen += missed + u64::from(!new);
     }
 }
 
@@ -231,6 +222,7 @@ mod tests {
             frame_index: 7,
             outcome,
             keyframe: false,
+            reference: Some(6),
             reference_broken: false,
             display_time: Some(display_time),
             times: FrameTimes {
@@ -277,19 +269,17 @@ mod tests {
     #[test]
     fn missed_and_repeated_refreshes_are_frozen() {
         let mut display = DisplayStats::default();
-        display.add_present(0, Some(false));
-        display.add_present(0, None);
-        display.add_present(2, Some(false));
-        display.add_present(0, Some(true));
+        display.add_present(0, true);
+        display.add_present(0, false);
+        display.add_present(2, true);
+        display.add_present(0, true);
         assert_eq!(
             display,
             DisplayStats {
                 refreshes: 6,
                 frozen: 3,
-                broken: 1
             }
         );
-        assert_eq!(display.corrupted(), 4);
     }
 
     #[test]

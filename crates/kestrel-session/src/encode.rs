@@ -12,9 +12,10 @@ use kestrel_encode::{Device, Encoder, FrameType, InputImage};
 use kestrel_proto::frame::{FrameFlags, FrameMetadata};
 use kestrel_proto::{Fov, Pose};
 use kestrel_transport::{Eye, ServerSession, monotonic_ns};
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::ffi;
+use crate::recovery::{Answer, Recovery};
 use crate::stream::Stream;
 use crate::telemetry::EyeFrame;
 
@@ -65,6 +66,7 @@ impl EyeEncoders {
                 encoder,
                 stream: Arc::clone(stream),
                 sent_to: Weak::new(),
+                recovery: Recovery::default(),
                 gpu_done: gpu_done_sender,
             };
             let handle = thread::Builder::new()
@@ -164,6 +166,8 @@ struct Worker {
     stream: Arc<Stream>,
     /// The session of the last frame. A new session starts with a keyframe.
     sent_to: Weak<ServerSession>,
+    /// The frames sent to `sent_to`, for answering recovery requests.
+    recovery: Recovery,
     gpu_done: SyncSender<()>,
 }
 
@@ -172,8 +176,22 @@ impl Worker {
         for job in jobs {
             let session = self.stream.session();
             let new_session = !Weak::ptr_eq(&self.sent_to, &Arc::downgrade(&session));
-            if self.stream.take_keyframe_request(self.eye) || new_session {
+            if new_session {
+                self.recovery = Recovery::default();
+            }
+            let wanted = self.stream.take_wanted(self.eye);
+            let encoder = &self.encoder;
+            let answer = self
+                .recovery
+                .answer(&wanted.requests, |number| encoder.holds(number));
+            if wanted.keyframe || new_session {
                 self.encoder.request_idr();
+            } else {
+                match answer {
+                    Some(Answer::Keyframe) => self.encoder.request_idr(),
+                    Some(Answer::Recover(number)) => self.encoder.request_recovery(number),
+                    None => {}
+                }
             }
             self.sent_to = Arc::downgrade(&session);
             let encode_start_ns = monotonic_ns();
@@ -194,7 +212,7 @@ impl Worker {
     }
 
     fn send(
-        &self,
+        &mut self,
         session: &ServerSession,
         job: &Job,
         frame: &kestrel_encode::EncodedFrame,
@@ -214,6 +232,9 @@ impl Worker {
             } else {
                 FrameFlags::empty()
             },
+            reference: frame
+                .reference
+                .and_then(|number| self.recovery.frame_index(number)),
         };
         let padded;
         let data = match self.stream.padded_frame_size() {
@@ -223,19 +244,32 @@ impl Worker {
             }
             _ => &frame.data,
         };
+        let keyframe = frame.frame_type == FrameType::Idr;
+        let recovers = frame
+            .reference
+            .is_some_and(|reference| reference + 1 != frame.number);
         match session.send_frame(self.eye, &metadata, data) {
-            Ok(frame_index) => self.stream.telemetry().record(&EyeFrame {
-                eye: self.eye,
-                frame_index,
-                commit_ns: job.commit_ns,
-                display_ns: job.display_time_ns,
-                keyframe: frame.frame_type == FrameType::Idr,
-                encode_start_ns,
-                encode_end_ns,
-                send_done_ns: monotonic_ns(),
-                gpu_encode: frame.timing.gpu_encode,
-                bytes: data.len(),
-            }),
+            Ok(frame_index) => {
+                self.recovery.sent(frame_index, frame.number, keyframe);
+                if recovers {
+                    info!(
+                        "{:?} eye frame {frame_index} recovers from frame {:?}",
+                        self.eye, metadata.reference
+                    );
+                }
+                self.stream.telemetry().record(&EyeFrame {
+                    eye: self.eye,
+                    frame_index,
+                    commit_ns: job.commit_ns,
+                    display_ns: job.display_time_ns,
+                    keyframe,
+                    encode_start_ns,
+                    encode_end_ns,
+                    send_done_ns: monotonic_ns(),
+                    gpu_encode: frame.timing.gpu_encode,
+                    bytes: data.len(),
+                });
+            }
             Err(error) => warn!("cannot send the {:?} eye: {error}", self.eye),
         }
     }
