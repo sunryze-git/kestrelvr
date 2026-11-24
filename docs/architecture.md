@@ -123,7 +123,7 @@ Follow WiVRn's split, because it isolates Monado's process-global state per sess
 
 ### Runtime selection
 
-The user makes KestrelVR the default OpenXR runtime from the dashboard or with `kestrel runtime make-default`, and can return to the runtime it replaced ([server.md](server.md#runtime-switching)). It stays the default between sessions, so an app started before a headset connects still finds KestrelVR. WiVRn instead switches the runtime and `openvrpaths.vrpath` while a headset is connected and restores them on disconnect. `openvrpaths.vrpath` is not switched yet ([server.md](server.md#not-done)). `kestrel doctor` and a `kestrel steam-launch-options` helper print the required `PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1` and filesystem exposure, since missing variables are a recurring packaging bug (WiVRn #1175).
+The user makes KestrelVR the default OpenXR runtime from the dashboard or with `kestrel runtime make-default`, and can return to the runtime it replaced ([server.md](server.md#runtime-switching)). It stays the default between sessions, so an app started before a headset connects still finds KestrelVR. `openvrpaths.vrpath` is not switched yet ([server.md](server.md#not-done)). `kestrel doctor` and a `kestrel steam-launch-options` helper print the required `PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1` and filesystem exposure, since missing variables are a recurring packaging bug (WiVRn #1175).
 
 ### Rejected alternatives
 
