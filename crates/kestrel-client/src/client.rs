@@ -465,14 +465,7 @@ impl Client {
             sink.set_refresh_rate(refresh);
         }
         let codec_changed = settings.codec.is_some() && settings.codec != current.codec;
-        *current = Settings {
-            codec: settings.codec.or(current.codec),
-            view_size: settings.view_size.or(current.view_size),
-            refresh_millihertz: settings.refresh_millihertz.or(current.refresh_millihertz),
-            bitrate_bps: settings.bitrate_bps.or(current.bitrate_bps),
-            bitrate_mode: settings.bitrate_mode.or(current.bitrate_mode),
-            microphone: settings.microphone.or(current.microphone),
-        };
+        *current = current.merged(settings);
         if codec_changed {
             for eye in &mut self.eyes {
                 eye.shown = None;

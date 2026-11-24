@@ -616,7 +616,7 @@ impl ServerSession {
             LinkState::Connected { link, .. } => link.send(ControlMessage::Settings(settings)),
             LinkState::Lost { .. } => {}
         }
-        *current = merge(*current, settings);
+        *current = current.merged(settings);
         Ok(())
     }
 
@@ -1276,17 +1276,6 @@ fn check_settings(settings: &Settings, capabilities: &Capabilities) -> Result<()
         ));
     }
     Ok(())
-}
-
-fn merge(current: Settings, update: Settings) -> Settings {
-    Settings {
-        codec: update.codec.or(current.codec),
-        view_size: update.view_size.or(current.view_size),
-        refresh_millihertz: update.refresh_millihertz.or(current.refresh_millihertz),
-        bitrate_bps: update.bitrate_bps.or(current.bitrate_bps),
-        bitrate_mode: update.bitrate_mode.or(current.bitrate_mode),
-        microphone: update.microphone.or(current.microphone),
-    }
 }
 
 /// One of [`MAX_HANDSHAKES`], released when the handshake ends.

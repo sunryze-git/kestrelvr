@@ -620,6 +620,7 @@ fn settings(config: &StreamConfig, options: StreamOptions, microphone: Option<bo
         bitrate_bps: Some(options.bitrate_bps),
         bitrate_mode: Some(options.bitrate_mode),
         microphone,
+        ..Default::default()
     }
 }
 
@@ -1256,6 +1257,7 @@ mod tests {
                 bitrate_bps: Some(50_000_000),
                 bitrate_mode: Some(BitrateMode::Adaptive),
                 microphone: None,
+                ..Default::default()
             }
         );
     }

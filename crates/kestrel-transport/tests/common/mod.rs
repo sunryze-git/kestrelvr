@@ -46,6 +46,7 @@ pub fn settings() -> Settings {
         bitrate_bps: Some(100_000_000),
         bitrate_mode: Some(BitrateMode::Fixed),
         microphone: None,
+        ..Default::default()
     }
 }
 

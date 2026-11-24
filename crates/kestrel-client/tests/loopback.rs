@@ -250,6 +250,7 @@ impl Harness {
                 bitrate_bps: Some(10_000_000),
                 bitrate_mode: Some(BitrateMode::Fixed),
                 microphone: None,
+                ..Default::default()
             })
             .expect("session starts");
         let mut harness = Self {

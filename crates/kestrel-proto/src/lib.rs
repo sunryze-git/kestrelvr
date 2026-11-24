@@ -1,4 +1,4 @@
-//! KestrelVR wire protocol 1.3, as specified in `docs/protocol.md`: types
+//! KestrelVR wire protocol 1.4, as specified in `docs/protocol.md`: types
 //! and their encoding, without I/O. Encryption is up to the caller:
 //! [`control::Sealed`] carries an encrypted inner message, and datagram
 //! bodies are encrypted after their header.
@@ -23,7 +23,7 @@ pub use types::{Fov, Hand, Pose, PoseFlags, Velocity, ViewSize};
 /// Peers with different major versions refuse to connect.
 pub const PROTOCOL_MAJOR: u16 = 1;
 /// Peers with the same major version use the lower minor version's features.
-pub const PROTOCOL_MINOR: u16 = 3;
+pub const PROTOCOL_MINOR: u16 = 4;
 
 /// TCP port the server listens on unless configured otherwise.
 pub const DEFAULT_PORT: u16 = 9770;

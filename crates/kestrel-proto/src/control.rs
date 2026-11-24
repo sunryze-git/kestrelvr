@@ -365,6 +365,39 @@ impl FieldValue for BitrateMode {
     }
 }
 
+/// A share from 0 to 1 in thousandths, as [`Settings`] carries pacing and
+/// parity. The wire allows any `u16`; a server holds requests to at most
+/// [`Thousandths::ONE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Thousandths(pub u16);
+
+impl Thousandths {
+    pub const ONE: Self = Self(1000);
+
+    /// The nearest share to `ratio`, which is held within 0 and 1.
+    #[must_use]
+    pub fn from_ratio(ratio: f32) -> Self {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let thousandths = (ratio.clamp(0.0, 1.0) * 1000.0).round() as u16;
+        Self(thousandths)
+    }
+
+    #[must_use]
+    pub fn ratio(self) -> f32 {
+        f32::from(self.0) / 1000.0
+    }
+}
+
+impl FieldValue for Thousandths {
+    fn decode(value: &[u8]) -> Result<Self, DecodeError> {
+        u16::decode(value).map(Self)
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.put_u16(self.0);
+    }
+}
+
 /// Stream settings. Absent fields are unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Settings {
@@ -377,6 +410,57 @@ pub struct Settings {
     /// Whether the client streams its microphone, from protocol minor
     /// version 3. Absent in a complete `Settings` means off.
     pub microphone: Option<bool>,
+    /// Least bitrate in adaptive mode, from protocol minor version 4.
+    pub min_bitrate_bps: Option<u64>,
+    /// Share of the frame interval over which a frame of the bitrate's
+    /// per-frame size is sent, from protocol minor version 4.
+    pub pacing: Option<Thousandths>,
+    /// Least parity shards per data shard, from protocol minor version 4.
+    pub min_parity: Option<Thousandths>,
+    /// Most parity shards per data shard, from protocol minor version 4.
+    pub max_parity: Option<Thousandths>,
+}
+
+impl Settings {
+    /// `self` with the fields `update` sets replaced.
+    #[must_use]
+    pub fn merged(self, update: Self) -> Self {
+        Self {
+            codec: update.codec.or(self.codec),
+            view_size: update.view_size.or(self.view_size),
+            refresh_millihertz: update.refresh_millihertz.or(self.refresh_millihertz),
+            bitrate_bps: update.bitrate_bps.or(self.bitrate_bps),
+            bitrate_mode: update.bitrate_mode.or(self.bitrate_mode),
+            microphone: update.microphone.or(self.microphone),
+            min_bitrate_bps: update.min_bitrate_bps.or(self.min_bitrate_bps),
+            pacing: update.pacing.or(self.pacing),
+            min_parity: update.min_parity.or(self.min_parity),
+            max_parity: update.max_parity.or(self.max_parity),
+        }
+    }
+
+    /// `self` without the fields protocol minor version `minor` lacks, for
+    /// a peer of that version.
+    #[must_use]
+    pub fn for_minor(self, minor: u16) -> Self {
+        let mut settings = self;
+        if minor < 3 {
+            settings.microphone = None;
+        }
+        if minor < 4 {
+            settings.min_bitrate_bps = None;
+            settings.pacing = None;
+            settings.min_parity = None;
+            settings.max_parity = None;
+        }
+        settings
+    }
+
+    /// Whether no field is set.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Client to server: the client cannot decode `stream` until the server
@@ -575,7 +659,11 @@ impl Body for Settings {
         fields.put_opt(3, self.refresh_millihertz.as_ref())?;
         fields.put_opt(4, self.bitrate_bps.as_ref())?;
         fields.put_opt(5, self.bitrate_mode.as_ref())?;
-        fields.put_opt(6, self.microphone.as_ref())
+        fields.put_opt(6, self.microphone.as_ref())?;
+        fields.put_opt(7, self.min_bitrate_bps.as_ref())?;
+        fields.put_opt(8, self.pacing.as_ref())?;
+        fields.put_opt(9, self.min_parity.as_ref())?;
+        fields.put_opt(10, self.max_parity.as_ref())
     }
 
     fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError> {
@@ -586,6 +674,10 @@ impl Body for Settings {
             bitrate_bps: fields.optional(4)?,
             bitrate_mode: fields.optional(5)?,
             microphone: fields.optional(6)?,
+            min_bitrate_bps: fields.optional(7)?,
+            pacing: fields.optional(8)?,
+            min_parity: fields.optional(9)?,
+            max_parity: fields.optional(10)?,
         })
     }
 }
@@ -902,28 +994,45 @@ mod tests {
         ]
     }
 
+    fn thousandths() -> impl Strategy<Value = Option<Thousandths>> {
+        any::<Option<u16>>().prop_map(|value| value.map(Thousandths))
+    }
+
     fn settings() -> impl Strategy<Value = Settings> {
         (
-            proptest::option::of(codec()),
-            proptest::option::of(view_size()),
-            any::<Option<u32>>(),
-            any::<Option<u64>>(),
-            proptest::option::of(prop_oneof![
-                Just(BitrateMode::Fixed),
-                Just(BitrateMode::Adaptive)
-            ]),
-            any::<Option<bool>>(),
+            (
+                proptest::option::of(codec()),
+                proptest::option::of(view_size()),
+                any::<Option<u32>>(),
+                any::<Option<u64>>(),
+                proptest::option::of(prop_oneof![
+                    Just(BitrateMode::Fixed),
+                    Just(BitrateMode::Adaptive)
+                ]),
+                any::<Option<bool>>(),
+            ),
+            (
+                any::<Option<u64>>(),
+                thousandths(),
+                thousandths(),
+                thousandths(),
+            ),
         )
             .prop_map(
-                |(codec, view_size, refresh_millihertz, bitrate_bps, bitrate_mode, microphone)| {
-                    Settings {
-                        codec,
-                        view_size,
-                        refresh_millihertz,
-                        bitrate_bps,
-                        bitrate_mode,
-                        microphone,
-                    }
+                |(
+                    (codec, view_size, refresh_millihertz, bitrate_bps, bitrate_mode, microphone),
+                    (min_bitrate_bps, pacing, min_parity, max_parity),
+                )| Settings {
+                    codec,
+                    view_size,
+                    refresh_millihertz,
+                    bitrate_bps,
+                    bitrate_mode,
+                    microphone,
+                    min_bitrate_bps,
+                    pacing,
+                    min_parity,
+                    max_parity,
                 },
             )
     }
@@ -1065,6 +1174,64 @@ mod tests {
             3, 0, 4, 0, 7, 0, 0, 0,
         ];
         assert_eq!(encode(&request), expected);
+    }
+
+    #[test]
+    fn settings_request_layout() {
+        let request = ControlMessage::SettingsRequest(Settings {
+            min_bitrate_bps: Some(20_000_000),
+            pacing: Some(Thousandths(250)),
+            min_parity: Some(Thousandths(50)),
+            max_parity: Some(Thousandths(300)),
+            ..Settings::default()
+        });
+        #[rustfmt::skip]
+        let expected = [
+            32, 0, 0, 0, 0x41, 0,
+            7, 0, 8, 0, 0x00, 0x2d, 0x31, 0x01, 0, 0, 0, 0,
+            8, 0, 2, 0, 250, 0,
+            9, 0, 2, 0, 50, 0,
+            10, 0, 2, 0, 0x2c, 0x01,
+        ];
+        assert_eq!(encode(&request), expected);
+    }
+
+    #[test]
+    fn a_minor_3_peer_gets_no_minor_4_settings() {
+        let settings = Settings {
+            bitrate_bps: Some(50_000_000),
+            microphone: Some(true),
+            min_bitrate_bps: Some(10_000_000),
+            pacing: Some(Thousandths(250)),
+            min_parity: Some(Thousandths(100)),
+            max_parity: Some(Thousandths(100)),
+            ..Settings::default()
+        };
+        assert_eq!(
+            settings.for_minor(3),
+            Settings {
+                bitrate_bps: Some(50_000_000),
+                microphone: Some(true),
+                ..Settings::default()
+            }
+        );
+        assert_eq!(
+            settings.for_minor(2),
+            Settings {
+                bitrate_bps: Some(50_000_000),
+                ..Settings::default()
+            }
+        );
+        assert_eq!(settings.for_minor(4), settings);
+    }
+
+    #[test]
+    fn thousandths_convert_to_ratios() {
+        assert_eq!(Thousandths::from_ratio(0.25), Thousandths(250));
+        assert_eq!(Thousandths::from_ratio(0.1234), Thousandths(123));
+        assert_eq!(Thousandths::from_ratio(1.5), Thousandths::ONE);
+        assert_eq!(Thousandths::from_ratio(-0.5), Thousandths(0));
+        assert!((Thousandths(100).ratio() - 0.1).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -1258,6 +1425,40 @@ mod tests {
             prop_assert_eq!(
                 decode_frame(&frame),
                 Ok(Some((Received::Message(message), frame.len())))
+            );
+        }
+
+        #[test]
+        fn merged_settings_take_the_fields_the_update_sets(
+            current in settings(),
+            update in settings(),
+        ) {
+            let merged = current.merged(update);
+            prop_assert_eq!(merged.merged(update), merged);
+            prop_assert_eq!(current.merged(Settings::default()), current);
+            prop_assert_eq!(Settings::default().merged(update), update);
+            prop_assert_eq!(merged.pacing, update.pacing.or(current.pacing));
+            prop_assert_eq!(merged.max_parity, update.max_parity.or(current.max_parity));
+        }
+
+        #[test]
+        fn settings_for_an_older_minor_lose_only_newer_fields(settings in settings()) {
+            let older = settings.for_minor(3);
+            prop_assert_eq!(older.merged(Settings {
+                min_bitrate_bps: settings.min_bitrate_bps,
+                pacing: settings.pacing,
+                min_parity: settings.min_parity,
+                max_parity: settings.max_parity,
+                ..Settings::default()
+            }), settings);
+            prop_assert_eq!(older.for_minor(3), older);
+        }
+
+        #[test]
+        fn thousandths_of_a_ratio_round_trip(thousandths in 0u16..=1000) {
+            prop_assert_eq!(
+                Thousandths::from_ratio(Thousandths(thousandths).ratio()),
+                Thousandths(thousandths)
             );
         }
 
