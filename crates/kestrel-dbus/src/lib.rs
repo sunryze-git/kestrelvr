@@ -211,6 +211,11 @@ pub trait Server {
     #[zbus(property)]
     fn version(&self) -> zbus::Result<String>;
 
+    /// The fingerprint of this PC's key that the mDNS advertisement
+    /// carries, 32 hex digits.
+    #[zbus(property)]
+    fn fingerprint(&self) -> zbus::Result<String>;
+
     /// The TCP address headsets connect to, empty while the daemon cannot
     /// listen.
     #[zbus(property)]

@@ -201,7 +201,7 @@ impl Cli {
 fn start_server(cli: &Cli, config_dir: &Path, script_dir: &Path) -> (Running, SocketAddr) {
     fs::write(
         config_dir.join("settings.json"),
-        "{\"listen\": \"127.0.0.1:0\", \"name\": \"Test PC\"}",
+        "{\"listen\": \"127.0.0.1:0\", \"name\": \"Test PC\", \"advertise\": false}",
     )
     .expect("settings written");
     let session = script_dir.join("stand-in-session");

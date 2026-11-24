@@ -155,6 +155,7 @@ async fn run(command: Command) -> Result<(), Failure> {
             let status = output::Status {
                 version: server.version().await?,
                 address: server.address().await?,
+                fingerprint: server.fingerprint().await?,
                 state: server.state().await?,
                 headset: server.headset().await?,
                 last_error: server.last_error().await?,

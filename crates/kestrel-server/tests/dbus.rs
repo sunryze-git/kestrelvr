@@ -3,13 +3,16 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
-use std::net::TcpStream;
+use std::net::{TcpStream, UdpSocket};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use kestrel_dbus::{Error, ServerProxy};
+use kestrel_proto::control::ProtocolVersion;
+use kestrel_proto::discovery::{Advertisement, SERVICE_TYPE};
 use kestrel_transport::{PublicKey, ServerKeys};
+use mdns_sd::{ServiceDaemon, ServiceEvent};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use tempfile::TempDir;
@@ -90,6 +93,9 @@ impl PrivateBus {
 struct Server {
     process: Child,
     config: TempDir,
+    /// The UDP port it advertises on instead of 5353, so tests stay off
+    /// the network's mDNS.
+    mdns_port: u16,
 }
 
 impl Server {
@@ -100,15 +106,21 @@ impl Server {
             "{\"listen\": \"127.0.0.1:0\"}",
         )
         .expect("settings written");
+        let mdns_port = free_udp_port();
         let process = Command::new(env!("CARGO_BIN_EXE_kestrel-server"))
             .arg("--session")
             .arg(session)
             .env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
             .env("KESTREL_CONFIG_DIR", config.path())
+            .env("KESTREL_MDNS_PORT", mdns_port.to_string())
             .stderr(Stdio::piped())
             .spawn()
             .expect("kestrel-server starts");
-        Self { process, config }
+        Self {
+            process,
+            config,
+            mdns_port,
+        }
     }
 
     fn keys(&self) -> ServerKeys {
@@ -134,6 +146,13 @@ impl Drop for Server {
         let _ = self.process.kill();
         let _ = self.process.wait();
     }
+}
+
+fn free_udp_port() -> u16 {
+    UdpSocket::bind("127.0.0.1:0")
+        .and_then(|socket| socket.local_addr())
+        .expect("a free UDP port")
+        .port()
 }
 
 /// A proxy that reads properties fresh on every call, once the daemon owns
@@ -200,6 +219,74 @@ async fn settings_are_checked_stored_and_reset() {
         proxy.settings().await.expect("settings")["advertised-udp-port"],
         ""
     );
+    server.stop();
+}
+
+/// Waits for the next resolved advertisement or removal from `events`.
+fn next_advertisement(events: &mdns_sd::Receiver<ServiceEvent>) -> Option<(Advertisement, u16)> {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match events.recv_timeout(left).expect("an mDNS event") {
+            ServiceEvent::ServiceResolved(service) => {
+                let advertisement =
+                    Advertisement::from_txt("", |key| service.get_property_val_str(key))
+                        .expect("a valid TXT record");
+                return Some((advertisement, service.get_port()));
+            }
+            ServiceEvent::ServiceRemoved(..) => return None,
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_server_is_advertised_while_it_listens() {
+    let bus = PrivateBus::start();
+    let server = Server::start(&bus, Path::new("/nonexistent"));
+    let connection = bus.connect().await;
+    let proxy = proxy(&connection).await;
+    proxy
+        .set_setting("name", "Advertised PC")
+        .await
+        .expect("setting changes");
+    proxy
+        .set_setting("udp-port", "9771")
+        .await
+        .expect("setting changes");
+    let fingerprint = server.keys().public_key().fingerprint();
+    assert_eq!(
+        proxy.fingerprint().await.expect("fingerprint"),
+        fingerprint.to_string()
+    );
+    let port: u16 = proxy
+        .address()
+        .await
+        .expect("address")
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse().ok())
+        .expect("a port");
+
+    let browser = ServiceDaemon::new_with_port(server.mdns_port).expect("browser starts");
+    let events = browser.browse(SERVICE_TYPE).expect("browsing starts");
+    let expected = Advertisement {
+        name: "Advertised PC".into(),
+        version: ProtocolVersion::CURRENT,
+        fingerprint,
+        udp_port: Some(9771),
+    };
+    assert_eq!(next_advertisement(&events), Some((expected, port)));
+
+    proxy
+        .set_setting("advertise", "off")
+        .await
+        .expect("setting changes");
+    assert_eq!(
+        next_advertisement(&events),
+        None,
+        "goodbye on advertise off"
+    );
+    let _ = browser.shutdown();
     server.stop();
 }
 
