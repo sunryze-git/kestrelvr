@@ -1189,6 +1189,9 @@ impl RateModel {
     /// so it is taken at the most bitrate first and then at the result.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn video_bps_for(&self, send_bps: f64) -> u64 {
+        if send_bps >= self.send_bps(self.max_bps) {
+            return self.max_bps;
+        }
         let at = |video_bps| {
             ((send_bps / 2.0 / self.overhead(video_bps)) as u64)
                 .clamp(self.min_bps.min(self.max_bps), self.max_bps)
@@ -1764,6 +1767,20 @@ mod tests {
         );
         assert_eq!(model.video_bps_for(1e9), 50_000_000);
         assert_eq!(model.video_bps_for(1.0), 10_000_000);
+    }
+
+    #[test]
+    fn the_most_send_rate_gives_the_most_bitrate() {
+        for loss in [0.0, 0.01, 0.1] {
+            for refresh in [72.0, 90.0, 120.0] {
+                let mut model = model(loss);
+                model.frame_rate = refresh;
+                for parity in [0.1, 0.05] {
+                    model.parity.least = parity;
+                    assert_eq!(model.video_bps_for(model.send_bounds().1), model.max_bps);
+                }
+            }
+        }
     }
 
     #[test]

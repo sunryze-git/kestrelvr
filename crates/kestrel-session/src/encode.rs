@@ -213,11 +213,13 @@ impl Worker {
     }
 
     /// Sets the encoder to the session's bitrate, unless it is within 1/32
-    /// of it, which saves a rate control command on most frames.
+    /// of it, which saves a rate control command on most frames. The most
+    /// bitrate is always set, so a rate that grows back reaches it.
     fn follow_bitrate(&mut self, session: &ServerSession) {
         let wanted = session.video_bitrate();
         let current = self.encoder.config().bitrate;
-        if wanted.abs_diff(current) > current / 32 {
+        let most = self.stream.encoder_config().bitrate;
+        if wanted != current && (wanted.abs_diff(current) > current / 32 || wanted == most) {
             self.encoder.set_bitrate(wanted);
         }
     }
