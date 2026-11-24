@@ -347,8 +347,11 @@ impl DecodeLoop {
             );
             return vec![decoded];
         };
-        info.times.decode_start = NonZeroI64::new(self.xr_time_at(decoded.decode_start));
-        info.times.decode_end = NonZeroI64::new(self.xr_time_at(decoded.decode_end));
+        // Both from one reading of the clocks, so that a preemption between
+        // two readings cannot put the end before the start.
+        let (now, xr_now) = (Instant::now(), self.shared.clock.now());
+        info.times.decode_start = NonZeroI64::new(xr_time_at(decoded.decode_start, now, xr_now));
+        info.times.decode_end = NonZeroI64::new(xr_time_at(decoded.decode_end, now, xr_now));
         let is_due = info.metadata.display_time <= self.shared.clock.now();
         let frame = EyeFrame {
             eye: self.eye,
@@ -405,13 +408,26 @@ impl DecodeLoop {
     fn report(&self, report: Report) {
         let _ = self.shared.reports.send(report);
     }
+}
 
-    /// The `XrTime` of an `Instant` in the past.
-    fn xr_time_at(&self, instant: Instant) -> i64 {
-        let ago = Instant::now().saturating_duration_since(instant);
-        self.shared
-            .clock
-            .now()
-            .saturating_sub(i64::try_from(ago.as_nanos()).unwrap_or(i64::MAX))
+/// The `XrTime` of an `Instant` before `now`, given `xr_now`, the `XrTime`
+/// read with it.
+fn xr_time_at(instant: Instant, now: Instant, xr_now: i64) -> i64 {
+    let ago = now.saturating_duration_since(instant);
+    xr_now.saturating_sub(i64::try_from(ago.as_nanos()).unwrap_or(i64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stamps_against_one_clock_reading_keep_their_span() {
+        let start = Instant::now();
+        let end = start + Duration::from_micros(1500);
+        let now = end + Duration::from_millis(3);
+        let xr_now = 1_000_000_000;
+        assert_eq!(xr_time_at(start, now, xr_now), xr_now - 4_500_000);
+        assert_eq!(xr_time_at(end, now, xr_now), xr_now - 3_000_000);
     }
 }
