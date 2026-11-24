@@ -16,6 +16,7 @@ kestrel-dbus.workspace = true
 kestrel-proto.workspace = true
 kestrel-session-link.workspace = true
 kestrel-transport.workspace = true
+mdns-sd.workspace = true
 nix = { workspace = true, features = ["hostname", "poll", "signal"] }
 serde.workspace = true
 serde_json.workspace = true

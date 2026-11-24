@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 pub struct Status {
     pub version: String,
     pub address: String,
+    /// The fingerprint of this PC's key, as headsets see it in discovery.
+    pub fingerprint: String,
     pub state: String,
     pub headset: Headset,
     pub last_error: String,
@@ -59,6 +61,7 @@ pub fn status_text(status: &Status) -> String {
     let mut rows = vec![
         ("Session", session),
         ("Listening", listening.to_owned()),
+        ("Fingerprint", status.fingerprint.clone()),
         ("Pairing", pairing),
         ("Paired", paired),
     ];
@@ -83,6 +86,7 @@ pub fn status_json(status: &Status) -> String {
     line(&json!({
         "version": status.version,
         "address": status.address,
+        "fingerprint": status.fingerprint,
         "state": status.state,
         "headset": headset,
         "pairing": status.pairing,
@@ -177,6 +181,7 @@ mod tests {
         Status {
             version: "0.1.0".into(),
             address: "0.0.0.0:9770".into(),
+            fingerprint: "c6380a4426eaac917ecd5106ff622781".into(),
             state: "streaming".into(),
             headset: Headset {
                 name: "Steam Frame".into(),
@@ -198,10 +203,11 @@ mod tests {
     fn status_reads_as_aligned_rows() {
         assert_eq!(
             status_text(&status()),
-            "Session:   streaming to Steam Frame at 10.26.0.80:41000\n\
-             Listening: 0.0.0.0:9770\n\
-             Pairing:   on, 1 request waits for its code\n\
-             Paired:    1 headset\n"
+            "Session:     streaming to Steam Frame at 10.26.0.80:41000\n\
+             Listening:   0.0.0.0:9770\n\
+             Fingerprint: c6380a4426eaac917ecd5106ff622781\n\
+             Pairing:     on, 1 request waits for its code\n\
+             Paired:      1 headset\n"
         );
         let idle = Status {
             state: "idle".into(),
@@ -212,11 +218,12 @@ mod tests {
         };
         assert_eq!(
             status_text(&idle),
-            "Session:    none; one starts when a headset connects\n\
-             Listening:  not listening\n\
-             Pairing:    off\n\
-             Paired:     1 headset\n\
-             Last error: kestrel-session exited with status 1\n"
+            "Session:     none; one starts when a headset connects\n\
+             Listening:   not listening\n\
+             Fingerprint: c6380a4426eaac917ecd5106ff622781\n\
+             Pairing:     off\n\
+             Paired:      1 headset\n\
+             Last error:  kestrel-session exited with status 1\n"
         );
     }
 

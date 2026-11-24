@@ -2,6 +2,7 @@
 //! `kestrel-session` when one connects, and serves pairing, paired devices,
 //! settings and session status on the session bus (docs/server.md).
 
+mod advertise;
 mod daemon;
 mod service;
 mod settings;
@@ -23,6 +24,7 @@ use tracing_subscriber::EnvFilter;
 use zbus::Connection;
 use zbus::fdo::{RequestNameFlags, RequestNameReply};
 
+use crate::advertise::Advertiser;
 use crate::daemon::{Command, Daemon};
 use crate::service::ServerInterface;
 
@@ -36,6 +38,15 @@ struct Args {
     /// next to this program, else kestrel-session on PATH.
     #[arg(long, env = "KESTREL_SESSION", value_name = "PATH")]
     session: Option<PathBuf>,
+    /// UDP port for the mDNS advertisement. Only tests use another port
+    /// than 5353, since headsets look on 5353.
+    #[arg(
+        long,
+        env = "KESTREL_MDNS_PORT",
+        value_name = "PORT",
+        default_value_t = 5353
+    )]
+    mdns_port: u16,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -52,7 +63,13 @@ async fn main() -> anyhow::Result<()> {
     let settings_path = dir.join("settings.json");
     let settings = settings::load(&settings_path)?;
     let (commands, receiver) = mpsc::unbounded_channel();
-    let daemon = Arc::new(Daemon::new(keys, settings_path, settings, commands.clone()));
+    let daemon = Arc::new(Daemon::new(
+        keys,
+        settings_path,
+        settings,
+        commands.clone(),
+        Advertiser::new(args.mdns_port),
+    ));
 
     let connection = zbus::connection::Builder::session()
         .serve_at(OBJECT_PATH, ServerInterface::new(Arc::clone(&daemon)))
@@ -75,17 +92,21 @@ async fn main() -> anyhow::Result<()> {
     ));
     info!("serving {BUS_NAME}; sessions run {}", session.display());
 
-    let mut supervisor = tokio::spawn(supervisor::run(daemon, session, receiver));
+    let mut supervisor = tokio::spawn(supervisor::run(Arc::clone(&daemon), session, receiver));
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     tokio::select! {
         _ = terminate.recv() => {}
         _ = interrupt.recv() => {}
-        _ = &mut supervisor => return Ok(()),
+        _ = &mut supervisor => {
+            daemon.stop_advertising();
+            return Ok(());
+        }
     }
     info!("stopping");
     let _ = commands.send(Command::Shutdown);
     supervisor.await?;
+    daemon.stop_advertising();
     Ok(())
 }
 

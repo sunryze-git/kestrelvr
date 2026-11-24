@@ -13,7 +13,7 @@ cargo run --release -p kestrel-client-linux -- 127.0.0.1:9870 --motion --pair
 
 The first run pairs: the client prints `Pairing code: 483 920. Enter it on the PC.`, the window shows the code, and the test server asks for it on standard input. Both keep the other's key in their key store ([security.md](security.md), "Keys on disk"), and later runs leave out `--pair`. A client that has not paired with the address it was given exits with an error that names the `--pair` command. `KESTREL_CONFIG_DIR` points either program at another key directory.
 
-`kestrel-client <HOST:PORT> [flags]`:
+`kestrel-client <SERVER> [flags]`, where `SERVER` is `HOST:PORT` or, without a colon, the name of a PC that advertises itself over mDNS (next section):
 
 | Flag | Effect |
 |---|---|
@@ -27,12 +27,27 @@ The first run pairs: the client prints `Pairing code: 483 920. Enter it on the P
 | `--view-size SIZE` | Eye size to ask the server for, such as `2160x2160` (default `1832x1920`, the Quest 2's). `kestrel-session` streams at this size. Conflicts with `--openxr`, which asks for the runtime's recommended size. |
 | `--udp-port PORT` | Bind this local UDP port instead of a free one. |
 | `--advertise-udp-port PORT` | Name this UDP port to the server, for port forwarding or relays. |
-| `--pair` | Pair with the server first. The server's key is stored under `HOST:PORT` as given. |
+| `--pair` | Pair with the server first. The server's key is stored under `HOST:PORT` as given, or under the address a name was found at. |
 | `--no-audio` | Do not play the server's audio, and do not offer audio output to the server. |
 | `--audio-buffer MS` | Play audio this far behind the newest packet, 10 to 500 ms (default 30). More absorbs more network jitter and adds as much delay. |
 | `--audio-output NODE` | Play audio on the PipeWire node with this name instead of the default output. |
 | `--microphone` | Offer the microphone to the server, which records it only while its `microphone` setting is on ([Microphone](#microphone)). |
 | `--microphone-input NODE` | With `--microphone`: record the PipeWire node with this name instead of the default input. |
+
+### Discovery
+
+`kestrel-client --discover` lists the PCs whose `kestrel-server` answers on the local network within 3 s, from their mDNS advertisement ([protocol.md](protocol.md) section 10), and exits:
+
+```
+NAME     ADDRESS          PROTOCOL  PAIRED  FINGERPRINT
+polaris  10.26.0.56:9770  1.3       yes     c6380a4426eaac917ecd5106ff622781
+```
+
+`--mdns-interface NAME` restricts the search to one network interface, such as `wlan0`, for a headset that is also on another network. `PAIRED` says whether a stored server key has the advertised fingerprint. A server with another major version is marked `(incompatible)`. A PC advertises only after `kestrel config set advertise on`. With none found, the client says so and names that setting and UDP port 5353 on the PC's firewall.
+
+Given a name, the client browses for up to 5 s and connects to a server whose instance name or server name matches, ignoring ASCII case, at its first IPv4 address if it has one. A name is not authenticated, since any host can advertise one. A server whose fingerprint matches a stored key wins: once a server with an unknown fingerprint answers, the client waits up to 1 s more for one with a known fingerprint. When the server found has no stored key, the client prints its address and fingerprint, to compare with `kestrel status` on the PC before entering the pairing code. It uses the stored key whose fingerprint the server advertises, so a PC paired at another address connects without pairing again; the Noise handshake still proves the PC holds that key.
+
+`kestrel_client::discovery` holds the browsing behind a small API for the coming lobby: `Browser::start` or `Browser::on_interface`, `next_event` for servers found and lost, `collect` for the servers found within a time, and `find` for one by name. It uses the `mdns-sd` crate, which binds UDP port 5353 with `SO_REUSEPORT` and so runs next to Avahi.
 
 In the window, dragging with the left mouse button turns the head, on top of `--motion`. The client keeps reconnecting until it is stopped.
 
@@ -156,6 +171,7 @@ Headless against the test server on loopback, release build: 90 presented frames
 ## Tests
 
 - `crates/kestrel-client/tests/loopback.rs` runs the core against a `kestrel-transport` server with a stand-in decoder: frame times and poses reach the server, controller records reach it only when its tracking set has their bit, haptics reach the pose source, a decoder error asks for a keyframe and decoding resumes at the next keyframe, a frame whose reference never arrived sends a `RecoveryRequest` that names the last frame decoded and a frame that references that one is presented, and the session resumes after the TCP connection is cut, also when the decoders take the resumed stream's keyframe before the render loop handles the resume. Decoders restarted for a codec change after the new keyframe has passed ask for another. These run with plain `cargo test`.
+- `crates/kestrel-client/tests/discovery.rs` advertises a server with `mdns-sd` on loopback and on a UDP port of its own, and checks that the browser finds it by name, matches its fingerprint to a stored key and sees it withdrawn. A second test advertises two servers with the same name and checks that the one with a stored key is chosen.
 - `crates/kestrel-client-linux/tests/pairing.rs` runs the `kestrel-client` binary against a `kestrel-transport` server: without a stored key it exits and names `--pair`, and with `--pair` it prints a code that, entered on the server side, leaves each side's key in the other's store. It needs no GPU.
 - `crates/kestrel-client-linux/tests/loopback.rs` runs the `kestrel-client` binary headless against `kestrel-test-server` through `kestrel-netsim` relays. They need a GPU with Vulkan Video H.265 encode, so they are ignored by default:
 

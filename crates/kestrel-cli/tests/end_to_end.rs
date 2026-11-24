@@ -202,7 +202,7 @@ impl Cli {
 fn start_server(cli: &Cli, config_dir: &Path, script_dir: &Path) -> (Running, SocketAddr) {
     fs::write(
         config_dir.join("settings.json"),
-        "{\"listen\": \"127.0.0.1:0\", \"name\": \"Test PC\"}",
+        "{\"listen\": \"127.0.0.1:0\", \"name\": \"Test PC\", \"advertise\": false}",
     )
     .expect("settings written");
     let session = script_dir.join("stand-in-session");
@@ -341,4 +341,72 @@ fn kestrel_pair_pairs_the_desktop_client_and_revoke_unpairs_it() {
     kill(pid, Signal::SIGTERM).expect("SIGTERM sent");
     let status = server.0.wait().expect("kestrel-server exits");
     assert!(status.success(), "{status}");
+}
+
+/// The `mdns` check of `kestrel doctor --json`.
+fn doctor_mdns_check(cli: &Cli, mdns_port: u16) -> Value {
+    let output = cli
+        .command()
+        .args(["doctor", "--json"])
+        .env("KESTREL_MDNS_PORT", mdns_port.to_string())
+        .output()
+        .expect("kestrel doctor runs");
+    assert_ne!(output.status.code(), Some(2), "{output:?}");
+    let checks: Value = serde_json::from_slice(&output.stdout).expect("JSON output");
+    checks
+        .as_array()
+        .expect("an array of checks")
+        .iter()
+        .find(|check| check["id"] == "mdns")
+        .expect("an mdns check")
+        .clone()
+}
+
+#[test]
+fn kestrel_doctor_sees_the_daemons_advertisement() {
+    let dir = TempDir::new().expect("temporary directory");
+    let (_bus, bus) = start_bus(dir.path());
+    let cli = Cli { bus };
+    let mdns_port = std::net::UdpSocket::bind("127.0.0.1:0")
+        .and_then(|socket| socket.local_addr())
+        .expect("a free UDP port")
+        .port();
+
+    let check = doctor_mdns_check(&cli, mdns_port);
+    assert_eq!(check["status"], "fail");
+    assert_eq!(
+        check["reason"],
+        "nothing is advertised: kestrel-server is not running"
+    );
+
+    let config_dir = dir.path().join("config");
+    fs::create_dir(&config_dir).expect("config directory");
+    fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o700)).expect("private");
+    fs::write(
+        config_dir.join("settings.json"),
+        "{\"listen\": \"127.0.0.1:0\", \"name\": \"Doctor PC\", \"advertise\": true}",
+    )
+    .expect("settings written");
+    let _server = Running(
+        Command::new(sibling("kestrel-server"))
+            .args(["--session", "/nonexistent"])
+            .env("DBUS_SESSION_BUS_ADDRESS", &cli.bus)
+            .env("KESTREL_CONFIG_DIR", &config_dir)
+            .env("KESTREL_MDNS_PORT", mdns_port.to_string())
+            .spawn()
+            .expect("kestrel-server starts"),
+    );
+    cli.wait_for_status("kestrel-server", |status| {
+        status["address"]
+            .as_str()
+            .is_some_and(|address| !address.is_empty())
+    });
+    let check = doctor_mdns_check(&cli, mdns_port);
+    assert_eq!(check["status"], "pass", "{check}");
+    assert!(
+        check["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.starts_with("seen on this PC as Doctor PC at ")),
+        "{check}"
+    );
 }

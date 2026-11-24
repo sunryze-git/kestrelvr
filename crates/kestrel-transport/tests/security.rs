@@ -106,6 +106,33 @@ fn pairing_with_the_right_code_stores_both_keys_and_streams() {
 }
 
 #[test]
+fn a_key_found_by_fingerprint_authenticates_at_a_new_address() {
+    let keys = Keys::unpaired();
+    let server = Server::bind(server_config(&keys)).expect("server binds");
+    keys.server
+        .add_headset(keys.client.public_key(), None)
+        .expect("headset stored");
+    keys.client
+        .add_server("192.0.2.1:9770", None, keys.server.public_key())
+        .expect("server stored");
+
+    let mut config = client_config(server.local_addr(), &keys);
+    assert!(matches!(
+        Client::connect(config.clone()),
+        Err(Error::NotPaired { .. })
+    ));
+    config.server_key = keys
+        .client
+        .servers()
+        .expect("servers readable")
+        .into_iter()
+        .map(|server| server.public_key)
+        .find(|key| key.fingerprint() == keys.server.public_key().fingerprint());
+    let session = start_session(&server, Client::connect(config).expect("client starts"));
+    session.round_trip(Eye::Left, &metadata(1, true), &bitstream(1000, 1));
+}
+
+#[test]
 fn a_wrong_code_fails_on_both_sides_and_is_used_up() {
     let keys = Keys::unpaired();
     let server = Server::bind(server_config(&keys)).expect("server binds");

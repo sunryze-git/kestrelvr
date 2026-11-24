@@ -8,9 +8,11 @@
 //! an OpenXR frame loop needs: wait for the next display time, take the
 //! newest decoded frame of each eye, present, then sample the pose and send
 //! it. Every decoded frame's stage times go back to the server as feedback
-//! and to the application as [`FrameRecord`]s.
+//! and to the application as [`FrameRecord`]s. [`discovery`] lists the
+//! servers that advertise themselves on the local network.
 
 mod client;
+pub mod discovery;
 mod error;
 mod pose;
 mod sink;

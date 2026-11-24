@@ -30,6 +30,7 @@ kestrel-audio = { path = "crates/kestrel-audio" }
 kestrel-client = { path = "crates/kestrel-client" }
 kestrel-dbus = { path = "crates/kestrel-dbus" }
 kestrel-decode = { path = "crates/kestrel-decode" }
+kestrel-doctor = { path = "crates/kestrel-doctor" }
 kestrel-encode = { path = "crates/kestrel-encode" }
 kestrel-fec = { path = "crates/kestrel-fec" }
 kestrel-netsim = { path = "crates/kestrel-netsim" }
@@ -38,6 +39,7 @@ kestrel-session-link = { path = "crates/kestrel-session-link" }
 kestrel-test-server = { path = "crates/kestrel-test-server" }
 kestrel-transport = { path = "crates/kestrel-transport" }
 libc = "0.2"
+mdns-sd = { version = "0.22", default-features = false }
 nix = "0.32"
 openxr = { version = "0.22", default-features = false, features = ["loaded"] }
 opus = "0.4"

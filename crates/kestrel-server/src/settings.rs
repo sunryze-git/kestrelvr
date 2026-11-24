@@ -15,10 +15,18 @@ pub const LISTEN: &str = "listen";
 pub const UDP_PORT: &str = "udp-port";
 pub const ADVERTISED_UDP_PORT: &str = "advertised-udp-port";
 pub const NAME: &str = "name";
+pub const ADVERTISE: &str = "advertise";
 pub const MICROPHONE: &str = "microphone";
 
 /// Every setting, in the order `kestrel config get` lists them.
-pub const KEYS: [&str; 5] = [LISTEN, UDP_PORT, ADVERTISED_UDP_PORT, NAME, MICROPHONE];
+pub const KEYS: [&str; 6] = [
+    LISTEN,
+    UDP_PORT,
+    ADVERTISED_UDP_PORT,
+    NAME,
+    ADVERTISE,
+    MICROPHONE,
+];
 
 /// Longest server name, in bytes.
 const MAX_NAME_BYTES: usize = 255;
@@ -35,6 +43,8 @@ pub struct Settings {
     advertised_udp_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    advertise: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     microphone: Option<bool>,
 }
@@ -61,6 +71,19 @@ impl Settings {
         self.name.clone().unwrap_or_else(host_name)
     }
 
+    /// Whether to advertise the server over mDNS. Off unless set, since the
+    /// advertisement tells every network the PC joins its name and a stable
+    /// key fingerprint.
+    pub fn advertise(&self) -> bool {
+        self.advertise.unwrap_or(false)
+    }
+
+    /// The UDP port the server advertises, when it uses a fixed one.
+    pub fn fixed_udp_port(&self) -> Option<u16> {
+        self.advertised_udp_port
+            .or(Some(self.udp_port()).filter(|port| *port != 0))
+    }
+
     /// Whether the headset's microphone streams to the PC. Off unless set,
     /// so that nothing records the room around the headset without the
     /// user asking.
@@ -83,6 +106,7 @@ impl Settings {
                 .advertised_udp_port
                 .map_or_default(|port| port.to_string()),
             NAME => self.name(),
+            ADVERTISE => on_off(self.advertise()).into(),
             MICROPHONE => on_off(self.microphone()).into(),
             _ => return None,
         })
@@ -112,6 +136,13 @@ impl Settings {
                 }
                 self.name = Some(value.to_owned());
             }
+            ADVERTISE => {
+                self.advertise = Some(match value {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(format!("The {ADVERTISE} setting takes on or off.")),
+                });
+            }
             MICROPHONE => {
                 self.microphone = Some(match value {
                     "on" => true,
@@ -131,6 +162,7 @@ impl Settings {
             UDP_PORT => self.udp_port = None,
             ADVERTISED_UDP_PORT => self.advertised_udp_port = None,
             NAME => self.name = None,
+            ADVERTISE => self.advertise = None,
             MICROPHONE => self.microphone = None,
             _ => return Err(unknown(key)),
         }
@@ -210,8 +242,10 @@ mod tests {
         assert_eq!(values[UDP_PORT], "0");
         assert_eq!(values[ADVERTISED_UDP_PORT], "");
         assert_eq!(values[NAME], host_name());
+        assert_eq!(values[ADVERTISE], "off");
         assert_eq!(values[MICROPHONE], "off");
         assert_eq!(values.len(), KEYS.len());
+        assert_eq!(settings.fixed_udp_port(), None);
     }
 
     #[test]
@@ -223,8 +257,19 @@ mod tests {
         assert_eq!(settings.listen(), "127.0.0.1:9771".parse().unwrap());
         assert_eq!(settings.advertised_udp_port(), Some(9772));
         assert_eq!(settings.name(), "Desk PC");
+        assert_eq!(settings.fixed_udp_port(), Some(9772));
         settings.set(ADVERTISED_UDP_PORT, "0").unwrap();
         assert_eq!(settings.advertised_udp_port(), None);
+        settings.set(UDP_PORT, "9773").unwrap();
+        assert_eq!(settings.fixed_udp_port(), Some(9773));
+        settings.set(ADVERTISE, "on").unwrap();
+        assert!(settings.advertise());
+        assert!(
+            settings
+                .set(ADVERTISE, "no")
+                .unwrap_err()
+                .contains("on or off")
+        );
 
         assert!(
             settings

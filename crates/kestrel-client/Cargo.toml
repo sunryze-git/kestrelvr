@@ -18,6 +18,7 @@ ash = { workspace = true, optional = true }
 kestrel-decode.workspace = true
 kestrel-proto.workspace = true
 kestrel-transport.workspace = true
+mdns-sd.workspace = true
 nix = { workspace = true, optional = true, features = ["fs"] }
 openxr = { workspace = true, optional = true }
 thiserror.workspace = true

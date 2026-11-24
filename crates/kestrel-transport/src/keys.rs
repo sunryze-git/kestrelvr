@@ -17,10 +17,12 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use curve25519_dalek::MontgomeryPoint;
+use kestrel_proto::discovery::Fingerprint;
 use nix::fcntl::{Flock, FlockArg};
 use nix::unistd::Uid;
 use serde::de::{self, DeserializeOwned};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -37,6 +39,18 @@ impl fmt::Display for PublicKey {
 impl fmt::Debug for PublicKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "PublicKey({self})")
+    }
+}
+
+impl PublicKey {
+    /// The fingerprint a server advertises over mDNS (protocol.md section
+    /// 10).
+    #[must_use]
+    pub fn fingerprint(&self) -> Fingerprint {
+        let digest = Sha256::digest(self.0);
+        let mut fingerprint = [0; 16];
+        fingerprint.copy_from_slice(&digest[..16]);
+        Fingerprint(fingerprint)
     }
 }
 
@@ -580,6 +594,14 @@ mod tests {
             .filter(|name| name.to_string_lossy().starts_with('.'))
             .collect();
         assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
+    }
+
+    #[test]
+    fn fingerprint_is_the_start_of_the_keys_sha256() {
+        assert_eq!(
+            PublicKey([0; 32]).fingerprint().to_string(),
+            "66687aadf862bd776c8fc18b8e9f8e20"
+        );
     }
 
     #[test]

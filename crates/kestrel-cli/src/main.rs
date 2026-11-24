@@ -1,6 +1,7 @@
 //! `kestrel`: the command line client of `kestrel-server`. Every command is
 //! one or a few calls on the daemon's D-Bus API (docs/server.md).
 
+mod doctor;
 mod output;
 mod pair;
 
@@ -16,8 +17,8 @@ use zbus::proxy::CacheProperties;
     name = "kestrel",
     version,
     about = "Control kestrel-server: pair headsets, list them, see the session and change settings",
-    after_help = "Exit status: 0 on success, 1 when the command failed, 2 for a usage error, \
-                  3 when kestrel-server cannot be reached."
+    after_help = "Exit status: 0 on success, 1 when the command failed or a doctor check failed, \
+                  2 for a usage error, 3 when kestrel-server cannot be reached."
 )]
 struct Args {
     #[command(subcommand)]
@@ -26,6 +27,20 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    #[command(flatten)]
+    Server(ServerCommand),
+    /// Check that this PC can stream: GPU encode, firewall, mDNS, PipeWire
+    /// and the OpenXR and OpenVR runtimes. Changes nothing.
+    Doctor {
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// The commands that call `kestrel-server`.
+#[derive(Debug, Subcommand)]
+enum ServerCommand {
     /// Show the session, the listening address and pairing.
     Status {
         /// Print JSON instead of text.
@@ -128,7 +143,11 @@ impl From<zbus::Error> for Failure {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let args = Args::parse();
-    match run(args.command).await {
+    let result = match args.command {
+        Command::Server(command) => run(command).await,
+        Command::Doctor { json } => doctor::run(json).await,
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
             eprintln!("kestrel: {}", failure.message());
@@ -137,11 +156,11 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(command: Command) -> Result<(), Failure> {
+async fn run(command: ServerCommand) -> Result<(), Failure> {
     let connection = Connection::session().await.map_err(|error| {
         Failure::Unreachable(format!("Cannot connect to the session bus: {error}"))
     })?;
-    let caching = if matches!(command, Command::Pair { .. }) {
+    let caching = if matches!(command, ServerCommand::Pair { .. }) {
         CacheProperties::Lazily
     } else {
         CacheProperties::No
@@ -151,10 +170,11 @@ async fn run(command: Command) -> Result<(), Failure> {
         .build()
         .await?;
     match command {
-        Command::Status { json } => {
+        ServerCommand::Status { json } => {
             let status = output::Status {
                 version: server.version().await?,
                 address: server.address().await?,
+                fingerprint: server.fingerprint().await?,
                 state: server.state().await?,
                 headset: server.headset().await?,
                 last_error: server.last_error().await?,
@@ -171,8 +191,8 @@ async fn run(command: Command) -> Result<(), Failure> {
                 }
             );
         }
-        Command::Pair { timeout } => pair::run(&server, timeout).await?,
-        Command::Devices { json, action: None } => {
+        ServerCommand::Pair { timeout } => pair::run(&server, timeout).await?,
+        ServerCommand::Devices { json, action: None } => {
             let devices = server.devices().await?;
             print!(
                 "{}",
@@ -183,7 +203,7 @@ async fn run(command: Command) -> Result<(), Failure> {
                 }
             );
         }
-        Command::Devices {
+        ServerCommand::Devices {
             action: Some(DevicesCommand::Revoke { device }),
             ..
         } => {
@@ -192,7 +212,7 @@ async fn run(command: Command) -> Result<(), Failure> {
             server.revoke_device(&found.public_key).await?;
             println!("Unpaired {}.", output::device_name(&found.name));
         }
-        Command::Config { action } => config(&server, action).await?,
+        ServerCommand::Config { action } => config(&server, action).await?,
     }
     Ok(())
 }

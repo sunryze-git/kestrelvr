@@ -10,6 +10,7 @@ pub mod clock;
 mod codec;
 pub mod control;
 pub mod datagram;
+pub mod discovery;
 mod error;
 pub mod feedback;
 pub mod frame;

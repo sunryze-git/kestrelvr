@@ -8,12 +8,15 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use kestrel_dbus::{Device, Error, OBJECT_PATH, PairingRequest, PairingResult, SessionState};
+use kestrel_proto::control::ProtocolVersion;
+use kestrel_proto::discovery::{Advertisement, Fingerprint};
 use kestrel_session_link::{FromSession, Headset, PairingOutcome, ToSession};
 use kestrel_transport::{PairingCode, PublicKey, ServerKeys};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 use zbus::Connection;
 
+use crate::advertise::Advertiser;
 use crate::service::ServerInterface;
 use crate::settings::{self, Settings};
 
@@ -41,6 +44,7 @@ pub struct Daemon {
     settings_path: PathBuf,
     commands: mpsc::UnboundedSender<Command>,
     connection: OnceLock<Connection>,
+    advertiser: Mutex<Advertiser>,
 }
 
 #[derive(Debug)]
@@ -130,6 +134,7 @@ impl Daemon {
         settings_path: PathBuf,
         settings: Settings,
         commands: mpsc::UnboundedSender<Command>,
+        advertiser: Advertiser,
     ) -> Self {
         Self {
             state: Mutex::new(State {
@@ -148,6 +153,7 @@ impl Daemon {
             settings_path,
             commands,
             connection: OnceLock::new(),
+            advertiser: Mutex::new(advertiser),
         }
     }
 
@@ -157,7 +163,11 @@ impl Daemon {
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.state)
+    }
+
+    pub fn fingerprint(&self) -> Fingerprint {
+        self.keys.public_key().fingerprint()
     }
 
     pub fn settings(&self) -> Settings {
@@ -405,6 +415,7 @@ impl Daemon {
             state.settings = settings;
         }
         info!("setting {key} changed");
+        self.advertise();
         if key == settings::LISTEN {
             self.command(Command::Rebind);
         }
@@ -441,7 +452,34 @@ impl Daemon {
                 state.set_error(error, &mut announcements);
             }
         }
+        self.advertise();
         self.announce(announcements).await;
+    }
+
+    /// Advertises the server over mDNS while it listens and the setting
+    /// allows it.
+    fn advertise(&self) {
+        let wanted = {
+            let state = self.state();
+            state
+                .address
+                .filter(|_| state.settings.advertise())
+                .map(|address| {
+                    let advertisement = Advertisement {
+                        name: state.settings.name(),
+                        version: ProtocolVersion::CURRENT,
+                        fingerprint: self.fingerprint(),
+                        udp_port: state.settings.fixed_udp_port(),
+                    };
+                    (advertisement, address)
+                })
+        };
+        lock(&self.advertiser).set(wanted);
+    }
+
+    /// Withdraws the mDNS advertisement before the daemon exits.
+    pub fn stop_advertising(&self) {
+        lock(&self.advertiser).stop();
     }
 
     /// A session process started; `to_session` reaches it.
@@ -725,6 +763,10 @@ impl Request {
     }
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn no_such_request(id: u64) -> Error {
     Error::NoSuchRequest(format!(
         "No pairing request {id} is waiting for a code. Run kestrel pair to see new requests."
@@ -778,6 +820,8 @@ mod tests {
             dir.path().join("settings.json"),
             Settings::default(),
             commands,
+            // The advertise setting is off, so nothing binds this port.
+            Advertiser::new(0),
         );
         daemon
             .set_setting(settings::MICROPHONE, "on")

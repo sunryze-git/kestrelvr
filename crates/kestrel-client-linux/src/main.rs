@@ -5,6 +5,7 @@
 mod audio;
 mod console;
 mod controls;
+mod discover;
 mod headless;
 mod microphone;
 mod openxr;
@@ -14,7 +15,7 @@ mod snapshot;
 mod telemetry;
 mod window;
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,6 +35,7 @@ use kestrel_transport::{ClientConfig, ClientKeys, XrClock, keys};
 use tracing_subscriber::EnvFilter;
 
 use crate::audio::{Audio, Playing};
+use crate::discover::Target;
 use crate::microphone::Microphone;
 use crate::poses::DesktopPoses;
 use crate::telemetry::Telemetry;
@@ -45,8 +47,17 @@ use crate::telemetry::Telemetry;
 )]
 #[command(version, about, group(ArgGroup::new("console").args(["headless", "openxr"])))]
 struct Args {
-    /// Server address as HOST:PORT.
-    server: String,
+    /// Server address as HOST:PORT, or the name of a PC that --discover
+    /// lists.
+    #[arg(required_unless_present = "discover")]
+    server: Option<String>,
+    /// List the PCs that advertise KestrelVR on the local network, then
+    /// exit.
+    #[arg(long, conflicts_with = "server")]
+    discover: bool,
+    /// Look for PCs only on this network interface, such as wlan0.
+    #[arg(long, value_name = "NAME")]
+    mdns_interface: Option<String>,
     /// Present in the headset through the OpenXR runtime, with head and
     /// controller tracking, and print statistics every second.
     #[arg(long)]
@@ -146,18 +157,23 @@ fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let args = Args::parse();
-    let server = resolve(&args.server)?;
+    let keys = ClientKeys::open(&keys::default_dir()?)?;
+    let Some(server) = &args.server else {
+        return discover::list(args.mdns_interface.as_deref(), &keys);
+    };
+    let target = Target::resolve(server, args.mdns_interface.as_deref(), &keys)?;
     let (codecs, decoders) = decoders()?;
     let telemetry = Telemetry::new(args.stats_json.as_deref(), args.frames)?;
     if args.openxr {
-        return openxr::run(&args, server, codecs, decoders, telemetry);
+        return openxr::run(&args, &target, keys, codecs, decoders, telemetry);
     }
 
     let clock = XrClock::monotonic();
     let audio = args.audio();
     let mut config = client_config(
         &args,
-        server,
+        &target,
+        keys,
         Capabilities {
             codecs,
             fec: FecSet::REED_SOLOMON_GF16,
@@ -166,10 +182,10 @@ fn main() -> anyhow::Result<()> {
         },
         args.view_size,
         vec![72_000, 90_000, 120_000],
-    )?;
+    );
     config.device_name = Some("Desktop client".into());
     config.clock = clock.clone();
-    let mut client = connect(config, decoders)?;
+    let mut client = connect(config, &target, decoders)?;
     let _playing = play(audio, &mut client, clock.clone());
     let _microphone = args.microphone(&client, clock.clone());
     if args.headless {
@@ -185,19 +201,20 @@ fn main() -> anyhow::Result<()> {
             motion: args.motion,
             press_buttons: args.press_buttons,
         };
-        window::run(client, clock, scripts, telemetry, args.server)
+        window::run(client, clock, scripts, telemetry, target.entered)
     }
 }
 
 /// The connection settings every mode shares.
 fn client_config(
     args: &Args,
-    server: SocketAddr,
+    target: &Target,
+    keys: ClientKeys,
     capabilities: Capabilities,
     view_size: ViewSize,
     refresh_rates_millihertz: Vec<u32>,
-) -> anyhow::Result<ClientConfig> {
-    let keys = ClientKeys::open(&keys::default_dir()?)?;
+) -> ClientConfig {
+    let server = target.address;
     let mut config = ClientConfig::new(
         server,
         capabilities,
@@ -205,7 +222,8 @@ fn client_config(
         refresh_rates_millihertz,
         keys,
     );
-    config.server_address.clone_from(&args.server);
+    config.server_address.clone_from(&target.server_address);
+    config.server_key = target.key;
     config.pair = args.pair;
     // Keep trying until the user stops the client.
     config.reconnect_window = Duration::MAX;
@@ -217,17 +235,22 @@ fn client_config(
         config.udp_bind = SocketAddr::new(any, port);
     }
     config.advertised_udp_port = args.advertise_udp_port;
-    Ok(config)
+    config
 }
 
 /// Starts the client, telling the user how to pair if the server does not
 /// know this client.
-fn connect(config: ClientConfig, decoders: DecoderFactory) -> anyhow::Result<Client> {
+fn connect(
+    config: ClientConfig,
+    target: &Target,
+    decoders: DecoderFactory,
+) -> anyhow::Result<Client> {
     match Client::connect(config, decoders) {
         Ok(client) => Ok(client),
-        Err(kestrel_client::Error::Transport(kestrel_transport::Error::NotPaired { address })) => {
+        Err(kestrel_client::Error::Transport(kestrel_transport::Error::NotPaired { .. })) => {
+            let server = &target.entered;
             bail!(
-                "not paired with {address}; run `kestrel-client --pair {address}` and enter the \
+                "not paired with {server}; run `kestrel-client --pair {server}` and enter the \
                  code on the PC"
             )
         }
@@ -301,14 +324,4 @@ fn parse_view_size(text: &str) -> Result<ViewSize, String> {
         width: width.parse().map_err(|_| invalid())?,
         height: height.parse().map_err(|_| invalid())?,
     })
-}
-
-fn resolve(server: &str) -> anyhow::Result<SocketAddr> {
-    let mut addresses = server
-        .to_socket_addrs()
-        .with_context(|| format!("cannot resolve {server:?}; give the server as HOST:PORT"))?;
-    match addresses.next() {
-        Some(address) => Ok(address),
-        None => bail!("{server:?} resolves to no address"),
-    }
 }
