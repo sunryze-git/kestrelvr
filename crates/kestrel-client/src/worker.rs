@@ -416,3 +416,18 @@ fn xr_time_at(instant: Instant, now: Instant, xr_now: i64) -> i64 {
     let ago = now.saturating_duration_since(instant);
     xr_now.saturating_sub(i64::try_from(ago.as_nanos()).unwrap_or(i64::MAX))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stamps_against_one_clock_reading_keep_their_span() {
+        let start = Instant::now();
+        let end = start + Duration::from_micros(1500);
+        let now = end + Duration::from_millis(3);
+        let xr_now = 1_000_000_000;
+        assert_eq!(xr_time_at(start, now, xr_now), xr_now - 4_500_000);
+        assert_eq!(xr_time_at(end, now, xr_now), xr_now - 3_000_000);
+    }
+}
