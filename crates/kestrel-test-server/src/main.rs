@@ -12,9 +12,16 @@ use tracing_subscriber::EnvFilter;
 #[derive(Debug, Parser)]
 #[command(version, about)]
 struct Args {
-    /// TCP address to listen on; UDP uses a free port on the same IP.
+    /// TCP address to listen on. UDP binds the same IP.
     #[arg(long, default_value = "0.0.0.0:9870")]
     listen: SocketAddr,
+    /// UDP port to bind instead of a free one.
+    #[arg(long, value_name = "PORT", default_value_t = 0)]
+    udp_port: u16,
+    /// UDP port to name to headsets instead of the bound one, for port
+    /// forwarding or relays.
+    #[arg(long, value_name = "PORT")]
+    advertise_udp_port: Option<u16>,
     /// Per-eye picture size.
     #[arg(long, default_value = "1832x1920", value_parser = parse_size)]
     size: (u32, u32),
@@ -58,6 +65,8 @@ fn main() -> anyhow::Result<()> {
     (config.width, config.height) = args.size;
     config.refresh_millihertz = args.refresh * 1000;
     config.bitrate_bps = args.bitrate * 1_000_000;
+    config.udp_port = args.udp_port;
+    config.advertised_udp_port = args.advertise_udp_port;
     config.corrupt_frame = args.corrupt_frame;
     config.vibrate = args.vibrate;
     let mut server = TestServer::bind(config).context("cannot start the test server")?;

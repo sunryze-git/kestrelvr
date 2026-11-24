@@ -66,6 +66,8 @@ pub enum Error {
 #[non_exhaustive]
 pub struct Config {
     pub listen: SocketAddr,
+    /// UDP port to bind, or 0 for any free port.
+    pub udp_port: u16,
     /// UDP port named to clients that reach the server through a relay.
     pub advertised_udp_port: Option<u16>,
     /// Per-eye picture size. Even.
@@ -92,6 +94,7 @@ impl Config {
         Self {
             listen,
             keys,
+            udp_port: 0,
             advertised_udp_port: None,
             width: 1832,
             height: 1920,
@@ -167,6 +170,7 @@ impl TestServer {
         server_config.name = Some("kestrel-test-server".into());
         server_config.pairing_off_detail =
             "Pairing is off on this PC. Start kestrel-test-server with --pair.".into();
+        server_config.udp_port = config.udp_port;
         server_config.advertised_udp_port = config.advertised_udp_port;
         server_config.parity_ratio = config.parity_ratio;
         Ok(Self {

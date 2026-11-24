@@ -48,7 +48,7 @@ The client sends a left and a right controller with the buttons of the Oculus To
 
 A held trigger or grip reads 1.0. Holding a button or the trigger also sets its touch bit, and moving a thumbstick sets the thumbstick touch bit. The log says which controls are held whenever that changes, and names each vibration the server starts or stops.
 
-`kestrel-test-server` takes `--pair`, `--listen` (default `0.0.0.0:9870`), `--size` (default `1832x1920`), `--refresh` in Hz (90), `--bitrate` in Mbit/s per eye (30), `--corrupt-frame INDEX`, which sends that left-eye frame cut to 8 bytes, and `--vibrate`, which repeats a 4 s haptics pattern to a client that takes haptics: 200 ms at 160 Hz on the left, 200 ms at the headset's frequency on the right, the shortest vibration on the left, and 1 s on the right that a stop record ends after 300 ms. The content scrolls on its own and moves with the head pose the client sends. The left eye is tinted warm and the right eye cool.
+`kestrel-test-server` takes `--pair`, `--listen` (default `0.0.0.0:9870`), `--udp-port` and `--advertise-udp-port` as `kestrel-session` does, `--size` (default `1832x1920`), `--refresh` in Hz (90), `--bitrate` in Mbit/s per eye (30), `--corrupt-frame INDEX`, which sends that left-eye frame cut to 8 bytes, and `--vibrate`, which repeats a 4 s haptics pattern to a client that takes haptics: 200 ms at 160 Hz on the left, 200 ms at the headset's frequency on the right, the shortest vibration on the left, and 1 s on the right that a stop record ends after 300 ms. The content scrolls on its own and moves with the head pose the client sends. The left eye is tinted warm and the right eye cool.
 
 ## Core loop
 
