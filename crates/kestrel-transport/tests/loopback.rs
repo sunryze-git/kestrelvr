@@ -4,6 +4,9 @@
 mod common;
 
 use std::num::NonZeroI64;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use common::{Link, bitstream, metadata, settings, wait_for, wait_for_frame};
@@ -544,6 +547,37 @@ fn closing_either_side_ends_the_session() {
         session.client.send_input(&[]),
         Err(Error::SessionClosed)
     ));
+}
+
+#[test]
+fn dropping_the_client_waits_for_a_clock_read_to_finish() {
+    let link = Link::new(12, |_| {});
+    let reading = Arc::new(AtomicBool::new(false));
+    let (entered, clock_entered) = mpsc::sync_channel(1);
+    let mut config = link.client_config();
+    config.clock = XrClock::new({
+        let reading = Arc::clone(&reading);
+        move || {
+            reading.store(true, Ordering::SeqCst);
+            let _ = entered.try_send(());
+            // Stands in for a runtime call that is still running when the
+            // client is dropped.
+            thread::sleep(Duration::from_millis(100));
+            reading.store(false, Ordering::SeqCst);
+            monotonic_ns().cast_signed()
+        }
+    });
+    let session = common::start_session(&link.server, link.connect(config));
+    while clock_entered.try_recv().is_ok() {}
+    session
+        .server
+        .send_frame(Eye::Left, &metadata(0, true), &bitstream(1000, 0))
+        .expect("frame sent");
+    clock_entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the client reads the clock for the frame");
+    drop(session.client);
+    assert!(!reading.load(Ordering::SeqCst));
 }
 
 #[test]

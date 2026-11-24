@@ -8,6 +8,7 @@ use std::num::NonZeroI64;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use kestrel_proto::clock::ClockSync;
@@ -196,14 +197,16 @@ pub struct ClientReceivers {
     pub events: Receiver<ClientEvent>,
 }
 
-/// The connection to one server. Dropping it ends the session without
-/// waiting for the background threads, which stop within a poll interval or
-/// an unanswered connect attempt.
+/// The connection to one server. Dropping it ends the session and waits for
+/// the background threads, up to the 2 s link timeout if the server does not
+/// answer. The threads read [`ClientConfig::clock`], which may call into a
+/// library that process exit unloads, such as the OpenXR runtime.
 #[derive(Debug)]
 pub struct Client {
     core: Arc<ClientCore>,
     wake: Sender<()>,
     local_udp: SocketAddr,
+    threads: Vec<JoinHandle<()>>,
 }
 
 impl Client {
@@ -245,11 +248,11 @@ impl Client {
             keyframe_requested: [AtomicBool::new(false), AtomicBool::new(false)],
         });
         let (wake, woken) = mpsc::channel();
-        spawn("kestrel-client-control", {
+        let supervisor = spawn("kestrel-client-control", {
             let core = Arc::clone(&core);
             move || core.supervise(&woken)
         })?;
-        spawn("kestrel-client-udp", {
+        let receiver = spawn("kestrel-client-udp", {
             let core = Arc::clone(&core);
             move || core.receive_loop(&[left, right], audio)
         })?;
@@ -258,6 +261,7 @@ impl Client {
                 core,
                 wake,
                 local_udp,
+                threads: vec![supervisor, receiver],
             },
             ClientReceivers {
                 left: left_receiver,
@@ -388,6 +392,9 @@ impl Drop for Client {
                 .close(CloseReason::NORMAL, Some("the headset ended the session"));
         }
         let _ = self.wake.send(());
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
     }
 }
 
