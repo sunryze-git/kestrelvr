@@ -35,13 +35,17 @@ The desktop file's "Pair a Headset" action opens the pairing page. The applicati
 | Status | What the session does, the last error, and while a headset streams, its statistics: the median frame from commit to composited split into encode and send, network, decode, and wait and composite; each stage's median and 99th percentile; frame rate, bitrates, loss, parity and recovery counts. Then the listening address, pairing, the number of paired headsets, whether the headset microphone is on and the daemon's version | Pair a Headset, End Session | `kestrel status --watch`, `kestrel pair`, `kestrel disconnect` |
 | Pairing | Whether pairing is on, and each request that waits for its code | Start Pairing, Stop Pairing, a code entry and Reject for each request | `kestrel pair`, `kestrel pair stop`, `kestrel pair reject ID` |
 | Devices | The paired headsets with their pairing time and key, and which one streams | Copy Key, Unpair, after a confirmation | `kestrel devices`, `kestrel devices revoke DEVICE` |
-| Settings | Every setting the daemon has ([server.md](server.md#settings)), with `microphone` and `advertise` as switches under Privacy | Apply a new value with Enter or the apply button, Reset to Default, a switch for each privacy setting | `kestrel config set KEY VALUE`, `kestrel config reset KEY` |
+| Settings | Every setting the daemon has ([server.md](server.md#settings)), with `microphone` and `advertise` as switches under Privacy, and the default OpenXR runtime with the manifest that selects it | Apply a new value with Enter or the apply button, Reset to Default, a switch for each privacy setting, Make Default while KestrelVR is not the default runtime, Restore Previous while an earlier runtime is saved | `kestrel config set KEY VALUE`, `kestrel config reset KEY`, `kestrel runtime make-default`, `kestrel runtime restore` |
 
 The statistics come from the `Telemetry` property ([server.md](server.md#telemetry)) and change about once a second. Medians of different stages do not add up exactly, so each segment of the bar is the difference between two medians, and 0 when the later median is the smaller one.
 
 Pairing from the dashboard stays on for 5 minutes, as with `kestrel pair`, and turns off sooner when a headset pairs or when the dashboard closes. The daemon turns pairing off when the client that turned it on leaves the bus. A pairing request waits 2 minutes for its code.
 
-When a control fails, the daemon's error message appears as a toast at the bottom of the window. A call that gets no answer within 25 s fails with a message that says so.
+While KestrelVR is not the default OpenXR runtime ([server.md](server.md#runtime-switching)), a banner under the header bar says "Kestrel is currently not the default OpenXR runtime." with a Make Default button, on every page. The banner goes away once the daemon reports KestrelVR as the default, also when another program made the change.
+
+![The banner while another runtime is the default](images/dashboard-runtime-banner.png)
+
+When a control fails, the daemon's error message appears as a toast at the bottom of the window, wrapped over as many lines as it needs. A call that gets no answer within 25 s fails with a message that says so.
 
 Other states take the whole window:
 
@@ -59,7 +63,7 @@ With no headset paired, the status page says so and offers Pair a Headset, and s
 | Keys | Action |
 |---|---|
 | Alt+1 to Alt+4 | Status, Pairing, Devices, Settings |
-| Alt and the underlined letter | The page or button with that letter. Where several buttons share it, such as Reject on two requests, it moves the focus between them |
+| Alt and the underlined letter | The page or button with that letter, such as Alt+M for Make Default. Where several buttons share it, such as Reject on two requests, it moves the focus between them |
 | Ctrl+W | Close the window |
 | Ctrl+Q | Quit |
 
@@ -72,7 +76,7 @@ While the pairing page is open, the first pairing request to arrive takes the fo
 | File | Job |
 |---|---|
 | `bridge.rs` | The D-Bus connection: a worker thread runs zbus on a tokio runtime, waits for the daemon, mirrors its properties and runs the UI's commands. Events reach the GTK main loop over an `async-channel` that `glib::spawn_future_local` reads |
-| `window.rs` | The window, its states and the toasts |
+| `window.rs` | The window, its states, the runtime banner and the toasts |
 | `pages/` | One file per page |
 | `latency.rs` | The latency bar and its legend |
 | `format.rs` | The text the pages show, with its tests |
@@ -84,4 +88,5 @@ The crate links the system GTK, so it builds only where GTK 4 and libadwaita are
 
 - On KDE Plasma the dashboard looks like a GNOME app: libadwaita does not follow the Breeze style ([spikes/dashboard-toolkit.md](spikes/dashboard-toolkit.md)).
 - No screen reader has been run against it. The accessible names, descriptions, states and announcements were read from the AT-SPI tree with a script, and the keyboard was driven with `wtype`, in a headless sway session against `kestrel-server` on a private bus.
+- The runtime banner and the Settings controls were checked in the same kind of session against a daemon with temporary XDG directories: Alt+M on the banner with KestrelVR's manifest missing showed the error toast with its fix, with the manifest in place it made the link and the banner went away, and Alt+R put the earlier file back. Clicks did not reach the window in that session, so the banner's button was pressed through its keyboard shortcut only.
 - The screenshots come from that session, so they show libadwaita's defaults rather than the desktop's accent colour and fonts settings.
