@@ -1380,6 +1380,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "kestrel-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "futures-util",
+ "kestrel-dbus",
+ "serde",
+ "serde_json",
+ "tokio",
+ "zbus",
+]
+
+[[package]]
 name = "kestrel-client"
 version = "0.1.0"
 dependencies = [
