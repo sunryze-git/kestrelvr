@@ -11,13 +11,14 @@ publish.workspace = true
 # The OpenXR frame sink and pose source, with a Vulkan renderer. The OpenXR
 # loader and Vulkan are loaded at run time, so this needs no native libraries
 # to build.
-openxr = ["dep:ash", "dep:openxr"]
+openxr = ["dep:ash", "dep:nix", "dep:openxr"]
 
 [dependencies]
 ash = { workspace = true, optional = true }
 kestrel-decode.workspace = true
 kestrel-proto.workspace = true
 kestrel-transport.workspace = true
+nix = { workspace = true, optional = true, features = ["fs"] }
 openxr = { workspace = true, optional = true }
 thiserror.workspace = true
 tracing.workspace = true
@@ -25,6 +26,10 @@ tracing.workspace = true
 [dev-dependencies]
 kestrel-netsim.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+kestrel-decode = { workspace = true, features = ["v4l2"] }
+nix = { workspace = true, features = ["ioctl", "mman"] }
 
 [lints]
 workspace = true

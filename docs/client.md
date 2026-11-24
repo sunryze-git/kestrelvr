@@ -75,10 +75,18 @@ The `openxr` feature of `kestrel-client` adds the `xr` module, which `kestrel-cl
 
 `xr::Headset::new` loads `libopenxr_loader.so.1`, creates an instance and a Vulkan session on the runtime's GPU and reports what the client sends in `Hello`: the recommended view size, the display refresh rates from `XR_FB_display_refresh_rate` (empty where the runtime lacks it), the tracking it supports and the runtime's clock. It requires `XR_KHR_vulkan_enable2` and `XR_KHR_convert_timespec_time`. Tracking uses the `STAGE` reference space where the runtime has one, else `LOCAL`.
 
-- `XrSink` is the `FrameSink`. `wait_frame` handles session events, calls `xrWaitFrame` and `xrBeginFrame`, and returns the predicted display time. `present` uploads each eye's decoded picture, draws it into that eye's swapchain and calls `xrEndFrame` with a projection layer that carries the pose and field of view from the frame metadata, so the runtime reprojects to the latest head pose. It ends the frame without layers when the runtime asks not to render, when an eye has no picture yet, or when the metadata's pose or field of view is not usable (a non-finite position, an orientation whose length is not within 0.01 of 1, or field of view angles that are out of range or not ordered). The session ending, from the runtime or a lost instance, makes `wait_frame` return `xr::Error::SessionEnded`; with `--openxr` and no `--frames`, the client exits normally then.
+- `XrSink` is the `FrameSink`. `wait_frame` handles session events, calls `xrWaitFrame` and `xrBeginFrame`, and returns the predicted display time. `present` draws each eye's decoded picture into that eye's swapchain and calls `xrEndFrame` with a projection layer that carries the pose and field of view from the frame metadata, so the runtime reprojects to the latest head pose. It ends the frame without layers when the runtime asks not to render, when an eye has no picture yet, or when the metadata's pose or field of view is not usable (a non-finite position, an orientation whose length is not within 0.01 of 1, or field of view angles that are out of range or not ordered). The session ending, from the runtime or a lost instance, makes `wait_frame` return `xr::Error::SessionEnded`; with `--openxr` and no `--frames`, the client exits normally then.
 - `XrPoses` is the `PoseSource`. It locates the head, and the grip and aim poses of both controllers, with their velocities and the Oculus Touch buttons, triggers and thumbsticks, at the predicted display time.
 
 Only 8-bit RGBA and BGRA swapchain formats are supported.
+
+The renderer samples each picture as a `G8_B8R8_2PLANE_420_UNORM` image through a `VkSamplerYcbcrConversion` with BT.709 full range ([encode.md](encode.md#colour)), and draws both eyes in one submission that it waits for. Pictures in system memory, from the `ffmpeg` decoder, are copied into an image of its own through a staging buffer. Pictures in dmabufs, from the `v4l2` decoder, are sampled where the decoder wrote them:
+
+- The device enables `VK_KHR_external_memory_fd`, `VK_EXT_external_memory_dma_buf`, `VK_EXT_image_drm_format_modifier` and `VK_EXT_queue_family_foreign` when the GPU has all four. Without them, a dmabuf frame fails the draw with an error that names them.
+- The first frame in a buffer imports it: an image with `VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT`, the frame's modifier and the offset and stride of both planes, bound to memory imported from a duplicate of the dmabuf's fd. Later frames in the same buffer reuse the image, so steady state allocates nothing. A buffer is known by the inode of its dmabuf, which every frame's fd shares. Images no frame has used for 120 draws are destroyed.
+- Each draw acquires the image from `VK_QUEUE_FAMILY_FOREIGN_EXT` into `SHADER_READ_ONLY_OPTIMAL` and releases it back in `GENERAL` after sampling, in the same command buffer.
+- The core loop keeps a frame until a newer frame of that eye has been presented, and every draw has finished on the GPU when `present` returns, so a buffer goes back to the decoder only after the GPU has finished sampling it.
+- The chroma position and filter of the conversion must be supported both in optimal tiling and with `DRM_FORMAT_MOD_LINEAR`, which the `v4l2` decoder outputs. The midpoint is used where both support it.
 
 `kestrel-client-linux` has an `ffmpeg` feature, on by default, for the libavcodec software decoder. Without it, the binary has no video decoder and exits with an error at start. `cargo xtask frame-build` builds `kestrel-client` without it for the Steam Frame ([frame.md](frame.md)).
 
@@ -87,6 +95,14 @@ Only 8-bit RGBA and BGRA swapchain formats are supported.
 ```sh
 nix develop --command cargo nextest run -p kestrel-client-linux --run-ignored only -E 'binary(openxr)'
 ```
+
+The renderer's GPU tests in `crates/kestrel-client/src/xr/renderer.rs` are ignored by default. `draws_nv12_pictures_as_bt709_colour` draws a CPU picture of four flat colours into each swapchain format and checks the colours. `samples_nv12_dmabufs_in_place` draws the same picture from host memory exported as a dmabuf, laid out with padded rows and chroma after padding as Iris writes it, checks that two frames in one buffer share one import, and that the import is destroyed after 120 draws without it. On the desktop:
+
+```sh
+nix develop --command cargo nextest run -p kestrel-client --features openxr --run-ignored only -E 'not test(v4l2)'
+```
+
+Both pass on RADV with the Khronos validation layer and synchronization validation reporting nothing.
 
 ## Desktop window
 
