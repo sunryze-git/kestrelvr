@@ -73,9 +73,9 @@ struct Args {
     /// The session's `--pacing`.
     #[arg(long)]
     pacing: Option<f32>,
-    /// Start the session with `--adaptive-bitrate`.
-    #[arg(long)]
-    adaptive_bitrate: bool,
+    /// The session's `--bitrate-mode`.
+    #[arg(long, value_name = "MODE", value_parser = ["adaptive", "fixed"])]
+    bitrate_mode: Option<String>,
     /// The session's `--min-parity`.
     #[arg(long)]
     min_parity: Option<f32>,
@@ -112,8 +112,8 @@ impl Args {
         if self.pad_frames {
             flags.push("--pad-frames".to_owned());
         }
-        if self.adaptive_bitrate {
-            flags.push("--adaptive-bitrate".to_owned());
+        if let Some(mode) = &self.bitrate_mode {
+            flags.extend(["--bitrate-mode".to_owned(), mode.clone()]);
         }
         for (flag, value) in [
             ("--pacing", self.pacing),

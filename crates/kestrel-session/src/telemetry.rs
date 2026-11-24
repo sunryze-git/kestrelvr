@@ -253,8 +253,8 @@ impl Telemetry {
 
 /// Logs the congestion controller's state: `bitrate_bps`, each eye's mean
 /// encoder bitrate over the window, the send rate it allows, the rate the client received,
-/// the loss, the parity ratio, and how often the delay gradient has lowered
-/// the rate.
+/// the loss, the parity ratio, how often the delay gradient has lowered
+/// the rate, and which signals lowered it how often.
 #[expect(
     clippy::cast_precision_loss,
     reason = "bitrates are far below 2^52 bit/s"
@@ -272,6 +272,10 @@ pub fn log_rate(session: &ServerSession, bitrate_bps: Option<u64>) {
         loss_percent = %state.map_or_else(none, |state| format!("{:.2}", state.loss * 100.0)),
         parity = format_args!("{:.3}", session.parity_ratio()),
         decreases = state.map_or(0, |state| state.decreases),
+        causes = %state.map_or_else(none, |state| {
+            let causes = state.causes;
+            format!("trend:{},queue:{},loss:{}", causes.trend, causes.queue, causes.loss)
+        }),
         "stream rate, each eye's encoder bitrate"
     );
 }

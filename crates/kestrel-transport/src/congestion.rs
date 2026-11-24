@@ -11,7 +11,13 @@
 //! receives; a flat one lets the rate grow by 8% a second. A queue that
 //! filled faster than the line could show stays full with a flat delay, so
 //! a one-way delay more than [`QUEUE_LIMIT_US`] above the least of the last
-//! 10 s counts as overuse too, as does loss above 10%.
+//! 10 s for [`QUEUE_PERSIST_US`] counts as overuse too, as does loss above
+//! 10%.
+//!
+//! When the app gives the server less to send than the rate allows, the
+//! received rate shows only what was sent. It is then scaled up by the share
+//! of the rate the server used, so a light stream is cut from its rate, not
+//! from what it sent, and can grow back to the most.
 
 use std::collections::VecDeque;
 
@@ -53,10 +59,18 @@ const THRESHOLD_MAX_STEP_MS: f64 = 100.0;
 /// How long the trend must stay above the threshold to count as overuse.
 const OVERUSE_TIME_MS: f64 = 10.0;
 
-/// Queueing delay that counts as overuse whatever the trend. A frame paced
-/// over a quarter of the frame interval at the link's rate queues for up to
-/// three quarters of that interval, 8.3 ms at 90 Hz.
-const QUEUE_LIMIT_US: i64 = 15_000;
+/// Queueing delay that counts as overuse whatever the trend, once it has
+/// lasted [`QUEUE_PERSIST_US`]. A frame paced over a quarter of the frame
+/// interval at the link's rate queues for up to three quarters of that
+/// interval, 8.3 ms at 90 Hz.
+const QUEUE_LIMIT_US: i64 = 10_000;
+
+/// How long the queueing delay must stay above [`QUEUE_LIMIT_US`]. On the
+/// Steam Frame's Wi-Fi, which carried the full rate, the delay rose above the
+/// limit 174 times in 8 minutes, by up to 59 ms, and stayed above it this
+/// long 3 times (results/phase2-adaptive-bitrate.md). A queue the send rate
+/// fills stays.
+const QUEUE_PERSIST_US: i64 = 70_000;
 
 /// The least one-way delay is kept per bucket of this length, over
 /// [`BASE_BUCKETS`] buckets, so that clock drift between the two sides ages
@@ -116,6 +130,20 @@ pub struct CongestionState {
     pub loss: f64,
     /// Times the delay gradient lowered the rate.
     pub decreases: u64,
+    /// Which signals lowered the rate, and how often.
+    pub causes: CutCauses,
+}
+
+/// Times each signal called for a lower send rate that was applied. A
+/// decrease that both delay signals called for counts for each.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CutCauses {
+    /// The trend of the delay gradient rose past its threshold.
+    pub trend: u64,
+    /// The one-way delay stayed more than [`QUEUE_LIMIT_US`] above its least.
+    pub queue: u64,
+    /// Loss above [`LOSS_HIGH`].
+    pub loss: u64,
 }
 
 /// Send history, delay gradient and loss of one connection.
@@ -164,7 +192,7 @@ impl Congestion {
             };
             let send = self.send_clock.unwrap(datagram.send_us);
             let arrival = self.arrival_clock.unwrap(sample.time_us);
-            self.received.push(arrival, datagram.bytes_through);
+            self.received.push(arrival, send, datagram.bytes_through);
             self.base_delay.push(arrival, arrival - send);
             if let Some(delta) = self.groups.push(send, arrival, datagram.burst) {
                 self.trendline
@@ -185,10 +213,15 @@ impl Congestion {
     /// Moves the send rate on from what the feedback so far shows, within
     /// `bounds` in bit/s, and returns it.
     pub(crate) fn update(&mut self, now_ns: u64, bounds: (f64, f64)) -> f64 {
-        let received = self.received.rate(1.0 - self.loss(now_ns));
-        let delay = self
-            .delay_rate
-            .update(self.trendline.verdict.take(), received, now_ns, bounds);
+        let throughput = self.received.throughput(1.0 - self.loss(now_ns));
+        let overuse = std::mem::take(&mut self.trendline.overuse);
+        let delay = self.delay_rate.update(
+            self.trendline.verdict.take(),
+            overuse,
+            throughput,
+            now_ns,
+            bounds,
+        );
         let loss = self.loss_rate.update(self.loss(now_ns), now_ns, bounds);
         delay.min(loss)
     }
@@ -204,9 +237,16 @@ impl Congestion {
         let bps = |rate: f64| rate as u64;
         Some(CongestionState {
             target_bps: bps(self.target_bps()?),
-            received_bps: self.received.rate(1.0 - self.loss(now_ns)).map(bps),
+            received_bps: self
+                .received
+                .throughput(1.0 - self.loss(now_ns))
+                .map(|throughput| bps(throughput.received)),
             loss: self.loss(now_ns),
             decreases: self.delay_rate.decreases,
+            causes: CutCauses {
+                loss: self.loss_rate.decreases,
+                ..self.delay_rate.causes
+            },
         })
     }
 }
@@ -360,6 +400,18 @@ struct Trendline {
     /// What the deltas since the rate last moved say: overuse if any of
     /// them showed it, else the latest verdict.
     verdict: Option<Usage>,
+    /// The signals that showed overuse since the rate last moved.
+    overuse: Overuse,
+    /// Arrival of the first group of the current run of groups whose
+    /// queueing delay is above [`QUEUE_LIMIT_US`].
+    queue_above_since_us: Option<i64>,
+}
+
+/// Which delay signals showed overuse.
+#[derive(Debug, Clone, Copy, Default)]
+struct Overuse {
+    trend: bool,
+    queue: bool,
 }
 
 impl Trendline {
@@ -377,12 +429,14 @@ impl Trendline {
             overuse_count: 0,
             usage: Usage::Normal,
             verdict: None,
+            overuse: Overuse::default(),
+            queue_above_since_us: None,
         }
     }
 
-    /// Takes the next group's delta and its queueing delay. A queue above
-    /// [`QUEUE_LIMIT_US`] is overuse unless it shrank since the group before,
-    /// as it does after a keyframe.
+    /// Takes the next group's delta and its queueing delay. A queue that
+    /// stayed above [`QUEUE_LIMIT_US`] for [`QUEUE_PERSIST_US`] is overuse
+    /// unless it shrank since the group before.
     #[allow(clippy::cast_precision_loss)]
     fn update(&mut self, delta: &Delta, queue_us: i64) {
         let ms = |us: i64| us as f64 / 1000.0;
@@ -402,8 +456,14 @@ impl Trendline {
         };
         self.detect(trend, ms(delta.send_us), now_ms);
         let draining = delta.arrival_us < delta.send_us;
-        if queue_us > QUEUE_LIMIT_US && !draining {
+        self.queue_above_since_us =
+            (queue_us > QUEUE_LIMIT_US).then(|| self.queue_above_since_us.unwrap_or(delta.at_us));
+        let queue_persists = self
+            .queue_above_since_us
+            .is_some_and(|since| delta.at_us - since >= QUEUE_PERSIST_US);
+        if queue_persists && !draining {
             self.usage = Usage::Overusing;
+            self.overuse.queue = true;
         }
         if self.verdict != Some(Usage::Overusing) {
             self.verdict = Some(self.usage);
@@ -428,6 +488,7 @@ impl Trendline {
                 self.overuse_ms = Some(0.0);
                 self.overuse_count = 0;
                 self.usage = Usage::Overusing;
+                self.overuse.trend = true;
             }
         } else if modified < -self.threshold {
             self.overuse_ms = None;
@@ -505,41 +566,82 @@ fn slope(points: &VecDeque<(f64, f64)>) -> Option<f64> {
     (denominator != 0.0).then(|| numerator / denominator)
 }
 
-/// The rate the client receives media at, from the receive samples of the
-/// last [`RECEIVED_WINDOW_US`].
+/// The rates the server sent and the client received media at, from the
+/// receive samples of the last [`RECEIVED_WINDOW_US`].
 #[derive(Debug, Default)]
 struct ReceivedRate {
-    /// Arrival and bytes sent through the sampled datagram.
-    samples: VecDeque<(i64, u64)>,
+    samples: VecDeque<Sample>,
+}
+
+/// A sampled datagram's arrival and send time, and the bytes sent up to and
+/// including it.
+#[derive(Debug, Clone, Copy)]
+struct Sample {
+    arrival: i64,
+    send: i64,
+    bytes_through: u64,
+}
+
+/// What the server sent and the client received over the same datagrams, in
+/// bit/s.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Throughput {
+    sent: f64,
+    received: f64,
+}
+
+impl Throughput {
+    /// The received rate as if the server had sent at `target`. A server
+    /// that sent less than `target` allows, because the app gave it less,
+    /// says nothing of the path above what it sent, so the received rate is
+    /// scaled up by the share of `target` it used.
+    fn at(self, target: f64) -> f64 {
+        let used = (self.sent / target).min(1.0);
+        if used > 0.0 {
+            self.received / used
+        } else {
+            target
+        }
+    }
 }
 
 impl ReceivedRate {
-    fn push(&mut self, arrival: i64, bytes_through: u64) {
-        if self
-            .samples
-            .back()
-            .is_some_and(|(last, bytes)| arrival < *last || bytes_through < *bytes)
-        {
+    fn push(&mut self, arrival: i64, send: i64, bytes_through: u64) {
+        if self.samples.back().is_some_and(|last| {
+            arrival < last.arrival || send < last.send || bytes_through < last.bytes_through
+        }) {
             return;
         }
-        self.samples.push_back((arrival, bytes_through));
+        self.samples.push_back(Sample {
+            arrival,
+            send,
+            bytes_through,
+        });
         while self
             .samples
             .front()
-            .is_some_and(|(first, _)| arrival - first > RECEIVED_WINDOW_US)
+            .is_some_and(|first| arrival - first.arrival > RECEIVED_WINDOW_US)
         {
             self.samples.pop_front();
         }
     }
 
-    /// Bits per second, scaled by the share of datagrams that arrived.
+    /// The received rate is scaled by `delivered`, the share of datagrams
+    /// that arrived.
     #[allow(clippy::cast_precision_loss)]
-    fn rate(&self, delivered: f64) -> Option<f64> {
-        let (first, first_bytes) = self.samples.front()?;
-        let (last, last_bytes) = self.samples.back()?;
-        let span_us = last - first;
-        (span_us >= RECEIVED_WINDOW_US / 5)
-            .then(|| (last_bytes - first_bytes) as f64 * 8.0 * 1e6 / span_us as f64 * delivered)
+    fn throughput(&self, delivered: f64) -> Option<Throughput> {
+        let first = self.samples.front()?;
+        let last = self.samples.back()?;
+        let arrival_us = last.arrival - first.arrival;
+        let send_us = last.send - first.send;
+        if arrival_us < RECEIVED_WINDOW_US / 5 || send_us <= 0 {
+            return None;
+        }
+        let bits = (last.bytes_through - first.bytes_through) as f64 * 8.0;
+        Some(Throughput {
+            sent: bits * 1e6 / send_us as f64,
+            received: bits * 1e6 / arrival_us as f64 * delivered,
+        })
     }
 }
 
@@ -615,6 +717,7 @@ struct DelayRate {
     updated_ns: Option<u64>,
     decreased_ns: Option<u64>,
     decreases: u64,
+    causes: CutCauses,
 }
 
 impl Default for DelayRate {
@@ -625,18 +728,21 @@ impl Default for DelayRate {
             updated_ns: None,
             decreased_ns: None,
             decreases: 0,
+            causes: CutCauses::default(),
         }
     }
 }
 
 impl DelayRate {
     /// Moves the rate on, taking `usage` as the verdict of deltas that
-    /// arrived since the last update, if any did.
+    /// arrived since the last update, if any did, and `overuse` as the
+    /// signals that showed overuse in them.
     #[allow(clippy::cast_precision_loss)]
     fn update(
         &mut self,
         usage: Option<Usage>,
-        received: Option<f64>,
+        overuse: Overuse,
+        throughput: Option<Throughput>,
         now_ns: u64,
         (least, most): (f64, f64),
     ) -> f64 {
@@ -651,6 +757,7 @@ impl DelayRate {
             .updated_ns
             .map_or(0.0, |at| now_ns.saturating_sub(at) as f64 / 1e9)
             .min(1.0);
+        let received = throughput.map(|throughput| throughput.at(current));
         let next = match (self.state, received) {
             (RateState::Increase, Some(received)) => {
                 let grown = current * INCREASE_PER_SECOND.powf(elapsed_s);
@@ -666,6 +773,8 @@ impl DelayRate {
                     Some(received) if due => {
                         self.decreased_ns = Some(now_ns);
                         self.decreases += 1;
+                        self.causes.trend += u64::from(overuse.trend);
+                        self.causes.queue += u64::from(overuse.queue);
                         (received * DECREASE_FACTOR).min(current)
                     }
                     _ => current,
@@ -686,6 +795,7 @@ impl DelayRate {
 struct LossRate {
     target: Option<f64>,
     updated_ns: Option<u64>,
+    decreases: u64,
 }
 
 impl LossRate {
@@ -697,6 +807,7 @@ impl LossRate {
         let next = if due {
             self.updated_ns = Some(now_ns);
             if loss > LOSS_HIGH {
+                self.decreases += 1;
                 current * (1.0 - 0.5 * loss)
             } else if loss < LOSS_LOW {
                 current * LOSS_GROWTH
@@ -720,6 +831,18 @@ mod tests {
     const FRAME_US: i64 = 11_111;
     const DATAGRAM: usize = 1242;
     const BOUNDS: (f64, f64) = (20e6, 150e6);
+    const TREND: Overuse = Overuse {
+        trend: true,
+        queue: false,
+    };
+
+    /// A server that sends all the rate allows, of which `received` arrives.
+    fn busy(received: f64) -> Throughput {
+        Throughput {
+            sent: BOUNDS.1,
+            received,
+        }
+    }
 
     /// A server at the controller's rate, both eyes paced over a quarter of
     /// the frame interval, through a drop-tail link to a client that
@@ -885,28 +1008,124 @@ mod tests {
     }
 
     #[test]
+    fn a_queue_is_overuse_only_once_it_stays() {
+        let flat = |trendline: &mut Trendline, group: i64, queue_us: i64| {
+            trendline.update(
+                &Delta {
+                    send_us: 11_000,
+                    arrival_us: 11_000,
+                    at_us: group * 11_000,
+                    delay_us: 2_000 + queue_us,
+                },
+                queue_us,
+            );
+            trendline.overuse.queue
+        };
+        let mut trendline = Trendline::new();
+        for group in 0..20 {
+            assert!(!flat(&mut trendline, group, 1_000));
+        }
+        // Wi-Fi holds a group back for 30 ms, then delivers the rest.
+        assert!(!flat(&mut trendline, 20, 30_000));
+        for group in 21..40 {
+            assert!(!flat(&mut trendline, group, 1_000));
+        }
+        // A full queue stays.
+        let mut first = None;
+        for group in 40..80 {
+            if flat(&mut trendline, group, 20_000) {
+                first.get_or_insert(group);
+            }
+        }
+        let after_us = (first.expect("overuse") - 40) * 11_000;
+        assert!((QUEUE_PERSIST_US..QUEUE_PERSIST_US + 11_000).contains(&after_us));
+    }
+
+    #[test]
     fn overuse_drops_to_85_percent_of_the_received_rate_once_per_interval() {
         let mut rate = DelayRate::default();
         // The rate starts at the most and does not fall to 1.5 times what
         // arrives, but grows no further.
         assert_eq!(
-            rate.update(Some(Usage::Normal), Some(90e6), 0, BOUNDS),
+            rate.update(
+                Some(Usage::Normal),
+                Overuse::default(),
+                Some(busy(90e6)),
+                0,
+                BOUNDS
+            ),
             150e6
         );
-        let decreased = rate.update(Some(Usage::Overusing), Some(90e6), 1_000_000, BOUNDS);
+        let decreased = rate.update(
+            Some(Usage::Overusing),
+            TREND,
+            Some(busy(90e6)),
+            1_000_000,
+            BOUNDS,
+        );
         assert!((decreased - 76.5e6).abs() < 1.0);
-        let again = rate.update(Some(Usage::Overusing), Some(70e6), 100_000_000, BOUNDS);
+        let again = rate.update(
+            Some(Usage::Overusing),
+            TREND,
+            Some(busy(70e6)),
+            100_000_000,
+            BOUNDS,
+        );
         assert_eq!(again, decreased);
         // Without new deltas the overuse is not applied again.
         assert_eq!(
-            rate.update(None, Some(60e6), 400_000_000, BOUNDS),
+            rate.update(
+                None,
+                Overuse::default(),
+                Some(busy(60e6)),
+                400_000_000,
+                BOUNDS
+            ),
             decreased
         );
         assert_eq!(rate.decreases, 1);
-        let grown = rate.update(Some(Usage::Normal), Some(76e6), 1_400_000_000, BOUNDS);
+        assert_eq!(rate.causes.trend, 1);
+        let grown = rate.update(
+            Some(Usage::Normal),
+            Overuse::default(),
+            Some(busy(76e6)),
+            1_400_000_000,
+            BOUNDS,
+        );
         assert!((grown - decreased * 1.08).abs() < 1.0);
-        let capped = rate.update(Some(Usage::Normal), Some(40e6), 2_400_000_000, BOUNDS);
+        let capped = rate.update(
+            Some(Usage::Normal),
+            Overuse::default(),
+            Some(busy(40e6)),
+            2_400_000_000,
+            BOUNDS,
+        );
         assert_eq!(capped, grown);
+    }
+
+    #[test]
+    fn a_light_stream_is_cut_from_its_rate_and_grows_back_to_the_most() {
+        let light = Some(Throughput {
+            sent: 4e6,
+            received: 4e6,
+        });
+        let mut rate = DelayRate::default();
+        rate.update(Some(Usage::Normal), Overuse::default(), light, 0, BOUNDS);
+        let decreased = rate.update(Some(Usage::Overusing), TREND, light, 1_000_000, BOUNDS);
+        assert!((decreased - 0.85 * BOUNDS.1).abs() < 1.0, "{decreased}");
+        let mut at_ns = 1_000_000;
+        let mut grown = decreased;
+        while at_ns < 4_000_000_000 {
+            at_ns += 100_000_000;
+            grown = rate.update(
+                Some(Usage::Normal),
+                Overuse::default(),
+                light,
+                at_ns,
+                BOUNDS,
+            );
+        }
+        assert_eq!(grown, BOUNDS.1);
     }
 
     #[test]

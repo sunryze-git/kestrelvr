@@ -12,7 +12,7 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use kestrel_proto::control::{
     AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, Hello, Settings, TrackingSet,
 };
@@ -79,16 +79,15 @@ struct Args {
     /// game content fills it, for transport tests with light content.
     #[arg(long, env = "KESTREL_PAD_FRAMES")]
     pad_frames: bool,
-    /// Each eye's bitrate in Mbit/s, or with --adaptive-bitrate the most
-    /// the congestion controller allows.
+    /// Each eye's bitrate in Mbit/s in fixed mode, or the most the
+    /// congestion controller allows in adaptive mode.
     #[arg(long, env = "KESTREL_BITRATE", default_value_t = BITRATE_MBPS)]
     bitrate: u32,
-    /// Follow the congestion controller's bitrate instead of keeping it
-    /// fixed.
-    #[arg(long, env = "KESTREL_ADAPTIVE_BITRATE")]
-    adaptive_bitrate: bool,
-    /// Each eye's least bitrate in Mbit/s with --adaptive-bitrate
-    /// [default: 10].
+    /// Whether each eye's bitrate follows the congestion controller or
+    /// stays at --bitrate.
+    #[arg(long, env = "KESTREL_BITRATE_MODE", value_enum, default_value_t = RateMode::Adaptive)]
+    bitrate_mode: RateMode,
+    /// Each eye's least bitrate in Mbit/s in adaptive mode [default: 10].
     #[arg(long, env = "KESTREL_MIN_BITRATE")]
     min_bitrate: Option<u32>,
     /// Share of the frame interval, 0 to 1, over which a frame of the
@@ -106,6 +105,13 @@ struct Args {
     max_parity: Option<f32>,
 }
 
+/// `--bitrate-mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum RateMode {
+    Adaptive,
+    Fixed,
+}
+
 /// Command line settings the stream uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamOptions {
@@ -121,7 +127,7 @@ impl Default for StreamOptions {
         Self {
             pad_frames: false,
             bitrate_bps: u64::from(BITRATE_MBPS) * 1_000_000,
-            bitrate_mode: BitrateMode::Fixed,
+            bitrate_mode: BitrateMode::Adaptive,
         }
     }
 }
@@ -153,10 +159,9 @@ pub fn bind(audio: AudioSet) -> Result<(Listening, StreamOptions)> {
         StreamOptions {
             pad_frames: args.pad_frames,
             bitrate_bps: u64::from(args.bitrate) * 1_000_000,
-            bitrate_mode: if args.adaptive_bitrate {
-                BitrateMode::Adaptive
-            } else {
-                BitrateMode::Fixed
+            bitrate_mode: match args.bitrate_mode {
+                RateMode::Adaptive => BitrateMode::Adaptive,
+                RateMode::Fixed => BitrateMode::Fixed,
             },
         },
     ))
@@ -1086,7 +1091,7 @@ mod tests {
                 }),
                 refresh_millihertz: Some(90_000),
                 bitrate_bps: Some(50_000_000),
-                bitrate_mode: Some(BitrateMode::Fixed),
+                bitrate_mode: Some(BitrateMode::Adaptive),
             }
         );
     }
