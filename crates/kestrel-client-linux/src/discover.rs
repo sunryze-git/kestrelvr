@@ -52,8 +52,13 @@ impl Target {
                 key: None,
             });
         }
+        let known: Vec<_> = keys
+            .servers()?
+            .iter()
+            .map(|server| server.public_key.fingerprint())
+            .collect();
         let found = browser(interface)?
-            .find(server, FIND_TIMEOUT)
+            .find(server, &known, FIND_TIMEOUT)
             .with_context(|| {
                 format!(
                     "no PC named {server:?} answered on the network within {} s; check that \
@@ -75,11 +80,20 @@ impl Target {
             .address()
             .with_context(|| format!("{server} advertised no address"))?;
         tracing::info!("found {} at {address}", found.instance);
+        let key = found.paired_key(keys)?;
+        if key.is_none() {
+            println!(
+                "Found {} at {address} with key fingerprint {}. Any PC can advertise a name; \
+                 check that `kestrel status` on the PC shows this fingerprint before entering \
+                 the code.",
+                found.instance, found.advertisement.fingerprint
+            );
+        }
         Ok(Self {
             entered: server.to_owned(),
             address,
             server_address: address.to_string(),
-            key: found.paired_key(keys)?,
+            key,
         })
     }
 }

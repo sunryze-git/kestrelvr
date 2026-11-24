@@ -12,7 +12,9 @@ use std::net::{IpAddr, SocketAddr, SocketAddrV6};
 use std::time::{Duration, Instant};
 
 use kestrel_proto::PROTOCOL_MAJOR;
-use kestrel_proto::discovery::{Advertisement, MAX_INSTANCE_NAME_BYTES, SERVICE_TYPE, printable};
+use kestrel_proto::discovery::{
+    Advertisement, Fingerprint, MAX_INSTANCE_NAME_BYTES, SERVICE_TYPE, printable,
+};
 use kestrel_transport::keys::KeyStoreError;
 use kestrel_transport::{ClientKeys, PublicKey};
 use mdns_sd::{IfKind, ResolvedService, ScopedIp, ServiceDaemon, ServiceEvent};
@@ -23,6 +25,10 @@ pub const MDNS_PORT: u16 = 5353;
 /// Most servers [`Browser::collect`] keeps, so that a host that floods the
 /// network with advertisements cannot exhaust memory.
 pub const MAX_SERVERS: usize = 64;
+
+/// How long [`Browser::find`] waits for a server with a known key after a
+/// server with the name but an unknown key answered.
+const KNOWN_KEY_GRACE: Duration = Duration::from_secs(1);
 
 /// A server that advertised itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,17 +246,37 @@ impl Browser {
         servers
     }
 
-    /// The first server named `name` ([`DiscoveredServer::is_named`]) to
-    /// answer within `timeout`.
+    /// A server named `name` ([`DiscoveredServer::is_named`]) that answers
+    /// within `timeout`. Any host can advertise any name, so a server whose
+    /// fingerprint is in `known` wins: after a server with an unknown
+    /// fingerprint answers, `find` waits up to 1 s more for one with a known
+    /// fingerprint. With `known` empty it returns the first to answer.
     #[must_use]
-    pub fn find(&self, name: &str, timeout: Duration) -> Option<DiscoveredServer> {
-        let deadline = Instant::now() + timeout;
+    pub fn find(
+        &self,
+        name: &str,
+        known: &[Fingerprint],
+        timeout: Duration,
+    ) -> Option<DiscoveredServer> {
+        let mut deadline = Instant::now() + timeout;
+        let mut unknown = None;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            if let DiscoveryEvent::Found(server) = self.next_event(left)?
-                && server.is_named(name)
-            {
+            let Some(event) = self.next_event(left) else {
+                return unknown;
+            };
+            let DiscoveryEvent::Found(server) = event else {
+                continue;
+            };
+            if !server.is_named(name) {
+                continue;
+            }
+            if known.is_empty() || known.contains(&server.advertisement.fingerprint) {
                 return Some(server);
+            }
+            if unknown.is_none() {
+                deadline = deadline.min(Instant::now() + KNOWN_KEY_GRACE);
+                unknown = Some(server);
             }
         }
     }

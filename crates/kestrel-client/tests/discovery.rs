@@ -20,9 +20,23 @@ fn free_udp_port() -> u16 {
 }
 
 fn advertise(responder: &ServiceDaemon, advertisement: &Advertisement, port: u16) -> String {
+    advertise_as(
+        responder,
+        advertisement.instance_name(),
+        advertisement,
+        port,
+    )
+}
+
+fn advertise_as(
+    responder: &ServiceDaemon,
+    instance: &str,
+    advertisement: &Advertisement,
+    port: u16,
+) -> String {
     let mut service = ServiceInfo::new(
         SERVICE_TYPE,
-        advertisement.instance_name(),
+        instance,
         &advertisement.host_name(),
         IpAddr::from(Ipv4Addr::LOCALHOST),
         port,
@@ -50,7 +64,7 @@ fn a_server_is_found_by_name_and_matched_to_its_stored_key() {
 
     let browser = Browser::on_port(mdns_port).expect("browser starts");
     let server = browser
-        .find("loopback pc", TIMEOUT)
+        .find("loopback pc", &[], TIMEOUT)
         .expect("the server is found");
     assert_eq!(server.instance, "Loopback PC");
     assert_eq!(server.advertisement, advertisement);
@@ -78,5 +92,36 @@ fn a_server_is_found_by_name_and_matched_to_its_stored_key() {
         }
     };
     assert_eq!(lost, "Loopback PC");
+    let _ = responder.shutdown();
+}
+
+#[test]
+fn a_server_with_a_known_key_wins_over_one_with_the_same_name() {
+    let mdns_port = free_udp_port();
+    let known = PublicKey([0x42; 32]).fingerprint();
+    let advertisement = |fingerprint| Advertisement {
+        name: "Loopback PC".into(),
+        version: ProtocolVersion::CURRENT,
+        fingerprint,
+        udp_port: None,
+    };
+    let responder = ServiceDaemon::new_with_port(mdns_port).expect("responder starts");
+    advertise_as(
+        &responder,
+        "Loopback PC (2)",
+        &advertisement(PublicKey([0x66; 32]).fingerprint()),
+        9771,
+    );
+    advertise(&responder, &advertisement(known), 9770);
+
+    let browser = Browser::on_port(mdns_port).expect("browser starts");
+    let server = browser
+        .find("loopback pc", &[known], TIMEOUT)
+        .expect("the server is found");
+    assert_eq!(server.advertisement.fingerprint, known);
+    assert_eq!(
+        server.address(),
+        Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 9770)))
+    );
     let _ = responder.shutdown();
 }

@@ -24,6 +24,7 @@ This is the threat model for pairing and encryption, and the reasons behind the 
 
 - Traffic analysis. Packet sizes and timing show scene changes and head motion. Device and server names in `Hello` and `Welcome` travel in the clear.
 - The mDNS advertisement, while the `advertise` setting is on ([server.md](server.md#discovery)). It sends the server name, which defaults to the host name, and a fingerprint of the PC's key that never changes to every network the PC listens on, so anyone on those networks can recognize the PC. The setting is off by default.
+- Names found over mDNS. Any host can advertise any name and fingerprint. A client connecting by name prefers a server whose fingerprint matches a stored key, but a name only picks an address: the Noise handshake proves the key, and pairing needs the code. Before pairing by name, the Linux client prints the address and fingerprint it found, which `kestrel status` on the PC shows too.
 - Denial of service. Anyone on the path can cut the link or jam the Wi-Fi. The session survives a cut for its grace period.
 - A compromised endpoint. Malware running as the user on the PC can read the server key and add headsets to the paired list. A lost headset stays paired until its entry is removed on the PC.
 - Someone who reads the code off the headset display and completes pairing first. The PC shows the name and address of the device that asks to pair, and the user should check them.
