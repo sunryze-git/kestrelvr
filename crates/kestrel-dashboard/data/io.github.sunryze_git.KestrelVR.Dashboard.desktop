@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=KestrelVR
+GenericName=VR Streaming
+Comment=Pair headsets and see the stream from this PC
+Exec=kestrel-dashboard
+Icon=io.github.sunryze_git.KestrelVR.Dashboard
+Terminal=false
+Categories=Game;
+Keywords=VR;OpenXR;headset;streaming;Steam Frame;
+StartupNotify=true
+Actions=pair;
+
+[Desktop Action pair]
+Name=Pair a Headset
+Exec=kestrel-dashboard --page pairing

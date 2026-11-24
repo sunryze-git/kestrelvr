@@ -1,0 +1,38 @@
+.latency-swatch {
+  border-radius: 3px;
+}
+
+.latency-swatch-0 {
+  background-color: var(--accent-bg-color);
+}
+
+.latency-swatch-1 {
+  background-color: alpha(var(--accent-bg-color), 0.75);
+}
+
+.latency-swatch-2 {
+  background-color: alpha(var(--accent-bg-color), 0.5);
+}
+
+.latency-swatch-3 {
+  background-color: alpha(var(--accent-bg-color), 0.3);
+}
+
+.session-indicator {
+  min-width: 10px;
+  min-height: 10px;
+  border-radius: 5px;
+  background-color: alpha(currentColor, 0.3);
+}
+
+.session-indicator.live {
+  background-color: var(--success-bg-color);
+}
+
+.session-indicator.lost {
+  background-color: var(--warning-bg-color);
+}
+
+.stat-column {
+  min-width: 6em;
+}

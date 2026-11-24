@@ -1,0 +1,20 @@
+[package]
+name = "kestrel-dashboard"
+version = "0.1.0"
+description = "The KestrelVR desktop dashboard, a GTK client of kestrel-server"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+adw.workspace = true
+async-channel.workspace = true
+futures-util.workspace = true
+gtk.workspace = true
+kestrel-dbus.workspace = true
+tokio.workspace = true
+zbus.workspace = true
+
+[lints]
+workspace = true
