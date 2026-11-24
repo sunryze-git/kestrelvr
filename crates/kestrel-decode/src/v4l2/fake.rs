@@ -8,6 +8,7 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
+use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use nix::errno::Errno;
@@ -68,6 +69,9 @@ pub struct FakeDevice {
     /// Waits with nothing ready; a real device would block until the
     /// deadline.
     pub idle_waits: usize,
+    /// Exports every CAPTURE buffer as the same file, as a kernel that gives
+    /// all dmabufs one inode does.
+    pub shared_inode: bool,
 }
 
 impl Default for FakeDevice {
@@ -100,6 +104,7 @@ impl Default for FakeDevice {
             awaiting_capture_restart: false,
             commands: Vec::new(),
             idle_waits: 0,
+            shared_inode: false,
         }
     }
 }
@@ -302,8 +307,14 @@ impl Device for FakeDevice {
         self.capture_count = Some(count as usize);
         (0..count)
             .map(|_| {
+                // Sockets have an inode each.
+                let fd = if self.shared_inode {
+                    File::open("/dev/null").expect("/dev/null opens").into()
+                } else {
+                    UnixStream::pair().expect("a socket pair").0.into()
+                };
                 Ok(ExportedBuffer {
-                    fd: File::open("/dev/null").expect("/dev/null opens").into(),
+                    fd,
                     length: self.capture_length,
                 })
             })

@@ -15,16 +15,16 @@ mod ioctl;
 #[cfg(test)]
 mod tests;
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd as _, OwnedFd};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use self::device::{
-    CaptureFormat, Command, Dequeued, Device, DeviceError, DoneBuffer, Event, PIX_FMT_H264,
-    PIX_FMT_HEVC, PIX_FMT_NV12, PIX_FMT_P010, Queue, Wait,
+    CaptureFormat, Command, Dequeued, Device, DeviceError, DoneBuffer, Event, ExportedBuffer,
+    PIX_FMT_H264, PIX_FMT_HEVC, PIX_FMT_NV12, PIX_FMT_P010, Queue, Wait,
 };
 pub use self::ioctl::DeviceInfo;
 use self::ioctl::IoctlDevice;
@@ -42,9 +42,11 @@ const MIN_OUTPUT_BUFFER_SIZE: u32 = 4 << 20;
 
 /// CAPTURE buffers allocated beyond the driver's minimum, for decoded frames
 /// the renderer holds: `kestrel-client` keeps up to four per eye waiting for
-/// their display time and one on screen, plus one on its way back. While the
-/// renderer holds more, the decoder waits for buffers.
-const RENDERER_FRAMES: u32 = 6;
+/// their display time, one on screen and one on its way back, and its worker
+/// delivers a new frame before it recycles the one that frame superseded. The
+/// last two buffers are margin. While the renderer holds more, the decoder
+/// waits for buffers.
+const RENDERER_FRAMES: u32 = 8;
 
 /// CAPTURE buffers the driver needs queued when it does not report
 /// `V4L2_CID_MIN_BUFFERS_FOR_CAPTURE`; the Iris driver's default.
@@ -608,6 +610,7 @@ impl<D: Device> Machine<D> {
                 "the V4L2 decoder allocated no CAPTURE buffers".to_owned(),
             ));
         }
+        ensure_distinct_inodes(&exported)?;
         let stride = format.bytes_per_line;
         let chroma_offset = stride.checked_mul(format.height);
         let needed = chroma_offset
@@ -735,6 +738,25 @@ impl<D: Device> Machine<D> {
         self.awaiting_keyframe = true;
         DecodeError::NeedKeyframe { frame_id, reason }
     }
+}
+
+/// `kestrel-client` tells dmabufs apart by inode, which a kernel that gives
+/// them all one inode would make every frame look like the first.
+fn ensure_distinct_inodes(buffers: &[ExportedBuffer]) -> Result<(), DecodeError> {
+    let mut seen = HashSet::new();
+    for buffer in buffers {
+        let stat = nix::sys::stat::fstat(buffer.fd.as_fd()).map_err(|error| {
+            DecodeError::Backend(format!("cannot stat a V4L2 CAPTURE dmabuf: {error}"))
+        })?;
+        if !seen.insert((stat.st_dev, stat.st_ino)) {
+            return Err(DecodeError::Backend(
+                "the kernel gives two V4L2 CAPTURE dmabufs the same inode, so frames cannot be \
+                 told apart by buffer; use a kernel that numbers each dmabuf"
+                    .to_owned(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl<D: Device> Drop for Machine<D> {

@@ -150,6 +150,35 @@ fn held_frames_keep_their_buffer_while_newer_ones_come_out() {
 }
 
 #[test]
+fn decoding_continues_while_the_renderer_holds_its_budget() {
+    let mut machine = machine(FakeDevice::default());
+    let mut held = Vec::new();
+    machine.decode(&unit(1, &IDR), &mut held).unwrap();
+    for frame_id in 2..=u64::from(RENDERER_FRAMES) {
+        machine.decode(&unit(frame_id, &TRAIL), &mut held).unwrap();
+    }
+    assert_eq!(held.len(), RENDERER_FRAMES as usize);
+    for frame_id in 100..110 {
+        assert_eq!(decode(&mut machine, frame_id, &TRAIL), [frame_id]);
+    }
+}
+
+#[test]
+fn buffers_sharing_an_inode_are_refused() {
+    let device = FakeDevice {
+        shared_inode: true,
+        ..FakeDevice::default()
+    };
+    let mut machine = machine(device);
+    let mut output = Vec::new();
+    let error = machine.decode(&unit(1, &IDR), &mut output).unwrap_err();
+    assert!(
+        matches!(&error, DecodeError::Backend(message) if message.contains("same inode")),
+        "{error:?}"
+    );
+}
+
+#[test]
 fn corrupt_picture_asks_for_a_keyframe_once() {
     let mut machine = machine(FakeDevice::default());
     decode(&mut machine, 1, &IDR);
