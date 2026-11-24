@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 
+use super::set_invalid;
 use crate::bridge::{Command, Snapshot};
 use crate::window::Context;
 
@@ -95,10 +96,10 @@ impl SettingsPage {
         };
         match result {
             Ok(()) => {
-                row.row.remove_css_class("error");
+                set_invalid(&row.row, false);
                 row.row.set_text(&row.applied.borrow());
             }
-            Err(_) => row.row.add_css_class("error"),
+            Err(_) => set_invalid(&row.row, true),
         }
     }
 
@@ -162,7 +163,7 @@ impl SettingsPage {
         setting.row.connect_changed({
             let setting = Rc::downgrade(&setting);
             move |row| {
-                row.remove_css_class("error");
+                set_invalid(row, false);
                 if let Some(setting) = setting.upgrade() {
                     setting.apply.set_visible(setting.is_edited());
                 }

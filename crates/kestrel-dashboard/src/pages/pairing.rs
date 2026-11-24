@@ -8,7 +8,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use kestrel_dbus::PairingRequest;
 
-use super::holds_focus;
+use super::{holds_focus, set_invalid};
 use crate::bridge::{Command, PAIRING_SECONDS, Snapshot};
 use crate::format;
 use crate::window::Context;
@@ -245,7 +245,7 @@ impl PairingPage {
         };
         row.connect_apply(submit.clone());
         row.connect_entry_activated(submit);
-        row.connect_changed(|row| row.remove_css_class("error"));
+        row.connect_changed(|row| set_invalid(row, false));
         RequestRow {
             row,
             spinner,
@@ -255,7 +255,7 @@ impl PairingPage {
 
     fn submit(&self, id: u64, row: &adw::EntryRow) {
         let Some(code) = format::pairing_code(&row.text()) else {
-            row.add_css_class("error");
+            set_invalid(row, true);
             self.context
                 .toast("A pairing code is six digits, such as 483 920.");
             return;

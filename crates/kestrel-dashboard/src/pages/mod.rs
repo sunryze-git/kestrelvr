@@ -57,3 +57,23 @@ fn holds_focus(widget: &impl IsA<gtk::Widget>) -> bool {
         .and_then(|root| root.focus())
         .is_some_and(|focus| focus == *widget || focus.is_ancestor(widget))
 }
+
+/// Marks `row` as holding a value that was turned down, in its style and,
+/// on the text field that has the focus, to screen readers.
+fn set_invalid(row: &adw::EntryRow, invalid: bool) {
+    let text = row.delegate();
+    let text = text.as_ref().map(Cast::upcast_ref::<gtk::Widget>);
+    if invalid {
+        row.add_css_class("error");
+        if let Some(text) = text {
+            text.update_state(&[gtk::accessible::State::Invalid(
+                gtk::AccessibleInvalidState::True,
+            )]);
+        }
+    } else {
+        row.remove_css_class("error");
+        if let Some(text) = text {
+            text.reset_state(gtk::AccessibleState::Invalid);
+        }
+    }
+}
