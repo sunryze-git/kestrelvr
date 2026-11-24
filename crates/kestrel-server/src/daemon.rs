@@ -911,6 +911,7 @@ mod tests {
             Stage::CommitToDecoded,
             Stage::CommitToPresented,
             Stage::Audio,
+            Stage::Microphone,
         ];
         let names: Vec<&str> = stages.into_iter().map(Stage::name).collect();
         assert_eq!(names, telemetry::STAGES);

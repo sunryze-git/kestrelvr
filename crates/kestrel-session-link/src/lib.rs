@@ -144,6 +144,7 @@ pub enum Stage {
     CommitToDecoded,
     CommitToPresented,
     Audio,
+    Microphone,
 }
 
 impl Stage {
@@ -161,6 +162,7 @@ impl Stage {
             Self::CommitToDecoded => "commit-to-decoded",
             Self::CommitToPresented => "commit-to-presented",
             Self::Audio => "audio",
+            Self::Microphone => "microphone",
         }
     }
 }

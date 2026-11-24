@@ -161,7 +161,7 @@ The session measures the stream as [session.md](session.md#telemetry) describes 
 | `keyframes` | Keyframes sent for both eyes since the session started streaming |
 | `STAGE-p50-ms`, `STAGE-p99-ms` | Median and 99th percentile of a stage in milliseconds |
 
-The stages are those of the session's log, with both eyes' encodes as one: `commit-to-encode`, `encode`, `gpu-encode`, `send`, `commit-to-sent`, `commit-to-received`, `decode`, `commit-to-decoded`, `commit-to-presented` and `audio`. Over one second at 90 Hz a stage has about 180 samples, so its p99 is close to the slowest frame. `kestrel_dbus::telemetry` has the key names.
+The stages are those of the session's log, with both eyes' encodes as one: `commit-to-encode`, `encode`, `gpu-encode`, `send`, `commit-to-sent`, `commit-to-received`, `decode`, `commit-to-decoded`, `commit-to-presented`, `audio` and `microphone`. Over one second at 90 Hz a stage has about 180 samples, so its p99 is close to the slowest frame. `kestrel_dbus::telemetry` has the key names.
 
 ### Signals
 

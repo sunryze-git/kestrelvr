@@ -133,8 +133,9 @@ pub mod telemetry {
     pub const KEYFRAMES: &str = "keyframes";
 
     /// The stages whose latency the session measures, in frame order, with
-    /// audio last. Each has a `-p50-ms` and a `-p99-ms` key.
-    pub const STAGES: [&str; 10] = [
+    /// audio and the microphone last. Each has a `-p50-ms` and a `-p99-ms`
+    /// key.
+    pub const STAGES: [&str; 11] = [
         "commit-to-encode",
         "encode",
         "gpu-encode",
@@ -145,6 +146,7 @@ pub mod telemetry {
         "commit-to-decoded",
         "commit-to-presented",
         "audio",
+        "microphone",
     ];
 
     /// The key of the median latency of `stage`.

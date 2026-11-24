@@ -375,6 +375,7 @@ impl Window {
             (Stage::CommitToDecoded, &mut self.commit_to_decoded),
             (Stage::CommitToPresented, &mut self.commit_to_presented),
             (Stage::Audio, &mut self.audio_latency),
+            (Stage::Microphone, &mut self.microphone_latency),
         ]
         .into_iter()
         .filter_map(|(stage, samples)| {
@@ -661,5 +662,25 @@ mod tests {
         assert_eq!(quiet.latency, []);
         assert_eq!(quiet.keyframes, 2);
         assert_eq!(telemetry.log.frames, 90);
+    }
+
+    #[test]
+    fn microphone_latency_reaches_the_log_and_the_live_statistics() {
+        let mut telemetry = Telemetry::new(0);
+        telemetry.record_microphone_packet();
+        telemetry.record_microphone_latency(42_500_000);
+        assert_eq!(telemetry.log.microphone_packets, 1);
+        let live = telemetry
+            .live_if_due(LIVE_INTERVAL_NS, link_state)
+            .expect("a second has passed");
+        assert_eq!(
+            live.latency,
+            [StageLatency {
+                stage: Stage::Microphone,
+                p50_ms: 42.5,
+                p99_ms: 42.5,
+            }]
+        );
+        assert_eq!(telemetry.log.microphone_latency, [42_500_000]);
     }
 }

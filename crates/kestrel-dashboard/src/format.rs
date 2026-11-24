@@ -101,7 +101,7 @@ pub fn count(value: f64) -> String {
 }
 
 /// A stage of the `Telemetry` property and its label.
-pub const STAGE_LABELS: [(&str, &str); 10] = [
+pub const STAGE_LABELS: [(&str, &str); 11] = [
     ("commit-to-encode", "Wait for the encoder"),
     ("encode", "Encode"),
     ("gpu-encode", "GPU encode"),
@@ -112,6 +112,7 @@ pub const STAGE_LABELS: [(&str, &str); 10] = [
     ("commit-to-decoded", "Commit to decoded"),
     ("commit-to-presented", "Commit to composited"),
     ("audio", "Audio, sink to playback"),
+    ("microphone", "Microphone, capture to source"),
 ];
 
 /// p50 and p99 of `stage` in milliseconds, if the last second measured it.
