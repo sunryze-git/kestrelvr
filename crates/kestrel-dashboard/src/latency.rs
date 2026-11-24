@@ -63,7 +63,6 @@ impl LatencyStrip {
         let legend_box = gtk::FlowBox::builder()
             .selection_mode(gtk::SelectionMode::None)
             .max_children_per_line(4)
-            .min_children_per_line(2)
             .column_spacing(18)
             .row_spacing(6)
             .margin_top(10)
