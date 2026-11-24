@@ -18,7 +18,8 @@ use crate::loopback::ServerKind;
 /// What every run of one invocation shares.
 pub struct Setup {
     pub server: ServerKind,
-    pub pad_frames: bool,
+    /// Flags passed to `kestrel-session`.
+    pub session_args: Vec<String>,
     pub size: String,
     pub seconds: u32,
     pub refresh_hz: u32,
@@ -97,6 +98,12 @@ pub struct RunResult {
     /// Median over the session's 5 s windows, leaving out the first, of the
     /// bitrate of both eyes' frames.
     session_mbit_per_s: Option<f64>,
+    /// Medians over the same windows of each eye's encoder bitrate in Mbit/s
+    /// and of the parity ratio.
+    encoder_mbit_per_s: Option<f64>,
+    parity: Option<f64>,
+    /// Times the delay gradient lowered the send rate, from the last window.
+    rate_decreases: Option<u64>,
 }
 
 impl RunResult {
@@ -123,6 +130,11 @@ impl RunResult {
             relay,
             commit_to_decoded: commit_to_decoded(&server_log),
             session_mbit_per_s: session_mbit_per_s(&server_log),
+            encoder_mbit_per_s: rate_median(&server_log, "bitrate_mbit_per_s"),
+            parity: rate_median(&server_log, "parity"),
+            rate_decreases: rate_windows(&server_log)
+                .last()
+                .and_then(|window| field(&window, "decreases")?.parse().ok()),
         }
     }
 
@@ -182,6 +194,9 @@ impl RunResult {
             "server_to_client": relay(self.relay[0]),
             "client_to_server": relay(self.relay[1]),
             "session_mbit_per_s": self.session_mbit_per_s,
+            "encoder_mbit_per_s": self.encoder_mbit_per_s,
+            "parity": self.parity,
+            "rate_decreases": self.rate_decreases,
             "commit_to_decoded_ms": self.commit_to_decoded.map(|(p50, p99)| json!({
                 "p50": p50,
                 "p99": p99,
@@ -249,14 +264,31 @@ fn eyes(records: &str) -> [EyeResult; 2] {
 /// The session's 5 s telemetry windows after the first, as lists of
 /// `name=value` fields.
 fn session_windows(log: &str) -> impl Iterator<Item = Vec<(&str, &str)>> {
+    windows(log, "stream timing")
+}
+
+/// The session's 5 s send rate windows after the first.
+fn rate_windows(log: &str) -> impl Iterator<Item = Vec<(&str, &str)>> {
+    windows(log, "stream rate")
+}
+
+fn windows<'a>(log: &'a str, message: &'a str) -> impl Iterator<Item = Vec<(&'a str, &'a str)>> {
     log.lines()
-        .filter(|line| line.contains("stream timing"))
+        .filter(move |line| line.contains(message))
         .skip(1)
         .map(|line| {
             line.split_whitespace()
                 .filter_map(|token| token.split_once('='))
                 .collect()
         })
+}
+
+/// The median of a send rate field over the session's windows.
+fn rate_median(log: &str, name: &str) -> Option<f64> {
+    let mut values: Vec<f64> = rate_windows(log)
+        .filter_map(|window| field(&window, name)?.parse().ok())
+        .collect();
+    median(&mut values)
 }
 
 fn field<'a>(window: &[(&str, &'a str)], name: &str) -> Option<&'a str> {
@@ -376,7 +408,7 @@ pub fn write_summary(
     let runs: Vec<Value> = results.iter().map(RunResult::json).collect();
     let summary = json!({
         "server": setup.server.name(),
-        "pad_frames": setup.pad_frames,
+        "session_args": setup.session_args,
         "size": setup.size,
         "seconds": setup.seconds,
         "refresh_hz": setup.refresh_hz,
@@ -404,10 +436,10 @@ fn markdown(setup: &Setup, profiles: &[Profile], results: &[RunResult]) -> Resul
          refreshes of both eyes as a share of all their refreshes, as docs/client.md defines \
          them.\n",
         setup.server.name(),
-        if setup.pad_frames {
-            ", frames padded to the bitrate"
+        if setup.session_args.is_empty() {
+            String::new()
         } else {
-            ""
+            format!(" with `{}`", setup.session_args.join(" "))
         },
         setup.size,
         setup.refresh_hz,
@@ -434,9 +466,9 @@ fn profile_table(md: &mut String, profiles: &[Profile], results: &[RunResult]) -
         md,
         "| Profile | Runs | Corrupted, % | Missing frames | Keyframes | Recovery frames | \
          Recovery requests | Held back | Dropped, server to client | Session Mbit/s | \
-         Commit to decoded p50/p99, ms |"
+         Encoder Mbit/s per eye | Parity | Commit to decoded p50/p99, ms |"
     )?;
-    writeln!(md, "|---|---|---|---|---|---|---|---|---|---|---|")?;
+    writeln!(md, "|---|---|---|---|---|---|---|---|---|---|---|---|---|")?;
     for profile in profiles {
         let runs: Vec<&RunResult> = results
             .iter()
@@ -468,7 +500,7 @@ fn profile_table(md: &mut String, profiles: &[Profile], results: &[RunResult]) -
         writeln!(
             md,
             "| `{}` | {} | {corrupted:.2} ({least:.2} to {greatest:.2}) | {:.1} | {:.1} | {:.1} | \
-             {:.1} | {:.1} | {:.1} | {} | {latency} |",
+             {:.1} | {:.1} | {:.1} | {} | {} | {} | {latency} |",
             profile.name,
             runs.len(),
             both(EyeResult::missing),
@@ -478,6 +510,9 @@ fn profile_table(md: &mut String, profiles: &[Profile], results: &[RunResult]) -
             both(|eye| eye.unreferenced),
             mean(runs.iter().map(|run| to_f64(run.relay[0].dropped))),
             optional(mean_of_some(runs.iter().map(|run| run.session_mbit_per_s))),
+            optional(mean_of_some(runs.iter().map(|run| run.encoder_mbit_per_s))),
+            mean_of_some(runs.iter().map(|run| run.parity))
+                .map_or_else(|| "-".to_owned(), |parity| format!("{parity:.3}")),
         )?;
     }
 
@@ -494,11 +529,12 @@ fn run_table(md: &mut String, results: &[RunResult]) -> Result<()> {
         md,
         "| Profile | Seed | Corrupted, % | Refreshes | Frozen | Missing | Superseded | \
          Keyframes | Recovery frames | Requests | Held back | Reassembly lost | \
-         Recovered by parity | Dropped down (queue) / up | Session Mbit/s | Load | Client exit |"
+         Recovered by parity | Dropped down (queue) / up | Session Mbit/s | Encoder Mbit/s | \
+         Rate decreases | Load | Client exit |"
     )?;
     writeln!(
         md,
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
     )?;
     for run in results {
         let [left, right] = run.eyes;
@@ -507,7 +543,7 @@ fn run_table(md: &mut String, results: &[RunResult]) -> Result<()> {
         writeln!(
             md,
             "| `{}` | {} | {:.2} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} ({}) / {} \
-             | {} | {} | {} |",
+             | {} | {} | {} | {} | {} |",
             run.profile,
             run.seed,
             run.corrupted_percent(),
@@ -525,6 +561,9 @@ fn run_table(md: &mut String, results: &[RunResult]) -> Result<()> {
             down.queue_full,
             up.dropped,
             optional(run.session_mbit_per_s),
+            optional(run.encoder_mbit_per_s),
+            run.rate_decreases
+                .map_or_else(|| "-".to_owned(), |count| count.to_string()),
             optional(run.load_average),
             run.client_exit
                 .map_or_else(|| "stopped".to_owned(), |code| code.to_string()),
@@ -579,5 +618,18 @@ mod tests {
             INFO Left eye asked to recover at frame Some(3) from Some(2)\n";
         let log = strip_ansi(log);
         assert_eq!(commit_to_decoded(&log), Some((5.0, 7.0)));
+    }
+
+    #[test]
+    fn reads_rate_windows_after_the_first() {
+        let log = "\
+            INFO stream rate, each eye's encoder bitrate bitrate_mbit_per_s=50.00 parity=0.050 decreases=0\n\
+            INFO stream rate, each eye's encoder bitrate bitrate_mbit_per_s=40.00 parity=0.100 decreases=1\n\
+            INFO stream rate, each eye's encoder bitrate bitrate_mbit_per_s=30.00 parity=0.080 decreases=3\n\
+            INFO stream rate, each eye's encoder bitrate bitrate_mbit_per_s=- parity=0.080 decreases=3\n";
+        assert_eq!(rate_median(log, "bitrate_mbit_per_s"), Some(40.0));
+        assert_eq!(rate_median(log, "parity"), Some(0.08));
+        let last = rate_windows(log).last().expect("windows");
+        assert_eq!(field(&last, "decreases"), Some("3"));
     }
 }

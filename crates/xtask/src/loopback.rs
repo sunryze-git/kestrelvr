@@ -70,6 +70,18 @@ struct Args {
     /// the bitrate allows.
     #[arg(long)]
     pad_frames: bool,
+    /// The session's `--pacing`.
+    #[arg(long)]
+    pacing: Option<f32>,
+    /// Start the session with `--adaptive-bitrate`.
+    #[arg(long)]
+    adaptive_bitrate: bool,
+    /// The session's `--min-parity`.
+    #[arg(long)]
+    min_parity: Option<f32>,
+    /// The session's `--max-parity`.
+    #[arg(long)]
+    max_parity: Option<f32>,
     /// Directory for the summaries and each run's logs and statistics.
     #[arg(long, default_value = "target/loopback")]
     out: PathBuf,
@@ -93,6 +105,29 @@ impl ServerKind {
     }
 }
 
+impl Args {
+    /// The flags passed on to `kestrel-session`.
+    fn session_args(&self) -> Vec<String> {
+        let mut flags = Vec::new();
+        if self.pad_frames {
+            flags.push("--pad-frames".to_owned());
+        }
+        if self.adaptive_bitrate {
+            flags.push("--adaptive-bitrate".to_owned());
+        }
+        for (flag, value) in [
+            ("--pacing", self.pacing),
+            ("--min-parity", self.min_parity),
+            ("--max-parity", self.max_parity),
+        ] {
+            if let Some(value) = value {
+                flags.extend([flag.to_owned(), value.to_string()]);
+            }
+        }
+        flags
+    }
+}
+
 fn parse_profile(name: &str) -> Result<Profile, String> {
     Profile::named(name).ok_or_else(|| {
         let names: Vec<_> = Profile::ALL.iter().map(|profile| profile.name).collect();
@@ -111,12 +146,13 @@ pub fn measure(args: impl Iterator<Item = String>) -> Result<()> {
     let runtime_dir = runtime_dir(args.server)?;
     fs::create_dir_all(&args.out)
         .with_context(|| format!("cannot create {}", args.out.display()))?;
-    if args.pad_frames && args.server != ServerKind::Session {
-        bail!("--pad-frames needs --server session");
+    let session_args = args.session_args();
+    if !session_args.is_empty() && args.server != ServerKind::Session {
+        bail!("{} needs --server session", session_args.join(" "));
     }
     let setup = Setup {
         server: args.server,
-        pad_frames: args.pad_frames,
+        session_args,
         size: args.size.clone(),
         seconds: args.seconds,
         refresh_hz: REFRESH_HZ,
@@ -332,8 +368,8 @@ impl Run<'_> {
             .args(["--listen", &tcp.to_string()])
             .args(["--udp-port", &udp.port().to_string()])
             .args(["--advertise-udp-port", &advertised.to_string()]);
-        if self.args.pad_frames {
-            command.arg("--pad-frames");
+        if self.args.server == ServerKind::Session {
+            command.args(self.args.session_args());
         }
         if self.args.server == ServerKind::TestServer {
             command
