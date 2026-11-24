@@ -25,6 +25,9 @@ impl StreamId {
     /// Opus packets of what the PC plays, server to client, from protocol
     /// minor version 1.
     pub const AUDIO_OUTPUT: Self = Self(0x20);
+    /// Opus packets of what the headset's microphone captures, client to
+    /// server, from protocol minor version 3.
+    pub const MICROPHONE: Self = Self(0x21);
 
     /// Streams `0x10..=0x1f` carry media shards and use [`ShardHeader`].
     #[must_use]

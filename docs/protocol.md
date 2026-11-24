@@ -2,7 +2,7 @@
 
 This is the wire format between `kestrel-session` on the PC (server) and the headset client (client). The design behind it is in [architecture.md](architecture.md) section 6, and the threat model in [security.md](security.md).
 
-This document is version 1.2, which `kestrel-proto` and `kestrel-transport` implement. The microphone and the TCP-only wired mode are not part of it.
+This document is version 1.3, which `kestrel-proto` and `kestrel-transport` implement. The TCP-only wired mode is not part of it.
 
 ## 1. Conventions
 
@@ -26,6 +26,7 @@ The protocol version is a major and a minor number, both `u16`.
 |---|---|
 | 1 | the headset vendor id in `Hello` and the audio set in `Hello` and `Welcome` (section 4.5), early recovery requests (section 4.11), in-order shard sending (section 5.2), the audio output stream (section 5.4), the audio playback feedback record (section 7) |
 | 2 | recovery from a reference frame: the reference field in `RecoveryRequest` (section 4.11) and in frame metadata (section 5.3) |
+| 3 | the microphone: its bit in the audio set (section 4.5), the microphone setting (section 4.9), the microphone stream (section 5.4), the audio capture feedback record (section 7) |
 
 These parts are frozen across all major versions, so any two builds can recognize a mismatch: the control framing (section 4.1), message types `0x0001` to `0x0003`, field 1 of `Hello` and `Welcome`, and fields 1 to 3 of `Close`.
 
@@ -187,8 +188,9 @@ Audio set:
 | Bit | Feature |
 |---|---|
 | 0 | audio output: the server streams what the PC plays for the headset (section 5.4) |
+| 1 | microphone: the client streams what the headset's microphone captures (section 5.4) |
 
-The audio output stream and the audio playback record (section 7) are sent only when bit 0 is in `Welcome`'s audio set.
+The audio output stream and the audio playback record (section 7) are sent only when bit 0 is in `Welcome`'s audio set. The microphone setting (section 4.9), the microphone stream and the audio capture record (section 7) are sent only when bit 1 is in it.
 
 ### 4.6 Pairing
 
@@ -255,8 +257,11 @@ After `SessionAccept`, the server sends `Settings` with every field set. Packet 
 | 3 | display refresh rate, millihertz | `u32` |
 | 4 | bitrate of each video stream in bit/s: fixed, or the upper bound when adaptive | `u64` |
 | 5 | bitrate mode: 0 fixed, 1 adaptive | `u8` |
+| 6 | microphone on | `bool` |
 
 The server is authoritative. `Settings` states what is in effect; the codec is always one from the `Welcome` codec set. In adaptive mode the server sets each stream's bitrate below the bound from the client's feedback (section 7) and sends no `Settings` for those changes. The client sends `SettingsRequest` when the user changes a setting on the headset, and the server answers with `Settings` showing what it applied, which may differ from the request.
+
+The server sets field 6 in the `Settings` after `SessionAccept` when bit 1 is in `Welcome`'s audio set, and leaves it out otherwise. The client opens its microphone and sends the microphone stream only while the last field 6 it received is true; absent counts as false. When field 6 changes to false, the client stops capturing at once, and the server drops microphone packets that arrive after it sent the change.
 
 ### 4.10 Keepalive
 
@@ -322,6 +327,7 @@ The packet counter counts every datagram one side sends in a session, across all
 | `0x10` | video, left eye | server to client | shard payload |
 | `0x11` | video, right eye | server to client | shard payload |
 | `0x20` | audio output | server to client | Opus packet, section 5.4 |
+| `0x21` | microphone | client to server | Opus packet, section 5.4 |
 
 Ids `0x10` to `0x1f` are media streams and use the shard header. Ids `0x20` to `0x2f` are audio streams and use the audio header. Datagrams on unknown streams are dropped.
 
@@ -389,6 +395,8 @@ Fov, 16 bytes, after `XrFovf`: `angle_left`, `angle_right`, `angle_up`, `angle_d
 | 15 | 4 | timestamp, `u32`, wrapping: position of the packet's first sample in the sender's stream, in 48 kHz sample periods |
 | 19 | `H - 19` | extension, skipped |
 | `H` | rest | one Opus packet |
+
+Both audio streams use this header and body: the audio output stream from the server and, from version 1.3, the microphone stream from the client. The microphone stream carries what the headset's default capture device records; a mono microphone fills both channels with the same samples.
 
 The body is one Opus packet ([RFC 6716](https://www.rfc-editor.org/rfc/rfc6716)) holding 10 ms of audio, 480 samples per channel at 48 kHz, in two channels, left then right. Each packet's sequence number is one more than the previous packet's. Its timestamp is 480 more, or more than that where the sender discarded samples instead of sending them.
 
@@ -489,6 +497,7 @@ The client sends at least one feedback datagram per received frame, and one disp
 | 3 | frame times | 53 |
 | 4 | display timing | 24 |
 | 5 | audio playback | 12 |
+| 6 | audio capture | 12 |
 
 Loss report:
 
@@ -534,6 +543,15 @@ Audio playback ties a sample of the audio output stream (section 5.4) to the tim
 | 4 | 8 | when the headset's audio output plays that sample, `XrTime` |
 
 While it plays audio, the client sends one at least once a second, for a sample it has just handed to its audio output. Timestamps count decoded samples, and Opus delays decoded audio by the encoder's lookahead, so the sample played at timestamp `t` is the one the server captured at `t` minus its encoder's lookahead. The server compares the play time with that capture time to measure audio latency.
+
+Audio capture, from version 1.3, ties a sample of the microphone stream (section 5.4) to the time the headset captured it:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | timestamp of a sample, as in section 5.4 |
+| 4 | 8 | when the headset's microphone captured the sample a decoder outputs at that timestamp, `XrTime` |
+
+While it sends the microphone stream, the client sends one at least once a second. The decoder's output at timestamp `t` is the sample the client encoded at `t` minus its encoder's lookahead, so the client states the capture time of that earlier sample and the server need not know the client's encoder. The server compares the time its output takes in the sample at `t` with the capture time to measure microphone latency.
 
 ## 8. Clock sync
 

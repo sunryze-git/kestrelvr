@@ -228,6 +228,7 @@ impl TestServer {
             refresh_millihertz: Some(config.refresh_millihertz),
             bitrate_bps: Some(config.bitrate_bps),
             bitrate_mode: Some(BitrateMode::Fixed),
+            microphone: None,
         })?;
         let encoder_config = kestrel_encode::Config {
             width: config.width,

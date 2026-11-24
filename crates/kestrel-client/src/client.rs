@@ -409,6 +409,7 @@ impl Client {
             refresh_millihertz: settings.refresh_millihertz.or(current.refresh_millihertz),
             bitrate_bps: settings.bitrate_bps.or(current.bitrate_bps),
             bitrate_mode: settings.bitrate_mode.or(current.bitrate_mode),
+            microphone: settings.microphone.or(current.microphone),
         };
         if codec_changed {
             for eye in &mut self.eyes {

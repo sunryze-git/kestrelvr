@@ -545,6 +545,7 @@ fn settings(config: &StreamConfig, options: StreamOptions) -> Settings {
         refresh_millihertz: Some(config.refresh_millihertz),
         bitrate_bps: Some(options.bitrate_bps),
         bitrate_mode: Some(options.bitrate_mode),
+        microphone: None,
     }
 }
 
@@ -1092,6 +1093,7 @@ mod tests {
                 refresh_millihertz: Some(90_000),
                 bitrate_bps: Some(50_000_000),
                 bitrate_mode: Some(BitrateMode::Adaptive),
+                microphone: None,
             }
         );
     }

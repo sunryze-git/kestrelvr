@@ -1261,6 +1261,7 @@ fn merge(current: Settings, update: Settings) -> Settings {
         refresh_millihertz: update.refresh_millihertz.or(current.refresh_millihertz),
         bitrate_bps: update.bitrate_bps.or(current.bitrate_bps),
         bitrate_mode: update.bitrate_mode.or(current.bitrate_mode),
+        microphone: update.microphone.or(current.microphone),
     }
 }
 

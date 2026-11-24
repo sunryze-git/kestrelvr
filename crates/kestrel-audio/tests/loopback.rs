@@ -147,6 +147,7 @@ fn run(loss: f64, seed: u64) -> Run {
             refresh_millihertz: Some(90_000),
             bitrate_bps: Some(10_000_000),
             bitrate_mode: Some(BitrateMode::Fixed),
+            microphone: None,
         })
         .unwrap();
     loop {
