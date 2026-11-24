@@ -1465,6 +1465,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "kestrel-session-link"
+version = "0.1.0"
+dependencies = [
+ "kestrel-proto",
+ "kestrel-transport",
+ "libc",
+ "nix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "kestrel-test-server"
 version = "0.0.0"
 dependencies = [

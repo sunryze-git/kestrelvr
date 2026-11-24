@@ -1,0 +1,197 @@
+use std::io::{BufRead, BufReader, Write};
+use std::net::Ipv4Addr;
+use std::sync::mpsc::Receiver;
+use std::time::Instant;
+
+use kestrel_proto::ViewSize;
+use kestrel_proto::control::{AudioSet, Capabilities, CodecSet, FecSet, TrackingSet};
+use kestrel_transport::{
+    Client, ClientConfig, ClientEvent, ClientKeys, CloseCause, ServerConfig, ServerKeys,
+};
+use tempfile::TempDir;
+
+use super::*;
+
+const TIMEOUT: Duration = Duration::from_secs(15);
+
+#[test]
+fn messages_are_tagged_json_lines() {
+    assert_eq!(
+        encode(&ToSession::Code {
+            request: 3,
+            code: "483920".into()
+        }),
+        b"{\"type\":\"code\",\"request\":3,\"code\":\"483920\"}\n"
+    );
+    let result = FromSession::PairingResult {
+        request: 2,
+        outcome: PairingOutcome::Failed {
+            detail: "no key".into(),
+        },
+    };
+    let line = encode(&result);
+    assert_eq!(
+        line,
+        b"{\"type\":\"pairing-result\",\"request\":2,\"outcome\":{\"result\":\"failed\",\"detail\":\"no key\"}}\n"
+    );
+    let text = std::str::from_utf8(&line).unwrap();
+    assert_eq!(decode::<FromSession>(text.trim_end()).unwrap(), result);
+    assert_eq!(
+        decode::<FromSession>("{\"type\":\"link-lost\"}").unwrap(),
+        FromSession::LinkLost
+    );
+}
+
+/// The daemon's end of a link, and a transport server whose pairing the
+/// session's end serves.
+struct Fixture {
+    daemon: UnixStream,
+    lines: BufReader<UnixStream>,
+    server: SharedServer,
+    server_keys: ServerKeys,
+    client_keys: ClientKeys,
+    _dirs: [TempDir; 2],
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let server_keys = ServerKeys::open(dirs[0].path()).unwrap();
+        let client_keys = ClientKeys::open(dirs[1].path()).unwrap();
+        let mut config = ServerConfig::new(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            capabilities(),
+            server_keys.clone(),
+        );
+        config.pairing_off_detail = "Pairing is off.".into();
+        let server = Arc::new(Mutex::new(Server::bind(config).unwrap()));
+        let (daemon, session) = UnixStream::pair().unwrap();
+        SessionLink::new(session)
+            .serve_pairing(Arc::clone(&server))
+            .unwrap();
+        let lines = BufReader::new(daemon.try_clone().unwrap());
+        Self {
+            daemon,
+            lines,
+            server,
+            server_keys,
+            client_keys,
+            _dirs: dirs,
+        }
+    }
+
+    fn send(&mut self, message: &ToSession) {
+        self.daemon.write_all(&encode(message)).unwrap();
+    }
+
+    fn receive(&mut self) -> FromSession {
+        self.daemon.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut line = String::new();
+        self.lines.read_line(&mut line).unwrap();
+        decode(line.trim_end()).unwrap()
+    }
+
+    fn pairing_client(&self) -> (Client, Receiver<ClientEvent>) {
+        let mut config = ClientConfig::new(
+            lock(&self.server).local_addr(),
+            capabilities(),
+            ViewSize {
+                width: 1832,
+                height: 1920,
+            },
+            vec![90_000],
+            self.client_keys.clone(),
+        );
+        config.udp_bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        config.device_name = Some("test headset".into());
+        config.pair = true;
+        let (client, receivers) = Client::connect(config).unwrap();
+        (client, receivers.events)
+    }
+}
+
+fn capabilities() -> Capabilities {
+    Capabilities {
+        codecs: CodecSet::H265,
+        fec: FecSet::REED_SOLOMON_GF16,
+        tracking: TrackingSet::empty(),
+        audio: AudioSet::empty(),
+    }
+}
+
+fn next_event<T>(
+    events: &Receiver<ClientEvent>,
+    mut wanted: impl FnMut(ClientEvent) -> Option<T>,
+) -> T {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let event = events.recv_timeout(left).expect("client event");
+        if let Some(found) = wanted(event) {
+            return found;
+        }
+    }
+}
+
+#[test]
+fn the_daemon_pairs_a_headset_through_the_link() {
+    let mut fixture = Fixture::new();
+    fixture.send(&ToSession::Pairing { on: true });
+    let (_client, events) = fixture.pairing_client();
+    let code = next_event(&events, |event| match event {
+        ClientEvent::PairingCode(code) => Some(code),
+        _ => None,
+    });
+    let FromSession::PairingRequest {
+        request,
+        name,
+        address,
+    } = fixture.receive()
+    else {
+        panic!("expected a pairing request");
+    };
+    assert_eq!(name.as_deref(), Some("test headset"));
+    assert!(address.ip().is_loopback());
+    fixture.send(&ToSession::Code {
+        request,
+        code: code.to_string(),
+    });
+    assert_eq!(
+        fixture.receive(),
+        FromSession::PairingResult {
+            request,
+            outcome: PairingOutcome::Paired
+        }
+    );
+    assert!(
+        fixture
+            .server_keys
+            .is_paired(&fixture.client_keys.public_key())
+            .unwrap()
+    );
+}
+
+#[test]
+fn turning_pairing_off_turns_headsets_away() {
+    let mut fixture = Fixture::new();
+    fixture.send(&ToSession::Pairing { on: true });
+    fixture.send(&ToSession::Pairing { on: false });
+    // Messages are applied in order, so this answer means pairing is off.
+    fixture.send(&ToSession::Code {
+        request: 9,
+        code: "000000".into(),
+    });
+    assert_eq!(
+        fixture.receive(),
+        FromSession::PairingResult {
+            request: 9,
+            outcome: PairingOutcome::Disconnected
+        }
+    );
+    let (_client, events) = fixture.pairing_client();
+    let detail = next_event(&events, |event| match event {
+        ClientEvent::Closed(CloseCause::Peer { detail, .. }) => Some(detail),
+        _ => None,
+    });
+    assert_eq!(detail.as_deref(), Some("Pairing is off."));
+}

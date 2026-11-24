@@ -1,0 +1,399 @@
+//! The private channel between `kestrel-server` and a session process it
+//! starts ([docs/server.md](../../../docs/server.md), "Sessions").
+//!
+//! The daemon passes the session two descriptors: the TCP listener headsets
+//! connect to, and one end of a Unix socket pair. Over the socket pair each
+//! side writes one JSON object per line, [`ToSession`] from the daemon and
+//! [`FromSession`] from the session. The session reports its state with
+//! [`SessionLink::report`] and leaves pairing to the daemon with
+//! [`SessionLink::serve_pairing`].
+
+use std::collections::HashMap;
+use std::io::{self, BufRead, BufReader};
+use std::net::{SocketAddr, TcpListener};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use kestrel_transport::{PairingCode, PairingError, PairingRequest, PublicKey, Server};
+use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+use nix::sys::socket::{self, MsgFlags, sockopt};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Names the descriptor of the TCP listener headsets connect to.
+pub const LISTEN_FD_VAR: &str = "KESTREL_LISTEN_FD";
+
+/// Names the descriptor of the session's end of the socket pair.
+pub const LINK_FD_VAR: &str = "KESTREL_LINK_FD";
+
+/// The session's transport server, shared with the pairing thread, which
+/// turns pairing on and off on it.
+pub type SharedServer = Arc<Mutex<Server>>;
+
+/// How often the pairing thread checks whether pairing was turned off.
+const POLL: Duration = Duration::from_millis(200);
+
+/// What the daemon tells the session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum ToSession {
+    /// Turn pairing on or off. Turning it off turns away the open requests.
+    Pairing { on: bool },
+    /// The code the user entered for a request.
+    Code { request: u64, code: String },
+    /// Turn a request away.
+    Reject { request: u64 },
+}
+
+/// What the session tells the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum FromSession {
+    /// Listening, with no headset streaming.
+    Waiting,
+    /// A headset asked to pair. `request` numbers requests within the
+    /// session.
+    PairingRequest {
+        request: u64,
+        name: Option<String>,
+        address: SocketAddr,
+    },
+    /// How a request the daemon sent a code for ended.
+    PairingResult {
+        request: u64,
+        outcome: PairingOutcome,
+    },
+    /// A headset authenticated and the session streams to it.
+    Streaming { headset: Headset },
+    /// The headset's link is lost; the session waits for it to resume.
+    LinkLost,
+    /// The headset resumed.
+    LinkUp,
+}
+
+/// How a pairing request ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "kebab-case")]
+pub enum PairingOutcome {
+    Paired,
+    WrongCode,
+    TimedOut,
+    Disconnected,
+    Failed { detail: String },
+}
+
+impl From<Result<(), PairingError>> for PairingOutcome {
+    fn from(result: Result<(), PairingError>) -> Self {
+        match result {
+            Ok(()) => Self::Paired,
+            Err(PairingError::WrongCode) => Self::WrongCode,
+            Err(PairingError::TimedOut) => Self::TimedOut,
+            Err(PairingError::Disconnected) => Self::Disconnected,
+            Err(error) => Self::Failed {
+                detail: error.to_string(),
+            },
+        }
+    }
+}
+
+/// The headset a session streams to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Headset {
+    /// The device name from its `Hello`.
+    pub name: Option<String>,
+    pub address: SocketAddr,
+    pub public_key: PublicKey,
+}
+
+/// A message as one line of JSON.
+#[must_use]
+pub fn encode(message: &impl Serialize) -> Vec<u8> {
+    // The message types hold no maps with non-string keys, so they always
+    // serialize.
+    let mut line = serde_json::to_vec(message).unwrap_or_default();
+    line.push(b'\n');
+    line
+}
+
+/// Reads a message from one line, without its line feed.
+///
+/// # Errors
+///
+/// Fails if the line is not a message of type `T`.
+pub fn decode<T: DeserializeOwned>(line: &str) -> Result<T, serde_json::Error> {
+    serde_json::from_str(line)
+}
+
+/// Why the descriptors from the daemon cannot be used.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum LinkError {
+    #[error("{var} must be a descriptor number above 2, not {value:?}")]
+    BadVariable { var: &'static str, value: String },
+    #[error("{LISTEN_FD_VAR} and {LINK_FD_VAR} name the same descriptor")]
+    SameDescriptor,
+    #[error("descriptor {fd} from {var} is not open")]
+    NotOpen { var: &'static str, fd: RawFd },
+    #[error("descriptor {fd} from {LISTEN_FD_VAR} is not a listening TCP socket")]
+    NotListener { fd: RawFd },
+    #[error("the descriptors from kestrel-server were already taken")]
+    Taken,
+    #[error("cannot use the descriptors from kestrel-server: {0}")]
+    Io(#[from] io::Error),
+}
+
+static TAKEN: AtomicBool = AtomicBool::new(false);
+
+/// The session's side of the socket pair.
+#[derive(Debug)]
+pub struct SessionLink {
+    socket: UnixStream,
+    /// Keeps lines from different threads whole.
+    writing: Mutex<()>,
+}
+
+impl SessionLink {
+    /// Takes the listener and the socket pair end that `kestrel-server`
+    /// passed in [`LISTEN_FD_VAR`] and [`LINK_FD_VAR`]. Returns `None` if
+    /// the process was not started by `kestrel-server`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a variable does not name a suitable open descriptor, or on a
+    /// second call.
+    pub fn from_env() -> Result<Option<(TcpListener, Arc<Self>)>, LinkError> {
+        let var = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
+        let (Some(listen), Some(link)) = (var(LISTEN_FD_VAR), var(LINK_FD_VAR)) else {
+            return Ok(None);
+        };
+        let listen = descriptor_number(LISTEN_FD_VAR, &listen)?;
+        let link = descriptor_number(LINK_FD_VAR, &link)?;
+        if listen == link {
+            return Err(LinkError::SameDescriptor);
+        }
+        if TAKEN.swap(true, Ordering::AcqRel) {
+            return Err(LinkError::Taken);
+        }
+        let listener = take_descriptor(LISTEN_FD_VAR, listen)?;
+        let link = take_descriptor(LINK_FD_VAR, link)?;
+        if !socket::getsockopt(&listener, sockopt::AcceptConn).unwrap_or(false) {
+            return Err(LinkError::NotListener { fd: listen });
+        }
+        let listener = TcpListener::from(listener);
+        if listener.local_addr().is_err() {
+            return Err(LinkError::NotListener { fd: listen });
+        }
+        Ok(Some((listener, Self::new(UnixStream::from(link)))))
+    }
+
+    /// A link over `socket`.
+    #[must_use]
+    pub fn new(socket: UnixStream) -> Arc<Self> {
+        Arc::new(Self {
+            socket,
+            writing: Mutex::new(()),
+        })
+    }
+
+    /// Tells the daemon `message`. A daemon that went away is logged, not
+    /// an error: the session keeps streaming without it.
+    pub fn report(&self, message: &FromSession) {
+        let line = encode(message);
+        let _writing = lock(&self.writing);
+        if let Err(error) = send_all(&self.socket, &line) {
+            tracing::debug!("cannot report to kestrel-server: {error}");
+        }
+    }
+
+    /// Starts a thread that turns pairing on `server` on and off as the
+    /// daemon says, passes each request to the daemon and enters the codes
+    /// it sends. Pairing turns off when the daemon closes the link.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the thread cannot start.
+    pub fn serve_pairing(self: &Arc<Self>, server: SharedServer) -> io::Result<()> {
+        let reader = self.socket.try_clone()?;
+        let pairing = Pairing {
+            link: Arc::clone(self),
+            server,
+            pending: Arc::default(),
+            last_request: Arc::default(),
+            forwarder: None,
+        };
+        thread::Builder::new()
+            .name("kestrel-link".into())
+            .spawn(move || pairing.run(reader))
+            .map(drop)
+    }
+}
+
+fn descriptor_number(var: &'static str, value: &str) -> Result<RawFd, LinkError> {
+    value
+        .parse()
+        .ok()
+        .filter(|fd| *fd > 2)
+        .ok_or_else(|| LinkError::BadVariable {
+            var,
+            value: value.to_owned(),
+        })
+}
+
+/// Owns descriptor `fd` and keeps it from programs the process starts.
+fn take_descriptor(var: &'static str, fd: RawFd) -> Result<OwnedFd, LinkError> {
+    // SAFETY: F_GETFD only reads the descriptor's flags.
+    if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
+        return Err(LinkError::NotOpen { var, fd });
+    }
+    // SAFETY: the descriptor is open, kestrel-server passed it to this
+    // process for this use alone, and TAKEN lets only one call own it.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    fcntl(owned.as_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).map_err(io::Error::from)?;
+    Ok(owned)
+}
+
+/// Writes all of `bytes`. `MSG_NOSIGNAL` keeps a closed peer from raising
+/// SIGPIPE, which the C++ `main` of kestrel-session does not ignore.
+fn send_all(socket: &UnixStream, mut bytes: &[u8]) -> io::Result<()> {
+    while !bytes.is_empty() {
+        match socket::send(socket.as_raw_fd(), bytes, MsgFlags::MSG_NOSIGNAL) {
+            Ok(sent) => bytes = &bytes[sent..],
+            Err(nix::errno::Errno::EINTR) => {}
+            Err(errno) => return Err(errno.into()),
+        }
+    }
+    Ok(())
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+type Pending = Arc<Mutex<HashMap<u64, PairingRequest>>>;
+
+/// The session's half of pairing, run on the link thread.
+struct Pairing {
+    link: Arc<SessionLink>,
+    server: SharedServer,
+    /// Requests the daemon has not answered yet.
+    pending: Pending,
+    last_request: Arc<AtomicU64>,
+    /// Passes requests to the daemon while pairing is on.
+    forwarder: Option<Forwarder>,
+}
+
+struct Forwarder {
+    stop: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
+}
+
+impl Pairing {
+    fn run(mut self, reader: UnixStream) {
+        for line in BufReader::new(reader).lines() {
+            let Ok(line) = line else { break };
+            match decode(&line) {
+                Ok(message) => self.apply(message),
+                Err(error) => tracing::warn!("unreadable message from kestrel-server: {error}"),
+            }
+        }
+        tracing::info!("kestrel-server closed the link; pairing is off");
+        self.set_pairing(false);
+    }
+
+    fn apply(&mut self, message: ToSession) {
+        match message {
+            ToSession::Pairing { on } => self.set_pairing(on),
+            ToSession::Code { request, code } => self.enter_code(request, &code),
+            ToSession::Reject { request } => {
+                lock(&self.pending).remove(&request);
+            }
+        }
+    }
+
+    fn set_pairing(&mut self, on: bool) {
+        if on && self.forwarder.is_none() {
+            let requests = lock(&self.server).accept_pairing();
+            let stop = Arc::new(AtomicBool::new(false));
+            let spawned = thread::Builder::new()
+                .name("kestrel-link-pairing".into())
+                .spawn({
+                    let stop = Arc::clone(&stop);
+                    let link = Arc::clone(&self.link);
+                    let pending = Arc::clone(&self.pending);
+                    let last_request = Arc::clone(&self.last_request);
+                    move || forward(&requests, &stop, &link, &pending, &last_request)
+                });
+            match spawned {
+                Ok(thread) => self.forwarder = Some(Forwarder { stop, thread }),
+                Err(error) => tracing::warn!("pairing stays off: {error}"),
+            }
+        } else if !on && let Some(forwarder) = self.forwarder.take() {
+            forwarder.stop.store(true, Ordering::Relaxed);
+            let _ = forwarder.thread.join();
+            lock(&self.pending).clear();
+        }
+    }
+
+    fn enter_code(&self, request: u64, code: &str) {
+        let report = |outcome| {
+            self.link
+                .report(&FromSession::PairingResult { request, outcome });
+        };
+        let Some(pending) = lock(&self.pending).remove(&request) else {
+            return report(PairingOutcome::Disconnected);
+        };
+        let Ok(code) = code.parse::<PairingCode>() else {
+            return report(PairingOutcome::Failed {
+                detail: "the code is not six digits".into(),
+            });
+        };
+        let link = Arc::clone(&self.link);
+        let spawned = thread::Builder::new()
+            .name("kestrel-link-code".into())
+            .spawn(move || {
+                let outcome = pending.enter_code(code).into();
+                link.report(&FromSession::PairingResult { request, outcome });
+            });
+        if let Err(error) = spawned {
+            report(PairingOutcome::Failed {
+                detail: error.to_string(),
+            });
+        }
+    }
+}
+
+/// Passes each request on `requests` to the daemon until `stop` is set.
+/// Returning drops `requests`, which turns pairing off on the server.
+fn forward(
+    requests: &Receiver<PairingRequest>,
+    stop: &AtomicBool,
+    link: &SessionLink,
+    pending: &Mutex<HashMap<u64, PairingRequest>>,
+    last_request: &AtomicU64,
+) {
+    while !stop.load(Ordering::Relaxed) {
+        match requests.recv_timeout(POLL) {
+            Ok(request) => {
+                let id = last_request.fetch_add(1, Ordering::Relaxed) + 1;
+                let message = FromSession::PairingRequest {
+                    request: id,
+                    name: request.device_name().map(str::to_owned),
+                    address: request.peer_addr(),
+                };
+                lock(pending).insert(id, request);
+                link.report(&message);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
