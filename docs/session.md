@@ -147,7 +147,7 @@ One run on an RX 9070 XT (RADV, Mesa 26.3.1): `hello_xr` against the session, an
 
 RADV exposes one encode queue, so the eyes share it and encode one after the other: whichever eye reaches the queue second waits for the first. The left and right rows swap from window to window.
 
-With pacing, in ten 30 s runs through the netsim relay with and without 1% loss ([results/phase1-pacing.md](results/phase1-pacing.md)), 0.04 to 0.52% of each eye's frames were superseded per run. `submit_frame` to client composition took 8.55 to 10.34 ms at p50, and the client showed all but 0.07 to 0.8% of presented frames at the display time they were rendered for.
+With pacing, in ten 30 s runs through the netsim relay with and without 1% loss ([results/phase1-pacing.md](results/phase1-pacing.md)), 0.04 to 0.52% of each eye's frames were superseded per run. `submit_frame` to client composition took 8.55 to 10.34 ms at p50, and the client showed all but 0.07 to 0.8% of presented frames at the display time they were rendered for. Those runs used the 99th percentile; [results/phase1-pacing-loss.md](results/phase1-pacing-loss.md) compares it with the 90th percentile and margin on the same relay profiles.
 
 ### Controller run
 
