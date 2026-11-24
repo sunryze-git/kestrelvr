@@ -58,7 +58,7 @@ With no headset paired, the status page says so and offers Pair a Headset, and s
 | Keys | Action |
 |---|---|
 | Alt+1 to Alt+4 | Status, Pairing, Devices, Settings |
-| Alt and the underlined letter | The page or button with that letter |
+| Alt and the underlined letter | The page or button with that letter. Where several buttons share it, such as Reject on two requests, it moves the focus between them |
 | Ctrl+W | Close the window |
 | Ctrl+Q | Quit |
 
@@ -82,5 +82,5 @@ The crate links the system GTK, so it builds only where GTK 4 and libadwaita are
 ## Not done
 
 - On KDE Plasma the dashboard looks like a GNOME app: libadwaita does not follow the Breeze style ([spikes/dashboard-toolkit.md](spikes/dashboard-toolkit.md)).
-- No screen reader has been run against it, and the keyboard shortcuts and mnemonics were not tried: the screenshots were taken without input.
-- The screenshots were taken in a headless sway session on the Plasma desktop's PC, against `kestrel-server` on a private bus, so they show libadwaita's defaults rather than the desktop's accent colour and fonts settings.
+- No screen reader has been run against it. The accessible names, descriptions, states and announcements were read from the AT-SPI tree with a script, and the keyboard was driven with `wtype`, in a headless sway session against `kestrel-server` on a private bus.
+- The screenshots come from that session, so they show libadwaita's defaults rather than the desktop's accent colour and fonts settings.
