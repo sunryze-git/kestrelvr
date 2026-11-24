@@ -9,8 +9,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use kestrel_client::{
-    Client, DisplayStats, EyeView, FrameOutcome, FrameRecord, FrameSink, FrameTiming, PoseSource,
-    SinkError, State,
+    Client, EyeView, FrameOutcome, FrameRecord, FrameSink, FrameTiming, PoseSource, SinkError,
+    State,
 };
 use kestrel_decode::{AccessUnit, DecodeError, DecodedFrame, Decoder, FrameStorage, Nv12Planes};
 use kestrel_netsim::TcpProxy;
@@ -486,7 +486,9 @@ fn frames_after_an_undecoded_one_count_as_broken_until_a_keyframe() {
     let [left, right] = harness.client.display_stats();
     assert_eq!(left.broken, 1);
     assert!(left.refreshes > left.frozen + left.broken, "{left:?}");
-    assert_eq!(right, DisplayStats::default());
+    // The right eye has shown nothing since the left showed its first frame.
+    assert!(right.refreshes > 0);
+    assert_eq!((right.frozen, right.broken), (right.refreshes, 0));
 }
 
 #[test]

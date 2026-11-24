@@ -205,14 +205,7 @@ impl Client {
         let timing = sink.wait_frame().map_err(Error::Sink)?;
         let latch_time = self.shared.clock.now();
         let new = [0, 1].map(|index| self.take_due(index, &timing));
-        let missed = self.missed_refreshes(&timing);
-        for (eye, frame) in self.eyes.iter_mut().zip(&new) {
-            eye.display.add_present(
-                missed,
-                frame.as_ref().map(|frame| frame.reference_broken),
-                eye.shown.is_some(),
-            );
-        }
+        self.count_refresh(&timing, &new);
         let views = [0, 1].map(|index| match &new[index] {
             Some(frame) => Some(EyeView {
                 frame,
@@ -296,18 +289,29 @@ impl Client {
         newest
     }
 
-    /// Display refreshes between the previous present and this one that the
-    /// render loop did not present at.
-    fn missed_refreshes(&mut self, timing: &FrameTiming) -> u64 {
+    /// Adds the present at `timing` of the `new` frames, and the refreshes
+    /// the render loop missed since the previous one, to the display counts.
+    /// Counting starts with the first frame shown in either eye.
+    fn count_refresh(&mut self, timing: &FrameTiming, new: &[Option<EyeFrame>; 2]) {
         let previous = self
             .last_display_time
             .replace(timing.predicted_display_time);
+        let shown_before = self.eyes.iter().any(|eye| eye.shown.is_some());
+        if !shown_before && new.iter().all(Option::is_none) {
+            return;
+        }
         let period = timing.predicted_display_period_ns;
-        let Some(previous) = previous.filter(|_| period > 0) else {
-            return 0;
+        let missed = match previous {
+            Some(previous) if shown_before && period > 0 => {
+                let refreshes = (timing.predicted_display_time - previous + period / 2) / period;
+                u64::try_from(refreshes - 1).unwrap_or(0)
+            }
+            _ => 0,
         };
-        let refreshes = (timing.predicted_display_time - previous + period / 2) / period;
-        u64::try_from(refreshes - 1).unwrap_or(0)
+        for (eye, frame) in self.eyes.iter_mut().zip(new) {
+            eye.display
+                .add_present(missed, frame.as_ref().map(|frame| frame.reference_broken));
+        }
     }
 
     /// Tells a server that paces to it when this frame took the decoded

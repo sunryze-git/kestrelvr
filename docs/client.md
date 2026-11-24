@@ -69,10 +69,10 @@ Each decoder thread reads reassembled frames from the transport, decodes them an
 
 Every frame index of each eye gets one `FrameRecord`, which the application takes with `take_records`. The outcome is `presented`, `superseded`, `undecodable`, `skipped` (dropped by the decoder while waiting for a keyframe) or `lost` (a gap in frame indexes: the transport could not reassemble the frame, or the server dropped it while the link was down). `Stats` sums records into a `Summary`: presented frames per second averaged over both eyes (an eye that shows nothing halves it), mean decode time, mean latency and the number of missing frames.
 
-`Client::display_stats` counts what each eye showed at each display refresh, from its first presented frame on:
+`Client::display_stats` counts what each eye showed at each display refresh, from the first refresh that showed a frame in either eye:
 
 - `refreshes`: display refreshes, including those the render loop missed. A missed refresh shows as a gap of more than one period between two predicted display times.
-- `frozen`: refreshes that showed the eye's previous frame again because no new frame was due, missed refreshes included.
+- `frozen`: refreshes that showed the eye's previous frame again, or nothing if it has shown none, because no new frame was due. Missed refreshes count as frozen.
 - `broken`: refreshes that showed a new frame decoded after a frame of its eye since the last keyframe was not decoded. The stream has one reference picture, the previous frame, so such a frame can show errors from the missing reference. Each record carries this as `reference_broken`.
 
 A refresh that is frozen or broken is a visibly corrupted frame, the measure of the phase 2 exit criterion ([results/phase2-baseline.md](results/phase2-baseline.md)). With keyframe recovery the transport drops every frame after a loss until the keyframe, so `broken` stays 0 and a loss shows as frozen refreshes. The count assumes the server streams at the display rate, as `kestrel-session` does; a server at a lower rate freezes refreshes by design.
