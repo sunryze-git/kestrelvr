@@ -92,13 +92,13 @@ struct Args {
     min_bitrate: Option<u32>,
     /// Share of the frame interval, 0 to 1, over which a frame of the
     /// bitrate's per-frame size is sent; 0 sends each frame at once
-    /// [default: 0.25].
+    /// [default: 0].
     #[arg(long, env = "KESTREL_PACING")]
     pacing: Option<f32>,
-    /// Least parity shards per data shard, 0 to 1 [default: 0.05].
+    /// Least parity shards per data shard, 0 to 1 [default: 0.1].
     #[arg(long, env = "KESTREL_MIN_PARITY")]
     min_parity: Option<f32>,
-    /// Most parity shards per data shard, 0 to 1 [default: 0.5]. Parity
+    /// Most parity shards per data shard, 0 to 1 [default: 0.1]. Parity
     /// follows the loss the headset reports between the two; equal values
     /// fix it.
     #[arg(long, env = "KESTREL_MAX_PARITY")]
