@@ -80,7 +80,7 @@ Built with `cargo xtask frame-lobby-spike` and stripped with `llvm-strip`, with 
 | `kestrel-client` | 5.71 MB |
 | `kestrel-client` with the spike linked in | 9.13 MB (+3.42 MB) |
 
-Of 2.75 MB of added symbols, egui, epaint and emath are 0.63 MB. egui 0.37's text stack (harfrust, read-fonts, skrifa, vello_cpu, vello_common, kurbo, fearless_simd, color) is 1.28 MB and cannot be turned off. Generic code instantiated in `core`, `alloc` and `hashbrown` is 0.54 MB. The PNG encoder, which only the spike needs, is about 0.1 MB, and the lobby module of `kestrel-client` 42 KB. The stripped file grew 0.67 MB more than the symbols did; `.rodata` is 0.36 MB of that.
+Of 2.75 MB of added symbols, egui, epaint and emath are 0.63 MB. egui 0.37's text stack (harfrust, read-fonts, skrifa, vello_cpu, vello_common, kurbo, fearless_simd, color) is 1.28 MB and cannot be turned off. Generic code instantiated in `core`, `alloc` and `hashbrown` is 0.54 MB. The PNG encoder, which only the spike needs, is about 0.1 MB, and the lobby module of `kestrel-client` 42 KB. The remaining 0.16 MB of symbols was not broken down. The stripped file grew 0.67 MB more than the symbols did; `.rodata` is 0.36 MB of that.
 
 ## Recommendation
 
