@@ -36,7 +36,7 @@ nix develop --command glslangValidator --target-env vulkan1.3 \
 - `EncodedFrame` carries the frame's number, counted from 0 for each encoder, and the number of the frame it references.
 - The encoder keeps the reconstructed pictures of the last 15 frames in a DPB of 16 slots (the driver's `maxDpbSlots`, at most 16). A recovery frame drops the pictures after its reference, because a decoder that recovers from that reference never had them. A frame references a picture less than 128 frames back, half the range of the 8-bit POC LSB, so that a decoder that skipped the frames in between still derives the picture order count.
 - The reference picture set of each P picture holds its reference alone, and the SPS declares a DPB of two pictures. A decoder that skips the frames between a reference and the recovery frame, as the client does ([client.md](client.md)), sees a stream in which every P picture references the picture decoded before it.
-- CBR at the configured bitrate, with a virtual buffer of one frame interval rounded up to whole milliseconds (12 ms at 90 Hz).
+- CBR at the configured bitrate, with a virtual buffer of one frame interval rounded up to whole milliseconds (12 ms at 90 Hz). `set_bitrate` changes it from the next frame on, up to the bitrate the encoder was created with, which sets the stream's level. The next frame records a rate control command with the new bitrate, without a reset, so the stream continues with P pictures.
 - VPS, SPS and PPS come from `vkGetEncodedVideoSessionParametersKHR` and precede every IDR picture.
 - Filler data NAL units are removed from the output (see below).
 
@@ -68,6 +68,8 @@ The test content needs far less than 50 Mbit/s. At a 2 Mbit/s target the 1832x19
 
 `recovers_from_an_older_frame` encodes 90 frames at 2160x2160. Before frame 20 it asks to recover from frame 17, as after losing frames 18 and 19, and before frame 60 from frame 2, which the encoder no longer holds. Frame 20 references frame 17 and frame 60 is an IDR picture. ffmpeg decodes the stream without frames 18 and 19 with no error, at a mean PSNR of 52.2 dB, 48.0 dB for the lowest frame. The recovery frame is 11,749 bytes, the frame it references 4,924 and the two IDR frames 59,415 and 81,707; the content pans by 4 pixels per frame, so the recovery frame codes three frames of motion. With a reference picture set that names the previous frame instead of frame 17, the test fails: ffmpeg reports `Could not find ref with POC 19`.
 
+`follows_a_bitrate_change_without_a_keyframe` encodes 270 frames at 1832x1920 and 50 Mbit/s, lowers the bitrate to 2 Mbit/s at frame 90 and raises it back at frame 180. Leaving out the first 10 frames after each change, the stream ran at 4.02, 1.33 and 3.94 Mbit/s, every frame after the first was a P picture, and ffmpeg decoded it without error at a mean PSNR of 52.8 dB. With `set_bitrate` doing nothing, the middle part ran at 3.83 Mbit/s and the test failed.
+
 The conversion reads an image that was uploaded just before, so it is probably served from the GPU's cache; a compositor output written just before encoding should behave the same.
 
 ## Tests
@@ -86,5 +88,4 @@ Each encoding test encodes moving content, checks the frame types and Annex B fr
 
 - GPUs whose drivers do not allow storage writes to the encode input picture need an intermediate image and a plane copy. WiVRn's code takes that path on NVIDIA. `Encoder::new` returns `Error::Unsupported` when the image format query rejects storage use; this is untested on other drivers.
 - Clamping the bitrate to the driver maximum is not tested: on RADV the maximum (1 Gbit/s) is above what any H.265 level allows, so `Encoder::new` fails with `Unsupported` before encoding.
-- Changing the bitrate while streaming, for congestion control (architecture.md section 6).
 - Intra refresh. It spreads the cost of a keyframe over a cycle of frames. The client decodes no frame whose reference is missing ([client.md](client.md)), so after a loss it would show nothing new until a cycle ends, which is longer than waiting for one IDR picture. Whether RADV's refreshed regions avoid unrefreshed ones is not known (see [RADV](#radv)).

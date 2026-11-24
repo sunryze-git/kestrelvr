@@ -40,7 +40,8 @@ pub struct Config {
     pub height: u32,
     /// Frames per second, used by rate control.
     pub frame_rate: u32,
-    /// Constant bitrate in bits per second. Clamped to the driver's maximum.
+    /// Constant bitrate in bits per second. Clamped to the driver's maximum. It is also the
+    /// most [`Encoder::set_bitrate`] allows, as the stream's level is chosen for it.
     pub bitrate: u64,
 }
 
@@ -116,8 +117,11 @@ pub struct Encoder {
     idr_requested: bool,
     /// The frame the next P picture references instead of the last one.
     recover_from: Option<u64>,
-    /// Rate control has been set on the session.
-    session_initialized: bool,
+    /// The bitrate rate control was last set to on the session, or `None` before the first
+    /// frame.
+    session_bitrate: Option<u64>,
+    /// The bitrate the stream's level was chosen for.
+    max_bitrate: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -329,7 +333,8 @@ impl Encoder {
             references: References::new(dpb_slots),
             idr_requested: true,
             recover_from: None,
-            session_initialized: false,
+            session_bitrate: None,
+            max_bitrate: config.bitrate,
         })
     }
 
@@ -337,6 +342,12 @@ impl Encoder {
     #[must_use]
     pub fn config(&self) -> Config {
         self.config
+    }
+
+    /// Sets the bitrate from the next frame on, at most the bitrate the encoder was created
+    /// with. Rate control keeps its state, so the stream needs no IDR picture.
+    pub fn set_bitrate(&mut self, bitrate: u64) {
+        self.config.bitrate = bitrate.clamp(1, self.max_bitrate);
     }
 
     /// Makes the next frame an IDR picture.
@@ -478,7 +489,7 @@ impl Encoder {
         self.resources.submit(input.wait)?;
         // The control command that sets rate control runs once submitted, even if this frame
         // later fails.
-        self.session_initialized = true;
+        self.session_bitrate = Some(self.config.bitrate);
         self.resources.wait_idle(FRAME_TIMEOUT)?;
         self.feedback()
     }
@@ -597,17 +608,18 @@ impl Encoder {
             })
             .collect();
 
-        let layers = [self.rate_control_layer()];
-        let mut rate_control = vk::VideoEncodeRateControlInfoKHR::default()
-            .rate_control_mode(vk::VideoEncodeRateControlModeFlagsKHR::CBR)
-            .layers(&layers)
-            .virtual_buffer_size_in_ms(self.virtual_buffer_ms())
-            .initial_virtual_buffer_size_in_ms(self.virtual_buffer_ms());
-        // No reference pattern flag: those require a regular GOP, and IDRs come on request.
-        let mut rate_control_h265 = vk::VideoEncodeH265RateControlInfoKHR::default()
-            .gop_frame_count(u32::MAX)
-            .idr_period(u32::MAX)
-            .sub_layer_count(1);
+        // Begin restates the rate control in effect on the session; a control command sets a
+        // new one.
+        let current_layers = self
+            .session_bitrate
+            .map(|bitrate| [self.rate_control_layer(bitrate)]);
+        let mut current_rate_control = current_layers
+            .as_ref()
+            .map(|layers| self.rate_control(layers));
+        let mut current_rate_control_h265 = rate_control_h265();
+        let new_layers = [self.rate_control_layer(self.config.bitrate)];
+        let mut new_rate_control = self.rate_control(&new_layers);
+        let mut new_rate_control_h265 = rate_control_h265();
 
         let slice_segments = [vk::VideoEncodeH265NaluSliceSegmentInfoKHR::default()
             .std_slice_segment_header(&picture.slice_header)];
@@ -633,22 +645,23 @@ impl Encoder {
                 .video_session(resources.session)
                 .video_session_parameters(resources.parameters)
                 .reference_slots(&bound_slots);
-            // Once rate control is set, every begin must restate it. Only one of the begin and
-            // control chains takes the rate control structures in a frame.
-            if self.session_initialized {
+            if let Some(rate_control) = current_rate_control.as_mut() {
                 begin_info = begin_info
-                    .push(&mut rate_control)
-                    .push(&mut rate_control_h265);
+                    .push(rate_control)
+                    .push(&mut current_rate_control_h265);
             }
             device.video_queue.cmd_begin_video_coding(cmd, &begin_info);
-            if !self.session_initialized {
+            if self.session_bitrate != Some(self.config.bitrate) {
+                let flags = if self.session_bitrate.is_none() {
+                    vk::VideoCodingControlFlagsKHR::RESET
+                        | vk::VideoCodingControlFlagsKHR::ENCODE_RATE_CONTROL
+                } else {
+                    vk::VideoCodingControlFlagsKHR::ENCODE_RATE_CONTROL
+                };
                 let control = vk::VideoCodingControlInfoKHR::default()
-                    .flags(
-                        vk::VideoCodingControlFlagsKHR::RESET
-                            | vk::VideoCodingControlFlagsKHR::ENCODE_RATE_CONTROL,
-                    )
-                    .push(&mut rate_control)
-                    .push(&mut rate_control_h265);
+                    .flags(flags)
+                    .push(&mut new_rate_control)
+                    .push(&mut new_rate_control_h265);
                 device.video_queue.cmd_control_video_coding(cmd, &control);
             }
             vk_device.cmd_begin_query(
@@ -675,12 +688,23 @@ impl Encoder {
             .image_view_binding(view)
     }
 
-    fn rate_control_layer(&self) -> vk::VideoEncodeRateControlLayerInfoKHR<'static> {
+    fn rate_control_layer(&self, bitrate: u64) -> vk::VideoEncodeRateControlLayerInfoKHR<'static> {
         vk::VideoEncodeRateControlLayerInfoKHR::default()
-            .average_bitrate(self.config.bitrate)
-            .max_bitrate(self.config.bitrate)
+            .average_bitrate(bitrate)
+            .max_bitrate(bitrate)
             .frame_rate_numerator(self.config.frame_rate)
             .frame_rate_denominator(1)
+    }
+
+    fn rate_control<'a>(
+        &self,
+        layers: &'a [vk::VideoEncodeRateControlLayerInfoKHR<'static>],
+    ) -> vk::VideoEncodeRateControlInfoKHR<'a> {
+        vk::VideoEncodeRateControlInfoKHR::default()
+            .rate_control_mode(vk::VideoEncodeRateControlModeFlagsKHR::CBR)
+            .layers(layers)
+            .virtual_buffer_size_in_ms(self.virtual_buffer_ms())
+            .initial_virtual_buffer_size_in_ms(self.virtual_buffer_ms())
     }
 
     /// The rate control buffer: one frame interval, rounded up to whole milliseconds.
@@ -730,7 +754,7 @@ impl Encoder {
                     .image(resources.picture.image)
                     .subresource_range(color_range(0, 1)),
             ];
-            if !self.session_initialized {
+            if self.session_bitrate.is_none() {
                 image_barriers.push(
                     vk::ImageMemoryBarrier2::default()
                         .dst_stage_mask(vk::PipelineStageFlags2::VIDEO_ENCODE_KHR)
@@ -869,6 +893,14 @@ impl Drop for Encoder {
         // SAFETY: no submission is pending.
         unsafe { self.converter.destroy(self.resources.device.device()) };
     }
+}
+
+/// No reference pattern flag: those require a regular GOP, and IDRs come on request.
+fn rate_control_h265() -> vk::VideoEncodeH265RateControlInfoKHR<'static> {
+    vk::VideoEncodeH265RateControlInfoKHR::default()
+        .gop_frame_count(u32::MAX)
+        .idr_period(u32::MAX)
+        .sub_layer_count(1)
 }
 
 fn check_config(config: &Config) -> Result<(), Error> {

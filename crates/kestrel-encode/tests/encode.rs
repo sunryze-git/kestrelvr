@@ -181,6 +181,95 @@ fn recovers_from_an_older_frame() {
 
 #[test]
 #[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
+fn follows_a_bitrate_change_without_a_keyframe() {
+    let case = Case {
+        width: 1832,
+        height: 1920,
+        format: vk::Format::R8G8B8A8_UNORM,
+        frames: 3 * FRAME_RATE as usize,
+        ..Case::STREAMING
+    };
+    let (high, low): (u32, u32) = (case.bitrate, 2_000_000);
+    let (lower_at, raise_at) = (FRAME_RATE as usize, 2 * FRAME_RATE as usize);
+    let device = Device::new().expect("a Vulkan device with H.265 encode");
+    let mut encoder = Encoder::new(
+        Arc::clone(&device),
+        0,
+        Config {
+            width: case.width,
+            height: case.height,
+            frame_rate: FRAME_RATE,
+            bitrate: high.into(),
+        },
+    )
+    .expect("the encoder supports this configuration");
+    let canvas = Canvas::new(case);
+    let mut upload = Upload::new(&device, case);
+    let mut frames = Vec::with_capacity(case.frames);
+    for index in 0..case.frames {
+        upload.frame(&canvas, index);
+        if index == lower_at {
+            encoder.set_bitrate(low.into());
+        }
+        if index == raise_at {
+            encoder.set_bitrate(u64::MAX);
+            assert_eq!(encoder.config().bitrate, u64::from(high));
+        }
+        // SAFETY: as in `encode_stream`.
+        let frame =
+            unsafe { encoder.encode(&upload.input(case)) }.expect("encoding a frame succeeds");
+        frames.push(frame);
+    }
+
+    for (index, frame) in frames.iter().enumerate() {
+        let expected = if index == 0 {
+            FrameType::Idr
+        } else {
+            FrameType::P
+        };
+        assert_eq!(frame.frame_type, expected, "frame {index}");
+    }
+    // Rate control needs a few frames to drain what the higher rate allowed.
+    let settled = 10;
+    let before = achieved_bitrate(&frames[settled..lower_at]);
+    let lowered = achieved_bitrate(&frames[lower_at + settled..raise_at]);
+    let raised = achieved_bitrate(&frames[raise_at + settled..]);
+    println!(
+        "{:.2} Mbit/s at {} Mbit/s, {:.2} at {} and {:.2} after raising it again",
+        before / 1e6,
+        high / 1_000_000,
+        lowered / 1e6,
+        low / 1_000_000,
+        raised / 1e6
+    );
+    assert!(
+        lowered <= 1.05 * f64::from(low),
+        "{lowered:.0} bit/s at a target of {low}"
+    );
+    assert!(before > 1.5 * lowered && raised > 1.5 * lowered);
+
+    let path = std::env::temp_dir().join(format!(
+        "kestrel-encode-bitrate-change-{}.h265",
+        std::process::id()
+    ));
+    let stream: Vec<u8> = frames
+        .iter()
+        .flat_map(|frame| frame.data.iter().copied())
+        .collect();
+    std::fs::write(&path, &stream).expect("the stream can be written to a temporary file");
+    check_decode(&path, case, case.frames);
+    let psnr = psnr(&path, &canvas, case, 0..case.frames);
+    std::fs::remove_file(&path).expect("the temporary stream can be removed");
+    println!("  {}", psnr.planes);
+    assert!(
+        psnr.min_frame >= 25.0,
+        "lowest frame PSNR {:.2} dB",
+        psnr.min_frame
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
 fn encodes_on_a_device_from_raw_handles() {
     let owner = Device::new().expect("a Vulkan device with H.265 encode");
     let lock = Arc::new(CountingLock::default());
