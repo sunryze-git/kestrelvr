@@ -54,7 +54,8 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    /// A fixture whose daemon starts with pairing `on`.
+    fn new(on: bool) -> Self {
         let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
         let server_keys = ServerKeys::open(dirs[0].path()).unwrap();
         let client_keys = ClientKeys::open(dirs[1].path()).unwrap();
@@ -65,7 +66,10 @@ impl Fixture {
         );
         config.pairing_off_detail = "Pairing is off.".into();
         let server = Arc::new(Mutex::new(Server::bind(config).unwrap()));
-        let (daemon, session) = UnixStream::pair().unwrap();
+        let (mut daemon, session) = UnixStream::pair().unwrap();
+        daemon
+            .write_all(&encode(&ToSession::Pairing { on }))
+            .unwrap();
         SessionLink::new(session)
             .serve_pairing(Arc::clone(&server))
             .unwrap();
@@ -135,8 +139,7 @@ fn next_event<T>(
 
 #[test]
 fn the_daemon_pairs_a_headset_through_the_link() {
-    let mut fixture = Fixture::new();
-    fixture.send(&ToSession::Pairing { on: true });
+    let mut fixture = Fixture::new(true);
     let (_client, events) = fixture.pairing_client();
     let code = next_event(&events, |event| match event {
         ClientEvent::PairingCode(code) => Some(code),
@@ -173,8 +176,7 @@ fn the_daemon_pairs_a_headset_through_the_link() {
 
 #[test]
 fn turning_pairing_off_turns_headsets_away() {
-    let mut fixture = Fixture::new();
-    fixture.send(&ToSession::Pairing { on: true });
+    let mut fixture = Fixture::new(true);
     fixture.send(&ToSession::Pairing { on: false });
     // Messages are applied in order, so this answer means pairing is off.
     fixture.send(&ToSession::Code {

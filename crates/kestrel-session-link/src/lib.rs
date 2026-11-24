@@ -39,11 +39,16 @@ pub type SharedServer = Arc<Mutex<Server>>;
 /// How often the pairing thread checks whether pairing was turned off.
 const POLL: Duration = Duration::from_millis(200);
 
+/// How long [`SessionLink::serve_pairing`] waits for the daemon's first
+/// message.
+const FIRST_MESSAGE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// What the daemon tells the session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum ToSession {
     /// Turn pairing on or off. Turning it off turns away the open requests.
+    /// The daemon's first message is always this one.
     Pairing { on: bool },
     /// The code the user entered for a request.
     Code { request: u64, code: String },
@@ -215,18 +220,31 @@ impl SessionLink {
     /// daemon says, passes each request to the daemon and enters the codes
     /// it sends. Pairing turns off when the daemon closes the link.
     ///
+    /// The daemon's first message, which says whether pairing is on, is
+    /// applied before this returns, so that a headset that connects at once
+    /// finds pairing as the daemon has it.
+    ///
     /// # Errors
     ///
     /// Fails if the thread cannot start.
     pub fn serve_pairing(self: &Arc<Self>, server: SharedServer) -> io::Result<()> {
-        let reader = self.socket.try_clone()?;
-        let pairing = Pairing {
+        let mut reader = BufReader::new(self.socket.try_clone()?);
+        let mut pairing = Pairing {
             link: Arc::clone(self),
             server,
             pending: Arc::default(),
             last_request: Arc::default(),
             forwarder: None,
         };
+        reader
+            .get_ref()
+            .set_read_timeout(Some(FIRST_MESSAGE_TIMEOUT))?;
+        let mut first = String::new();
+        match reader.read_line(&mut first) {
+            Ok(_) => pairing.apply_line(first.trim_end()),
+            Err(error) => tracing::warn!("no first message from kestrel-server: {error}"),
+        }
+        reader.get_ref().set_read_timeout(None)?;
         thread::Builder::new()
             .name("kestrel-link".into())
             .spawn(move || pairing.run(reader))
@@ -294,16 +312,20 @@ struct Forwarder {
 }
 
 impl Pairing {
-    fn run(mut self, reader: UnixStream) {
-        for line in BufReader::new(reader).lines() {
+    fn run(mut self, reader: BufReader<UnixStream>) {
+        for line in reader.lines() {
             let Ok(line) = line else { break };
-            match decode(&line) {
-                Ok(message) => self.apply(message),
-                Err(error) => tracing::warn!("unreadable message from kestrel-server: {error}"),
-            }
+            self.apply_line(&line);
         }
         tracing::info!("kestrel-server closed the link; pairing is off");
         self.set_pairing(false);
+    }
+
+    fn apply_line(&mut self, line: &str) {
+        match decode(line) {
+            Ok(message) => self.apply(message),
+            Err(error) => tracing::warn!("unreadable message from kestrel-server: {error}"),
+        }
     }
 
     fn apply(&mut self, message: ToSession) {
