@@ -24,6 +24,17 @@ The SLR4 arm64 SDK and Platform runtime ship only the shared Khronos loader, `li
 
 `kestrel-client` is the client of [client.md](client.md). Start it inside SLR4 like the probe, with `--openxr` and the server's address as launch options, for example `%command% --openxr 192.168.1.20:9870`. It decodes both eyes with the Iris decoder and samples the decoded dmabufs in place ([client.md](client.md#openxr)).
 
+From a terminal, pair once and then run a frame check against `kestrel-session` ([session.md](session.md#running)):
+
+```sh
+~/.local/share/Steam/steamapps/common/SteamLinuxRuntime_4-arm64/run -- \
+  ./kestrel-client 192.168.1.20:9770 --openxr --pair
+~/.local/share/Steam/steamapps/common/SteamLinuxRuntime_4-arm64/run -- \
+  ./kestrel-client 192.168.1.20:9770 --openxr --frames 900 --snapshot snap --stats-json stats.jsonl
+```
+
+On SteamOS 0.5.10 with SteamVR running and the headset not worn, the client decoded every frame of both eyes on the hardware at 1.2 ms median, but the OpenXR session stayed `SYNCHRONIZED` and SteamVR asked for no frame to be rendered, so nothing was shown and no snapshot was saved ([results/frame-client.md](results/frame-client.md)).
+
 ## Test the renderer on the Frame
 
 The renderer's dmabuf path is checked on the Frame by `samples_v4l2_pictures_like_uploaded_copies` ([client.md](client.md#openxr)), a unit test of `kestrel-client` that needs the Iris decoder. Build the test binary for the Frame:
@@ -39,7 +50,7 @@ Cargo prints the path of the binary, under `target/aarch64-unknown-linux-gnu/rel
   ./kestrel_client-<hash> --ignored --test-threads 1 --nocapture renderer
 ```
 
-SLR4 and SteamOS 0.5.10 ship no Khronos validation layer.
+All three renderer tests pass on Turnip ([results/frame-client.md](results/frame-client.md)). SLR4 and SteamOS 0.5.10 ship no Khronos validation layer, so they ran without one.
 
 ## Run the probe on the Frame
 
@@ -87,4 +98,4 @@ On the Frame all of these held ([results/frame-probe.md](results/frame-probe.md)
 
 A different first picture after the flush, pictures that differ, or a missing keyframe request each point at a part of [decode.md](decode.md) that the Frame does not behave as assumed.
 
-Not yet tested on a Frame: the compatibility tool's name in the Steam UI, whether a relative `--output` path lands in the shortcut's start-in directory (from a shell it lands in the working directory), the probe without SteamVR running, and an OpenXR session that renders frames. The OpenXR session reports 72 Hz as the only refresh rate.
+Not yet tested on a Frame: the compatibility tool's name in the Steam UI, whether a relative `--output` path lands in the shortcut's start-in directory (from a shell it lands in the working directory), the probe without SteamVR running, and an OpenXR session that renders frames, which needs the headset worn. The OpenXR session reports 72 Hz as the only refresh rate.

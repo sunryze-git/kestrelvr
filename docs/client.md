@@ -140,8 +140,9 @@ Headless against the test server on loopback, release build: 90 presented frames
 
 ## Not done
 
-- The Android binary, and a run of the Frame binary on a Frame.
+- The Android binary.
+- Presentation on a Frame through SteamVR with the headset worn: in the runs so far the session stayed `SYNCHRONIZED` and the runtime asked for no frames to be rendered ([results/frame-client.md](results/frame-client.md)).
 - The desktop shows no vibration; it only logs it.
 - `SettingsRequest` from the client.
-- Zero-copy GPU presentation of dmabuf and `AHardwareBuffer` frames; the window shows only CPU frames.
+- `AHardwareBuffer` frames in the renderer, and P010 dmabufs. The desktop window shows only CPU frames.
 - libavcodec does not flag every corrupt frame. Slice data overwritten with garbage decoded without an error in RADV streams, so the test server cuts the frame short instead. A corrupt frame that decodes is shown as is.
