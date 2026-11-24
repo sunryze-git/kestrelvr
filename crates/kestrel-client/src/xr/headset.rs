@@ -152,10 +152,11 @@ impl Headset {
         &self.refresh_rates_millihertz
     }
 
-    /// What [`XrPoses`] sends besides the head pose.
+    /// What [`XrPoses`] sends besides the head pose, and that it applies
+    /// haptics.
     #[must_use]
     pub fn tracking(&self) -> TrackingSet {
-        TrackingSet::CONTROLLER_POSE | TrackingSet::CONTROLLER_INPUT
+        TrackingSet::CONTROLLER_POSE | TrackingSet::CONTROLLER_INPUT | TrackingSet::HAPTICS
     }
 }
 
