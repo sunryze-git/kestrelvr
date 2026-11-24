@@ -84,6 +84,103 @@ fn holds_a_constrained_bitrate() {
 
 #[test]
 #[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
+fn recovers_from_an_older_frame() {
+    let case = Case {
+        width: 2160,
+        height: 2160,
+        format: vk::Format::R8G8B8A8_UNORM,
+        frames: FRAME_RATE as usize,
+        ..Case::STREAMING
+    };
+    // Frames 18 and 19 are lost, and the client asks to recover from 17. Later it asks for
+    // frame 2, which the encoder no longer holds.
+    let lost = 18..20;
+    let (recovery, stale) = (20, 60);
+    let device = Device::new().expect("a Vulkan device with H.265 encode");
+    let mut encoder = Encoder::new(
+        Arc::clone(&device),
+        0,
+        Config {
+            width: case.width,
+            height: case.height,
+            frame_rate: FRAME_RATE,
+            bitrate: case.bitrate.into(),
+        },
+    )
+    .expect("the encoder supports this configuration");
+    let canvas = Canvas::new(case);
+    let mut upload = Upload::new(&device, case);
+    let mut frames = Vec::with_capacity(case.frames);
+    for index in 0..case.frames {
+        upload.frame(&canvas, index);
+        if index == recovery {
+            assert!(encoder.holds(17));
+            encoder.request_recovery(17);
+        }
+        if index == stale {
+            assert!(!encoder.holds(2));
+            encoder.request_recovery(2);
+        }
+        // SAFETY: as in `encode_stream`.
+        let frame =
+            unsafe { encoder.encode(&upload.input(case)) }.expect("encoding a frame succeeds");
+        assert_eq!(frame.number, index as u64);
+        frames.push(frame);
+    }
+
+    for (index, frame) in frames.iter().enumerate() {
+        let expected = match index {
+            0 | 60 => None,
+            20 => Some(17),
+            _ => Some(index as u64 - 1),
+        };
+        assert_eq!(frame.reference, expected, "frame {index}");
+        let frame_type = if expected.is_some() {
+            FrameType::P
+        } else {
+            FrameType::Idr
+        };
+        assert_eq!(frame.frame_type, frame_type, "frame {index}");
+    }
+    // A decoder recovering from 17 never had 18 and 19, so the encoder dropped them.
+    assert!(!encoder.holds(19));
+
+    let decoded: Vec<usize> = (0..case.frames)
+        .filter(|index| !lost.contains(index))
+        .collect();
+    let path = std::env::temp_dir().join(format!(
+        "kestrel-encode-recovery-{}.h265",
+        std::process::id()
+    ));
+    let stream: Vec<u8> = decoded
+        .iter()
+        .flat_map(|&index| frames[index].data.iter().copied())
+        .collect();
+    std::fs::write(&path, &stream).expect("the stream can be written to a temporary file");
+    check_decode(&path, case, decoded.len());
+    let psnr = psnr(&path, &canvas, case, decoded.into_iter());
+    std::fs::remove_file(&path).expect("the temporary stream can be removed");
+    println!(
+        "recovery frame {} B, the frame it references {} B, the next two {} and {} B, \
+         IDR frames {} and {} B\n  {}",
+        frames[recovery].data.len(),
+        frames[17].data.len(),
+        frames[recovery + 1].data.len(),
+        frames[recovery + 2].data.len(),
+        frames[0].data.len(),
+        frames[stale].data.len(),
+        psnr.planes
+    );
+    assert!(
+        psnr.min_frame >= case.min_frame_psnr_db,
+        "lowest frame PSNR {:.2} dB is below {} dB",
+        psnr.min_frame,
+        case.min_frame_psnr_db
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
 fn encodes_on_a_device_from_raw_handles() {
     let owner = Device::new().expect("a Vulkan device with H.265 encode");
     let lock = Arc::new(CountingLock::default());
@@ -314,8 +411,8 @@ fn run_on(device: &Arc<Device>, case: Case) {
         .collect();
     std::fs::write(&path, &stream).expect("the stream can be written to a temporary file");
 
-    check_decode(&path, case);
-    let psnr = psnr(&path, &canvas, case);
+    check_decode(&path, case, case.frames);
+    let psnr = psnr(&path, &canvas, case, 0..case.frames);
     report(case, &frames, &psnr);
     std::fs::remove_file(&path).expect("the temporary stream can be removed");
 
@@ -371,7 +468,7 @@ fn check_nal_units(data: &[u8], frame_type: FrameType, index: usize) {
     }
 }
 
-fn check_decode(path: &Path, case: Case) {
+fn check_decode(path: &Path, case: Case, frames: usize) {
     let output = Command::new("ffmpeg")
         .args(["-v", "error", "-xerror", "-i"])
         .arg(path)
@@ -409,7 +506,7 @@ fn check_decode(path: &Path, case: Case) {
     assert_eq!(field("width"), case.width.to_string());
     assert_eq!(field("height"), case.height.to_string());
     assert_eq!(field("color_range"), "pc");
-    assert_eq!(field("nb_read_frames"), case.frames.to_string());
+    assert_eq!(field("nb_read_frames"), frames.to_string());
 }
 
 struct Psnr {
@@ -418,9 +515,15 @@ struct Psnr {
     planes: String,
 }
 
-/// Runs ffmpeg's psnr filter between the decoded stream and the reference frames, which are
-/// streamed to it on stdin.
-fn psnr(path: &Path, canvas: &Canvas, case: Case) -> Psnr {
+/// Runs ffmpeg's psnr filter between the decoded stream and the reference frames at
+/// `indices`, which are streamed to it on stdin.
+fn psnr(
+    path: &Path,
+    canvas: &Canvas,
+    case: Case,
+    indices: impl ExactSizeIterator<Item = usize> + Send,
+) -> Psnr {
+    let frames = indices.len();
     let stats = path.with_extension("psnr");
     let size = format!("{}x{}", case.width, case.height);
     let rate = FRAME_RATE.to_string();
@@ -448,7 +551,7 @@ fn psnr(path: &Path, canvas: &Canvas, case: Case) -> Psnr {
     let mut stdin = child.stdin.take().expect("stdin is piped");
     let output = std::thread::scope(|scope| {
         scope.spawn(move || {
-            for index in 0..case.frames {
+            for index in indices {
                 stdin
                     .write_all(&canvas.reference_yuv(index))
                     .expect("ffmpeg reads the reference frames");
@@ -476,7 +579,7 @@ fn psnr(path: &Path, canvas: &Canvas, case: Case) -> Psnr {
         .lines()
         .count();
     std::fs::remove_file(&stats).expect("the stats file can be removed");
-    assert_eq!(frame_count, case.frames, "psnr compared every frame");
+    assert_eq!(frame_count, frames, "psnr compared every frame");
     Psnr {
         mean: value("average"),
         min_frame: value("min"),

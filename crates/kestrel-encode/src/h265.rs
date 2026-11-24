@@ -1,5 +1,5 @@
 //! H.265 syntax the encoder sets: parameter sets and per-picture headers for a low-delay
-//! stream where every P picture references the one before it.
+//! stream where every P picture references one earlier picture.
 
 use std::ptr;
 
@@ -11,8 +11,8 @@ const NO_REFERENCE_PICTURE: u8 = 0xFF;
 /// log2 of the minimum luma coding block size, 8x8.
 pub(crate) const MIN_CB_LOG2: u32 = 3;
 
-/// `log2_max_pic_order_cnt_lsb_minus4`: POC LSBs wrap every 256 pictures.
-const POC_LSB_BITS_MINUS4: u8 = 4;
+/// POC LSBs in slice headers: they wrap every 256 pictures.
+pub(crate) const POC_LSB_BITS: u8 = 8;
 
 /// Vulkan Video std structures, which have no `Default` in ash.
 trait Zeroed {
@@ -50,7 +50,7 @@ impl_zeroed!(
 pub enum FrameType {
     /// Instantaneous decoder refresh: decodable on its own, preceded by VPS, SPS and PPS.
     Idr,
-    /// Predicted from the previous frame.
+    /// Predicted from one earlier frame.
     P,
 }
 
@@ -188,7 +188,9 @@ impl Sequence {
             native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN;
         profile_tier_level.general_level_idc = level_idc;
 
-        // The current picture and the one it references.
+        // The current picture and the one it references. A P picture may reference an older
+        // picture than the one before it only in a stream that skips the pictures in between,
+        // so a decoder never holds more than these two.
         let mut dec_pic_buf_mgr = native::StdVideoH265DecPicBufMgr::zeroed();
         dec_pic_buf_mgr.max_dec_pic_buffering_minus1[0] = 1;
 
@@ -238,7 +240,7 @@ impl Sequence {
             native::StdVideoH265ChromaFormatIdc_STD_VIDEO_H265_CHROMA_FORMAT_IDC_420;
         sps.pic_width_in_luma_samples = self.coded.width;
         sps.pic_height_in_luma_samples = self.coded.height;
-        sps.log2_max_pic_order_cnt_lsb_minus4 = POC_LSB_BITS_MINUS4;
+        sps.log2_max_pic_order_cnt_lsb_minus4 = POC_LSB_BITS - 4;
         sps.log2_min_luma_coding_block_size_minus3 = to_u8(MIN_CB_LOG2 - 3);
         sps.log2_diff_max_min_luma_coding_block_size = to_u8(blocks.ctb - MIN_CB_LOG2);
         sps.log2_min_luma_transform_block_size_minus2 = to_u8(blocks.min_transform - 2);
@@ -284,17 +286,22 @@ pub(crate) struct Picture {
 }
 
 impl Picture {
-    /// Syntax for a picture with the given order count. A P picture references the picture
-    /// with order count `poc - 1`, held in DPB slot `reference_slot`.
-    pub(crate) fn new(frame_type: FrameType, poc: i32, reference_slot: u8) -> Self {
+    /// Syntax for a picture with the given order count. A P picture references one picture,
+    /// given as its DPB slot and order count, which must be lower than `poc`. That picture is
+    /// its whole reference picture set, so a decoder drops every other picture it holds.
+    pub(crate) fn new(frame_type: FrameType, poc: i32, reference: Option<(u8, i32)>) -> Self {
         let mut reference_lists = native::StdVideoEncodeH265ReferenceListsInfo::zeroed();
         reference_lists.RefPicList0 = [NO_REFERENCE_PICTURE; 15];
         reference_lists.RefPicList1 = [NO_REFERENCE_PICTURE; 15];
-        reference_lists.RefPicList0[0] = reference_slot;
 
         let mut short_term_rps = native::StdVideoH265ShortTermRefPicSet::zeroed();
-        short_term_rps.num_negative_pics = 1;
-        short_term_rps.used_by_curr_pic_s0_flag = 1;
+        if let Some((slot, reference_poc)) = reference {
+            reference_lists.RefPicList0[0] = slot;
+            short_term_rps.num_negative_pics = 1;
+            short_term_rps.used_by_curr_pic_s0_flag = 1;
+            short_term_rps.delta_poc_s0_minus1[0] = u16::try_from(poc - reference_poc - 1)
+                .expect("a reference precedes its picture by less than 2^16");
+        }
 
         let mut slice_header = native::StdVideoEncodeH265SliceSegmentHeader::zeroed();
         slice_header.flags.set_first_slice_segment_in_pic_flag(1);
