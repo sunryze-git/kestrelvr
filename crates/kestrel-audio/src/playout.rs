@@ -1,12 +1,12 @@
 //! The receiving side: a jitter buffer that decodes packets in order,
 //! conceals lost ones and matches the sender's clock.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use opus::Channels;
 
 use crate::resample::Resampler;
+use crate::store::{Inserted, PacketStore};
 use crate::{CHANNELS, Error, PACKET_FRAMES, PACKET_SAMPLES, PACKET_STEP, SAMPLE_RATE};
 
 /// Packets further than this from the newest one, 2 s, belong to another
@@ -70,20 +70,13 @@ pub struct PlayoutMark {
     pub played_ns: u64,
 }
 
-#[derive(Debug)]
-struct Stored {
-    timestamp: u32,
-    opus: Vec<u8>,
-}
-
 /// Jitter buffer and decoder for one audio stream. The network side
 /// [`push`](Self::push)es packets as they arrive and the audio output
 /// [`pull`](Self::pull)s samples.
 #[derive(Debug)]
 pub struct Playout {
     target_frames: f64,
-    /// Packets by sequence number, extended past 32 bits.
-    packets: BTreeMap<u64, Stored>,
+    packets: PacketStore,
     newest: Option<u64>,
     /// The packet to decode next.
     next: Option<u64>,
@@ -109,7 +102,7 @@ impl Playout {
     pub fn new(target: Duration) -> Result<Self, Error> {
         Ok(Self {
             target_frames: target.as_secs_f64() * f64::from(SAMPLE_RATE),
-            packets: BTreeMap::new(),
+            packets: PacketStore::new(),
             newest: None,
             next: None,
             playing: false,
@@ -142,17 +135,18 @@ impl Playout {
             tracing::debug!("audio sequence jumped to {sequence}; buffering again");
             self.restart();
         }
-        if self.next.is_some_and(|next| extended < next) || self.packets.contains_key(&extended) {
+        if self.next.is_some_and(|next| extended < next) || self.packets.contains(extended) {
             self.stats.late += 1;
             return;
         }
-        self.packets.insert(
-            extended,
-            Stored {
-                timestamp,
-                opus: opus.to_vec(),
-            },
-        );
+        match self.packets.insert(extended, timestamp, opus) {
+            Inserted::Stored => {}
+            Inserted::Replaced => self.stats.skipped += 1,
+            Inserted::Rejected => {
+                self.stats.late += 1;
+                return;
+            }
+        }
         self.newest = Some(self.newest.map_or(extended, |newest| newest.max(extended)));
     }
 
@@ -206,8 +200,7 @@ impl Playout {
     /// Starts playback once the target is buffered, the target behind the
     /// newest packet. Older packets are dropped.
     fn start(&mut self) -> bool {
-        let (Some((&first, _)), Some(newest)) = (self.packets.first_key_value(), self.newest)
-        else {
+        let (Some(first), Some(newest)) = (self.packets.first(), self.newest) else {
             return false;
         };
         let next = *self.next.get_or_insert(first);
@@ -217,9 +210,7 @@ impl Playout {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let behind = (self.target_frames / f64::from(PACKET_STEP)).ceil() as u64;
         let start = next.max((newest + 1).saturating_sub(behind));
-        let kept = self.packets.split_off(&start);
-        self.stats.skipped += self.packets.len() as u64;
-        self.packets = kept;
+        self.stats.skipped += self.packets.drop_before(start) as u64;
         self.next = Some(start);
         self.playing = true;
         self.level = None;
@@ -259,24 +250,21 @@ impl Playout {
             self.stop();
             return;
         };
-        if let Some(stored) = self.packets.remove(&next) {
+        // Nothing here logs or allocates: this runs on the audio thread.
+        if let Some(stored) = self.packets.take(next) {
             self.underrun_run = 0;
             self.next = Some(next + 1);
-            match self
+            let decoded = self
                 .decoder
-                .decode_float(&stored.opus, &mut self.decoded, false)
-            {
-                Ok(PACKET_FRAMES) => {
-                    self.resampler.push(stored.timestamp, &self.decoded);
-                    return;
-                }
-                Ok(frames) => tracing::debug!("audio packet {next} held {frames} frames"),
-                Err(error) => tracing::debug!("audio packet {next} did not decode: {error}"),
+                .decode_float(&stored.opus, &mut self.decoded, false);
+            if matches!(decoded, Ok(PACKET_FRAMES)) {
+                self.resampler.push(stored.timestamp, &self.decoded);
+            } else {
+                self.conceal();
             }
-            self.conceal();
             return;
         }
-        if let Some((&first, _)) = self.packets.first_key_value() {
+        if let Some(first) = self.packets.first() {
             let gap = first - next;
             if gap > MAX_CONCEALED_GAP {
                 self.stats.skipped += gap;
@@ -292,10 +280,6 @@ impl Playout {
         }
         self.underrun_run += 1;
         if self.underrun_run > MAX_UNDERRUN_PACKETS {
-            tracing::debug!(
-                "no audio for {} ms; buffering again",
-                self.underrun_run * 10
-            );
             self.stop();
             return;
         }
@@ -311,8 +295,11 @@ impl Playout {
             .resampler
             .last_timestamp()
             .map_or(0, |last| last.wrapping_add(PACKET_STEP));
-        if let Err(error) = self.decoder.decode_float(&[], &mut self.decoded, false) {
-            tracing::debug!("audio concealment failed: {error}");
+        if self
+            .decoder
+            .decode_float(&[], &mut self.decoded, false)
+            .is_err()
+        {
             self.decoded.fill(0.0);
         }
         self.resampler.push(timestamp, &self.decoded);
@@ -331,8 +318,7 @@ impl Playout {
             .level
             .map_or(level, |filtered| filtered + (level - filtered) * weight);
         let excess = filtered - self.target_frames;
-        if excess > MAX_EXCESS_SECONDS * f64::from(SAMPLE_RATE)
-            && self.packets.remove(&next).is_some()
+        if excess > MAX_EXCESS_SECONDS * f64::from(SAMPLE_RATE) && self.packets.take(next).is_some()
         {
             self.next = Some(next + 1);
             self.stats.skipped += 1;

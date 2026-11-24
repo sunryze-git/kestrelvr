@@ -14,6 +14,7 @@
 mod packetizer;
 mod playout;
 mod resample;
+mod store;
 
 #[cfg(feature = "pipewire")]
 pub mod pipewire;

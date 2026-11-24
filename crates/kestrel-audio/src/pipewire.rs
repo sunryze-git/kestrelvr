@@ -2,14 +2,14 @@
 //! headset's playback stream.
 //!
 //! Each runs a PipeWire main loop on its own thread and moves samples on
-//! PipeWire's data thread. The sink is a stream with the `Audio/Sink` media
+//! PipeWire's data thread, where nothing may block, allocate or log. The sink is a stream with the `Audio/Sink` media
 //! class, so it belongs to this process's PipeWire connection and
 //! disappears with it, also when the process crashes.
 
 use std::io::Cursor;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::thread::{self, JoinHandle};
 
 use pipewire as pw;
@@ -34,6 +34,10 @@ const NODE_LATENCY: &str = "256/48000";
 
 const SAMPLE_BYTES: usize = size_of::<f32>();
 
+/// Samples reserved for a quantum, so that the callbacks do not allocate
+/// for quanta up to 8192 frames.
+const RESERVED_SAMPLES: usize = 8192 * CHANNELS;
+
 /// The "KestrelVR headset" sink. Apps play into it like into any output
 /// device. Dropping it removes the sink.
 #[derive(Debug)]
@@ -46,7 +50,8 @@ impl VirtualSink {
     /// usually [`SINK_NODE_NAME`] and [`SINK_DESCRIPTION`]. `on_samples`
     /// runs on PipeWire's data thread with each quantum of interleaved
     /// stereo samples at 48 kHz and the time of the graph cycle that
-    /// delivered it, on `CLOCK_MONOTONIC` in nanoseconds. It must not block.
+    /// delivered it, on `CLOCK_MONOTONIC` in nanoseconds. It must not block,
+    /// allocate or log.
     ///
     /// # Errors
     ///
@@ -69,7 +74,7 @@ impl VirtualSink {
                 },
             )?;
             let mut on_samples = on_samples;
-            let mut samples = Vec::new();
+            let mut samples = Vec::with_capacity(RESERVED_SAMPLES);
             let listener = stream
                 .add_local_listener::<()>()
                 .state_changed(|_, (), old, new| log_state(&old, &new))
@@ -141,7 +146,7 @@ impl Playback {
                 }
                 properties
             })?;
-            let mut samples = Vec::new();
+            let mut samples = Vec::with_capacity(RESERVED_SAMPLES);
             let listener = stream
                 .add_local_listener::<()>()
                 .state_changed(|_, (), old, new| log_state(&old, &new))
@@ -170,11 +175,18 @@ impl Playback {
                         .map_or((0, 0), |time| (time.now(), output_delay_ns(&time)));
                     shared_delay.store(output_delay, Ordering::Relaxed);
                     let played_ns = u64::try_from(cycle_ns + output_delay).unwrap_or(0);
+                    samples.clear();
                     samples.resize(frames * CHANNELS, 0.0);
-                    playout
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .pull(&mut samples, played_ns);
+                    // The network thread holds the lock only to store a
+                    // packet. A cycle that finds it taken plays silence
+                    // instead of waiting.
+                    match playout.try_lock() {
+                        Ok(mut playout) => playout.pull(&mut samples, played_ns),
+                        Err(TryLockError::Poisoned(poisoned)) => {
+                            poisoned.into_inner().pull(&mut samples, played_ns);
+                        }
+                        Err(TryLockError::WouldBlock) => {}
+                    }
                     for (out, sample) in bytes
                         .as_chunks_mut::<SAMPLE_BYTES>()
                         .0

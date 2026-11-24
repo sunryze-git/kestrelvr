@@ -12,6 +12,8 @@
 
 `Playout` takes packets in arrival order (`push`) and fills the audio output's buffers (`pull`). The two run on different threads behind one mutex.
 
+`pull` runs on the audio thread and does not allocate, log or wait. Packets wait in 512 slots of 1275 bytes allocated at creation, indexed by sequence number; a packet that finds its slot held by one more than 512 sequence numbers older replaces it and counts as skipped. The resampler's queues and the resampling filter are also built at creation. `Playback`'s callback takes the mutex with `try_lock` and plays silence for that cycle if the network thread holds it, which is only while it copies a packet into a slot.
+
 - Playback starts once the target delay (30 ms by default) is buffered, the target behind the newest packet; older packets are dropped. Until then `pull` returns silence.
 - Packets are decoded in sequence order. A missing packet whose successor has arrived is concealed with Opus loss concealment. A packet that arrives after its turn is dropped as late.
 - When nothing has arrived at a packet's turn, the packet is concealed and its turn passes, so the delay stays at the target. After 3 concealed packets in a row (30 ms) playback stops and waits for the target again. Opus fades concealed audio out, so this ends in silence rather than a cut.
@@ -29,13 +31,14 @@ The resampler interpolates with a 32-tap windowed sinc (Blackman window, cutoff 
 
 The `pipewire` feature adds both devices, through `pipewire` 0.10 (MIT), which generates bindings to libpipewire 0.3 with bindgen at build time and links it dynamically. Each device runs a PipeWire main loop on its own thread; samples move on PipeWire's data thread. Both ask the graph for a 256-sample quantum (`node.latency = 256/48000`) and use 48 kHz stereo `f32`; PipeWire converts what the graph runs at.
 
-- `VirtualSink` is a PipeWire stream with the `Audio/Sink` media class: apps see a sink, and the stream's process callback receives what they play, with the graph cycle time. The sink belongs to the process's PipeWire connection, so PipeWire removes it when the process exits, also after `SIGKILL` (checked with the `record` example).
+- `VirtualSink` is a PipeWire stream with the `Audio/Sink` media class: apps see a sink, and the stream's process callback receives what they play, with the graph cycle time. The callback copies samples into a buffer kept for it and may not block, allocate or log. The sink belongs to the process's PipeWire connection, so PipeWire removes it when the process exits, also after `SIGKILL` (checked with the `record` example).
 - `Playback` is a `Stream/Output/Audio` stream with media role `Game`, linked to the default output or to the node named by `target`. The play time of a buffer is the cycle time plus PipeWire's delay to the device and what the stream's resampler holds.
 
 The sink does not become the default output. WirePlumber stores the default the user chooses; changing it while streaming would need it restored afterwards, also after a crash of the session, which a process cannot guarantee.
 
 ## Tests
 
+- `tests/allocation.rs` counts allocations around `Playout::pull` through losses, a dry buffer and a restart.
 - Unit tests cover packet timing, the resampler's accuracy, concealment, late packets, buffer restarts, clock drift of ±300 ppm and bursty arrival.
 - `tests/loopback.rs` sends a tone captured in real time from a `kestrel-transport` server to a `Playout` through `kestrel-netsim` relays, for 8 s at 0% and at 2% loss in both directions. The left channel is a steady 440 Hz tone, checked for gaps in each 10 ms window; the right channel is a 1 kHz burst every 500 ms whose onsets give the delay from capture to playback. The test also checks that the client's playback reports give the same delay. These need no device and run with the workspace tests.
 - `tests/pipewire.rs` plays a tone through `Playback` into a `VirtualSink` on the running PipeWire daemon, so it makes no sound. It needs PipeWire with a session manager and is ignored by default:

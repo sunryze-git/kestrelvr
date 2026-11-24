@@ -19,6 +19,11 @@ const PHASES: usize = 256;
 /// Cutoff as a fraction of the Nyquist frequency: 21.6 kHz at 48 kHz.
 const CUTOFF: f64 = 0.9;
 
+/// Capacity reserved up front so that playing does not allocate, for
+/// output quanta up to several thousand frames.
+const RESERVED_FRAMES: usize = 16_384;
+const RESERVED_BLOCKS: usize = 64;
+
 /// Row `p` holds the taps for a read position `p / PHASES` past an input
 /// frame, each row normalized to unit gain at DC.
 static FILTER: LazyLock<Vec<[f32; TAPS]>> = LazyLock::new(|| {
@@ -68,10 +73,12 @@ pub(crate) struct Resampler {
 
 impl Resampler {
     pub(crate) fn new() -> Self {
+        // Build the filter here, not on the first output quantum.
+        LazyLock::force(&FILTER);
         let mut resampler = Self {
-            frames: VecDeque::new(),
+            frames: VecDeque::with_capacity(RESERVED_FRAMES),
             base: 0,
-            blocks: VecDeque::new(),
+            blocks: VecDeque::with_capacity(RESERVED_BLOCKS),
             position: 0.0,
         };
         resampler.clear();
