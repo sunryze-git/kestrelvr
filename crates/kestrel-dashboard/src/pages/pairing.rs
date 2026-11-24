@@ -151,7 +151,7 @@ impl PairingPage {
             if !rows.contains_key(&request.id) {
                 let row = self.request_row(request);
                 self.requests_group.add(&row.row);
-                if rows.is_empty() {
+                if rows.is_empty() && self.context.is_showing("pairing") {
                     row.row.grab_focus();
                 }
                 rows.insert(request.id, row);

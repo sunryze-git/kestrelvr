@@ -62,7 +62,7 @@ With no headset paired, the status page says so and offers Pair a Headset, and s
 | Ctrl+W | Close the window |
 | Ctrl+Q | Quit |
 
-The first pairing request to arrive takes the focus, so its code can be typed at once. Rows read their values to screen readers through their accessible description, and the latency bar has a text description of its segments.
+While the pairing page is open, the first pairing request to arrive takes the focus, so its code can be typed at once. Rows read their values to screen readers through their accessible description, and the latency bar has a text description of its segments.
 
 ## Code
 

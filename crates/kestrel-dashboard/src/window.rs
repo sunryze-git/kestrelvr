@@ -29,6 +29,10 @@ impl Context {
         self.pages.set_visible_child_name(name);
     }
 
+    pub fn is_showing(&self, page: &str) -> bool {
+        self.pages.visible_child_name().as_deref() == Some(page)
+    }
+
     pub fn toast(&self, title: &str) {
         let toast = adw::Toast::builder().title(title).use_markup(false).build();
         self.toasts.add_toast(toast);
