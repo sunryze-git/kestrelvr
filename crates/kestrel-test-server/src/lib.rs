@@ -114,7 +114,8 @@ pub struct Report {
     pub frames_sent: [u32; 2],
     /// Eye and frame index of every IDR frame sent.
     pub keyframes: Vec<(Eye, u32)>,
-    /// Keyframe requests from the client.
+    /// Recovery requests from the client, including those a keyframe had
+    /// answered already.
     pub idr_requests: Vec<(Eye, Option<u32>)>,
     /// Frame index of the corrupted left-eye frame, if one was sent.
     pub corrupted: Option<u32>,
@@ -331,9 +332,17 @@ impl Stream<'_> {
                 ServerEvent::RecoveryRequested {
                     eye, frame_index, ..
                 } => {
-                    tracing::info!("{eye:?} eye asked for a keyframe after frame {frame_index:?}");
-                    self.encoders[eye as usize].request_idr();
                     self.report.idr_requests.push((eye, frame_index));
+                    if self.keyframe_follows(eye, frame_index) {
+                        tracing::debug!(
+                            "{eye:?} eye's request for frame {frame_index:?} was answered already"
+                        );
+                    } else {
+                        tracing::info!(
+                            "{eye:?} eye asked for a keyframe after frame {frame_index:?}"
+                        );
+                        self.encoders[eye as usize].request_idr();
+                    }
                 }
                 ServerEvent::Resumed => {
                     tracing::info!("session resumed");
@@ -369,6 +378,20 @@ impl Stream<'_> {
             self.next_vibration_step += 1;
         }
         Ok(())
+    }
+
+    /// Whether a keyframe was sent after `frame_index`. A request for such a
+    /// frame was sent before the keyframe arrived (protocol.md section 4.11).
+    fn keyframe_follows(&self, eye: Eye, frame_index: Option<u32>) -> bool {
+        let Some(first) = frame_index else {
+            return false;
+        };
+        self.report
+            .keyframes
+            .iter()
+            .rev()
+            .find(|(keyframe_eye, _)| *keyframe_eye == eye)
+            .is_some_and(|&(_, keyframe)| keyframe.wrapping_sub(first).cast_signed() > 0)
     }
 
     fn send_frame(&mut self, elapsed: Duration) -> Result<(), Error> {
