@@ -72,6 +72,8 @@ pub(crate) struct Renderer {
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     textures: [Option<Texture>; 2],
+    /// Whether an eye's descriptor set points at its texture's view.
+    texture_bound: [bool; 2],
     /// `None` where the GPU cannot import dmabufs.
     imports: Option<Imports>,
 }
@@ -127,6 +129,7 @@ impl Renderer {
             pipeline_layout: vk::PipelineLayout::null(),
             pipeline: vk::Pipeline::null(),
             textures: [None, None],
+            texture_bound: [false; 2],
             imports: None,
         };
         // On failure, dropping `renderer` destroys what was created.
@@ -411,13 +414,18 @@ impl Renderer {
     /// descriptor set at it.
     fn prepare(&mut self, eye: usize, picture: Picture<'_>) -> Result<Source, Error> {
         let frame = picture.frame;
-        let (source, view) = match &frame.storage {
+        match &frame.storage {
             FrameStorage::Cpu(planes) => {
                 let copy = self.stage(eye, picture, planes)?;
-                let texture = self.textures[eye]
-                    .as_ref()
-                    .expect("staging creates the texture");
-                (Source::Texture { copy }, texture.view)
+                if !self.texture_bound[eye] {
+                    let view = self.textures[eye]
+                        .as_ref()
+                        .expect("staging creates the texture")
+                        .view;
+                    self.write_descriptor(eye, view);
+                    self.texture_bound[eye] = true;
+                }
+                Ok(Source::Texture { copy })
             }
             FrameStorage::Dmabuf(dmabuf) => {
                 let imports = self.imports.as_mut().ok_or_else(|| {
@@ -429,14 +437,18 @@ impl Renderer {
                     )
                 })?;
                 let index = imports.import(frame, dmabuf)?;
-                (Source::Dmabuf(index), imports.view(index))
+                let view = imports.view(index);
+                self.write_descriptor(eye, view);
+                self.texture_bound[eye] = false;
+                Ok(Source::Dmabuf(index))
             }
-            _ => {
-                return Err(Error::Unsupported(
-                    "the OpenXR renderer shows frames in system memory or dmabufs".to_owned(),
-                ));
-            }
-        };
+            _ => Err(Error::Unsupported(
+                "the OpenXR renderer shows frames in system memory or dmabufs".to_owned(),
+            )),
+        }
+    }
+
+    fn write_descriptor(&self, eye: usize, view: vk::ImageView) {
         let image_info = [vk::DescriptorImageInfo::default()
             .image_view(view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
@@ -447,7 +459,6 @@ impl Renderer {
             .image_info(&image_info);
         // SAFETY: no submitted command buffer uses the set; each draw waits for the GPU.
         unsafe { self.device.update_descriptor_sets(&[write], &[]) };
-        Ok(source)
     }
 
     /// Copies `planes` into the eye's staging buffer if they differ from the
@@ -479,6 +490,7 @@ impl Renderer {
                 old.destroy(&self.device);
             }
             self.textures[eye] = Some(Texture::new(self, extent, staging_len)?);
+            self.texture_bound[eye] = false;
         }
         let texture = self.textures[eye]
             .as_mut()
@@ -1708,8 +1720,9 @@ mod tests {
     /// Decodes the probe's clip with the V4L2 decoder and draws each picture
     /// twice in one submission: sampled from its dmabuf for the left eye, and
     /// uploaded from a CPU copy for the right. Both must give the same image.
-    /// The last four pictures stay held, as the client holds frames waiting
-    /// for their display time, so the decoder cycles through its buffers.
+    /// The last eight pictures stay held, the most the decoder's buffers
+    /// allow, so it cycles through its buffers with only the driver's minimum
+    /// queued.
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "needs a V4L2 H.265 decoder and a GPU that imports its dmabufs, as on the Steam Frame"]
@@ -1771,7 +1784,7 @@ mod tests {
                 assert!(sampled.rgb.iter().any(|&value| value != 0));
                 compared += 1;
                 held.push_back(frame);
-                if held.len() > 4
+                if held.len() > 8
                     && let Some(oldest) = held.pop_front()
                 {
                     decoder.recycle(oldest);
@@ -1781,9 +1794,9 @@ mod tests {
         let imports = renderer.imports.as_ref().map_or(0, Imports::len);
         eprintln!("compared {compared} pictures; {imports} dmabufs imported");
         assert_eq!(compared, 60);
-        // At least the five frames held at a time are in different buffers, and each buffer
-        // is imported once.
-        assert!((5..=compared / 2).contains(&imports), "{imports} imports");
+        // At least the nine frames held or being drawn at a time are in different buffers, and
+        // each buffer is imported once.
+        assert!((9..=compared / 2).contains(&imports), "{imports} imports");
 
         drop(renderer);
         for target in test_targets {

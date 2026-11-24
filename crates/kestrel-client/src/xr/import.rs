@@ -3,8 +3,8 @@
 //!
 //! Each buffer is imported once, the first time a frame in it arrives, and
 //! the image is kept for later frames in the same buffer. A buffer is known by
-//! the inode of its dmabuf, which the kernel numbers uniquely, since every
-//! frame carries a new file descriptor for it. Images of buffers that no frame
+//! the inode of its dmabuf, which every frame's file descriptor shares and
+//! which `kestrel-decode` checks is distinct per buffer. Images of buffers that no frame
 //! has used for a while are destroyed.
 //!
 //! The decoder writes a buffer outside Vulkan, so the renderer acquires the
