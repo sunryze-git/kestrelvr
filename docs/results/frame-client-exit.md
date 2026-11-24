@@ -10,7 +10,7 @@
 | Frame | SteamVR/OpenXR 2.19.4 as the client logged it; client from `cargo xtask frame-build`, run inside Steam Linux Runtime 4 as `kestrel-client 10.26.0.56:9870 --openxr --frames 900`, with audio, connected directly |
 | Builds | before: `64ba270`; after: `c9a9c3d`. Both copied to the Frame as `kestrel-client` in separate directories, so SteamVR gave both 2160x2160 at 90 Hz ([frame.md](../frame.md#steamvr-settings-per-binary-name)) |
 
-Nobody wore the headset, so the OpenXR session stayed `SYNCHRONIZED` and nothing was drawn. A run took about 10.5 s from start to exit. Another agent's runs on the same Frame and PC were interleaved with these. In the runs counted below, the 1-minute load average at the start of a run was 0.06 to 6.02 on the PC (16 threads) and 0.47 to 2.22 on the Frame.
+Nobody wore the headset, so the OpenXR session stayed `SYNCHRONIZED` and nothing was drawn. A run took about 10.5 s from start to exit. Other runs on the same Frame and PC were interleaved with these. In the runs counted below, the 1-minute load average at the start of a run was 0.06 to 6.02 on the PC (16 threads) and 0.47 to 2.22 on the Frame.
 
 ## Where it faulted
 
@@ -50,7 +50,7 @@ The fixed build with the same diagnostics ran twice. When `main` returned, only 
 | before, `64ba270` | 70 | 2 | 47 | 21 |
 | after, `c9a9c3d` | 70 | 0 | 46 | 24 |
 
-Runs alternated between the two builds. Exit status 1 means some of the first 900 frames of an eye were not decoded: 1 to 15 frames, except one run of the old build with 59. Both crashes of the old build came after the client had printed its result, one of them after a run with no missing frames. With the diagnostic builds added, the old code crashed in 3 of 81 runs and the fixed code in none of 72. On its own that difference is not significant (one-sided Fisher's exact test, p = 0.15). The threads and mappings left at exit with the fix, in the previous section, are the stronger evidence.
+Runs alternated between the two builds. Each run's exit status, undecoded frame count, the session's close message and the load at its start are in [frame-client-exit.json](frame-client-exit.json), with the diagnostic builds' runs. Exit status 1 means some of the first 900 frames of an eye were not decoded: 1 to 15 frames, except one run of the old build with 59. Both crashes of the old build came after the client had printed its result, one of them after a run with no missing frames. With the diagnostic builds added, the old code crashed in 3 of 81 runs and the fixed code in none of 72. On its own that difference is not significant (one-sided Fisher's exact test, p = 0.15). The threads and mappings left at exit with the fix, in the previous section, are the stronger evidence.
 
 ## Not covered
 
