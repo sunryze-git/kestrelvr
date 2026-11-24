@@ -1,7 +1,7 @@
 //! The settings page: every setting the daemon has, each with its value
 //! and a way back to the default.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -18,6 +18,21 @@ const NETWORK: [(&str, &str); 3] = [
     ("udp-port", "UDP port"),
     ("advertised-udp-port", "Advertised UDP port"),
 ];
+/// The on and off settings, with their titles and subtitles.
+const PRIVACY: [(&str, &str, &str); 2] = [
+    (
+        "microphone",
+        "Headset Microphone",
+        "Plays the headset's microphone on this PC, where any app can record it. The headset \
+         has to offer it too.",
+    ),
+    (
+        "advertise",
+        "Advertise on the Network",
+        "Headsets can find this PC by name. Every network it listens on sees its name and key \
+         fingerprint.",
+    ),
+];
 
 #[derive(Debug)]
 pub struct SettingsPage {
@@ -25,6 +40,16 @@ pub struct SettingsPage {
     page: adw::PreferencesPage,
     other: adw::PreferencesGroup,
     rows: RefCell<BTreeMap<String, Rc<SettingRow>>>,
+    switches: BTreeMap<String, SwitchSetting>,
+}
+
+/// A setting that is `on` or `off`.
+#[derive(Debug)]
+struct SwitchSetting {
+    row: adw::SwitchRow,
+    /// Set while the row shows the daemon's value, so that the change is
+    /// not sent back.
+    updating: Rc<Cell<bool>>,
 }
 
 #[derive(Debug)]
@@ -50,6 +75,10 @@ impl SettingsPage {
                  port forwarding or a relay. Changes apply to the next session.",
             )
             .build();
+        let privacy = adw::PreferencesGroup::builder()
+            .title("Privacy")
+            .description("Both are off by default. Changes take effect at once.")
+            .build();
         let other = adw::PreferencesGroup::builder()
             .title("Other")
             .visible(false)
@@ -57,12 +86,22 @@ impl SettingsPage {
         let page = adw::PreferencesPage::new();
         page.add(&name);
         page.add(&network);
+        page.add(&privacy);
         page.add(&other);
+        let switches = PRIVACY
+            .iter()
+            .map(|(key, title, subtitle)| {
+                let switch = SwitchSetting::new(context, key, title, subtitle);
+                privacy.add(&switch.row);
+                ((*key).to_owned(), switch)
+            })
+            .collect();
         let settings = Rc::new(Self {
             context: context.clone(),
             page,
             other,
             rows: RefCell::default(),
+            switches,
         });
         for (group, known) in [(&name, &NAME[..]), (&network, &NETWORK[..])] {
             for (key, title) in known {
@@ -78,6 +117,10 @@ impl SettingsPage {
 
     pub fn update(self: &Rc<Self>, snapshot: &Snapshot) {
         for (key, value) in &snapshot.settings {
+            if let Some(switch) = self.switches.get(key) {
+                switch.set_applied(value == "on");
+                continue;
+            }
             let row = self.rows.borrow().get(key).cloned();
             let row = row.unwrap_or_else(|| {
                 self.other.set_visible(true);
@@ -91,6 +134,11 @@ impl SettingsPage {
         let (Command::SetSetting { key, .. } | Command::ResetSetting(key)) = command else {
             return;
         };
+        if let (Some(switch), Err(_)) = (self.switches.get(key), result) {
+            // The daemon kept its value, so the switch goes back to it.
+            switch.set_applied(!switch.row.is_active());
+            return;
+        }
         let Some(row) = self.rows.borrow().get(key).cloned() else {
             return;
         };
@@ -189,5 +237,35 @@ impl SettingRow {
             self.row.set_text(value);
         }
         self.apply.set_visible(self.is_edited());
+    }
+}
+
+impl SwitchSetting {
+    fn new(context: &Context, key: &str, title: &str, subtitle: &str) -> Self {
+        let row = adw::SwitchRow::builder()
+            .title(title)
+            .subtitle(subtitle)
+            .build();
+        let updating = Rc::new(Cell::new(false));
+        row.connect_active_notify({
+            let context = context.clone();
+            let key = key.to_owned();
+            let updating = Rc::clone(&updating);
+            move |row| {
+                if !updating.get() {
+                    context.bridge.send(Command::SetSetting {
+                        key: key.clone(),
+                        value: if row.is_active() { "on" } else { "off" }.to_owned(),
+                    });
+                }
+            }
+        });
+        Self { row, updating }
+    }
+
+    fn set_applied(&self, on: bool) {
+        self.updating.set(true);
+        self.row.set_active(on);
+        self.updating.set(false);
     }
 }

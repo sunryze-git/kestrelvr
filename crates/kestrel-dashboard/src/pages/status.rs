@@ -354,13 +354,14 @@ impl StatGroup {
     }
 }
 
-/// The daemon's address, pairing, headsets and version.
+/// The daemon's address, pairing, headsets, microphone and version.
 #[derive(Debug)]
 struct Pc {
     group: adw::PreferencesGroup,
     address: ValueRow,
     pairing: ValueRow,
     devices: ValueRow,
+    microphone: ValueRow,
     version: ValueRow,
 }
 
@@ -369,8 +370,13 @@ impl Pc {
         let address = ValueRow::new("Listening on");
         let pairing = ValueRow::new("Pairing");
         let devices = ValueRow::new("Paired headsets");
+        let microphone = ValueRow::new("Headset microphone");
         let version = ValueRow::new("kestrel-server version");
-        for (row, page) in [(&pairing, "pairing"), (&devices, "devices")] {
+        for (row, page) in [
+            (&pairing, "pairing"),
+            (&devices, "devices"),
+            (&microphone, "settings"),
+        ] {
             row.row.set_activatable(true);
             row.row
                 .add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
@@ -380,7 +386,7 @@ impl Pc {
             });
         }
         let group = adw::PreferencesGroup::builder().title("This PC").build();
-        for row in [&address, &pairing, &devices, &version] {
+        for row in [&address, &pairing, &devices, &microphone, &version] {
             group.add(&row.row);
         }
         Self {
@@ -388,6 +394,7 @@ impl Pc {
             address,
             pairing,
             devices,
+            microphone,
             version,
         }
     }
@@ -406,6 +413,12 @@ impl Pc {
                 (true, count) => format!("On, {count} requests wait"),
             });
         self.devices.set(&snapshot.devices.len().to_string());
+        self.microphone.set(
+            match snapshot.settings.get("microphone").map(String::as_str) {
+                Some("on") => "On",
+                _ => "Off",
+            },
+        );
         self.version.set(&snapshot.version);
     }
 }
