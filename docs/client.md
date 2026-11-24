@@ -24,6 +24,7 @@ The first run pairs: the client prints `Pairing code: 483 920. Enter it on the P
 | `--stats-json FILE` | One JSON object per frame and eye (JSON Lines): outcome, keyframe flag, `reference_broken`, the server's display time and the client stage times, all as `XrTime` nanoseconds. Readers must skip lines without an `"eye"` key. Every second and at exit, one line holds the display and reassembly counts so far: `{"display":{"left":{"broken":…,"frozen":…,"refreshes":…},"right":{…}},"reassembly":{"left":{"complete":…,"lost":…,"recovered":…},"right":{…}}}`. |
 | `--motion` | Turn the head 0.35 rad to each side over 8 s instead of holding it still. |
 | `--press-buttons` | Press, for the first half of each second in turn: left grip, right grip, left trigger, right trigger, X, Y, A, B. Conflicts with `--openxr`. |
+| `--view-size SIZE` | Eye size to ask the server for, such as `2160x2160` (default `1832x1920`, the Quest 2's). `kestrel-session` streams at this size. Conflicts with `--openxr`, which asks for the runtime's recommended size. |
 | `--udp-port PORT` | Bind this local UDP port instead of a free one. |
 | `--advertise-udp-port PORT` | Name this UDP port to the server, for port forwarding or relays. |
 | `--pair` | Pair with the server first. The server's key is stored under `HOST:PORT` as given. |

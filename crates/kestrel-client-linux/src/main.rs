@@ -71,6 +71,10 @@ struct Args {
     /// one each second for half a second.
     #[arg(long, conflicts_with = "openxr")]
     press_buttons: bool,
+    /// Eye size in pixels to ask the server for, such as 2160x2160. The
+    /// default is the Quest 2's.
+    #[arg(long, value_name = "SIZE", default_value = "1832x1920", value_parser = parse_view_size, conflicts_with = "openxr")]
+    view_size: ViewSize,
     /// Local UDP port; any free port by default.
     #[arg(long, value_name = "PORT")]
     udp_port: Option<u16>,
@@ -131,11 +135,7 @@ fn main() -> anyhow::Result<()> {
             tracking: TrackingSet::all(),
             audio: Audio::capabilities(audio.as_ref()),
         },
-        // Quest 2 eye size, so servers stream what a headset would get.
-        ViewSize {
-            width: 1832,
-            height: 1920,
-        },
+        args.view_size,
         vec![72_000, 90_000, 120_000],
     )?;
     config.device_name = Some("Desktop client".into());
@@ -262,6 +262,15 @@ fn announce_pairing(state: &State, announced: &mut bool) {
         println!("Pairing code: {code}. Enter it on the PC.");
         *announced = true;
     }
+}
+
+fn parse_view_size(text: &str) -> Result<ViewSize, String> {
+    let invalid = || format!("expected WIDTHxHEIGHT, got {text:?}");
+    let (width, height) = text.split_once('x').ok_or_else(invalid)?;
+    Ok(ViewSize {
+        width: width.parse().map_err(|_| invalid())?,
+        height: height.parse().map_err(|_| invalid())?,
+    })
 }
 
 fn resolve(server: &str) -> anyhow::Result<SocketAddr> {
