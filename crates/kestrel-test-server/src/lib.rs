@@ -6,7 +6,8 @@
 //! with `kestrel-transport`. The content scrolls on its own and follows the
 //! head pose the client sends, so pose upload is visible. Keyframe requests
 //! and resumes are answered with an IDR frame, and one frame can be corrupted
-//! on purpose to test recovery.
+//! on purpose to test recovery. With [`Config::vibrate`] it also vibrates the
+//! controllers in a fixed pattern.
 
 mod scene;
 
@@ -23,8 +24,8 @@ use kestrel_proto::control::{
     BitrateMode, Capabilities, Codec, CodecSet, FecSet, Settings, TrackingSet,
 };
 use kestrel_proto::frame::{FrameFlags, FrameMetadata};
-use kestrel_proto::input::InputRecord;
-use kestrel_proto::{Fov, Pose, ViewSize};
+use kestrel_proto::input::{Haptics, InputRecord};
+use kestrel_proto::{Fov, Hand, Pose, ViewSize};
 use kestrel_transport::{
     CloseCause, Eye, PairingRequest, Server, ServerConfig, ServerEvent, ServerKeys, ServerSession,
     monotonic_ns,
@@ -77,6 +78,8 @@ pub struct Config {
     /// Index of a left-eye frame that is sent cut short, so the client has
     /// to ask for a keyframe.
     pub corrupt_frame: Option<u32>,
+    /// Send the haptics records of [`vibration_at`], one each second.
+    pub vibrate: bool,
     /// The server's key and its paired headsets.
     pub keys: ServerKeys,
 }
@@ -95,6 +98,7 @@ impl Config {
             bitrate_bps: 30_000_000,
             parity_ratio: 0.1,
             corrupt_frame: None,
+            vibrate: false,
         }
     }
 }
@@ -114,6 +118,8 @@ pub struct Report {
     pub head_poses: u32,
     /// Controller pose records received, for either hand.
     pub controller_poses: u32,
+    /// Haptics records sent.
+    pub haptics_sent: u32,
     pub end: CloseCause,
 }
 
@@ -152,7 +158,7 @@ impl TestServer {
             Capabilities {
                 codecs: CodecSet::H265,
                 fec: FecSet::REED_SOLOMON_GF16,
-                tracking: TrackingSet::CONTROLLER_POSE,
+                tracking: TrackingSet::CONTROLLER_POSE | TrackingSet::HAPTICS,
             },
             config.keys.clone(),
         );
@@ -231,6 +237,12 @@ impl TestServer {
             scenes: &mut self.scenes,
             encoders,
             corrupt_frame: config.corrupt_frame,
+            vibrate: config.vibrate
+                && session
+                    .capabilities()
+                    .tracking
+                    .contains(TrackingSet::HAPTICS),
+            next_vibration_step: 0,
             head: Pose {
                 orientation: [0.0, 0.0, 0.0, 1.0],
                 position: [0.0, 1.6, 0.0],
@@ -242,6 +254,7 @@ impl TestServer {
                 corrupted: None,
                 head_poses: 0,
                 controller_poses: 0,
+                haptics_sent: 0,
                 end: CloseCause::LinkLost,
             },
         };
@@ -254,7 +267,10 @@ impl TestServer {
                 stream.report.end = end;
                 return Ok(stream.report);
             }
-            match stream.send_frame(started.elapsed()) {
+            match stream
+                .send_frame(started.elapsed())
+                .and_then(|()| stream.vibrate(started.elapsed()))
+            {
                 Ok(()) => {}
                 // The session ended between the event check and the send;
                 // its Closed event says why.
@@ -287,6 +303,8 @@ struct Stream<'a> {
     scenes: &'a mut [EyeScene; 2],
     encoders: [Encoder; 2],
     corrupt_frame: Option<u32>,
+    vibrate: bool,
+    next_vibration_step: u64,
     head: Pose,
     report: Report,
 }
@@ -325,6 +343,23 @@ impl Stream<'_> {
             }
         }
         None
+    }
+
+    /// Sends the haptics records of the pattern steps up to `elapsed`.
+    fn vibrate(&mut self, elapsed: Duration) -> Result<(), Error> {
+        if !self.vibrate {
+            return Ok(());
+        }
+        let step = u64::try_from(elapsed.as_millis() / 100).unwrap_or(u64::MAX);
+        while self.next_vibration_step <= step {
+            if let Some(haptics) = vibration_at(self.next_vibration_step) {
+                tracing::info!("sending {haptics:?}");
+                self.session.send_haptics(&[haptics])?;
+                self.report.haptics_sent += 1;
+            }
+            self.next_vibration_step += 1;
+        }
+        Ok(())
     }
 
     fn send_frame(&mut self, elapsed: Duration) -> Result<(), Error> {
@@ -382,6 +417,32 @@ impl Stream<'_> {
     }
 }
 
+/// The haptics record the vibration pattern sends at `step`, or `None` if
+/// none is due. Steps are 100 ms apart, and the pattern repeats every 4 s:
+/// 200 ms at 160 Hz on the left, 200 ms at the headset's frequency on the
+/// right, the shortest vibration on the left, then 1 s on the right that a
+/// stop record ends after 300 ms.
+#[must_use]
+pub fn vibration_at(step: u64) -> Option<Haptics> {
+    let haptics = |hand, duration_ns, frequency_hz| Haptics {
+        hand,
+        duration_ns,
+        frequency_hz,
+        amplitude: 0.8,
+    };
+    match step % 40 {
+        0 => Some(haptics(Hand::Left, 200_000_000, 160.0)),
+        10 => Some(haptics(Hand::Right, 200_000_000, 0.0)),
+        20 => Some(haptics(Hand::Left, -1, 0.0)),
+        30 => Some(haptics(Hand::Right, 1_000_000_000, 0.0)),
+        33 => Some(Haptics {
+            amplitude: 0.0,
+            ..haptics(Hand::Right, 0, 0.0)
+        }),
+        _ => None,
+    }
+}
+
 /// Yaw about +Y and pitch about +X of an orientation built as yaw then
 /// pitch, which is how the desktop client builds it.
 fn yaw_pitch([x, y, z, w]: [f32; 4]) -> (f32, f32) {
@@ -413,6 +474,19 @@ mod tests {
         let (got_yaw, got_pitch) = yaw_pitch(orientation);
         assert!((got_yaw - yaw).abs() < 1e-5, "{got_yaw}");
         assert!((got_pitch - pitch).abs() < 1e-5, "{got_pitch}");
+    }
+
+    #[test]
+    fn vibration_pattern_covers_each_duration_kind() {
+        let pattern: Vec<_> = (0..40).filter_map(vibration_at).collect();
+        let durations: Vec<_> = pattern.iter().map(|haptics| haptics.duration_ns).collect();
+        assert_eq!(
+            durations,
+            [200_000_000, 200_000_000, -1, 1_000_000_000, 0],
+            "timed, timed, shortest, timed, stop"
+        );
+        assert_eq!(vibration_at(40), vibration_at(0));
+        assert_eq!(vibration_at(1), None);
     }
 
     #[test]

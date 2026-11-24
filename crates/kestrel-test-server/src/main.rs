@@ -28,6 +28,10 @@ struct Args {
     /// requests.
     #[arg(long, value_name = "INDEX")]
     corrupt_frame: Option<u32>,
+    /// Vibrate the controllers in a repeating 4 s pattern: left, right,
+    /// left for the shortest time, then right until stopped.
+    #[arg(long)]
+    vibrate: bool,
     /// Accept a pairing request and read its code from standard input.
     #[arg(long)]
     pair: bool,
@@ -55,6 +59,7 @@ fn main() -> anyhow::Result<()> {
     config.refresh_millihertz = args.refresh * 1000;
     config.bitrate_bps = args.bitrate * 1_000_000;
     config.corrupt_frame = args.corrupt_frame;
+    config.vibrate = args.vibrate;
     let mut server = TestServer::bind(config).context("cannot start the test server")?;
     if args.pair {
         let requests = server.accept_pairing();
@@ -69,13 +74,14 @@ fn main() -> anyhow::Result<()> {
         let report = server.serve().context("the session failed")?;
         tracing::info!(
             "sent {} left and {} right frames, {} keyframes; {} keyframe requests; received {} \
-             head poses and {} controller poses",
+             head poses and {} controller poses; sent {} haptics records",
             report.frames_sent[0],
             report.frames_sent[1],
             report.keyframes.len(),
             report.idr_requests.len(),
             report.head_poses,
-            report.controller_poses
+            report.controller_poses,
+            report.haptics_sent
         );
     }
 }
