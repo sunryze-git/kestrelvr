@@ -442,7 +442,7 @@ Status: the harness and the baseline are in. `cargo xtask loopback` streams `hel
 
 ### Phase 3: usability
 
-Status: `kestrel-dashboard` shows the session, pairs, lists and unpairs headsets and changes settings, with a CLI command for each control ([dashboard.md](dashboard.md)). The session reports its stage latencies, rates, loss, parity and recovery counts to `kestrel-server` every second, which shows them in the `Telemetry` property and `kestrel status` ([server.md](server.md#telemetry)). The dashboard ran against a loopback stream of `hello_xr`; no screen reader or keyboard test has been done yet.
+Status: `kestrel-dashboard` shows the session, pairs, lists and unpairs headsets and changes settings, with a CLI command for each control ([dashboard.md](dashboard.md)). The session reports its stage latencies, rates, loss, parity and recovery counts to `kestrel-server` every second, which shows them in the `Telemetry` property and `kestrel status` ([server.md](server.md#telemetry)). The dashboard ran against a loopback stream of `hello_xr`. Its keyboard use was driven with `wtype` and its accessibility tree read over AT-SPI; no screen reader has been run against it.
 
 - `kestrel-dashboard` desktop GUI on the same D-Bus API as the CLI, in GTK 4 with libadwaita.
 - Headset UI: a lobby the client draws as an OpenXR quad layer outside a stream. It lists PCs found over mDNS or entered by address, shows the pairing code, the connection state and why a connection failed, and holds a few settings such as refresh rate and bitrate. It goes through the same design review as the dashboard.

@@ -1,10 +1,10 @@
 # Dashboard
 
-`kestrel-dashboard` is the desktop client of `kestrel-server` ([server.md](server.md)), in GTK 4 with libadwaita through `gtk4-rs` ([architecture.md](architecture.md) section 16). It uses the same D-Bus API as the `kestrel` CLI, and every control it has is also a `kestrel` command. Closing it does not stop the session.
+`kestrel-dashboard` is the desktop client of `kestrel-server` ([server.md](server.md)), in GTK 4 with libadwaita through `gtk4-rs` ([architecture.md](architecture.md) section 16). It uses the same D-Bus API as the `kestrel` CLI, and every control that acts on the daemon is also a `kestrel` command. Copy Key and `--page` only affect the desktop: `kestrel devices --json` prints the keys. Closing it does not stop the session.
 
 ![The status page while a headset streams](images/dashboard-status.png)
 
-The image shows `hello_xr` streaming to the headless desktop client on the same PC.
+The image shows `hello_xr` streaming to the headless desktop client on the same PC. It was taken before the latency bar's lighter segments were darkened for contrast, so they look lighter than in the current build.
 
 ## Running
 
