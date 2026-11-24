@@ -19,7 +19,7 @@ mod worker;
 #[cfg(feature = "openxr")]
 pub mod xr;
 
-pub use client::{Client, DecoderFactory, State};
+pub use client::{AudioLink, Client, DecoderFactory, State};
 pub use error::Error;
 pub use pose::PoseSource;
 pub use sink::{EyeFrame, EyeView, FrameSink, FrameTiming, SinkError};

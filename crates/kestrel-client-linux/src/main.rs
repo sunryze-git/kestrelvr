@@ -2,6 +2,7 @@
 //! in a headset through OpenXR, as on the Steam Frame, shows both eyes in a
 //! desktop window, or runs headless and prints statistics.
 
+mod audio;
 mod console;
 mod controls;
 mod headless;
@@ -27,10 +28,11 @@ use kestrel_decode::v4l2::{V4l2Decoder, V4l2Options};
 #[cfg(any(feature = "ffmpeg", feature = "v4l2"))]
 use kestrel_decode::{Codec, DecodeError, Decoder};
 use kestrel_proto::ViewSize;
-use kestrel_proto::control::{AudioSet, Capabilities, CodecSet, FecSet, TrackingSet};
+use kestrel_proto::control::{Capabilities, CodecSet, FecSet, TrackingSet};
 use kestrel_transport::{ClientConfig, ClientKeys, XrClock, keys};
 use tracing_subscriber::EnvFilter;
 
+use crate::audio::Audio;
 use crate::poses::DesktopPoses;
 use crate::telemetry::Telemetry;
 
@@ -79,6 +81,30 @@ struct Args {
     /// Pair with the server first: print a code to type on the PC.
     #[arg(long)]
     pair: bool,
+    /// Do not play the server's audio.
+    #[arg(long)]
+    no_audio: bool,
+    /// How far audio plays behind the newest packet, in ms. More absorbs
+    /// more network jitter.
+    #[arg(long, value_name = "MS", default_value_t = 30, value_parser = clap::value_parser!(u64).range(10..=500))]
+    audio_buffer: u64,
+    /// PipeWire node to play audio on, by name, instead of the default
+    /// output.
+    #[arg(long, value_name = "NODE")]
+    audio_output: Option<String>,
+}
+
+impl Args {
+    /// The audio output these arguments ask for, if any.
+    fn audio(&self) -> Option<Audio> {
+        if self.no_audio {
+            return None;
+        }
+        Audio::start(
+            Duration::from_millis(self.audio_buffer),
+            self.audio_output.as_deref(),
+        )
+    }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -95,6 +121,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     let clock = XrClock::monotonic();
+    let audio = args.audio();
     let mut config = client_config(
         &args,
         server,
@@ -102,7 +129,7 @@ fn main() -> anyhow::Result<()> {
             codecs,
             fec: FecSet::REED_SOLOMON_GF16,
             tracking: TrackingSet::all(),
-            audio: AudioSet::empty(),
+            audio: Audio::capabilities(audio.as_ref()),
         },
         // Quest 2 eye size, so servers stream what a headset would get.
         ViewSize {
@@ -113,7 +140,8 @@ fn main() -> anyhow::Result<()> {
     )?;
     config.device_name = Some("Desktop client".into());
     config.clock = clock.clone();
-    let client = connect(config, decoders)?;
+    let mut client = connect(config, decoders)?;
+    play(audio, &mut client, clock.clone());
     if args.headless {
         let poses = DesktopPoses::new(
             args.motion,
@@ -216,6 +244,13 @@ fn open_decoder(codec: Codec) -> Result<Box<dyn Decoder>, DecodeError> {
             tracing::info!("{error}; decoding with libavcodec");
             Ok(Box::new(FfmpegDecoder::new(codec)?))
         }
+    }
+}
+
+/// Plays the client's audio stream on `audio`, if audio is on.
+fn play(audio: Option<Audio>, client: &mut Client, clock: XrClock) {
+    if let (Some(audio), Some(link)) = (audio, client.take_audio()) {
+        audio.play(link, clock);
     }
 }
 
