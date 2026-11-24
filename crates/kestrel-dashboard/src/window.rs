@@ -1,13 +1,14 @@
 //! The main window: a page for each state the daemon can be in, and the
 //! four pages of a running daemon behind a view switcher.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::{gio, glib};
 
-use crate::bridge::{Bridge, Command, Event};
+use crate::bridge::{self, Bridge, Command, Event};
 use crate::format;
 use crate::pages::{DevicesPage, PairingPage, SettingsPage, StatusPage};
 
@@ -15,6 +16,7 @@ use crate::pages::{DevicesPage, PairingPage, SettingsPage, StatusPage};
 pub const PAGES: [&str; 4] = ["status", "pairing", "devices", "settings"];
 
 const START_COMMAND: &str = "systemctl --user start kestrel-server";
+const RESTART_COMMAND: &str = "systemctl --user restart kestrel-server";
 
 /// What every page may use: the daemon, page navigation and toasts.
 #[derive(Debug, Clone)]
@@ -44,6 +46,8 @@ struct Window {
     context: Context,
     views: gtk::Stack,
     no_bus: adw::StatusPage,
+    missing: adw::StatusPage,
+    missing_command: Rc<Cell<&'static str>>,
     status: Rc<StatusPage>,
     pairing: Rc<PairingPage>,
     devices: Rc<DevicesPage>,
@@ -95,7 +99,11 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
         .transition_type(gtk::StackTransitionType::Crossfade)
         .build();
     views.add_named(&loading_view(), Some("loading"));
-    views.add_named(&missing_view(), Some("missing"));
+    let missing = adw::StatusPage::builder()
+        .icon_name("network-offline-symbolic")
+        .build();
+    let missing_command = Rc::new(Cell::new(START_COMMAND));
+    views.add_named(&missing_view(&missing, &missing_command), Some("missing"));
     views.add_named(&state_view(&no_bus), Some("no-bus"));
     let (main, narrow) = main_view(&context);
     views.add_named(&main, Some("main"));
@@ -117,6 +125,8 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
         context,
         views,
         no_bus,
+        missing,
+        missing_command,
         status,
         pairing,
         devices,
@@ -166,25 +176,19 @@ fn loading_view() -> adw::ToolbarView {
     )
 }
 
-fn missing_view() -> adw::ToolbarView {
+/// The page for a daemon that is not running or not answering. The Copy
+/// Command button copies `command`, which [`Window::show_missing`] sets.
+fn missing_view(page: &adw::StatusPage, command: &Rc<Cell<&'static str>>) -> adw::ToolbarView {
     let copy = gtk::Button::builder()
         .label("_Copy Command")
         .use_underline(true)
         .halign(gtk::Align::Center)
         .css_classes(["pill"])
         .build();
-    copy.connect_clicked(|button| button.clipboard().set_text(START_COMMAND));
-    state_view(
-        &adw::StatusPage::builder()
-            .icon_name("network-offline-symbolic")
-            .title("kestrel-server is not running")
-            .description(format!(
-                "Start it with <tt>{START_COMMAND}</tt>. This window connects to it when it \
-                 starts."
-            ))
-            .child(&copy)
-            .build(),
-    )
+    let command = Rc::clone(command);
+    copy.connect_clicked(move |button| button.clipboard().set_text(command.get()));
+    page.set_child(Some(&copy));
+    state_view(page)
 }
 
 /// A full-window page with its own header bar, for the views without the
@@ -221,7 +225,27 @@ impl Window {
                     ))));
                 self.views.set_visible_child_name("no-bus");
             }
-            Event::DaemonMissing => self.views.set_visible_child_name("missing"),
+            Event::DaemonMissing => {
+                // A restarted daemon numbers its requests from 1 again.
+                self.request_names.clear();
+                self.show_missing(
+                    "kestrel-server is not running",
+                    &format!(
+                        "Start it with <tt>{START_COMMAND}</tt>. This window connects to it \
+                         when it starts."
+                    ),
+                    START_COMMAND,
+                );
+            }
+            Event::DaemonNotAnswering => self.show_missing(
+                "kestrel-server is not answering",
+                &format!(
+                    "It is on the session bus but did not answer within {} s. Restart it with \
+                     <tt>{RESTART_COMMAND}</tt>. This window keeps asking.",
+                    bridge::CALL_TIMEOUT.as_secs()
+                ),
+                RESTART_COMMAND,
+            ),
             Event::Snapshot(snapshot) => {
                 self.status.update(&snapshot);
                 self.pairing.update(&snapshot);
@@ -253,6 +277,15 @@ impl Window {
                 self.command_done(&command, &result);
             }
         }
+    }
+
+    /// The page for a daemon that cannot be used, with `description` in
+    /// Pango markup and Copy Command copying `command`.
+    fn show_missing(&self, title: &str, description: &str, command: &'static str) {
+        self.missing.set_title(title);
+        self.missing.set_description(Some(description));
+        self.missing_command.set(command);
+        self.views.set_visible_child_name("missing");
     }
 
     /// Toasts for requests that ended without this window's doing.

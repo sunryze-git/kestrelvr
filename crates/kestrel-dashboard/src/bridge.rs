@@ -21,6 +21,9 @@ use zbus::proxy::CacheProperties;
 /// `kestrel pair`.
 pub const PAIRING_SECONDS: u32 = 300;
 
+/// How long a call on the daemon may take before it counts as failed.
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(25);
+
 /// Everything the daemon shows on its D-Bus API.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Snapshot {
@@ -43,6 +46,9 @@ pub enum Event {
     NoBus(String),
     /// `kestrel-server` is not on the bus. The worker waits for it.
     DaemonMissing,
+    /// `kestrel-server` is on the bus but did not answer within
+    /// [`CALL_TIMEOUT`]. The worker keeps asking.
+    DaemonNotAnswering,
     Snapshot(Box<Snapshot>),
     /// A pairing request ended, as the `PairingFinished` signal says.
     PairingFinished {
@@ -105,7 +111,11 @@ impl Bridge {
 }
 
 async fn run(events: async_channel::Sender<Event>, mut commands: mpsc::UnboundedReceiver<Command>) {
-    let connection = match Connection::session().await {
+    let connection = zbus::connection::Builder::session()
+        .method_timeout(CALL_TIMEOUT)
+        .build()
+        .await;
+    let connection = match connection {
         Ok(connection) => connection,
         Err(error) => {
             let _ = events.send(Event::NoBus(error.to_string())).await;
@@ -163,9 +173,15 @@ async fn follow(
         .await?;
     let mut changes = properties.receive_properties_changed().await?;
     let mut finished = server.receive_pairing_finished().await?;
-    let Ok(mut snapshot) = read_snapshot(&server).await else {
-        // The daemon left between the check and the reads.
-        return Ok(());
+    let mut snapshot = match read_snapshot(&server).await {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            if is_timeout(&error) {
+                let _ = events.send(Event::DaemonNotAnswering).await;
+            }
+            // Otherwise the daemon left between the check and the reads.
+            return Ok(());
+        }
     };
     let _ = events
         .send(Event::Snapshot(Box::new(snapshot.clone())))
@@ -180,7 +196,10 @@ async fn follow(
                     .map(ToString::to_string)
                     .chain(args.invalidated_properties().iter().map(ToString::to_string));
                 for name in names {
-                    if update(&server, &mut snapshot, &name).await.is_err() {
+                    if let Err(error) = update(&server, &mut snapshot, &name).await {
+                        if is_timeout(&error) {
+                            let _ = events.send(Event::DaemonNotAnswering).await;
+                        }
                         return Ok(());
                     }
                 }
@@ -200,6 +219,7 @@ async fn follow(
                 if change.args().is_ok_and(|args| args.new_owner().is_none()) {
                     // Calls still running fail on their own.
                     tokio::time::sleep(Duration::from_millis(50)).await;
+                    let _ = events.send(Event::DaemonMissing).await;
                     return Ok(());
                 }
             }
@@ -218,6 +238,11 @@ async fn follow(
 
 const NOT_RUNNING: &str =
     "kestrel-server is not running. Start it with: systemctl --user start kestrel-server";
+
+/// Whether a call failed because the daemon did not answer in time.
+fn is_timeout(error: &zbus::Error) -> bool {
+    matches!(error, zbus::Error::InputOutput(error) if error.kind() == std::io::ErrorKind::TimedOut)
+}
 
 async fn read_snapshot(server: &ServerProxy<'_>) -> zbus::Result<Snapshot> {
     Ok(Snapshot {
@@ -269,6 +294,13 @@ fn message(error: &kestrel_dbus::Error) -> String {
     let kestrel_dbus::Error::ZBus(error) = error else {
         return error.message();
     };
+    if is_timeout(error) {
+        return format!(
+            "kestrel-server did not answer within {} s. Restart it with: systemctl --user \
+             restart kestrel-server",
+            CALL_TIMEOUT.as_secs()
+        );
+    }
     match zbus::fdo::Error::from(error.clone()) {
         zbus::fdo::Error::ServiceUnknown(_) | zbus::fdo::Error::NameHasNoOwner(_) => {
             NOT_RUNNING.to_owned()

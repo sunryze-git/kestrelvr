@@ -41,7 +41,7 @@ The statistics come from the `Telemetry` property ([server.md](server.md#telemet
 
 Pairing from the dashboard stays on for 5 minutes, as with `kestrel pair`, and turns off sooner when a headset pairs or when the dashboard closes. The daemon turns pairing off when the client that turned it on leaves the bus. A pairing request waits 2 minutes for its code.
 
-When a control fails, the daemon's error message appears as a toast at the bottom of the window.
+When a control fails, the daemon's error message appears as a toast at the bottom of the window. A call that gets no answer within 25 s fails with a message that says so.
 
 Other states take the whole window:
 
@@ -49,6 +49,7 @@ Other states take the whole window:
 |---|---|
 | Connecting to the daemon | A spinner |
 | `kestrel-server` not on the bus | How to start it, with a button that copies the command. The window connects when the daemon starts, and returns here when it stops |
+| `kestrel-server` on the bus but not answering within 25 s | How to restart it, with a button that copies the command. The window keeps asking |
 | No session bus | The error, and that the dashboard has to run in a desktop session |
 
 With no headset paired, the status page says so and offers Pair a Headset, and so does the devices page.
