@@ -16,13 +16,14 @@ use kestrel_fec::Encoder;
 use kestrel_proto::clock::ClockSync;
 use kestrel_proto::control::{
     AudioSet, AuthMessage, BitrateMode, Capabilities, CloseReason, ControlMessage, FecSet, Hello,
-    PairStart, ProtocolVersion, SessionAccept, SessionRequest, SessionToken, Settings, Welcome,
+    PairStart, ProtocolVersion, SessionAccept, SessionRequest, SessionToken, Settings, Thousandths,
+    Welcome,
 };
 use kestrel_proto::datagram::{Header, ShardHeader, StreamId, TAG_LEN};
 use kestrel_proto::feedback::{self, FeedbackRecord};
 use kestrel_proto::frame::{FrameFlags, FrameMetadata, FramePayload};
 use kestrel_proto::input::{self, Haptics, InputRecord};
-use kestrel_proto::{Fov, PROTOCOL_MAJOR, Pose};
+use kestrel_proto::{Fov, PROTOCOL_MAJOR, PROTOCOL_MINOR, Pose};
 
 use crate::client::AudioPacket;
 use crate::clock::{self, ClockOffset, MinWindow};
@@ -47,6 +48,9 @@ const EVENT_QUEUE: usize = 1024;
 const MAX_HANDSHAKES: usize = 4;
 
 const POLL: Duration = Duration::from_millis(100);
+
+/// The least bitrate a client may ask for.
+const LEAST_REQUESTED_BITRATE_BPS: u64 = 1_000_000;
 
 /// Server settings. [`ServerConfig::new`] fills in defaults; change fields
 /// after it.
@@ -89,6 +93,11 @@ pub struct ServerConfig {
     pub keys: ServerKeys,
     /// What a headset that asks to pair is told while pairing is off.
     pub pairing_off_detail: String,
+    /// The minor protocol version to offer, at most
+    /// [`PROTOCOL_MINOR`](kestrel_proto::PROTOCOL_MINOR). Each session uses
+    /// the lower of this and its client's. Tests lower it to stand in for
+    /// an older server.
+    pub protocol_minor: u16,
 }
 
 impl ServerConfig {
@@ -108,6 +117,7 @@ impl ServerConfig {
             grace_period: Duration::from_secs(30),
             keys,
             pairing_off_detail: "Pairing is off on this PC.".into(),
+            protocol_minor: PROTOCOL_MINOR,
         }
     }
 
@@ -143,14 +153,27 @@ impl ServerConfig {
                 "shard payload must be within 84 and 1400 bytes",
             ));
         }
-        // Keeps k + ceil(k * ratio) below MAX_BLOCK_SHARDS, with one shard to
-        // spare for rounding.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let max_data_shards =
-            (f32::from(MAX_BLOCK_SHARDS - 1) / (1.0 + self.max_parity_ratio)).floor() as u16;
-        kestrel_fec::Config::new(self.shard_payload, max_data_shards)
+        if self.protocol_minor > PROTOCOL_MINOR {
+            return Err(Error::Config(
+                "the protocol minor version must be at most this build's",
+            ));
+        }
+        fec_config(self.shard_payload, self.max_parity_ratio)
             .map_err(|_| Error::Config("shard payload must be even"))
     }
+}
+
+/// FEC blocks of `shard_payload`-byte shards with room for `max_parity`
+/// parity shards per data shard.
+fn fec_config(
+    shard_payload: usize,
+    max_parity: f32,
+) -> Result<kestrel_fec::Config, kestrel_fec::ConfigError> {
+    // Keeps k + ceil(k * ratio) below MAX_BLOCK_SHARDS, with one shard to
+    // spare for rounding.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let max_data_shards = (f32::from(MAX_BLOCK_SHARDS - 1) / (1.0 + max_parity)).floor() as u16;
+    kestrel_fec::Config::new(shard_payload, max_data_shards)
 }
 
 /// Listens for headsets. Dropping it ends every session.
@@ -329,12 +352,14 @@ impl Incoming {
         self.client_key
     }
 
-    /// Starts the session with `settings`, which must set every field and
-    /// name a codec from [`capabilities`](Self::capabilities). The
-    /// microphone field is set only, and should be, when the audio set has
-    /// [`AudioSet::MICROPHONE`]. Returns the
-    /// session and the channel of its events, which disconnects after the
-    /// session ends.
+    /// Starts the session with `settings`, which must set the fields of
+    /// protocol 1.0 and name a codec from
+    /// [`capabilities`](Self::capabilities). The microphone field is set
+    /// only, and should be, when the audio set has [`AudioSet::MICROPHONE`].
+    /// The least bitrate, pacing and parity default to the
+    /// [`ServerConfig`]'s. The settings' bitrate is the most a client may
+    /// ask for. Returns the session and the channel of its events, which
+    /// disconnects after the session ends.
     ///
     /// # Errors
     ///
@@ -348,6 +373,25 @@ impl Incoming {
         if !is_complete(&settings) {
             return Err(Error::Settings("the first settings must set every field"));
         }
+        let config = &self.core.config;
+        let mut settings = Settings {
+            min_bitrate_bps: Some(config.min_bitrate_bps),
+            pacing: Some(Thousandths::from_ratio(config.pacing)),
+            min_parity: Some(Thousandths::from_ratio(config.min_parity_ratio)),
+            max_parity: Some(Thousandths::from_ratio(config.max_parity_ratio)),
+            ..Settings::default()
+        }
+        .merged(settings);
+        check_order(&Settings {
+            min_bitrate_bps: None,
+            ..settings
+        })?;
+        // A bitrate below the configured least lowers the least.
+        put_in_order(
+            (&mut settings.min_bitrate_bps, false),
+            (&mut settings.bitrate_bps, false),
+        );
+        let max_bitrate_bps = settings.bitrate_bps.unwrap_or(config.min_bitrate_bps);
         let mut token = [0; 16];
         getrandom::fill(&mut token).map_err(|error| Error::Io(io::Error::other(error)))?;
         let Some((link, link_events)) = self.link.take() else {
@@ -357,6 +401,11 @@ impl Incoming {
         let session = Arc::new(SessionCore {
             server: Arc::clone(&self.core),
             token: SessionToken(token),
+            minor: self
+                .hello
+                .version
+                .minor
+                .min(self.core.config.protocol_minor),
             hello: self.hello.clone(),
             capabilities: self.capabilities,
             client_key: self.client_key,
@@ -369,6 +418,7 @@ impl Incoming {
             clock: Mutex::new(MinWindow::new()),
             last_datagram_ns: AtomicU64::new(0),
             settings: Mutex::new(settings),
+            max_bitrate_bps,
             generations: AtomicU64::new(0),
             congestion: Mutex::new(Congestion::new()),
         });
@@ -478,16 +528,16 @@ impl ServerSession {
             metadata: *metadata,
             bitstream,
         };
-        if session.hello.version.minor < 2 {
+        if session.minor < 2 {
             payload.metadata.reference = None;
         }
+        let model = session.rate_model();
         let len = payload.encoded_len();
         payload.block_count =
-            u8::try_from(server.fec.block_count(len)).map_err(|_| Error::FrameTooLarge { len })?;
+            u8::try_from(model.fec.block_count(len)).map_err(|_| Error::FrameTooLarge { len })?;
         let mut bytes = Vec::with_capacity(len);
         payload.encode(&mut bytes)?;
-        let model = session.rate_model();
-        let shards = Encoder::new(server.fec)
+        let shards = Encoder::new(model.fec)
             .encode_with(&bytes, |data| model.parity_count(data))
             .map_err(|_| Error::FrameTooLarge { len })?;
         // Keyframes and recovery frames are larger than the frames around
@@ -600,24 +650,68 @@ impl ServerSession {
     }
 
     /// Tells the client which settings are now in effect. Fields left out
-    /// are unchanged.
+    /// are unchanged. A client of an older protocol version gets only the
+    /// fields its version has.
     ///
     /// # Errors
     ///
     /// Fails if the codec is not in the session's codec set, the microphone
-    /// is set without being agreed, or the session has ended.
+    /// is set without being agreed, a share is above one, a least value
+    /// would be above its most, or the session has ended.
     pub fn send_settings(&self, settings: Settings) -> Result<(), Error> {
         let session = &self.core;
         check_settings(&settings, &session.capabilities)?;
         let state = session.state();
         let mut current = lock(&session.settings);
+        let next = current.merged(settings);
+        check_order(&next)?;
+        let sent = settings.for_minor(session.minor);
         match &*state {
             LinkState::Closed => return Err(Error::SessionClosed),
-            LinkState::Connected { link, .. } => link.send(ControlMessage::Settings(settings)),
+            LinkState::Connected { link, .. } if !sent.is_empty() => {
+                link.send(ControlMessage::Settings(sent));
+            }
+            LinkState::Connected { .. } | LinkState::Lost { .. } => {}
+        }
+        *current = next;
+        Ok(())
+    }
+
+    /// Answers a client's [`ServerEvent::SettingsRequested`] as protocol.md
+    /// section 4.9 says: applies the bitrate, bitrate mode, least bitrate,
+    /// pacing and parity bounds the request names, held within their ranges
+    /// and in order, and keeps the codec, eye size, refresh rate and
+    /// microphone. Bitrates are held between 1 Mbit/s and the bitrate the
+    /// session was accepted with. Sends the client every setting and
+    /// returns them.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the session has ended.
+    pub fn answer_settings_request(&self, request: Settings) -> Result<Settings, Error> {
+        let session = &self.core;
+        let state = session.state();
+        let mut current = lock(&session.settings);
+        let next = apply_request(
+            *current,
+            request.for_minor(session.minor),
+            session.max_bitrate_bps,
+        );
+        match &*state {
+            LinkState::Closed => return Err(Error::SessionClosed),
+            LinkState::Connected { link, .. } => {
+                link.send(ControlMessage::Settings(next.for_minor(session.minor)));
+            }
             LinkState::Lost { .. } => {}
         }
-        *current = current.merged(settings);
-        Ok(())
+        *current = next;
+        Ok(next)
+    }
+
+    /// The settings in effect, every field set.
+    #[must_use]
+    pub fn settings(&self) -> Settings {
+        *lock(&self.core.settings)
     }
 
     /// The current mapping between headset `XrTime` and
@@ -734,6 +828,8 @@ struct SessionCore {
     /// The key of the headset that started the session; only it can resume.
     client_key: PublicKey,
     hello: Hello,
+    /// The minor protocol version both sides use.
+    minor: u16,
     capabilities: Capabilities,
     events: SyncSender<ServerEvent>,
     state: Mutex<LinkState>,
@@ -745,6 +841,8 @@ struct SessionCore {
     last_datagram_ns: AtomicU64,
     /// Every field set: what a resumed client gets.
     settings: Mutex<Settings>,
+    /// The most bitrate a client may ask for.
+    max_bitrate_bps: u64,
     /// Numbers control connections, so a late report from a replaced one
     /// is ignored.
     generations: AtomicU64,
@@ -846,7 +944,9 @@ impl SessionCore {
             resumed,
             udp_port: self.server.advertised_udp_port(),
         }));
-        link.send(ControlMessage::Settings(*lock(&self.settings)));
+        link.send(ControlMessage::Settings(
+            lock(&self.settings).for_minor(self.minor),
+        ));
         *state = LinkState::Connected {
             link,
             client_udp,
@@ -1116,26 +1216,29 @@ impl SessionCore {
         let congestion = lock(&self.congestion);
         let loss = congestion.loss(monotonic_ns());
         let fec = self.capabilities.fec.contains(FecSet::REED_SOLOMON_GF16);
+        let ratio =
+            |share: Option<Thousandths>, default: f32| share.map_or(default, Thousandths::ratio);
+        let parity = if fec {
+            ParityBounds {
+                least: ratio(settings.min_parity, config.min_parity_ratio),
+                most: ratio(settings.max_parity, config.max_parity_ratio),
+            }
+        } else {
+            ParityBounds {
+                least: 0.0,
+                most: 0.0,
+            }
+        };
         let mut model = RateModel {
             frame_rate: settings
                 .refresh_millihertz
                 .map_or(90.0, |millihertz| f64::from(millihertz.max(1)) / 1000.0),
-            shard_payload: self.server.fec.shard_payload(),
-            max_data_shards: self.server.fec.max_data_shards(),
-            parity: if fec {
-                ParityBounds {
-                    least: config.min_parity_ratio,
-                    most: config.max_parity_ratio,
-                }
-            } else {
-                ParityBounds {
-                    least: 0.0,
-                    most: 0.0,
-                }
-            },
+            fec: fec_config(self.server.fec.shard_payload(), parity.most)
+                .expect("the shard payload was checked when the server started"),
+            parity,
             loss,
-            pacing: config.pacing,
-            min_bps: config.min_bitrate_bps,
+            pacing: ratio(settings.pacing, config.pacing),
+            min_bps: settings.min_bitrate_bps.unwrap_or(config.min_bitrate_bps),
             max_bps: settings.bitrate_bps.unwrap_or(config.min_bitrate_bps),
             video_bps: 0,
         };
@@ -1152,8 +1255,8 @@ impl SessionCore {
 #[derive(Debug, Clone, Copy)]
 struct RateModel {
     frame_rate: f64,
-    shard_payload: usize,
-    max_data_shards: u16,
+    /// Block sizes that leave room for the most parity.
+    fec: kestrel_fec::Config,
     parity: ParityBounds,
     loss: f64,
     pacing: f32,
@@ -1172,9 +1275,9 @@ impl RateModel {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn share_shards(&self, video_bps: u64) -> u16 {
         let share = self.share_bytes(video_bps) as usize;
-        u16::try_from(share.div_ceil(self.shard_payload))
+        u16::try_from(share.div_ceil(self.fec.shard_payload()))
             .unwrap_or(u16::MAX)
-            .clamp(1, self.max_data_shards)
+            .clamp(1, self.fec.max_data_shards())
     }
 
     #[allow(clippy::cast_precision_loss)]
@@ -1186,8 +1289,9 @@ impl RateModel {
     /// per-frame size of `video_bps`.
     #[allow(clippy::cast_precision_loss)]
     fn overhead(&self, video_bps: u64) -> f64 {
-        let datagram = self.shard_payload + usize::from(ShardHeader::LEN) + TAG_LEN;
-        (1.0 + self.parity_ratio(video_bps)) * datagram as f64 / self.shard_payload as f64
+        let shard_payload = self.fec.shard_payload();
+        let datagram = shard_payload + usize::from(ShardHeader::LEN) + TAG_LEN;
+        (1.0 + self.parity_ratio(video_bps)) * datagram as f64 / shard_payload as f64
     }
 
     /// Parity shards per data shard of a frame of the per-frame size of
@@ -1275,7 +1379,81 @@ fn check_settings(settings: &Settings, capabilities: &Capabilities) -> Result<()
             "the headset did not agree to the microphone",
         ));
     }
+    if [settings.pacing, settings.min_parity, settings.max_parity]
+        .into_iter()
+        .flatten()
+        .any(|share| share > Thousandths::ONE)
+    {
+        return Err(Error::Settings("pacing and parity must be at most 1.0"));
+    }
+    if settings.bitrate_bps == Some(0) || settings.min_bitrate_bps == Some(0) {
+        return Err(Error::Settings("bitrates must be above 0"));
+    }
     Ok(())
+}
+
+fn check_order(settings: &Settings) -> Result<(), Error> {
+    if is_reversed(settings.min_bitrate_bps, settings.bitrate_bps) {
+        return Err(Error::Settings(
+            "the least bitrate must be at most the bitrate",
+        ));
+    }
+    if is_reversed(settings.min_parity, settings.max_parity) {
+        return Err(Error::Settings("the least parity must be at most the most"));
+    }
+    Ok(())
+}
+
+fn is_reversed<T: PartialOrd>(least: Option<T>, most: Option<T>) -> bool {
+    matches!((least, most), (Some(least), Some(most)) if least > most)
+}
+
+/// The settings after a client's `request` (protocol.md section 4.9), with
+/// bitrates held to at most `max_bitrate_bps`.
+fn apply_request(current: Settings, request: Settings, max_bitrate_bps: u64) -> Settings {
+    let bitrate = |bps: u64| {
+        bps.clamp(
+            LEAST_REQUESTED_BITRATE_BPS.min(max_bitrate_bps),
+            max_bitrate_bps,
+        )
+    };
+    let share = |share: Thousandths| share.min(Thousandths::ONE);
+    let mut next = current.merged(Settings {
+        bitrate_bps: request.bitrate_bps.map(bitrate),
+        bitrate_mode: request.bitrate_mode,
+        min_bitrate_bps: request.min_bitrate_bps.map(bitrate),
+        pacing: request.pacing.map(share),
+        min_parity: request.min_parity.map(share),
+        max_parity: request.max_parity.map(share),
+        ..Settings::default()
+    });
+    put_in_order(
+        (&mut next.min_bitrate_bps, request.min_bitrate_bps.is_some()),
+        (&mut next.bitrate_bps, request.bitrate_bps.is_some()),
+    );
+    put_in_order(
+        (&mut next.min_parity, request.min_parity.is_some()),
+        (&mut next.max_parity, request.max_parity.is_some()),
+    );
+    next
+}
+
+/// Makes the least at most the most. Each comes with whether the request
+/// named it. The one the request left out moves to the other's value; if
+/// it named both or neither, the least comes down.
+fn put_in_order<T: PartialOrd + Copy>(
+    (least, least_named): (&mut Option<T>, bool),
+    (most, most_named): (&mut Option<T>, bool),
+) {
+    if let (Some(low), Some(high)) = (*least, *most)
+        && low > high
+    {
+        if least_named && !most_named {
+            *most = Some(low);
+        } else {
+            *least = Some(high);
+        }
+    }
 }
 
 /// One of [`MAX_HANDSHAKES`], released when the handshake ends.
@@ -1363,7 +1541,10 @@ fn handshake(
     };
     let capabilities = hello.capabilities.intersection(core.config.capabilities);
     let welcome = ControlMessage::Welcome(Welcome {
-        version: ProtocolVersion::CURRENT,
+        version: ProtocolVersion {
+            major: PROTOCOL_MAJOR,
+            minor: core.config.protocol_minor,
+        },
         capabilities,
         server_name: core.config.name.clone(),
     });
@@ -1738,13 +1919,14 @@ fn receive_loop(core: &ServerCore) {
 
 #[cfg(test)]
 mod tests {
+    use kestrel_proto::control::Codec;
+
     use super::*;
 
     fn model(loss: f64) -> RateModel {
         RateModel {
             frame_rate: 90.0,
-            shard_payload: 1200,
-            max_data_shards: 169,
+            fec: fec_config(1200, 0.5).unwrap(),
             parity: ParityBounds {
                 least: 0.05,
                 most: 0.5,
@@ -1755,6 +1937,114 @@ mod tests {
             max_bps: 50_000_000,
             video_bps: 50_000_000,
         }
+    }
+
+    fn current() -> Settings {
+        Settings {
+            bitrate_bps: Some(50_000_000),
+            bitrate_mode: Some(BitrateMode::Adaptive),
+            min_bitrate_bps: Some(10_000_000),
+            pacing: Some(Thousandths(250)),
+            min_parity: Some(Thousandths(100)),
+            max_parity: Some(Thousandths(100)),
+            ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn requests_are_held_to_the_server_ranges() {
+        let next = apply_request(
+            current(),
+            Settings {
+                bitrate_bps: Some(80_000_000),
+                min_bitrate_bps: Some(1),
+                pacing: Some(Thousandths(4000)),
+                max_parity: Some(Thousandths(u16::MAX)),
+                ..Settings::default()
+            },
+            50_000_000,
+        );
+        assert_eq!(next.bitrate_bps, Some(50_000_000));
+        assert_eq!(next.min_bitrate_bps, Some(LEAST_REQUESTED_BITRATE_BPS));
+        assert_eq!(next.pacing, Some(Thousandths::ONE));
+        assert_eq!(next.max_parity, Some(Thousandths::ONE));
+    }
+
+    #[test]
+    fn requests_keep_what_the_session_cannot_change() {
+        let mut current = current();
+        current.codec = Some(Codec::H265);
+        current.refresh_millihertz = Some(90_000);
+        current.microphone = Some(false);
+        let next = apply_request(
+            current,
+            Settings {
+                codec: Some(Codec::H264),
+                refresh_millihertz: Some(120_000),
+                microphone: Some(true),
+                bitrate_mode: Some(BitrateMode::Fixed),
+                ..Settings::default()
+            },
+            50_000_000,
+        );
+        assert_eq!(
+            next,
+            Settings {
+                bitrate_mode: Some(BitrateMode::Fixed),
+                ..current
+            }
+        );
+    }
+
+    #[test]
+    fn a_least_above_the_most_moves_the_field_left_out() {
+        let raise_least = Settings {
+            min_parity: Some(Thousandths(300)),
+            min_bitrate_bps: Some(60_000_000),
+            ..Settings::default()
+        };
+        let next = apply_request(current(), raise_least, 50_000_000);
+        assert_eq!(
+            (next.min_parity, next.max_parity),
+            (Some(Thousandths(300)), Some(Thousandths(300)))
+        );
+        assert_eq!(
+            (next.min_bitrate_bps, next.bitrate_bps),
+            (Some(50_000_000), Some(50_000_000))
+        );
+
+        let lower_most = Settings {
+            max_parity: Some(Thousandths(50)),
+            bitrate_bps: Some(5_000_000),
+            ..Settings::default()
+        };
+        let next = apply_request(current(), lower_most, 50_000_000);
+        assert_eq!(
+            (next.min_parity, next.max_parity),
+            (Some(Thousandths(50)), Some(Thousandths(50)))
+        );
+        assert_eq!(
+            (next.min_bitrate_bps, next.bitrate_bps),
+            (Some(5_000_000), Some(5_000_000))
+        );
+
+        let both = Settings {
+            min_parity: Some(Thousandths(400)),
+            max_parity: Some(Thousandths(200)),
+            ..Settings::default()
+        };
+        let next = apply_request(current(), both, 50_000_000);
+        assert_eq!(
+            (next.min_parity, next.max_parity),
+            (Some(Thousandths(200)), Some(Thousandths(200)))
+        );
+    }
+
+    #[test]
+    fn more_parity_makes_smaller_blocks() {
+        let fec = |most| fec_config(1200, most).unwrap().max_data_shards();
+        assert_eq!(fec(0.1), 230);
+        assert_eq!(fec(1.0), 127);
     }
 
     #[test]

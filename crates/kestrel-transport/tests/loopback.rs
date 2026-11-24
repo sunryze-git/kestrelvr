@@ -11,10 +11,10 @@ use std::time::{Duration, Instant};
 
 use common::{Link, bitstream, metadata, settings, wait_for, wait_for_frame};
 use kestrel_netsim::{Impairment, Stall};
-use kestrel_proto::control::Settings;
 use kestrel_proto::control::{
     AudioSet, Capabilities, CloseReason, Codec, CodecSet, FecSet, TrackingSet,
 };
+use kestrel_proto::control::{Settings, Thousandths};
 use kestrel_proto::feedback::{
     AudioCapture, AudioPlayback, DisplayTiming, FeedbackRecord, FrameTimes,
 };
@@ -54,7 +54,17 @@ fn handshake_negotiates_capabilities_and_delivers_settings() {
     });
     assert!(!resumed);
     assert_eq!(info.capabilities, both);
-    assert_eq!(info.settings, settings());
+    assert_eq!(
+        info.settings,
+        Settings {
+            min_bitrate_bps: Some(10_000_000),
+            pacing: Some(Thousandths(250)),
+            min_parity: Some(Thousandths(100)),
+            max_parity: Some(Thousandths(100)),
+            ..settings()
+        }
+    );
+    assert_eq!(session.settings(), info.settings);
     assert_eq!(info.server_name.as_deref(), Some("test server"));
 
     let change = kestrel_proto::control::Settings {

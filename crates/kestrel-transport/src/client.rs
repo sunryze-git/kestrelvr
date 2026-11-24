@@ -108,6 +108,14 @@ pub struct ClientConfig {
     /// Pair with the server on the first connection. The code arrives as
     /// [`ClientEvent::PairingCode`] for the user to type on the PC.
     pub pair: bool,
+    /// Settings to ask the server for at the start of each new session,
+    /// such as the user's choices from an earlier run. The server's answer
+    /// arrives as [`ClientEvent::Settings`].
+    pub settings_request: Settings,
+    /// The minor protocol version to offer, at most [`PROTOCOL_MINOR`].
+    /// Each session uses the lower of this and the server's. Tests lower it
+    /// to stand in for an older client.
+    pub protocol_minor: u16,
 }
 
 impl ClientConfig {
@@ -139,6 +147,8 @@ impl ClientConfig {
             server_address: server.to_string(),
             server_key: None,
             pair: false,
+            settings_request: Settings::default(),
+            protocol_minor: PROTOCOL_MINOR,
         }
     }
 }
@@ -150,7 +160,8 @@ pub struct SessionInfo {
     pub server_name: Option<String>,
     /// What both sides support.
     pub capabilities: Capabilities,
-    /// The settings in effect, every field set.
+    /// The settings in effect, every field of the lower of both protocol
+    /// versions set.
     pub settings: Settings,
 }
 
@@ -243,6 +254,7 @@ impl Client {
         let (right, right_receiver) = mpsc::sync_channel(FRAME_QUEUE);
         let (audio, audio_receiver) = mpsc::sync_channel(AUDIO_QUEUE);
         let core = Arc::new(ClientCore {
+            settings_request: Mutex::new(config.settings_request),
             config,
             udp,
             local_udp_port: local_udp.port(),
@@ -389,15 +401,30 @@ impl Client {
             }))
     }
 
-    /// Asks the server to change settings. The answer arrives as
-    /// [`ClientEvent::Settings`] and may differ from the request.
+    /// Asks the server to change settings, and asks for them again at the
+    /// start of each new session. The answer arrives as
+    /// [`ClientEvent::Settings`] and may differ from the request. Fields
+    /// the server's protocol version lacks are left out
+    /// ([`SessionInfo::server_version`]). While the link is down, the
+    /// request waits for the next session.
     ///
     /// # Errors
     ///
     /// Fails if the client has stopped.
     pub fn request_settings(&self, settings: Settings) -> Result<(), Error> {
-        self.core
-            .send_control(ControlMessage::SettingsRequest(settings))
+        let core = &self.core;
+        if core.closed.load(Ordering::Relaxed) {
+            return Err(Error::SessionClosed);
+        }
+        let mut wanted = lock(&core.settings_request);
+        *wanted = wanted.merged(settings);
+        if let Some(active) = &*core.link() {
+            let sent = settings.for_minor(active.minor);
+            if !sent.is_empty() {
+                active.control.send(ControlMessage::SettingsRequest(sent));
+            }
+        }
+        Ok(())
     }
 
     /// Converts headset `XrTime` to server monotonic time, or `None` before
@@ -468,6 +495,8 @@ struct ClientCore {
     keyframe_requested: [AtomicBool; 2],
     /// The microphone is agreed and the server's settings turn it on.
     microphone: AtomicBool,
+    /// What to ask for at the start of each new session.
+    settings_request: Mutex<Settings>,
 }
 
 #[derive(Debug)]
@@ -511,6 +540,11 @@ impl ClientCore {
 
     fn stopping(&self) -> bool {
         self.stopping.load(Ordering::Relaxed)
+    }
+
+    /// The minor protocol version this client offers.
+    fn minor(&self) -> u16 {
+        self.config.protocol_minor.min(PROTOCOL_MINOR)
     }
 
     fn send_event(&self, event: ClientEvent) {
@@ -629,7 +663,10 @@ impl ClientCore {
             Attempt::Retry(None)
         })?;
         let hello = ControlMessage::Hello(Hello {
-            version: ProtocolVersion::CURRENT,
+            version: ProtocolVersion {
+                major: PROTOCOL_MAJOR,
+                minor: self.minor(),
+            },
             capabilities: config.capabilities,
             device_name: config.device_name.clone(),
             view_size: config.view_size,
@@ -829,7 +866,7 @@ impl ClientCore {
                 keys.datagram_c2s.clone(),
             )),
             datagram_s2c: keys.datagram_s2c.clone(),
-            minor: welcome.version.minor.min(PROTOCOL_MINOR),
+            minor: welcome.version.minor.min(self.minor()),
         });
         let settings = match self.next_message(&link_events, deadline) {
             Ok(ControlMessage::Settings(settings)) if is_complete(&settings) => settings,
@@ -843,6 +880,7 @@ impl ClientCore {
             microphone_agreed && settings.microphone == Some(true),
             Ordering::Relaxed,
         );
+        let minor = welcome.version.minor.min(self.minor());
         self.send_event(ClientEvent::Connected {
             info: SessionInfo {
                 server_version: welcome.version,
@@ -852,6 +890,14 @@ impl ClientCore {
             },
             resumed: accept.resumed,
         });
+        if !accept.resumed {
+            let wanted = lock(&self.settings_request).for_minor(minor);
+            if let Some(active) = &*self.link()
+                && !wanted.is_empty()
+            {
+                active.control.send(ControlMessage::SettingsRequest(wanted));
+            }
+        }
         let end = loop {
             let event = match link_events.recv_timeout(POLL) {
                 Ok(event) => event,
