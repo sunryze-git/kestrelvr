@@ -24,6 +24,7 @@ getrandom = "0.4"
 glam = "0.34"
 hkdf = "0.13"
 hmac = "0.13"
+kestrel-audio = { path = "crates/kestrel-audio" }
 kestrel-client = { path = "crates/kestrel-client" }
 kestrel-decode = { path = "crates/kestrel-decode" }
 kestrel-encode = { path = "crates/kestrel-encode" }
@@ -35,6 +36,8 @@ kestrel-transport = { path = "crates/kestrel-transport" }
 libc = "0.2"
 nix = "0.32"
 openxr = { version = "0.22", default-features = false, features = ["loaded"] }
+opus = "0.4"
+pipewire = { version = "0.10", features = ["v0_3_50"] }
 proptest = "1.12"
 rayon = "1.12"
 reed-solomon-simd = "3.1"
