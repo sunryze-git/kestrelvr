@@ -505,8 +505,11 @@ impl Daemon {
                         state.session,
                         SessionState::Streaming | SessionState::LinkLost
                     ) {
-                        state.telemetry = telemetry_values(&live);
-                        announcements.change(Change::Telemetry);
+                        let telemetry = telemetry_values(&live);
+                        if state.telemetry != telemetry {
+                            state.telemetry = telemetry;
+                            announcements.change(Change::Telemetry);
+                        }
                     }
                 }
             }

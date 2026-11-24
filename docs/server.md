@@ -133,7 +133,7 @@ Device names are empty when the headset sent none.
 
 ### Telemetry
 
-The session measures the stream as [session.md](session.md#telemetry) describes and sends the daemon a summary of each second. The daemon sets `Telemetry` to it, so the property changes about once a second while a headset streams, and `PropertiesChanged` carries the new value. A key is left out when the second had no sample for it, for example decode times before the headset's first feedback.
+The session measures the stream as [session.md](session.md#telemetry) describes and sends the daemon a summary of each second. The daemon sets `Telemetry` to it, so the property changes about once a second while a headset streams, and `PropertiesChanged` carries the new value; a summary equal to the last one is not announced. A key is left out when the second had no sample for it, for example decode times before the headset's first feedback.
 
 | Key | Value |
 |---|---|
