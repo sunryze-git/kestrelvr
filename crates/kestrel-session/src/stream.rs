@@ -27,7 +27,7 @@ use tracing::{debug, info, warn};
 use crate::ffi::StreamConfig;
 use crate::pacing::HeadsetTiming;
 use crate::telemetry::{ClientTimes, Telemetry};
-use crate::{HEAD_POSES, controllers, frame_pacer};
+use crate::{HEAD_POSES, audio, controllers, frame_pacer};
 
 /// Eye size when the headset reports none: the Quest 2's.
 const DEFAULT_EYE_SIZE: ViewSize = ViewSize {
@@ -68,18 +68,19 @@ struct Args {
 }
 
 /// Binds the server headsets connect to, as the command line or the
-/// environment says.
+/// environment says, offering the audio streams in `audio`.
 ///
 /// # Errors
 ///
 /// Fails if the sockets cannot be bound.
-pub fn bind() -> Result<Server> {
+pub fn bind(audio: AudioSet) -> Result<Server> {
     let keys = ServerKeys::open(&keys::default_dir()?)?;
-    bind_with(&Args::parse(), keys)
+    bind_with(&Args::parse(), keys, audio)
 }
 
-fn bind_with(args: &Args, keys: ServerKeys) -> Result<Server> {
+fn bind_with(args: &Args, keys: ServerKeys, audio: AudioSet) -> Result<Server> {
     let mut config = server_config(args.listen, keys);
+    config.capabilities.audio = audio;
     config.udp_port = args.udp_port;
     config.advertised_udp_port = args.advertise_udp_port;
     let server = Server::bind(config).with_context(|| {
@@ -436,6 +437,15 @@ fn handle_event(event: &ServerEvent, state: &StreamState) {
                 );
             }
         }
+        ServerEvent::Feedback(FeedbackRecord::AudioPlayback(playback)) => {
+            if let (Some(played_ns), Some(captured_ns)) = (
+                server_ns(playback.played),
+                audio::captured_ns(playback.timestamp),
+            ) {
+                let latency_ns = played_ns.cast_unsigned().saturating_sub(captured_ns);
+                state.telemetry().record_audio_latency(latency_ns);
+            }
+        }
         ServerEvent::IdrRequested { eye, frame_index } => {
             info!("{eye:?} eye asked for a keyframe after frame {frame_index:?}");
             state.keyframe_wanted[*eye as usize].store(true, Ordering::Relaxed);
@@ -615,7 +625,8 @@ mod tests {
         ])
         .expect("arguments parse");
         let keys = paired_keys();
-        let server = bind_with(&args, keys.server.clone()).expect("server binds");
+        let server =
+            bind_with(&args, keys.server.clone(), AudioSet::empty()).expect("server binds");
         udp.set_server(server.udp_addr());
         let (client, _receivers) =
             Client::connect(client_config(server.local_addr(), &keys)).expect("client starts");

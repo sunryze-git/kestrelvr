@@ -15,6 +15,7 @@ anyhow.workspace = true
 ash.workspace = true
 clap = { workspace = true, features = ["env"] }
 cxx.workspace = true
+kestrel-audio = { workspace = true, features = ["pipewire"] }
 glam.workspace = true
 kestrel-encode.workspace = true
 kestrel-proto.workspace = true
