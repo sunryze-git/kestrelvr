@@ -83,6 +83,7 @@ pub fn run(
         headset.refresh_rates_millihertz().to_vec(),
     )?;
     config.device_name = Some(headset.system_name().to_owned());
+    config.vendor_id = Some(headset.vendor_id());
     config.clock = headset.clock();
     let client = connect(config, decoders)?;
 

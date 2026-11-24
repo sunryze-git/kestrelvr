@@ -70,7 +70,6 @@ xrt_result_t get_tracked_pose(xrt_device *xdev, xrt_input_name name, int64_t at_
 
     const ControllerPoses poses =
         predicted_controller_poses(controller(xdev).hand, at_timestamp_ns);
-    out_relation->pose = to_xrt_pose(name == XRT_INPUT_TOUCH_GRIP_POSE ? poses.grip : poses.aim);
     unsigned flags = 0;
     auto set = [&flags](bool known, xrt_space_relation_flags bit) {
         if (known) {
@@ -81,7 +80,8 @@ xrt_result_t get_tracked_pose(xrt_device *xdev, xrt_input_name name, int64_t at_
     set(poses.position_valid, XRT_SPACE_RELATION_POSITION_VALID_BIT);
     set(poses.orientation_tracked, XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT);
     set(poses.position_tracked, XRT_SPACE_RELATION_POSITION_TRACKED_BIT);
-    out_relation->relation_flags = static_cast<xrt_space_relation_flags>(flags);
+    *out_relation =
+        to_xrt_relation(name == XRT_INPUT_TOUCH_GRIP_POSE ? poses.grip : poses.aim, flags);
     return XRT_SUCCESS;
 }
 

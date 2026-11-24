@@ -5,7 +5,7 @@
 ## Startup
 
 1. Monado's `ipc_server_main` calls `xrt_instance_create`, which calls `start_session`. The Rust core opens the key store ([security.md](security.md), "Keys on disk"), listens on `--listen` or `KESTREL_LISTEN` (default `0.0.0.0:9770`, `kestrel_proto::DEFAULT_PORT`) and blocks until a headset starts a session. The stream is H.265 at the eye size from the headset's `Hello` rounded down to even numbers (1832x1920 if it reports none), 90 Hz and a fixed 50 Mbit/s per eye.
-2. `create_system` builds the HMD with that eye size and refresh rate, a left and a right controller (`controller.cpp`), and the system compositor: Monado's `comp_multi` on top of `kestrel::create_system_compositor` (`compositor.cpp`), a `comp_base` target.
+2. `create_system` builds the HMD with that eye size and refresh rate, named after the headset ([What apps see](#what-apps-see)), a left and a right controller (`controller.cpp`), and the system compositor: Monado's `comp_multi` on top of `kestrel::create_system_compositor` (`compositor.cpp`), a `comp_base` target.
 3. The compositor calls `create_vulkan_device`. Rust creates a Vulkan 1.3 instance and device with `ash` (`vulkan.rs`) on a GPU with a graphics and compute family and an H.265 encode family, with the extensions Monado's compositor helpers load by their KHR names. C++ passes the handles to `vk_init_from_given` and calls `start_encoders` with the main queue's mutex, which becomes the encoders' `QueueLock`.
 4. Monado creates its IPC socket, `$XDG_RUNTIME_DIR/kestrel_comp_ipc`, and apps can connect. The socket path must stay under 108 bytes.
 
@@ -42,7 +42,7 @@ A `hello_xr` run with the Khronos validation layer and synchronization validatio
 
 ## Events
 
-- Head poses are converted to server time with the clock sync offset and go into the pose history; samples before the first clock sync are dropped. `predicted_head_pose` interpolates within the history and extrapolates past it for at most 50 ms. Before any sample the head stands still at 1.6 m.
+- Head poses are converted to server time with the clock sync offset and go into the pose history with the velocities whose valid flags are set; samples before the first clock sync are dropped. `predicted_head_motion` interpolates poses and velocities within the history. Past the newest sample it extrapolates for at most 50 ms with that sample's velocities, and estimates a velocity the headset did not report from the two newest samples. Monado's space relations carry the reported velocities with their valid bits. Before any sample the head stands still at 1.6 m.
 - Controller poses and buttons are converted to server time the same way and kept per hand ([Controllers](#controllers)).
 - `IdrRequested` makes that eye's next frame an IDR picture; `Resumed` does so for both eyes.
 - `LinkLost` pauses encoding: `submit_frame` returns at once until `Resumed`.
@@ -50,7 +50,7 @@ A `hello_xr` run with the Khronos validation layer and synchronization validatio
 - `Closed(Replaced)` means a headset without the session's token connected during the grace period ([protocol.md](protocol.md) section 4.8), for example a restarted client process. The session accepts it with the first headset's settings, since Monado's HMD keeps that eye size and refresh rate, and streams to it; Monado and the apps keep running. Each encoder makes its first frame for the new headset an IDR picture.
 - Any other `Closed` sends SIGTERM to the process. Monado's main loop exits and destroys the compositor, which calls `end_session`: the encoder threads stop, the Vulkan device is destroyed, and the stream closes. When Monado stops first, on SIGTERM or SIGINT, `end_session` closes the stream and the headset receives `Close`.
 
-Every bridge function catches panics and returns them as errors. The C++ layer catches `rust::Error` and logs it; `submit_frame` errors are logged once. `predicted_head_pose` and `predict_frame` log the error themselves and answer with the stationary head and a frame one 90 Hz period away.
+Every bridge function catches panics and returns them as errors. The C++ layer catches `rust::Error` and logs it; `submit_frame` errors are logged once. `predicted_head_motion` and `predict_frame` log the error themselves and answer with the stationary head and a frame one 90 Hz period away.
 
 ## Pacing
 
@@ -67,11 +67,23 @@ Frames decoded more than half a period before their display time wait in the cli
 
 Monado sees two Oculus Touch controllers (`XRT_DEVICE_TOUCH_CONTROLLER`), one per hand, with the inputs of `/interaction_profiles/oculus/touch_controller`: X, Y and menu on the left, A and B on the right, and squeeze, trigger, thumbstick, thumbrest, grip and aim on both. The profile has no menu button on the right, and its right `system` button may be reserved for the runtime, so the protocol's menu bit on the right hand is ignored. Apps that suggest bindings only for `/interaction_profiles/khr/simple_controller` get the trigger as select, the left menu button, grip, aim and haptics. The session advertises controller poses, buttons and axes, and haptics in `Welcome`.
 
-- Grip and aim each have a pose history like the head's, so `predicted_controller_poses` interpolates and extrapolates them in the same way, for at most 50 ms. The pose flags come from the newest sample. Before the first sample nothing is valid, so apps see untracked controllers.
+- Grip and aim each have a pose history like the head's, so `predicted_controller_poses` interpolates and extrapolates them in the same way, for at most 50 ms. The headset reports the grip's velocity. The aim turns with the grip, and its linear velocity is the grip's plus the grip's angular velocity crossed with the offset from grip to aim, so it is known only when both grip velocities are. The pose flags come from the newest sample. Before the first sample nothing is valid, so apps see untracked controllers.
 - `update_inputs`, which Monado calls when an app syncs its actions, copies the newest buttons and axes into the device's inputs with their sample time. Until the headset has sent any, the button inputs are inactive.
 - `set_output` passes an app's vibration to `send_haptics`, which sends a haptics record unless the link is down or the headset did not agree to haptics. A vibration with amplitude 0, which is how Monado stops one, becomes a record with duration 0. Any other vibration with a duration of 0 or less gets duration -1 (`XR_MIN_HAPTIC_DURATION`), because Monado's state tracker treats such durations as the shortest vibration. `send_haptics` does not take the session lock, which `submit_frame` holds during an encode, so the app's `xrApplyHapticFeedback` does not wait for one.
 
 With `RUST_LOG=kestrel_session::stream=debug` the session logs each change of a controller's buttons and axes and each vibration from an app.
+
+## What apps see
+
+| OpenXR query | Value |
+|---|---|
+| `xrGetSystemProperties` `systemName` | The device name from the headset's `Hello`, which an OpenXR client fills with its runtime's system name: `SteamVR/OpenXR : cv` from the Steam Frame. `Monado: KestrelVR HMD` if the headset sent none. |
+| `xrGetSystemProperties` `vendorId` | The vendor id from `Hello`: `0x28de` (Valve) from the Steam Frame. Monado's 42 if the headset sent none. |
+| `xrGetInstanceProperties` `runtimeName` | Monado's, which holds the Monado revision in `server/monado/monado-rev`; version 0.1.0, the session's. |
+| `xrGetCurrentInteractionProfile` | `/interaction_profiles/oculus/touch_controller` ([Controllers](#controllers)). |
+| `XrSpaceVelocity` from `xrLocateSpace` | The head and grip velocities the headset reported and the aim's derived from the grip's; not valid where the headset reported none. |
+
+When another headset replaces the first, the session keeps the first one's name and vendor id, as it keeps its eye size. `hello_xr` against a session streaming to the Frame logs `System Properties: Name=SteamVR/OpenXR : cv VendorId=10462`.
 
 ## Stopping
 
@@ -158,6 +170,6 @@ One 30 s run: `hello_xr` against the session, and `kestrel-client --headless --m
 - A second encode queue where the hardware has one is used, but on RADV both eyes share one, which costs about 1.5 ms per frame.
 - Only the first projection layer is streamed. Other layers, views that do not fill their swapchain image, and swapchains of another size are dropped with a warning logged once. There is no layer squashing, foveation or compute pass of KestrelVR's own.
 - `SettingsRequested` and bitrate changes while streaming.
-- Controller velocities from the headset are not passed to Monado, and the controllers have no `XR_EXT_palm_pose` or grip surface pose.
+- The controllers have no `XR_EXT_palm_pose` or grip surface pose.
 - After `Error::Timeout` the encoder's GPU work may still read the image, but `layer_commit` releases it anyway.
 - A session serves one headset at a time and stops when the headset sends `Close` or the grace period runs out. `kestrel-server` spawning sessions and owning the listening sockets is not done.

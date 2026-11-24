@@ -72,6 +72,8 @@ pub struct ClientConfig {
     pub capabilities: Capabilities,
     /// Shown in the server's device list.
     pub device_name: Option<String>,
+    /// The headset runtime's vendor id, `XrSystemProperties::vendorId`.
+    pub vendor_id: Option<u32>,
     /// Recommended per-eye render size.
     pub view_size: ViewSize,
     pub refresh_rates_millihertz: Vec<u32>,
@@ -112,6 +114,7 @@ impl ClientConfig {
             advertised_udp_port: None,
             capabilities,
             device_name: None,
+            vendor_id: None,
             view_size,
             refresh_rates_millihertz,
             frame_deadline: Duration::from_millis(100),
@@ -506,6 +509,7 @@ impl ClientCore {
             device_name: config.device_name.clone(),
             view_size: config.view_size,
             refresh_rates_millihertz: config.refresh_rates_millihertz.clone(),
+            vendor_id: config.vendor_id,
         });
         let mut hello_frame = Vec::new();
         hello.encode(&mut hello_frame).map_err(|error| {

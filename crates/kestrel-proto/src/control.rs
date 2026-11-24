@@ -175,6 +175,9 @@ pub struct Hello {
     pub view_size: ViewSize,
     /// Supported display refresh rates in millihertz.
     pub refresh_rates_millihertz: Vec<u32>,
+    /// The headset runtime's vendor id, `XrSystemProperties::vendorId`.
+    /// Added in protocol 1.1.
+    pub vendor_id: Option<u32>,
 }
 
 /// Server to client, accepting a [`Hello`] with the same major version.
@@ -373,7 +376,8 @@ impl Body for Hello {
         self.capabilities.write(fields)?;
         fields.put_opt(5, self.device_name.as_ref())?;
         fields.put(6, &self.view_size)?;
-        fields.put(7, &self.refresh_rates_millihertz)
+        fields.put(7, &self.refresh_rates_millihertz)?;
+        fields.put_opt(8, self.vendor_id.as_ref())
     }
 
     fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError> {
@@ -383,6 +387,7 @@ impl Body for Hello {
             device_name: fields.optional(5)?,
             view_size: fields.required(6)?,
             refresh_rates_millihertz: fields.required(7)?,
+            vendor_id: fields.optional(8)?,
         })
     }
 }
@@ -890,15 +895,17 @@ mod tests {
                 proptest::option::of(text()),
                 view_size(),
                 proptest::collection::vec(any::<u32>(), 0..8),
+                any::<Option<u32>>(),
             )
                 .prop_map(
-                    |(version, capabilities, device_name, view_size, refresh)| {
+                    |(version, capabilities, device_name, view_size, refresh, vendor_id)| {
                         ControlMessage::Hello(Hello {
                             version,
                             capabilities,
                             device_name,
                             view_size,
                             refresh_rates_millihertz: refresh,
+                            vendor_id,
                         })
                     }
                 ),
@@ -978,16 +985,18 @@ mod tests {
                 height: 2160,
             },
             refresh_rates_millihertz: vec![90_000],
+            vendor_id: Some(0x28de),
         });
         #[rustfmt::skip]
         let expected = [
-            50, 0, 0, 0, 1, 0,
+            58, 0, 0, 0, 1, 0,
             1, 0, 4, 0, 0, 0, 3, 0,
             2, 0, 4, 0, 3, 0, 0, 0,
             3, 0, 4, 0, 0, 0, 0, 0,
             4, 0, 4, 0, 4, 0, 0, 0,
             6, 0, 4, 0, 0x70, 0x08, 0x70, 0x08,
             7, 0, 4, 0, 0x90, 0x5f, 0x01, 0x00,
+            8, 0, 4, 0, 0xde, 0x28, 0x00, 0x00,
         ];
         assert_eq!(encode(&hello), expected);
     }

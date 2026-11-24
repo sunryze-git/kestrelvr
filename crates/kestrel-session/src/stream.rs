@@ -24,8 +24,9 @@ use kestrel_transport::{
 };
 use tracing::{debug, info, warn};
 
-use crate::ffi::StreamConfig;
+use crate::ffi::{HeadsetIdentity, StreamConfig};
 use crate::pacing::HeadsetTiming;
+use crate::pose::Motion;
 use crate::telemetry::{ClientTimes, Telemetry};
 use crate::{HEAD_POSES, controllers, frame_pacer};
 
@@ -36,6 +37,10 @@ const DEFAULT_EYE_SIZE: ViewSize = ViewSize {
 };
 
 const REFRESH_MILLIHERTZ: u32 = 90_000;
+
+/// Longest headset name Monado's system and device names hold, in bytes,
+/// leaving room for the terminating NUL.
+const MAX_HEADSET_NAME_BYTES: usize = 255;
 
 /// Fixed bitrate of each eye's stream.
 const BITRATE_BPS: u64 = 50_000_000;
@@ -131,6 +136,8 @@ struct StreamState {
     /// resume until the stream ends.
     server: Mutex<Server>,
     config: StreamConfig,
+    /// The first headset's, like `config`.
+    identity: HeadsetIdentity,
     /// The headset is reachable. Frames are not encoded while it is away.
     link_up: AtomicBool,
     /// Make the next frame of each eye a keyframe.
@@ -159,11 +166,13 @@ impl Stream {
         let incoming =
             accept_headset(&server, cancel)?.context("stopped while waiting for a headset")?;
         let config = stream_config(incoming.hello());
+        let identity = headset_identity(incoming.hello());
         let (session, events) = start_streaming(incoming, &config)?;
         let state = Arc::new(StreamState {
             session: RwLock::new(Arc::new(session)),
             server: Mutex::new(server),
             config,
+            identity,
             link_up: AtomicBool::new(true),
             keyframe_wanted: [AtomicBool::new(false), AtomicBool::new(false)],
             ending: AtomicBool::new(false),
@@ -185,6 +194,10 @@ impl Stream {
 
     pub fn config(&self) -> StreamConfig {
         self.state.config
+    }
+
+    pub fn identity(&self) -> HeadsetIdentity {
+        self.state.identity.clone()
     }
 
     /// Encoder settings for each eye.
@@ -327,6 +340,21 @@ fn stream_config(hello: &Hello) -> StreamConfig {
     }
 }
 
+/// The name and vendor id the headset's runtime reports, as `Hello` carries
+/// them, with the name cut to what Monado holds.
+fn headset_identity(hello: &Hello) -> HeadsetIdentity {
+    let mut name = hello.device_name.clone().unwrap_or_default();
+    if name.len() > MAX_HEADSET_NAME_BYTES {
+        let end = name.floor_char_boundary(MAX_HEADSET_NAME_BYTES);
+        name.truncate(end);
+    }
+    HeadsetIdentity {
+        name,
+        vendor_id: hello.vendor_id.unwrap_or_default(),
+        has_vendor_id: hello.vendor_id.is_some(),
+    }
+}
+
 /// H.265 at a fixed bitrate.
 fn settings(config: &StreamConfig) -> Settings {
     Settings {
@@ -387,7 +415,10 @@ fn handle_event(event: &ServerEvent, state: &StreamState) {
                 HEAD_POSES
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .push(at_ns, &head.pose);
+                    .push(
+                        at_ns,
+                        &Motion::reported(head.pose, &head.velocity, head.flags),
+                    );
             }
         }
         ServerEvent::Input(InputRecord::ControllerPose(pose)) => {
@@ -685,24 +716,31 @@ mod tests {
             squeeze: 1.0,
             thumbstick: [0.0, -1.0],
         };
+        let flags = PoseFlags::POSITION_VALID | PoseFlags::LINEAR_VELOCITY_VALID;
         wait_until("the controller in Monado's state", || {
             let time = XrClock::monotonic().now();
             let records = [
                 InputRecord::ControllerPose(ControllerPose {
                     time,
                     hand: Hand::Right,
-                    flags: PoseFlags::POSITION_VALID,
+                    flags,
                     grip: pose,
                     aim: pose,
-                    velocity: Velocity::default(),
+                    velocity: Velocity {
+                        linear: [0.0, 0.0, -1.5],
+                        angular: [0.0; 3],
+                    },
                 }),
                 InputRecord::ControllerInput(ControllerInput { time, ..input }),
             ];
             client.send_input(&records).expect("input sent");
             let controllers = controllers();
             controllers.input(Hand::Right).is_some()
-                && controllers.predict(Hand::Right, 0).flags == PoseFlags::POSITION_VALID
+                && controllers.predict(Hand::Right, 0).flags == flags
         });
+        let grip = crate::predicted_controller_poses(crate::ffi::ControllerHand::Right, 0).grip;
+        assert!(grip.linear_velocity_valid && !grip.angular_velocity_valid);
+        assert_eq!(grip.linear_velocity, [0.0, 0.0, -1.5]);
         let state = controllers().input(Hand::Right).expect("buttons arrived");
         assert_eq!(
             (state.buttons, state.squeeze, state.thumbstick),
@@ -738,6 +776,7 @@ mod tests {
             device_name: None,
             view_size: ViewSize { width, height },
             refresh_rates_millihertz: vec![72_000, 90_000],
+            vendor_id: None,
         }
     }
 
@@ -765,6 +804,37 @@ mod tests {
                 bitrate_mode: Some(BitrateMode::Fixed),
             }
         );
+    }
+
+    #[test]
+    fn identity_comes_from_hello_and_fits_monado() {
+        let frame = Hello {
+            device_name: Some("SteamVR/OpenXR : cv".into()),
+            vendor_id: Some(0x28de),
+            ..hello(2160, 2160)
+        };
+        assert_eq!(
+            headset_identity(&frame),
+            HeadsetIdentity {
+                name: "SteamVR/OpenXR : cv".into(),
+                vendor_id: 0x28de,
+                has_vendor_id: true,
+            }
+        );
+        assert_eq!(
+            headset_identity(&hello(2160, 2160)),
+            HeadsetIdentity {
+                name: String::new(),
+                vendor_id: 0,
+                has_vendor_id: false,
+            }
+        );
+        let long = Hello {
+            device_name: Some("é".repeat(200)),
+            ..hello(2160, 2160)
+        };
+        let name = headset_identity(&long).name;
+        assert_eq!(name.len(), 254, "cut before the two-byte character at 254");
     }
 
     #[test]

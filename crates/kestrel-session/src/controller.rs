@@ -1,16 +1,17 @@
 //! Controller poses and buttons the headset reported, for Monado's
 //! controller devices.
 
+use glam::Vec3;
 use kestrel_proto::input::{Buttons, ControllerInput, ControllerPose};
-use kestrel_proto::{Hand, Pose, PoseFlags};
+use kestrel_proto::{Hand, PoseFlags};
 
-use crate::pose::PoseHistory;
+use crate::pose::{Motion, PoseHistory};
 
 /// Grip and aim predicted for one time.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PredictedPoses {
-    pub grip: Pose,
-    pub aim: Pose,
+    pub grip: Motion,
+    pub aim: Motion,
     /// From the newest sample. Empty before the first one.
     pub flags: PoseFlags,
 }
@@ -63,8 +64,9 @@ impl Controllers {
     /// than the newest one are dropped.
     pub fn push_pose(&mut self, time_ns: i64, pose: &ControllerPose) {
         let hand = &mut self.hands[pose.hand as usize];
-        if hand.grip.push(time_ns, &pose.grip) {
-            hand.aim.push(time_ns, &pose.aim);
+        let grip = Motion::reported(pose.grip, &pose.velocity, pose.flags);
+        if hand.grip.push(time_ns, &grip) {
+            hand.aim.push(time_ns, &aim_motion(&grip, pose.aim));
             hand.flags = pose.flags;
         }
     }
@@ -107,6 +109,25 @@ impl Controllers {
     }
 }
 
+/// The aim's motion from the grip's: the controller is rigid, so the aim
+/// turns with the grip, and its linear velocity adds the grip's rotation
+/// about the offset between them. Without the grip's angular velocity, the
+/// aim's linear velocity is unknown.
+fn aim_motion(grip: &Motion, aim: kestrel_proto::Pose) -> Motion {
+    let linear_velocity =
+        grip.linear_velocity
+            .zip(grip.angular_velocity)
+            .map(|(linear, angular)| {
+                let offset = Vec3::from_array(aim.position) - Vec3::from_array(grip.pose.position);
+                (Vec3::from_array(linear) + Vec3::from_array(angular).cross(offset)).to_array()
+            });
+    Motion {
+        pose: aim,
+        linear_velocity,
+        angular_velocity: grip.angular_velocity,
+    }
+}
+
 impl Default for Controllers {
     fn default() -> Self {
         Self::new()
@@ -127,7 +148,7 @@ impl InputState {
 
 #[cfg(test)]
 mod tests {
-    use kestrel_proto::Velocity;
+    use kestrel_proto::{Pose, Velocity};
 
     use super::*;
 
@@ -176,8 +197,8 @@ mod tests {
         controllers.push_pose(0, &sample(Hand::Right, 0.0, flags));
         controllers.push_pose(10 * MS, &sample(Hand::Right, 0.1, flags));
         let right = controllers.predict(Hand::Right, 20 * MS);
-        assert!((right.grip.position[0] - 0.2).abs() < 1e-5);
-        assert!((right.aim.position[0] - 1.2).abs() < 1e-5);
+        assert!((right.grip.pose.position[0] - 0.2).abs() < 1e-5);
+        assert!((right.aim.pose.position[0] - 1.2).abs() < 1e-5);
         assert_eq!(right.flags, flags);
         assert_eq!(
             controllers.predict(Hand::Left, 20 * MS).flags,
@@ -192,7 +213,40 @@ mod tests {
         controllers.push_pose(5 * MS, &sample(Hand::Left, 9.0, PoseFlags::empty()));
         let left = controllers.predict(Hand::Left, 10 * MS);
         assert_eq!(left.flags, PoseFlags::POSITION_VALID);
-        assert_eq!(left.grip.position[0], 0.0);
+        assert_eq!(left.grip.pose.position[0], 0.0);
+    }
+
+    #[test]
+    fn aim_turns_with_the_grip() {
+        let mut controllers = Controllers::new();
+        let flags = PoseFlags::ORIENTATION_VALID
+            | PoseFlags::POSITION_VALID
+            | PoseFlags::LINEAR_VELOCITY_VALID
+            | PoseFlags::ANGULAR_VELOCITY_VALID;
+        // The aim sits 1 m along +X from the grip, which moves at 1 m/s
+        // along -Z and turns at 1 rad/s about +Y, so the aim moves at
+        // 1 m/s along -Z plus 1 m/s along -Z from the turn.
+        let pose = ControllerPose {
+            velocity: Velocity {
+                linear: [0.0, 0.0, -1.0],
+                angular: [0.0, 1.0, 0.0],
+            },
+            ..sample(Hand::Left, 0.0, flags)
+        };
+        controllers.push_pose(0, &pose);
+        let left = controllers.predict(Hand::Left, 0);
+        assert_eq!(left.grip.linear_velocity, Some([0.0, 0.0, -1.0]));
+        assert_eq!(left.aim.linear_velocity, Some([0.0, 0.0, -2.0]));
+        assert_eq!(left.aim.angular_velocity, Some([0.0, 1.0, 0.0]));
+
+        let without_angular = ControllerPose {
+            flags: flags - PoseFlags::ANGULAR_VELOCITY_VALID,
+            ..pose
+        };
+        controllers.push_pose(MS, &without_angular);
+        let left = controllers.predict(Hand::Left, MS);
+        assert_eq!(left.grip.linear_velocity, Some([0.0, 0.0, -1.0]));
+        assert_eq!(left.aim.linear_velocity, None);
     }
 
     #[test]

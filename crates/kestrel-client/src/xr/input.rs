@@ -1,6 +1,10 @@
 //! Head and controller tracking from OpenXR.
 
-use kestrel_proto::input::{Buttons, ControllerInput, ControllerPose, HeadPose, InputRecord};
+use std::ptr;
+
+use kestrel_proto::input::{
+    Buttons, ControllerInput, ControllerPose, Haptics, HeadPose, InputRecord,
+};
 use kestrel_proto::{Hand, Pose, PoseFlags, Velocity};
 use openxr as xr;
 
@@ -84,6 +88,7 @@ struct Controllers {
     squeeze: xr::Action<f32>,
     thumbstick: xr::Action<xr::Vector2f>,
     buttons: Vec<(xr::Action<bool>, Buttons)>,
+    haptic: xr::Action<xr::Haptic>,
     hands: [HandSpaces; 2],
 }
 
@@ -168,6 +173,12 @@ impl PoseSource for XrPoses {
             tracing::debug!("tracking not sampled: {error}");
         }
     }
+
+    fn haptics(&mut self, haptics: &Haptics) {
+        if let Err(error) = self.controllers.vibrate(&self.session, haptics) {
+            tracing::warn!("controller vibration not applied: {error}");
+        }
+    }
 }
 
 impl Controllers {
@@ -192,6 +203,9 @@ impl Controllers {
         let thumbstick = set
             .create_action::<xr::Vector2f>("thumbstick", "Thumbstick", &hand_paths)
             .call("xrCreateAction")?;
+        let haptic = set
+            .create_action::<xr::Haptic>("haptic", "Vibration", &hand_paths)
+            .call("xrCreateAction")?;
         let buttons = BUTTONS
             .iter()
             .map(|&(name, localized, bit, _)| {
@@ -213,6 +227,9 @@ impl Controllers {
             simple.push(xr::Binding::new(&grip, input("grip/pose")?));
             simple.push(xr::Binding::new(&aim, input("aim/pose")?));
             simple.push(xr::Binding::new(&trigger, input("select/click")?));
+            let output = path(&format!("{hand}/output/haptic"))?;
+            touch.push(xr::Binding::new(&haptic, output));
+            simple.push(xr::Binding::new(&haptic, output));
         }
         for ((action, _), (_, _, _, sources)) in buttons.iter().zip(BUTTONS) {
             for (hand, source) in HAND_PATHS.iter().zip(sources) {
@@ -265,8 +282,57 @@ impl Controllers {
             squeeze,
             thumbstick,
             buttons,
+            haptic,
             hands,
         })
+    }
+
+    /// Starts or stops a vibration with `xrApplyHapticFeedback` or
+    /// `xrStopHapticFeedback`, and logs the call's result at debug level.
+    /// The runtime ignores vibrations while the session is not focused and
+    /// says so with `XR_SESSION_NOT_FOCUSED`.
+    fn vibrate(&self, session: &xr::Session<xr::Vulkan>, haptics: &Haptics) -> Result<(), Error> {
+        let hand = &self.hands[haptics.hand as usize];
+        let info = xr::sys::HapticActionInfo {
+            ty: xr::sys::HapticActionInfo::TYPE,
+            next: ptr::null(),
+            action: self.haptic.as_raw(),
+            subaction_path: hand.path,
+        };
+        let fp = session.instance().fp();
+        let (call, result) = match Vibration::from(haptics) {
+            Vibration::Stop => {
+                // SAFETY: the session and the action belong to one instance, and `info` is a
+                // valid `XrHapticActionInfo` for the duration of the call.
+                let result =
+                    unsafe { (fp.stop_haptic_feedback)(session.as_raw(), &raw const info) };
+                ("xrStopHapticFeedback", result)
+            }
+            Vibration::Apply(vibration) => {
+                let vibration = xr::sys::HapticVibration {
+                    ty: xr::sys::HapticVibration::TYPE,
+                    next: ptr::null(),
+                    duration: vibration.duration,
+                    frequency: vibration.frequency_hz,
+                    amplitude: vibration.amplitude,
+                };
+                // SAFETY: as above, and `vibration` is a valid `XrHapticVibration`, which
+                // starts with the `XrHapticBaseHeader` the call takes.
+                let result = unsafe {
+                    (fp.apply_haptic_feedback)(
+                        session.as_raw(),
+                        &raw const info,
+                        ptr::from_ref(&vibration).cast(),
+                    )
+                };
+                ("xrApplyHapticFeedback", result)
+            }
+        };
+        tracing::debug!("{call} {haptics:?}: XR_{result:?}");
+        if result.into_raw() < 0 {
+            return Err(Error::OpenXr { call, result });
+        }
+        Ok(())
     }
 
     fn input(
@@ -303,6 +369,40 @@ impl Controllers {
             trigger: value(&self.trigger)?,
             squeeze: value(&self.squeeze)?,
             thumbstick: [thumbstick.x, thumbstick.y],
+        })
+    }
+}
+
+/// What a haptics record asks of the runtime (protocol.md section 6).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Vibration {
+    Stop,
+    Apply(VibrationParameters),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct VibrationParameters {
+    duration: xr::Duration,
+    /// 0 is `XR_FREQUENCY_UNSPECIFIED`.
+    frequency_hz: f32,
+    amplitude: f32,
+}
+
+impl From<&Haptics> for Vibration {
+    fn from(haptics: &Haptics) -> Self {
+        let duration = match haptics.duration_ns {
+            0 => return Self::Stop,
+            ..0 => xr::Duration::MIN_HAPTIC,
+            ns => xr::Duration::from_nanos(ns),
+        };
+        Self::Apply(VibrationParameters {
+            duration,
+            frequency_hz: haptics.frequency_hz.max(0.0),
+            amplitude: if haptics.amplitude.is_finite() {
+                haptics.amplitude.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
         })
     }
 }
@@ -374,6 +474,47 @@ mod tests {
             ),
             PoseFlags::POSITION_TRACKED | PoseFlags::LINEAR_VELOCITY_VALID
         );
+    }
+
+    #[test]
+    fn haptics_records_follow_openxr() {
+        let record = |duration_ns, frequency_hz, amplitude| {
+            Vibration::from(&Haptics {
+                hand: Hand::Left,
+                duration_ns,
+                frequency_hz,
+                amplitude,
+            })
+        };
+        assert_eq!(record(0, 160.0, 1.0), Vibration::Stop);
+        assert_eq!(
+            record(-1, 0.0, 0.5),
+            Vibration::Apply(VibrationParameters {
+                duration: xr::Duration::MIN_HAPTIC,
+                frequency_hz: 0.0,
+                amplitude: 0.5,
+            })
+        );
+        assert_eq!(
+            record(-7, 0.0, 0.5),
+            record(-1, 0.0, 0.5),
+            "any negative duration is the runtime's shortest"
+        );
+        assert_eq!(
+            record(20_000_000, 160.0, 1.5),
+            Vibration::Apply(VibrationParameters {
+                duration: xr::Duration::from_nanos(20_000_000),
+                frequency_hz: 160.0,
+                amplitude: 1.0,
+            })
+        );
+        for amplitude in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                record(20_000_000, 160.0, amplitude),
+                record(20_000_000, 160.0, 0.0),
+                "a non-finite amplitude is silent"
+            );
+        }
     }
 
     #[test]

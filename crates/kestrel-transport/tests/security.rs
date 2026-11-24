@@ -235,6 +235,7 @@ fn hello() -> ControlMessage {
             height: 64,
         },
         refresh_rates_millihertz: vec![90_000],
+        vendor_id: None,
     })
 }
 

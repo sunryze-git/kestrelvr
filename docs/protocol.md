@@ -133,6 +133,7 @@ Before `AuthResponse`, only `Hello`, `Welcome`, `Close`, the pairing messages, `
 | 5 | device name, for the server's device list | `string` | no |
 | 6 | recommended render size | `view_size` | yes |
 | 7 | supported refresh rates, millihertz; empty if the headset runtime does not report them | `u32[]` | yes |
+| 8 | headset vendor id, added in 1.1 | `u32` | no |
 
 `Welcome`:
 
@@ -143,6 +144,8 @@ Before `AuthResponse`, only `Hello`, `Welcome`, `Close`, the pairing messages, `
 | 3 | fec | `u32`, FEC set | yes |
 | 4 | tracking | `u32`, tracking set | yes |
 | 5 | server name | `string` | no |
+
+A client on an OpenXR runtime sends the runtime's `XrSystemProperties` `systemName` as the device name and `vendorId` as the vendor id. The server presents the headset to apps under that name and vendor id where its runtime lets it.
 
 Fields 2 to 4 of `Welcome` hold the bitwise AND of both sides' sets. Unknown bits are kept, so a newer peer's bits pass through an older one unchanged.
 
@@ -364,7 +367,7 @@ The input stream body is a record list. The client sends head and controller rec
 | 3 | controller buttons and axes | client to server | 29 |
 | 4 | haptics | server to client | 17 |
 
-Velocity, 24 bytes, after `XrSpaceVelocity`: linear `x, y, z` in m/s, then angular `x, y, z` in rad/s, `f32` each.
+Velocity, 24 bytes, after `XrSpaceVelocity`: linear `x, y, z` in m/s, then angular `x, y, z` in rad/s, `f32` each. Both are at the sample time and in the tracking space; the angular velocity is the rotation axis scaled by the rate. A part whose valid flag is clear holds no information.
 
 Hand: 0 left, 1 right. Any other value makes the record malformed.
 
@@ -431,7 +434,9 @@ Haptics, after `XrHapticVibration`:
 | 0 | 1 | hand |
 | 1 | 8 | duration in ns, `i64`; 0 stops any running vibration, and a negative value asks for the shortest vibration the headset supports, as `XR_MIN_HAPTIC_DURATION` (-1) does |
 | 9 | 4 | frequency in Hz, `f32`; 0 lets the headset runtime choose |
-| 13 | 4 | amplitude, 0 to 1, `f32` |
+| 13 | 4 | amplitude, `f32`; the client clamps it to 0 to 1 and treats a value that is not finite as 0 |
+
+A haptics record replaces any vibration running on that hand, as `xrApplyHapticFeedback` does.
 
 ## 7. Feedback
 
