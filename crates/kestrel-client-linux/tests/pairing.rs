@@ -26,7 +26,7 @@ fn client(address: &str, config_dir: &std::path::Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_kestrel-client"));
     command
         .env("KESTREL_CONFIG_DIR", config_dir)
-        .args([address, "--headless"])
+        .args([address, "--headless", "--no-audio"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     command

@@ -112,7 +112,13 @@ fn run(seed: u64, loss: f64, corrupt_frame: Option<u32>) -> Run {
     let mut child = Command::new(env!("CARGO_BIN_EXE_kestrel-client"))
         .env("KESTREL_CONFIG_DIR", dirs[1].path())
         .arg(tcp.addr().to_string())
-        .args(["--headless", "--motion", "--frames", &FRAMES.to_string()])
+        .args([
+            "--headless",
+            "--no-audio",
+            "--motion",
+            "--frames",
+            &FRAMES.to_string(),
+        ])
         .arg("--stats-json")
         .arg(&stats)
         .args(["--udp-port", &client_port.to_string()])
