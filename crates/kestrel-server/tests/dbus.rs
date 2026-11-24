@@ -275,6 +275,14 @@ async fn kestrel_is_made_the_default_runtime_and_the_earlier_one_restored() {
     assert!(message.contains("--runtime-manifest"), "{message}");
 
     let kestrel = server.xdg.path().join("openxr_kestrel.json");
+    write_manifest(&kestrel, "Monado", "/build/libopenxr_monado.so");
+    let Err(Error::Failed(message)) = proxy.make_default_runtime().await else {
+        panic!("MakeDefaultRuntime selects a manifest for another runtime");
+    };
+    assert!(message.contains("does not load"), "{message}");
+    assert!(fs::read_link(&active).is_err());
+    assert!(!proxy.openxr_runtime().await.expect("runtime").can_restore);
+
     write_manifest(&kestrel, "Monado", "/build/libopenxr_kestrel.so");
     proxy.make_default_runtime().await.expect("made default");
     let runtime = proxy.openxr_runtime().await.expect("runtime");
