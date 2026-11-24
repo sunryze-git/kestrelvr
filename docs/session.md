@@ -58,11 +58,11 @@ Nothing is copied and the squasher is not used. The layer's alpha is ignored, as
 
 ### Composited
 
-Every other frame goes through `comp_render_cs_layers` in Monado's `comp_render_cs.c`, the compute layer squasher of Monado's own compositor. `LayerSquasher` (`squasher.cpp`) sets it up with `render_resources` and `render_compute` on the session's device. It draws the projection, quad, cylinder and equirect2 layers in order into two R8G8B8A8 images of the stream's eye size. It applies each layer's sub-image, eye visibility, colour scale and bias, and the `BLEND_TEXTURE_SOURCE_ALPHA` and `UNPREMULTIPLIED_ALPHA` flags. Layers in view space follow the head. Pixels that no layer covers are black. The session's Monado build leaves out cube and equirect1 layers, so apps cannot submit them.
+Every other frame goes through `comp_render_cs_layers` in Monado's `comp_render_cs.c`, the compute layer squasher of Monado's own compositor. `LayerSquasher` (`squasher.cpp`) sets it up with `render_resources` and `render_compute` on the session's device. It draws the projection, quad, cylinder and equirect2 layers in order into two R8G8B8A8 images of the stream's eye size. It applies each layer's sub-image, eye visibility, colour scale and bias, and the `BLEND_TEXTURE_SOURCE_ALPHA` and `UNPREMULTIPLIED_ALPHA` flags. Layers in view space follow the head. Pixels that no layer covers are black, and a frame without layers streams as a black frame, which is what an app that submits no layers asks the headset to show. The session's Monado build leaves out cube and equirect1 layers, so apps cannot submit them.
 
 If the frame has a projection layer, it is rendered for the views of the first one, so that layer is sampled without reprojection and any later projection layer is reprojected to those views. Otherwise it is rendered for the views the head device predicts for the display time, with Monado's default eye distance of 63 mm, as Monado's compositor does. The frame metadata carries the views the frame was rendered for.
 
-The squasher samples sRGB swapchains through sRGB views, blends in linear light and writes sRGB-encoded values. The encoder reads those through an R8G8B8A8_UNORM view and passes them through unchanged. The squasher reads UNORM swapchains as linear colour, as Monado's compositor does. The in-place path hands their values to the encoder as they are, so a UNORM swapchain looks darker in place than composited. A background of 30 in a UNORM swapchain came out as 96 composited.
+The squasher samples sRGB swapchains through sRGB views, blends in linear light and writes sRGB-encoded values. The encoder reads those through an R8G8B8A8_UNORM view and passes them through unchanged. The squasher reads UNORM swapchains as linear colour, as Monado's compositor does. A UNORM swapchain therefore looks darker in place than composited, because the in-place path passes its values to the encoder unchanged. A background of 30 in a UNORM swapchain came out as 96 composited.
 
 The squasher records one command buffer and submits it to Monado's main queue under Monado's queue mutex, with a fence, and does not wait. The encoders' colour conversions go to the same queue after it and start with a barrier on all earlier writes, so they read the finished images. After `submit_frame` returns, `layer_commit` waits on the fence before it lowers the use counts. The fence has signaled by then unless the encoders skipped the frame because the link is down. The next frame reuses the two images, the command buffer and the uniform buffers.
 
@@ -172,7 +172,7 @@ nix develop --command target/release/kestrel-client <arguments the relay printed
 
 The session names the relay's UDP port to the client, and the client names the relay's other UDP port to the session, so datagrams in both directions pass through the relay. `--both-directions` impairs both; without it, only datagrams from the session are impaired. `--profile NAME` impairs both directions as one of the named `kestrel-netsim` profiles does instead ([results/phase2-baseline.md](results/phase2-baseline.md)). The relay prints how many datagrams it forwarded and dropped in each direction. `--stall-ms 170 --stall-period-ms 270` holds every datagram for the first 170 ms of each 270 ms and then releases them at once, like the Wi-Fi stalls in [results/phase1-frame.md](results/phase1-frame.md).
 
-### Layers
+### Layers test app
 
 `crates/kestrel-session/examples/layers.rs` is an OpenXR app that submits a projection layer and two quads, or with `--overlay` the quads alone from an `XR_EXTX_overlay` session. Its images are fixed patterns, and it prints the views it located and the quads' poses, so a `--snapshot` of the stream shows whether each layer landed where the app put it. `--unorm` makes its swapchains R8G8B8A8_UNORM, and `--frames N` ends it after N frames. Run it in place of `hello_xr`:
 
@@ -190,7 +190,7 @@ WayVR has not been run against the session. To try it:
 3. Start WayVR with the same `XR_RUNTIME_JSON`. `kestrel doctor` shows which runtime a program started without it would load.
 4. The session logs `Client N connected` with WayVR's application name, and `Composited N frames` every 5 s while WayVR's panels are in the frame. Its panels should show in the stream, over the game if one runs.
 
-If WayVR enables `XR_EXTX_overlay`, it streams alone or over the primary app. Otherwise it is the primary app itself.
+WayVR runs as an overlay over the primary app only if it enables `XR_EXTX_overlay`. Without the extension, WayVR is the primary app.
 
 ## Telemetry
 
@@ -249,7 +249,7 @@ On the same machine at 2160x2160 per eye, with `XRT_COMPOSITOR_LOG=debug` and `k
 | `layers`: projection and two quads, 30 s | 0.160 to 0.161 ms | 0.174 ms | 0.047 to 0.058 ms | 0.618 ms in the first window, then up to 0.127 ms |
 | `layers --overlay`: two quads, no primary app, 20 s | 0.125 to 0.126 ms | 0.139 ms | 0.042 to 0.045 ms | 0.628 ms in the first window, then up to 0.100 ms |
 
-Both `layers` runs streamed at 90 fps per eye with no missing frames. The eye that reached the encode queue first took 2.14 to 2.19 ms at p50 and the other 4.00 to 4.02 ms, against 2.07 to 2.14 ms and 3.92 to 3.94 ms for `hello_xr` in place. Of a 10 s `hello_xr` run, 3 frames were composited. In the snapshots, the edges of both quads were within 1.5 pixels of where the app's printed views and poses put them in each eye, with and without the projection layer. The half-transparent quad showed as (189, 189, 65) over the left eye's (30, 30, 90) background, and blending at half alpha in linear light predicts (189, 189, 64). `layers --overlay`, started 4 s after `hello_xr`, drew its quads over `hello_xr`'s scene.
+Both `layers` runs streamed at 90 fps per eye with no missing frames. The eye that reached the encode queue first took 2.14 to 2.19 ms at p50 and the other 4.00 to 4.02 ms, against 2.07 to 2.14 ms and 3.92 to 3.94 ms for `hello_xr` in place. Of a 10 s `hello_xr` run, 3 frames were composited. `hello_xr` submits no layers while its session is not yet visible, which probably accounts for them. The run did not record which frames they were. In the snapshots, the edges of both quads were within 1.5 pixels of where the app's printed views and poses put them in each eye, with and without the projection layer. The half-transparent quad showed as (189, 189, 65) over the left eye's (30, 30, 90) background, and blending at half alpha in linear light predicts (189, 189, 64). `layers --overlay`, started 4 s after `hello_xr`, drew its quads over `hello_xr`'s scene.
 
 ## Not done
 
