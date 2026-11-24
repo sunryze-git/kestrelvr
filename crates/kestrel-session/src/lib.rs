@@ -22,6 +22,7 @@ use tracing_subscriber::EnvFilter;
 mod audio;
 pub mod controller;
 mod encode;
+mod microphone;
 mod pacing;
 pub mod pose;
 mod recovery;
@@ -32,6 +33,7 @@ pub mod vulkan;
 use audio::AudioOutput;
 use controller::Controllers;
 use encode::EyeEncoders;
+use microphone::MicrophoneSource;
 use pacing::FramePacer;
 use pose::{Motion, PoseHistory};
 use stream::Stream;
@@ -290,6 +292,8 @@ struct Session {
     stream: Arc<Stream>,
     /// The PipeWire sink, removed when the session ends.
     _audio: Option<AudioOutput>,
+    /// The PipeWire source, removed when the session ends.
+    _microphone: Option<MicrophoneSource>,
 }
 
 fn start_session() -> Result<ffi::StreamConfig> {
@@ -298,7 +302,13 @@ fn start_session() -> Result<ffi::StreamConfig> {
         let audio = AudioOutput::start()
             .inspect_err(|error| warn!("audio output is off: {error:#}"))
             .ok();
-        let (listening, options) = stream::bind(AudioOutput::capabilities(audio.as_ref()))?;
+        let microphone = MicrophoneSource::start()
+            .inspect_err(|error| warn!("the microphone is off: {error:#}"))
+            .ok();
+        let (listening, options) = stream::bind(
+            AudioOutput::capabilities(audio.as_ref())
+                | MicrophoneSource::capabilities(microphone.as_ref()),
+        )?;
         let stream = Stream::start(listening, options, &START_CANCELLED, stop_monado)?;
         let config = stream.config();
         let stream = Arc::new(stream);
@@ -309,6 +319,7 @@ fn start_session() -> Result<ffi::StreamConfig> {
             vulkan: None,
             stream,
             _audio: audio,
+            _microphone: microphone,
         });
         Ok(config)
     })
