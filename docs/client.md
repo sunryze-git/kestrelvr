@@ -27,6 +27,9 @@ The first run pairs: the client prints `Pairing code: 483 920. Enter it on the P
 | `--udp-port PORT` | Bind this local UDP port instead of a free one. |
 | `--advertise-udp-port PORT` | Name this UDP port to the server, for port forwarding or relays. |
 | `--pair` | Pair with the server first. The server's key is stored under `HOST:PORT` as given. |
+| `--no-audio` | Do not play the server's audio, and do not offer audio output to the server. |
+| `--audio-buffer MS` | Play audio this far behind the newest packet, 10 to 500 ms (default 30). More absorbs more network jitter and adds as much delay. |
+| `--audio-output NODE` | Play audio on the PipeWire node with this name instead of the default output. |
 
 In the window, dragging with the left mouse button turns the head, on top of `--motion`. The client keeps reconnecting until it is stopped.
 
@@ -104,6 +107,14 @@ nix develop --command cargo nextest run -p kestrel-client --features openxr --ru
 
 Both pass on RADV with the Khronos validation layer and synchronization validation reporting nothing. `samples_v4l2_pictures_like_uploaded_copies` needs the Frame's decoder: it decodes `kestrel-probe`'s 2160x2160 clip with the `v4l2` backend, holding the last eight pictures, the most its decoder's buffers allow, and draws each picture from its dmabuf for one eye and from a CPU copy of it for the other in the same submission. The two images must match within 1 in every channel. `cargo xtask frame-tests` builds the test binary for the Frame and prints its path ([frame.md](frame.md#test-the-renderer-on-the-frame)).
 
+## Audio
+
+Every mode plays the server's audio stream through PipeWire with `kestrel-audio` ([audio.md](audio.md)). At start the client opens a `Playback` stream (application name `KestrelVR`, media role `Game`) and offers audio output in `Hello`; if PipeWire is not there it logs `audio is off` and offers none. `Client::take_audio` hands the stream's packets to a `kestrel-audio-in` thread, which puts them into the `Playout` jitter buffer and sends an audio playback report whenever the buffer ties a new sample to its play time, about once a second. Play times are converted from `CLOCK_MONOTONIC` to `XrTime` with the client's clock.
+
+Every 5 s while packets arrive, the client logs the buffer level (`buffer_ms`), PipeWire's delay to the device (`output_ms`), the playback rate correction in parts per million, and counts of received, concealed, late and skipped packets and of underruns.
+
+On the Steam Frame inside SLR4, the client reaches the Frame's PipeWire through the `pipewire-0` socket that pressure-vessel shares into the container, with SLR4's libpipewire 1.4.2.
+
 ## Desktop window
 
 winit runs the event loop on the main thread. The render loop runs on its own thread and draws with softbuffer. The window shows the two eyes side by side, scaled to fit, above a status bar with the connection state, the server address, frames per second, mean decode time, latency and missing frames over the last second. Without frames, the middle of the window says what the client is doing: connecting, showing the pairing code to enter on the PC, waiting for the first keyframe, reconnecting after a lost link, or why it stopped.
@@ -140,6 +151,7 @@ Headless against the test server on loopback, release build: 90 presented frames
 
 ## Not done
 
+- Audio on the Android headsets, and the microphone.
 - The Android binary, which waits for the headsets phase ([architecture.md](architecture.md) section 14).
 - Checking the picture on a Frame's display. SteamVR asked for frames in the 30-minute run, but the images shown were not inspected ([results/phase1-frame.md](results/phase1-frame.md)).
 - The desktop shows no vibration; it only logs it.
