@@ -18,6 +18,7 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+anyhow.workspace = true
 kestrel-netsim.workspace = true
 kestrel-proto.workspace = true
 kestrel-transport.workspace = true
@@ -25,3 +26,7 @@ tempfile.workspace = true
 
 [lints]
 workspace = true
+
+[[example]]
+name = "record"
+required-features = ["pipewire"]

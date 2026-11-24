@@ -1328,6 +1328,7 @@ dependencies = [
 name = "kestrel-audio"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
  "kestrel-netsim",
  "kestrel-proto",
  "kestrel-transport",
@@ -1362,6 +1363,7 @@ dependencies = [
  "clap",
  "font8x8",
  "glam",
+ "kestrel-audio",
  "kestrel-client",
  "kestrel-decode",
  "kestrel-netsim",
@@ -1450,6 +1452,7 @@ dependencies = [
  "clap",
  "cxx",
  "glam",
+ "kestrel-audio",
  "kestrel-encode",
  "kestrel-netsim",
  "kestrel-proto",
