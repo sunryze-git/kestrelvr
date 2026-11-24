@@ -104,6 +104,8 @@ pub struct RunResult {
     parity: Option<f64>,
     /// Times the delay gradient lowered the send rate, from the last window.
     rate_decreases: Option<u64>,
+    /// The signals that lowered it, as the last window names them.
+    rate_causes: Option<String>,
 }
 
 impl RunResult {
@@ -135,6 +137,9 @@ impl RunResult {
             rate_decreases: rate_windows(&server_log)
                 .last()
                 .and_then(|window| field(&window, "decreases")?.parse().ok()),
+            rate_causes: rate_windows(&server_log)
+                .last()
+                .and_then(|window| field(&window, "causes").map(str::to_owned)),
         }
     }
 
@@ -197,6 +202,7 @@ impl RunResult {
             "encoder_mbit_per_s": self.encoder_mbit_per_s,
             "parity": self.parity,
             "rate_decreases": self.rate_decreases,
+            "rate_causes": self.rate_causes,
             "commit_to_decoded_ms": self.commit_to_decoded.map(|(p50, p99)| json!({
                 "p50": p50,
                 "p99": p99,
@@ -626,10 +632,11 @@ mod tests {
             INFO stream rate, each eye's encoder bitrate bitrate_mbit_per_s=50.00 parity=0.050 decreases=0\n\
             INFO stream rate, each eye's encoder bitrate bitrate_mbit_per_s=40.00 parity=0.100 decreases=1\n\
             INFO stream rate, each eye's encoder bitrate bitrate_mbit_per_s=30.00 parity=0.080 decreases=3\n\
-            INFO stream rate, each eye's encoder bitrate bitrate_mbit_per_s=- parity=0.080 decreases=3\n";
+            INFO stream rate, each eye's encoder bitrate bitrate_mbit_per_s=- parity=0.080 decreases=3 causes=trend:1,queue:2,loss:0\n";
         assert_eq!(rate_median(log, "bitrate_mbit_per_s"), Some(40.0));
         assert_eq!(rate_median(log, "parity"), Some(0.08));
         let last = rate_windows(log).last().expect("windows");
         assert_eq!(field(&last, "decreases"), Some("3"));
+        assert_eq!(field(&last, "causes"), Some("trend:1,queue:2,loss:0"));
     }
 }

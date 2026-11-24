@@ -116,6 +116,20 @@ pub struct CongestionState {
     pub loss: f64,
     /// Times the delay gradient lowered the rate.
     pub decreases: u64,
+    /// Which signals lowered the rate, and how often.
+    pub causes: CutCauses,
+}
+
+/// Times each signal called for a lower send rate that was applied. A
+/// decrease that both delay signals called for counts for each.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CutCauses {
+    /// The trend of the delay gradient rose past its threshold.
+    pub trend: u64,
+    /// The one-way delay stayed more than [`QUEUE_LIMIT_US`] above its least.
+    pub queue: u64,
+    /// Loss above [`LOSS_HIGH`].
+    pub loss: u64,
 }
 
 /// Send history, delay gradient and loss of one connection.
@@ -186,9 +200,14 @@ impl Congestion {
     /// `bounds` in bit/s, and returns it.
     pub(crate) fn update(&mut self, now_ns: u64, bounds: (f64, f64)) -> f64 {
         let received = self.received.rate(1.0 - self.loss(now_ns));
-        let delay = self
-            .delay_rate
-            .update(self.trendline.verdict.take(), received, now_ns, bounds);
+        let overuse = std::mem::take(&mut self.trendline.overuse);
+        let delay = self.delay_rate.update(
+            self.trendline.verdict.take(),
+            overuse,
+            received,
+            now_ns,
+            bounds,
+        );
         let loss = self.loss_rate.update(self.loss(now_ns), now_ns, bounds);
         delay.min(loss)
     }
@@ -207,6 +226,10 @@ impl Congestion {
             received_bps: self.received.rate(1.0 - self.loss(now_ns)).map(bps),
             loss: self.loss(now_ns),
             decreases: self.delay_rate.decreases,
+            causes: CutCauses {
+                loss: self.loss_rate.decreases,
+                ..self.delay_rate.causes
+            },
         })
     }
 }
@@ -360,6 +383,15 @@ struct Trendline {
     /// What the deltas since the rate last moved say: overuse if any of
     /// them showed it, else the latest verdict.
     verdict: Option<Usage>,
+    /// The signals that showed overuse since the rate last moved.
+    overuse: Overuse,
+}
+
+/// Which delay signals showed overuse.
+#[derive(Debug, Clone, Copy, Default)]
+struct Overuse {
+    trend: bool,
+    queue: bool,
 }
 
 impl Trendline {
@@ -377,6 +409,7 @@ impl Trendline {
             overuse_count: 0,
             usage: Usage::Normal,
             verdict: None,
+            overuse: Overuse::default(),
         }
     }
 
@@ -404,6 +437,7 @@ impl Trendline {
         let draining = delta.arrival_us < delta.send_us;
         if queue_us > QUEUE_LIMIT_US && !draining {
             self.usage = Usage::Overusing;
+            self.overuse.queue = true;
         }
         if self.verdict != Some(Usage::Overusing) {
             self.verdict = Some(self.usage);
@@ -428,6 +462,7 @@ impl Trendline {
                 self.overuse_ms = Some(0.0);
                 self.overuse_count = 0;
                 self.usage = Usage::Overusing;
+                self.overuse.trend = true;
             }
         } else if modified < -self.threshold {
             self.overuse_ms = None;
@@ -615,6 +650,7 @@ struct DelayRate {
     updated_ns: Option<u64>,
     decreased_ns: Option<u64>,
     decreases: u64,
+    causes: CutCauses,
 }
 
 impl Default for DelayRate {
@@ -625,17 +661,20 @@ impl Default for DelayRate {
             updated_ns: None,
             decreased_ns: None,
             decreases: 0,
+            causes: CutCauses::default(),
         }
     }
 }
 
 impl DelayRate {
     /// Moves the rate on, taking `usage` as the verdict of deltas that
-    /// arrived since the last update, if any did.
+    /// arrived since the last update, if any did, and `overuse` as the
+    /// signals that showed overuse in them.
     #[allow(clippy::cast_precision_loss)]
     fn update(
         &mut self,
         usage: Option<Usage>,
+        overuse: Overuse,
         received: Option<f64>,
         now_ns: u64,
         (least, most): (f64, f64),
@@ -666,6 +705,8 @@ impl DelayRate {
                     Some(received) if due => {
                         self.decreased_ns = Some(now_ns);
                         self.decreases += 1;
+                        self.causes.trend += u64::from(overuse.trend);
+                        self.causes.queue += u64::from(overuse.queue);
                         (received * DECREASE_FACTOR).min(current)
                     }
                     _ => current,
@@ -686,6 +727,7 @@ impl DelayRate {
 struct LossRate {
     target: Option<f64>,
     updated_ns: Option<u64>,
+    decreases: u64,
 }
 
 impl LossRate {
@@ -697,6 +739,7 @@ impl LossRate {
         let next = if due {
             self.updated_ns = Some(now_ns);
             if loss > LOSS_HIGH {
+                self.decreases += 1;
                 current * (1.0 - 0.5 * loss)
             } else if loss < LOSS_LOW {
                 current * LOSS_GROWTH
@@ -886,26 +929,55 @@ mod tests {
 
     #[test]
     fn overuse_drops_to_85_percent_of_the_received_rate_once_per_interval() {
+        const TREND: Overuse = Overuse {
+            trend: true,
+            queue: false,
+        };
         let mut rate = DelayRate::default();
         // The rate starts at the most and does not fall to 1.5 times what
         // arrives, but grows no further.
         assert_eq!(
-            rate.update(Some(Usage::Normal), Some(90e6), 0, BOUNDS),
+            rate.update(
+                Some(Usage::Normal),
+                Overuse::default(),
+                Some(90e6),
+                0,
+                BOUNDS
+            ),
             150e6
         );
-        let decreased = rate.update(Some(Usage::Overusing), Some(90e6), 1_000_000, BOUNDS);
+        let decreased = rate.update(Some(Usage::Overusing), TREND, Some(90e6), 1_000_000, BOUNDS);
         assert!((decreased - 76.5e6).abs() < 1.0);
-        let again = rate.update(Some(Usage::Overusing), Some(70e6), 100_000_000, BOUNDS);
+        let again = rate.update(
+            Some(Usage::Overusing),
+            TREND,
+            Some(70e6),
+            100_000_000,
+            BOUNDS,
+        );
         assert_eq!(again, decreased);
         // Without new deltas the overuse is not applied again.
         assert_eq!(
-            rate.update(None, Some(60e6), 400_000_000, BOUNDS),
+            rate.update(None, Overuse::default(), Some(60e6), 400_000_000, BOUNDS),
             decreased
         );
         assert_eq!(rate.decreases, 1);
-        let grown = rate.update(Some(Usage::Normal), Some(76e6), 1_400_000_000, BOUNDS);
+        assert_eq!(rate.causes.trend, 1);
+        let grown = rate.update(
+            Some(Usage::Normal),
+            Overuse::default(),
+            Some(76e6),
+            1_400_000_000,
+            BOUNDS,
+        );
         assert!((grown - decreased * 1.08).abs() < 1.0);
-        let capped = rate.update(Some(Usage::Normal), Some(40e6), 2_400_000_000, BOUNDS);
+        let capped = rate.update(
+            Some(Usage::Normal),
+            Overuse::default(),
+            Some(40e6),
+            2_400_000_000,
+            BOUNDS,
+        );
         assert_eq!(capped, grown);
     }
 

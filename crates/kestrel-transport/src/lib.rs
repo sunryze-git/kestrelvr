@@ -46,7 +46,7 @@ use kestrel_proto::datagram::StreamId;
 
 pub use client::{AudioPacket, Client, ClientConfig, ClientEvent, ClientReceivers, SessionInfo};
 pub use clock::ClockOffset;
-pub use congestion::CongestionState;
+pub use congestion::{CongestionState, CutCauses};
 pub use error::{CloseCause, Error};
 pub use keys::{ClientKeys, PublicKey, ServerKeys};
 pub use pairing::{
