@@ -2,7 +2,7 @@
 
 This is the wire format between `kestrel-session` on the PC (server) and the headset client (client). The design behind it is in [architecture.md](architecture.md) section 6, and the threat model in [security.md](security.md).
 
-This document is version 1.2, which `kestrel-proto` and `kestrel-transport` implement. The microphone and the TCP-only wired mode are not part of it.
+This document is version 1.3, which `kestrel-proto` and `kestrel-transport` implement. The microphone and the TCP-only wired mode are not part of it.
 
 ## 1. Conventions
 
@@ -19,13 +19,14 @@ The protocol version is a major and a minor number, both `u16`.
 
 - The client sends its version in `Hello`. If the majors differ, the server answers `Close` with reason `VERSION_MISMATCH` and its own version, and closes. Both sides show the user both versions and which side to update.
 - With equal majors, each side uses only the features of the lower minor version.
-- A minor version may only add: control message types, optional control fields, record tags, fields appended to fixed-layout records, datagram streams, and bytes appended to the datagram header. A minor version may also add sender behavior that the receiver relies on only when the peer's minor version is at least that one (section 5.2). Every other change is a major bump.
+- A minor version may only add: control message types, optional control fields, record tags, fields appended to fixed-layout records, datagram streams, bytes appended to the datagram header, and keys in the discovery record (section 10). A minor version may also add sender behavior that the receiver relies on only when the peer's minor version is at least that one (section 5.2). Every other change is a major bump.
 - Tags and message types are never reused for a different meaning within a major version.
 
 | Minor | Adds |
 |---|---|
 | 1 | the headset vendor id in `Hello` and the audio set in `Hello` and `Welcome` (section 4.5), early recovery requests (section 4.11), in-order shard sending (section 5.2), the audio output stream (section 5.4), the audio playback feedback record (section 7) |
 | 2 | recovery from a reference frame: the reference field in `RecoveryRequest` (section 4.11) and in frame metadata (section 5.3) |
+| 3 | the mDNS advertisement (section 10). It changes nothing on a connection. |
 
 These parts are frozen across all major versions, so any two builds can recognize a mismatch: the control framing (section 4.1), message types `0x0001` to `0x0003`, field 1 of `Hello` and `Welcome`, and fields 1 to 3 of `Close`.
 
@@ -696,3 +697,27 @@ The receiver keeps the highest authenticated counter `hi`, a 4096-bit replay win
 Only datagrams that pass all five steps count for loss reports, receive times and link liveness. A receiver that has counted 2^36 failed decryptions on one connection closes it with `PROTOCOL_ERROR`.
 
 Counters start at 0 only at a connection's single `SessionAccept` (section 4.8), and a resumed session runs on a new connection with new keys, so no key and nonce pair repeats. Datagrams from the previous connection fail to decrypt and are dropped.
+
+## 10. Discovery
+
+A server may advertise itself with multicast DNS ([RFC 6762](https://www.rfc-editor.org/rfc/rfc6762)) and DNS-SD ([RFC 6763](https://www.rfc-editor.org/rfc/rfc6763)) so that a client can list the PCs on its network. A client never depends on it: an address entered by the user works the same way.
+
+| Record | Value |
+|---|---|
+| Service type | `_kestrelvr._udp.local.` |
+| Instance name | The server name, cut to 63 bytes at a character boundary. A responder that finds the name taken appends ` (2)`, ` (3)` and so on. |
+| SRV | Port: the TCP control port of section 4. Target: `kestrelvr-` followed by the first 8 hex digits of `fp`, in `.local.`, so it does not collide with the host name another responder publishes. |
+| A, AAAA | The address the server listens on; for an unspecified address, the addresses of the interface the answer goes out on |
+| TXT | The keys below |
+
+| Key | Value |
+|---|---|
+| `txtvers` | `1`, the format of this record |
+| `name` | The server name, as in `Welcome`, cut to 250 bytes at a character boundary |
+| `proto` | The server's protocol version, as `MAJOR.MINOR` in decimal |
+| `fp` | The key fingerprint: the first 16 bytes of the SHA-256 of the server's 32-byte static public key (section 9), as 32 lowercase hex digits |
+| `udp` | The UDP port of section 4.8 in decimal, present only when the server uses a fixed one |
+
+A client ignores keys it does not know and a record whose `txtvers` is not `1` or that lacks `proto` or `fp`. It may list a server with a different major version, but must say that it cannot connect to it.
+
+The fingerprint only tells a client which stored server key to use (section 9.4) when the server's address has changed. Anyone on the network can advertise any fingerprint, so a client never treats a record as proof of a key: a server that does not hold the private key fails the Noise handshake, and pairing still needs the code. The record holds nothing that `Welcome` does not already send in the clear, apart from the fingerprint and a fixed UDP port, which a passive observer sees in the datagrams of any session.
