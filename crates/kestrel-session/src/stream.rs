@@ -98,9 +98,9 @@ struct Args {
     /// Least parity shards per data shard, 0 to 1 [default: 0.1].
     #[arg(long, env = "KESTREL_MIN_PARITY")]
     min_parity: Option<f32>,
-    /// Most parity shards per data shard, 0 to 1 [default: 0.5 in
-    /// adaptive mode, 0.1 in fixed mode]. Parity follows the loss the
-    /// headset reports between the two; equal values fix it.
+    /// Most parity shards per data shard, 0 to 1 [default: 0.1]. Parity
+    /// follows the loss the headset reports between the two; equal values
+    /// fix it.
     #[arg(long, env = "KESTREL_MAX_PARITY")]
     max_parity: Option<f32>,
 }
@@ -111,11 +111,6 @@ enum RateMode {
     Adaptive,
     Fixed,
 }
-
-/// Most parity per data shard in adaptive mode. With a fixed bitrate the
-/// parity stays at the least: loss from a full queue would raise it, and the
-/// added parity would fill the queue further (results/phase2-transport.md).
-const ADAPTIVE_MAX_PARITY: f32 = 0.5;
 
 /// Command line settings the stream uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,11 +187,9 @@ fn bind_with(
     if let Some(min_parity) = args.min_parity {
         config.min_parity_ratio = min_parity;
     }
-    config.max_parity_ratio = match (args.max_parity, args.bitrate_mode) {
-        (Some(max_parity), _) => max_parity,
-        (None, RateMode::Adaptive) => ADAPTIVE_MAX_PARITY.max(config.min_parity_ratio),
-        (None, RateMode::Fixed) => config.min_parity_ratio,
-    };
+    if let Some(max_parity) = args.max_parity {
+        config.max_parity_ratio = max_parity;
+    }
     let (server, link) = if let Some((listener, link)) = linked {
         config.pairing_off_detail = "Pairing is off on this PC. Run kestrel pair on the PC.".into();
         let server = Server::from_listener(listener, config).with_context(|| {
