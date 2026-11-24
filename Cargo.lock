@@ -1456,6 +1456,7 @@ dependencies = [
  "kestrel-encode",
  "kestrel-netsim",
  "kestrel-proto",
+ "kestrel-session-link",
  "kestrel-transport",
  "libc",
  "nix",
