@@ -46,7 +46,7 @@ Means over three runs, with the least and greatest run for the corrupted share. 
 | `bottleneck` | keyframe | 77.34 (76.06 to 78.71) | 8383.3 | 8361.3 | 5284.3 | 1050.0 | | 1521.0 | 20.99/26.42 |
 | | reference | 78.69 (77.96 to 79.59) | 8519.3 | 8512.7 | 5392.0 | 41.7 | 880.7 | 3925.7 | 19.49/21.61 |
 
-Every run is in [phase2-recovery-natural.json](phase2-recovery-natural.json), [phase2-recovery-padded.json](phase2-recovery-padded.json), and for the repeated baseline in [phase2-baseline-bursts-rerun-natural.json](phase2-baseline-bursts-rerun-natural.json) and [phase2-baseline-bursts-rerun-padded.json](phase2-baseline-bursts-rerun-padded.json). The archive had no git history, so the `commit` field of the last two was filled in by hand.
+Every run is in [phase2-recovery-natural.json](phase2-recovery-natural.json), [phase2-recovery-padded.json](phase2-recovery-padded.json), and for the repeated baseline in [phase2-baseline-bursts-rerun-natural.json](phase2-baseline-bursts-rerun-natural.json) and [phase2-baseline-bursts-rerun-padded.json](phase2-baseline-bursts-rerun-padded.json). The archive had no git history, so the `commit` field of the last two was filled in by hand. The padded baseline files name `5287454-dirty`: the tree had uncommitted documentation edits ([phase2-baseline.md](phase2-baseline.md)), and the commit that followed, `bc58f52`, changed only files under `docs`.
 
 ## Observations
 
@@ -56,9 +56,9 @@ Every run is in [phase2-recovery-natural.json](phase2-recovery-natural.json), [p
 - Keyframes after the first: none on `loss-1` and `loss-1-bursts`. Every request there was answered with a recovery frame, or was ignored as answered already or answered together with another request before the same frame: requests exceed recovery frames by 1.7 (natural) and 16.4 (padded) per run.
 - No frame was undecodable and none was held back by the client's decoder thread. libavcodec decoded every recovery frame without flagging an error.
 - On `loss-1` with natural frames the two schemes overlap (0.44 to 0.55% against 0.45 to 0.65%). A frame lost in reassembly cost about 1.2 to 1.3 missing frames with either scheme: 28.0 missing for 24.0 lost, and 28.7 for 21.3.
-- Padded `loss-1` lost no frame in any run, as in the baseline: parity rebuilt about 2,400 frames per eye in each run. Neither scheme acts without a lost frame, so the 0.21% of these uncontended runs stands for keyframe recovery as well. The contended baseline runs reached up to 19.66%.
+- Padded `loss-1` lost no frame in any run, as in the baseline: parity rebuilt about 2,400 frames per eye in each run. Neither scheme acts without a lost frame, so the two should differ here only through machine load. That is inferred, not measured: the one uncontended baseline run had 0.74% (seed 1 in [phase2-baseline-padded-loss-1-rerun.json](phase2-baseline-padded-loss-1-rerun.json)), and the contended baseline runs reached up to 19.66%.
 - `bottleneck` is unchanged at 78 to 79%, as the offered load stays above the link rate. Requests rose from 1,521 to 3,926 per run, because each lost frame now gets one, and keyframes fell from 1,050 to 42. The keyframes went almost all to the right eye, which lost more frames at the full queue (3,369 to 3,481 per run against 1,911 to 2,027 for the left). In seed 1, 674 of the right eye's 2,361 requests named a reference more than 15 frames before the frame they reported lost, older than the encoder holds.
-- The clean floor was 0.22 to 0.24%, lower than the baseline's 0.29 to 0.31%, with the same pacing code. The pacing code is the same; the machine was quieter.
+- The clean floor was 0.22 to 0.24%, lower than the baseline's 0.29 to 0.31%, with the same pacing code; the machine was quieter.
 
 ## Not covered
 
