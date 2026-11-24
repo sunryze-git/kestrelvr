@@ -117,11 +117,15 @@ pub struct Headset {
 }
 
 /// A message as one line of JSON.
+///
+/// # Panics
+///
+/// Panics if `message` does not serialize to JSON, which only a map with
+/// non-string keys causes.
 #[must_use]
 pub fn encode(message: &impl Serialize) -> Vec<u8> {
-    // The message types hold no maps with non-string keys, so they always
-    // serialize.
-    let mut line = serde_json::to_vec(message).unwrap_or_default();
+    let mut line = serde_json::to_vec(message)
+        .expect("link messages hold no maps with non-string keys, so they serialize");
     line.push(b'\n');
     line
 }
