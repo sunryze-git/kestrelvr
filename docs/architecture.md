@@ -442,7 +442,7 @@ Status: the harness and the baseline are in. `cargo xtask loopback` streams `hel
 
 ### Phase 3: usability
 
-- `kestrel-dashboard` desktop GUI on the same D-Bus API as the CLI.
+- `kestrel-dashboard` desktop GUI on the same D-Bus API as the CLI, in GTK 4 with libadwaita.
 - Headset UI: a lobby the client draws as an OpenXR quad layer outside a stream. It lists PCs found over mDNS or entered by address, shows the pairing code, the connection state and why a connection failed, and holds a few settings such as refresh rate and bitrate. It goes through the same design review as the dashboard.
 - Opt-in latency reports (section 15).
 - Microphone, `kestrel doctor`, Flatpak and AUR packages, mDNS discovery.
@@ -478,6 +478,5 @@ Status: the harness and the baseline are in. `cargo xtask loopback` streams `hel
 
 ## 16. Open questions for the maintainer
 
-Decided: Rust by default and C++ where it fits better (section 11); the Steam Frame as the only current target, with Quest 2 among the later headsets (sections 7 and 14); wireless first (section 14); AMD only until NVIDIA hardware or testers are available; a desktop dashboard plus a CLI over one D-Bus API (section 4); opt-in latency reports (section 15); GPL-3.0-or-later (section 12); AI-assisted contributions allowed, contributor responsible, no sign-off (section 11).
+Decided: Rust by default and C++ where it fits better (section 11); the Steam Frame as the only current target, with Quest 2 among the later headsets (sections 7 and 14); wireless first (section 14); AMD only until NVIDIA hardware or testers are available; a desktop dashboard plus a CLI over one D-Bus API (section 4); opt-in latency reports (section 15); GTK 4 with libadwaita through `gtk4-rs` for the dashboard, accepting that it looks like a GNOME app on KDE ([spikes/dashboard-toolkit.md](spikes/dashboard-toolkit.md)); GPL-3.0-or-later (section 12); AI-assisted contributions allowed, contributor responsible, no sign-off (section 11).
 
-1. **Dashboard toolkit:** decided in phase 3. Candidates: GTK 4 with libadwaita (`gtk4-rs`), Qt through `cxx-qt` (native look on KDE, which SteamOS desktop mode uses), `egui` (used by ALVR, simplest, not native-looking) or Slint.
