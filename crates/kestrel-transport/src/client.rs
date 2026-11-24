@@ -42,8 +42,10 @@ const RETRY_INTERVAL: Duration = Duration::from_millis(250);
 const POLL: Duration = Duration::from_millis(50);
 
 /// Reassembled frames waiting for the app, per eye. A frame that finds the
-/// queue full is dropped and the eye waits for a keyframe.
-const FRAME_QUEUE: usize = 4;
+/// queue full is dropped and the eye waits for a keyframe. A Wi-Fi link
+/// that stalls delivers the frames it held back at once, 15 after a 170 ms
+/// stall at 90 Hz, and each of them is needed to decode the next.
+const FRAME_QUEUE: usize = 32;
 
 /// Events queued for the application before new ones are dropped.
 const EVENT_QUEUE: usize = 1024;
