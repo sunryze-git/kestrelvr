@@ -72,6 +72,7 @@ struct Session {
     indicator: gtk::Box,
     title: gtk::Label,
     description: gtk::Label,
+    actions: gtk::Box,
     pair: gtk::Button,
     end: gtk::Button,
 }
@@ -137,6 +138,7 @@ impl Session {
             indicator,
             title,
             description,
+            actions,
             pair,
             end,
         }
@@ -157,11 +159,11 @@ impl Session {
                 self.indicator.remove_css_class(class);
             }
         }
-        self.pair.set_visible(
-            state == Some(SessionState::Idle) && snapshot.devices.is_empty() && !snapshot.pairing,
-        );
-        self.end
-            .set_visible(state.is_some_and(|state| state != SessionState::Idle));
+        let pair = snapshot.devices.is_empty() && !snapshot.pairing;
+        let end = state.is_some_and(|state| state != SessionState::Idle);
+        self.pair.set_visible(pair);
+        self.end.set_visible(end);
+        self.actions.set_visible(pair || end);
     }
 }
 
