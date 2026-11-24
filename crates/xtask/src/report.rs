@@ -2,8 +2,8 @@
 //! per-run and summary files of `cargo xtask loopback`.
 //!
 //! The measure is the client's visibly corrupted refreshes: refreshes that
-//! showed an eye's previous frame again (frozen) or a frame decoded from a
-//! broken reference chain (broken), as docs/client.md defines them.
+//! showed an eye's previous frame again (frozen), as docs/client.md defines
+//! them. The client decodes no frame whose reference is missing.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -35,9 +35,13 @@ pub struct EyeResult {
     skipped: u64,
     undecodable: u64,
     keyframes: u64,
+    /// Frames that reference an older frame than the one before them.
+    recovery_frames: u64,
+    /// Frames the client held back from its decoder because their reference
+    /// was not decoded.
+    unreferenced: u64,
     refreshes: u64,
     frozen: u64,
-    broken: u64,
     reassembly_complete: u64,
     reassembly_recovered: u64,
     reassembly_lost: u64,
@@ -49,7 +53,7 @@ impl EyeResult {
     }
 
     fn corrupted(&self) -> u64 {
-        self.frozen + self.broken
+        self.frozen
     }
 
     fn json(&self) -> Value {
@@ -61,9 +65,10 @@ impl EyeResult {
             "skipped": self.skipped,
             "undecodable": self.undecodable,
             "keyframes": self.keyframes,
+            "recovery_frames": self.recovery_frames,
+            "unreferenced": self.unreferenced,
             "refreshes": self.refreshes,
             "frozen": self.frozen,
-            "broken": self.broken,
             "corrupted": self.corrupted(),
             "reassembly": {
                 "complete": self.reassembly_complete,
@@ -83,7 +88,7 @@ pub struct RunResult {
     /// `None` if the client was stopped or killed by a signal.
     client_exit: Option<i32>,
     eyes: [EyeResult; 2],
-    keyframe_requests: u64,
+    recovery_requests: u64,
     /// Server to client, then client to server.
     relay: [Stats; 2],
     /// Median over the session's 5 s windows of `commit_to_decoded` p50 and
@@ -111,9 +116,9 @@ impl RunResult {
             load_average,
             client_exit,
             eyes: eyes(records),
-            keyframe_requests: server_log
+            recovery_requests: server_log
                 .lines()
-                .filter(|line| line.contains("asked for a keyframe"))
+                .filter(|line| line.contains("asked to recover"))
                 .count() as u64,
             relay,
             commit_to_decoded: commit_to_decoded(&server_log),
@@ -138,7 +143,7 @@ impl RunResult {
         let [left, right] = self.eyes;
         format!(
             "corrupted {:.2}% ({}/{} of {}/{} refreshes), missing {}/{}, keyframes {}/{}, \
-             dropped {}/{}, client exit {:?}",
+             recovery frames {}/{}, dropped {}/{}, client exit {:?}",
             self.corrupted_percent(),
             left.corrupted(),
             right.corrupted(),
@@ -148,6 +153,8 @@ impl RunResult {
             right.missing(),
             left.keyframes,
             right.keyframes,
+            left.recovery_frames,
+            right.recovery_frames,
             self.relay[0].dropped,
             self.relay[1].dropped,
             self.client_exit,
@@ -171,7 +178,7 @@ impl RunResult {
             "left": self.eyes[0].json(),
             "right": self.eyes[1].json(),
             "corrupted_percent": self.corrupted_percent(),
-            "keyframe_requests": self.keyframe_requests,
+            "recovery_requests": self.recovery_requests,
             "server_to_client": relay(self.relay[0]),
             "client_to_server": relay(self.relay[1]),
             "session_mbit_per_s": self.session_mbit_per_s,
@@ -213,6 +220,16 @@ fn eyes(records: &str) -> [EyeResult; 2] {
         if record["keyframe"] == true {
             eye.keyframes += 1;
         }
+        if record["reference_broken"] == true {
+            eye.unreferenced += 1;
+        }
+        // Frame indexes wrap at 2^32.
+        if let (Some(frame), Some(reference)) =
+            (record["frame"].as_u64(), record["reference"].as_u64())
+            && (reference + 1) & u64::from(u32::MAX) != frame
+        {
+            eye.recovery_frames += 1;
+        }
     }
     if let Some(counts) = last_counts {
         for (eye, name) in eyes.iter_mut().zip(["left", "right"]) {
@@ -221,7 +238,6 @@ fn eyes(records: &str) -> [EyeResult; 2] {
             let count = |value: &Value| value.as_u64().unwrap_or(0);
             eye.refreshes = count(&display["refreshes"]);
             eye.frozen = count(&display["frozen"]);
-            eye.broken = count(&display["broken"]);
             eye.reassembly_complete = count(&reassembly["complete"]);
             eye.reassembly_recovered = count(&reassembly["recovered"]);
             eye.reassembly_lost = count(&reassembly["lost"]);
@@ -385,8 +401,8 @@ fn markdown(setup: &Setup, profiles: &[Profile], results: &[RunResult]) -> Resul
     writeln!(
         md,
         "{}{}, {} per eye at {} Hz, {} s per run, commit `{}`. Corrupted refreshes are frozen \
-         or broken refreshes of both eyes as a share of all their refreshes, as docs/client.md \
-         defines them.\n",
+         refreshes of both eyes as a share of all their refreshes, as docs/client.md defines \
+         them.\n",
         setup.server.name(),
         if setup.pad_frames {
             ", frames padded to the bitrate"
@@ -416,8 +432,9 @@ fn profile_table(md: &mut String, profiles: &[Profile], results: &[RunResult]) -
     )?;
     writeln!(
         md,
-        "| Profile | Runs | Corrupted, % | Frozen | Broken | Missing frames | Keyframes | \
-         Keyframe requests | Dropped, server to client | Session Mbit/s | Commit to decoded p50/p99, ms |"
+        "| Profile | Runs | Corrupted, % | Missing frames | Keyframes | Recovery frames | \
+         Recovery requests | Held back | Dropped, server to client | Session Mbit/s | \
+         Commit to decoded p50/p99, ms |"
     )?;
     writeln!(md, "|---|---|---|---|---|---|---|---|---|---|---|")?;
     for profile in profiles {
@@ -454,11 +471,11 @@ fn profile_table(md: &mut String, profiles: &[Profile], results: &[RunResult]) -
              {:.1} | {:.1} | {:.1} | {} | {latency} |",
             profile.name,
             runs.len(),
-            both(|eye| eye.frozen),
-            both(|eye| eye.broken),
             both(EyeResult::missing),
             both(|eye| eye.keyframes),
-            mean(runs.iter().map(|run| to_f64(run.keyframe_requests))),
+            both(|eye| eye.recovery_frames),
+            mean(runs.iter().map(|run| to_f64(run.recovery_requests))),
+            both(|eye| eye.unreferenced),
             mean(runs.iter().map(|run| to_f64(run.relay[0].dropped))),
             optional(mean_of_some(runs.iter().map(|run| run.session_mbit_per_s))),
         )?;
@@ -475,13 +492,13 @@ fn run_table(md: &mut String, results: &[RunResult]) -> Result<()> {
     )?;
     writeln!(
         md,
-        "| Profile | Seed | Corrupted, % | Refreshes | Frozen | Broken | Missing | Superseded | \
-         Keyframes | Requests | Reassembly lost | Recovered by parity | Dropped down (queue) / up \
-         | Session Mbit/s | Load | Client exit |"
+        "| Profile | Seed | Corrupted, % | Refreshes | Frozen | Missing | Superseded | \
+         Keyframes | Recovery frames | Requests | Held back | Reassembly lost | \
+         Recovered by parity | Dropped down (queue) / up | Session Mbit/s | Load | Client exit |"
     )?;
     writeln!(
         md,
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
     )?;
     for run in results {
         let [left, right] = run.eyes;
@@ -489,18 +506,19 @@ fn run_table(md: &mut String, results: &[RunResult]) -> Result<()> {
         let [down, up] = run.relay;
         writeln!(
             md,
-            "| `{}` | {} | {:.2} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} ({}) / {} | \
-             {} | {} | {} |",
+            "| `{}` | {} | {:.2} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} ({}) / {} \
+             | {} | {} | {} |",
             run.profile,
             run.seed,
             run.corrupted_percent(),
             pair(|eye| eye.refreshes),
             pair(|eye| eye.frozen),
-            pair(|eye| eye.broken),
             pair(EyeResult::missing),
             pair(|eye| eye.superseded),
             pair(|eye| eye.keyframes),
-            run.keyframe_requests,
+            pair(|eye| eye.recovery_frames),
+            run.recovery_requests,
+            pair(|eye| eye.unreferenced),
             pair(|eye| eye.reassembly_lost),
             pair(|eye| eye.reassembly_recovered),
             down.dropped,
@@ -520,15 +538,19 @@ mod tests {
     use super::*;
 
     const RECORDS: &str = concat!(
-        r#"{"eye":"left","frame":0,"outcome":"presented","keyframe":true}"#,
+        r#"{"eye":"left","frame":0,"outcome":"presented","keyframe":true,"reference":null}"#,
         "\n",
-        r#"{"eye":"right","frame":0,"outcome":"presented","keyframe":true}"#,
+        r#"{"eye":"right","frame":0,"outcome":"presented","keyframe":true,"reference":null}"#,
         "\n",
-        r#"{"eye":"left","frame":1,"outcome":"lost","keyframe":false}"#,
+        r#"{"eye":"left","frame":1,"outcome":"lost","keyframe":false,"reference":null}"#,
         "\n",
-        r#"{"eye":"right","frame":1,"outcome":"superseded","keyframe":false}"#,
+        r#"{"eye":"right","frame":1,"outcome":"superseded","keyframe":false,"reference":0}"#,
         "\n",
-        r#"{"display":{"left":{"broken":0,"frozen":1,"refreshes":2},"right":{"broken":1,"frozen":0,"refreshes":2}},"reassembly":{"left":{"complete":1,"lost":1,"recovered":0},"right":{"complete":2,"lost":0,"recovered":0}}}"#,
+        r#"{"eye":"left","frame":2,"outcome":"skipped","keyframe":false,"reference":1,"reference_broken":true}"#,
+        "\n",
+        r#"{"eye":"left","frame":3,"outcome":"presented","keyframe":false,"reference":0}"#,
+        "\n",
+        r#"{"display":{"left":{"frozen":1,"refreshes":2},"right":{"frozen":0,"refreshes":2}},"reassembly":{"left":{"complete":1,"lost":1,"recovered":0},"right":{"complete":2,"lost":0,"recovered":0}}}"#,
         "\n",
     );
 
@@ -537,10 +559,12 @@ mod tests {
         let [left, right] = eyes(RECORDS);
         assert_eq!(
             (left.frames, left.presented, left.lost, left.keyframes),
-            (2, 1, 1, 1)
+            (4, 2, 1, 1)
         );
         assert_eq!((right.superseded, right.missing()), (1, 0));
-        assert_eq!((left.corrupted(), right.corrupted()), (1, 1));
+        assert_eq!((left.recovery_frames, right.recovery_frames), (1, 0));
+        assert_eq!((left.unreferenced, left.missing()), (1, 2));
+        assert_eq!((left.corrupted(), right.corrupted()), (1, 0));
         assert_eq!((left.reassembly_lost, right.reassembly_complete), (1, 2));
     }
 
@@ -552,7 +576,7 @@ mod tests {
             INFO stream timing, p50/p99 in ms fps=79.0 commit_to_decoded=50.00/90.00\n\
             INFO stream timing, p50/p99 in ms fps=90.0 commit_to_decoded=6.00/8.00\n\
             INFO stream timing, p50/p99 in ms fps=90.1 commit_to_decoded=4.00/6.00\n\
-            INFO Left eye asked for a keyframe after frame Some(3)\n";
+            INFO Left eye asked to recover at frame Some(3) from Some(2)\n";
         let log = strip_ansi(log);
         assert_eq!(commit_to_decoded(&log), Some((5.0, 7.0)));
     }
