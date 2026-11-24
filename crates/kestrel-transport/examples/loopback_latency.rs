@@ -1,6 +1,7 @@
 //! Measures transport latency per frame on loopback, from the call to
 //! `send_frame` until the client has reassembled the frame and until the app
-//! has it, at 90 frames per second.
+//! has it, at 90 frames per second. Frames go out unpaced with 10% parity,
+//! so the times are the transport's own work.
 //!
 //! `cargo run --release -p kestrel-transport --example loopback_latency`
 
@@ -34,11 +35,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let server_keys = ServerKeys::open(&dir.path().join("server"))?;
     let client_keys = ClientKeys::open(&dir.path().join("client"))?;
     server_keys.add_headset(client_keys.public_key(), None)?;
-    let server = Server::bind(ServerConfig::new(
-        loopback,
-        capabilities,
-        server_keys.clone(),
-    ))?;
+    let mut server_config = ServerConfig::new(loopback, capabilities, server_keys.clone());
+    server_config.pacing = 0.0;
+    server_config.min_parity_ratio = 0.1;
+    server_config.max_parity_ratio = 0.1;
+    let server = Server::bind(server_config)?;
     client_keys.add_server(
         &server.local_addr().to_string(),
         None,
