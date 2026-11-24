@@ -11,6 +11,7 @@ publish.workspace = true
 ash.workspace = true
 kestrel-encode.workspace = true
 kestrel-proto.workspace = true
+kestrel-runtime.workspace = true
 mdns-sd.workspace = true
 serde.workspace = true
 serde_json.workspace = true

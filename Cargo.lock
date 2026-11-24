@@ -1841,6 +1841,7 @@ dependencies = [
  "ash",
  "kestrel-encode",
  "kestrel-proto",
+ "kestrel-runtime",
  "mdns-sd",
  "serde",
  "serde_json",
@@ -1901,6 +1902,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kestrel-runtime"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "kestrel-server"
 version = "0.1.0"
 dependencies = [
@@ -1910,6 +1921,7 @@ dependencies = [
  "futures-util",
  "kestrel-dbus",
  "kestrel-proto",
+ "kestrel-runtime",
  "kestrel-session-link",
  "kestrel-transport",
  "mdns-sd",
@@ -1940,6 +1952,7 @@ dependencies = [
  "kestrel-transport",
  "libc",
  "nix 0.32.0",
+ "openxr",
  "tempfile",
  "tracing",
  "tracing-subscriber",

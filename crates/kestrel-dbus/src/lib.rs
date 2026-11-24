@@ -48,6 +48,23 @@ pub struct Headset {
     pub public_key: String,
 }
 
+/// The OpenXR runtime that apps started without `XR_RUNTIME_JSON` load, as
+/// the `OpenXRRuntime` property shows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct OpenXrRuntime {
+    /// Whether that runtime is KestrelVR's.
+    pub kestrel: bool,
+    /// The runtime's name from its manifest; empty without one.
+    pub name: String,
+    /// The manifest the OpenXR loader reads; empty when there is none.
+    pub manifest: String,
+    /// The manifest `MakeDefaultRuntime` points at; empty when the daemon
+    /// found none.
+    pub kestrel_manifest: String,
+    /// Whether `RestorePreviousRuntime` has a runtime to return to.
+    pub can_restore: bool,
+}
+
 /// What the session is doing, as the `State` property names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
@@ -242,6 +259,8 @@ pub enum Error {
     /// Unknown setting, or a value it does not take.
     InvalidSetting(String),
     InvalidArgument(String),
+    /// No earlier OpenXR runtime is saved, or the runtime changed since.
+    NothingToRestore(String),
     Failed(String),
 }
 
@@ -260,6 +279,7 @@ impl Error {
             | Self::NoSuchDevice(message)
             | Self::InvalidSetting(message)
             | Self::InvalidArgument(message)
+            | Self::NothingToRestore(message)
             | Self::Failed(message) => message.clone(),
         }
     }
@@ -294,6 +314,14 @@ pub trait Server {
 
     /// Ends the session process, if one runs.
     fn stop_session(&self) -> Result<(), Error>;
+
+    /// Points the user's active OpenXR runtime at KestrelVR's manifest and
+    /// keeps the one it replaces.
+    fn make_default_runtime(&self) -> Result<(), Error>;
+
+    /// Returns the user's active OpenXR runtime to the one
+    /// `MakeDefaultRuntime` replaced.
+    fn restore_previous_runtime(&self) -> Result<(), Error>;
 
     #[zbus(property)]
     fn version(&self) -> zbus::Result<String>;
@@ -341,6 +369,9 @@ pub trait Server {
     /// [`stream_settings`].
     #[zbus(property)]
     fn stream_settings(&self) -> zbus::Result<std::collections::HashMap<String, String>>;
+
+    #[zbus(property, name = "OpenXRRuntime")]
+    fn openxr_runtime(&self) -> zbus::Result<OpenXrRuntime>;
 
     #[zbus(signal)]
     fn pairing_requested(&self, id: u64, name: String, address: String) -> zbus::Result<()>;

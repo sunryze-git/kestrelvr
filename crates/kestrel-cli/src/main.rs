@@ -80,6 +80,23 @@ enum ServerCommand {
     /// End the session. A streaming headset disconnects, and a new session
     /// starts when a headset connects again.
     Disconnect,
+    /// Show whether KestrelVR is the default OpenXR runtime, or change it.
+    Runtime {
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<RuntimeCommand>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RuntimeCommand {
+    /// Make KestrelVR the default OpenXR runtime. The runtime it replaces
+    /// is kept for restore.
+    MakeDefault,
+    /// Return to the OpenXR runtime that make-default replaced.
+    Restore,
 }
 
 #[derive(Debug, Subcommand)]
@@ -237,6 +254,27 @@ async fn run(command: ServerCommand) -> Result<(), Failure> {
         }
         ServerCommand::Config { action } => config(&server, action).await?,
         ServerCommand::Disconnect => server.stop_session().await?,
+        ServerCommand::Runtime { json, action: None } => {
+            print!("{}", output::runtime(&server.openxr_runtime().await?, json));
+        }
+        ServerCommand::Runtime {
+            action: Some(RuntimeCommand::MakeDefault),
+            ..
+        } => {
+            server.make_default_runtime().await?;
+            println!("KestrelVR is the default OpenXR runtime.");
+        }
+        ServerCommand::Runtime {
+            action: Some(RuntimeCommand::Restore),
+            ..
+        } => {
+            server.restore_previous_runtime().await?;
+            let runtime = server.openxr_runtime().await?;
+            println!(
+                "The default OpenXR runtime is {} again.",
+                output::runtime_name(&runtime)
+            );
+        }
     }
     Ok(())
 }

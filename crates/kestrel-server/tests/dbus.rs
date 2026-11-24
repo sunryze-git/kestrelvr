@@ -92,10 +92,12 @@ impl PrivateBus {
     }
 }
 
-/// `kestrel-server` on a private bus, listening on loopback.
+/// `kestrel-server` on a private bus, listening on loopback, with its
+/// home, XDG directories and runtime manifest in a temporary directory.
 struct Server {
     process: Child,
     config: TempDir,
+    xdg: TempDir,
     /// The UDP port it advertises on instead of 5353, so tests stay off
     /// the network's mDNS.
     mdns_port: u16,
@@ -110,18 +112,29 @@ impl Server {
         )
         .expect("settings written");
         let mdns_port = free_udp_port();
+        let xdg = tempfile::tempdir().expect("temporary directory");
         let process = Command::new(env!("CARGO_BIN_EXE_kestrel-server"))
             .arg("--session")
             .arg(session)
             .env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
             .env("KESTREL_CONFIG_DIR", config.path())
             .env("KESTREL_MDNS_PORT", mdns_port.to_string())
+            .env("HOME", xdg.path().join("home"))
+            .env("XDG_CONFIG_HOME", xdg.path().join("config"))
+            .env("XDG_CONFIG_DIRS", xdg.path().join("etc"))
+            .env("XDG_DATA_HOME", xdg.path().join("data"))
+            .env("XDG_DATA_DIRS", xdg.path().join("share"))
+            .env(
+                "KESTREL_RUNTIME_MANIFEST",
+                xdg.path().join("openxr_kestrel.json"),
+            )
             .stderr(Stdio::piped())
             .spawn()
             .expect("kestrel-server starts");
         Self {
             process,
             config,
+            xdg,
             mdns_port,
         }
     }
@@ -222,6 +235,80 @@ async fn settings_are_checked_stored_and_reset() {
         proxy.settings().await.expect("settings")["advertised-udp-port"],
         ""
     );
+    server.stop();
+}
+
+/// Writes an OpenXR runtime manifest named `name` that loads `library`.
+fn write_manifest(path: &Path, name: &str, library: &str) {
+    fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+    fs::write(
+        path,
+        format!(
+            r#"{{"file_format_version": "1.0.0",
+                "runtime": {{"name": "{name}", "library_path": "{library}"}}}}"#
+        ),
+    )
+    .expect("manifest written");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn kestrel_is_made_the_default_runtime_and_the_earlier_one_restored() {
+    let bus = PrivateBus::start();
+    let server = Server::start(&bus, Path::new("/nonexistent"));
+    let active = server
+        .xdg
+        .path()
+        .join("config/openxr/1/active_runtime.json");
+    write_manifest(&active, "SteamVR", "/steam/libopenxr.so");
+    let connection = bus.connect().await;
+    let proxy = proxy(&connection).await;
+
+    let runtime = proxy.openxr_runtime().await.expect("runtime");
+    assert!(!runtime.kestrel);
+    assert_eq!(runtime.name, "SteamVR");
+    assert_eq!(runtime.manifest, active.display().to_string());
+    assert_eq!(runtime.kestrel_manifest, "");
+    assert!(!runtime.can_restore);
+    let Err(Error::Failed(message)) = proxy.make_default_runtime().await else {
+        panic!("MakeDefaultRuntime works without KestrelVR's manifest");
+    };
+    assert!(message.contains("--runtime-manifest"), "{message}");
+
+    let kestrel = server.xdg.path().join("openxr_kestrel.json");
+    write_manifest(&kestrel, "Monado", "/build/libopenxr_monado.so");
+    let Err(Error::Failed(message)) = proxy.make_default_runtime().await else {
+        panic!("MakeDefaultRuntime selects a manifest for another runtime");
+    };
+    assert!(message.contains("does not load"), "{message}");
+    assert!(fs::read_link(&active).is_err());
+    assert!(!proxy.openxr_runtime().await.expect("runtime").can_restore);
+
+    write_manifest(&kestrel, "Monado", "/build/libopenxr_kestrel.so");
+    proxy.make_default_runtime().await.expect("made default");
+    let runtime = proxy.openxr_runtime().await.expect("runtime");
+    assert!(runtime.kestrel && runtime.can_restore, "{runtime:?}");
+    assert_eq!(runtime.kestrel_manifest, kestrel.display().to_string());
+    assert_eq!(fs::read_link(&active).expect("a link"), kestrel);
+
+    proxy.restore_previous_runtime().await.expect("restored");
+    let runtime = proxy.openxr_runtime().await.expect("runtime");
+    assert!(!runtime.kestrel && !runtime.can_restore, "{runtime:?}");
+    assert_eq!(runtime.name, "SteamVR");
+    assert!(matches!(
+        proxy.restore_previous_runtime().await,
+        Err(Error::NothingToRestore(_))
+    ));
+
+    // A change by another program shows within the poll interval.
+    fs::remove_file(&active).expect("removed");
+    std::os::unix::fs::symlink(&kestrel, &active).expect("linked");
+    wait_until("the runtime change", || async {
+        proxy
+            .openxr_runtime()
+            .await
+            .is_ok_and(|runtime| runtime.kestrel)
+    })
+    .await;
     server.stop();
 }
 

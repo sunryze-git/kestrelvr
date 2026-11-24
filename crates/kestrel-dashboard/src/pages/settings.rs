@@ -6,9 +6,11 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use adw::prelude::*;
+use kestrel_dbus::OpenXrRuntime;
 
 use super::set_invalid;
 use crate::bridge::{Command, Snapshot};
+use crate::format;
 use crate::window::Context;
 
 /// The settings docs/server.md lists, with their titles.
@@ -41,6 +43,15 @@ pub struct SettingsPage {
     other: adw::PreferencesGroup,
     rows: RefCell<BTreeMap<String, Rc<SettingRow>>>,
     switches: BTreeMap<String, SwitchSetting>,
+    runtime: RuntimeRow,
+}
+
+/// The default OpenXR runtime, with the buttons that change it.
+#[derive(Debug)]
+struct RuntimeRow {
+    row: adw::ActionRow,
+    make_default: gtk::Button,
+    restore: gtk::Button,
 }
 
 /// A setting that is `on` or `off`.
@@ -79,6 +90,15 @@ impl SettingsPage {
             .title("Privacy")
             .description("Both are off by default. Changes take effect at once.")
             .build();
+        let runtime_group = adw::PreferencesGroup::builder()
+            .title("OpenXR Runtime")
+            .description(
+                "OpenXR apps load the default runtime unless XR_RUNTIME_JSON names another. \
+                 Restore Previous returns to the runtime that Make Default replaced.",
+            )
+            .build();
+        let runtime = RuntimeRow::new(context);
+        runtime_group.add(&runtime.row);
         let other = adw::PreferencesGroup::builder()
             .title("Other")
             .visible(false)
@@ -87,6 +107,7 @@ impl SettingsPage {
         page.add(&name);
         page.add(&network);
         page.add(&privacy);
+        page.add(&runtime_group);
         page.add(&other);
         let switches = PRIVACY
             .iter()
@@ -102,6 +123,7 @@ impl SettingsPage {
             other,
             rows: RefCell::default(),
             switches,
+            runtime,
         });
         for (group, known) in [(&name, &NAME[..]), (&network, &NETWORK[..])] {
             for (key, title) in known {
@@ -116,6 +138,7 @@ impl SettingsPage {
     }
 
     pub fn update(self: &Rc<Self>, snapshot: &Snapshot) {
+        self.runtime.update(&snapshot.openxr_runtime);
         for (key, value) in &snapshot.settings {
             if let Some(switch) = self.switches.get(key) {
                 switch.set_applied(value == "on");
@@ -237,6 +260,43 @@ impl SettingRow {
             self.row.set_text(value);
         }
         self.apply.set_visible(self.is_edited());
+    }
+}
+
+impl RuntimeRow {
+    fn new(context: &Context) -> Self {
+        let row = adw::ActionRow::builder()
+            .title("Default Runtime")
+            .use_markup(false)
+            .subtitle_selectable(true)
+            .build();
+        let button = |label: &str, command: Command| {
+            let button = gtk::Button::builder()
+                .label(label)
+                .use_underline(true)
+                .valign(gtk::Align::Center)
+                .visible(false)
+                .build();
+            let bridge = context.bridge.clone();
+            button.connect_clicked(move |_| bridge.send(command.clone()));
+            row.add_suffix(&button);
+            button
+        };
+        // No mnemonic: the banner's Make Default button shows whenever this
+        // one does and takes Alt+M.
+        let make_default = button("Make Default", Command::MakeDefaultRuntime);
+        let restore = button("_Restore Previous", Command::RestorePreviousRuntime);
+        Self {
+            row,
+            make_default,
+            restore,
+        }
+    }
+
+    fn update(&self, runtime: &OpenXrRuntime) {
+        self.row.set_subtitle(&format::openxr_runtime(runtime));
+        self.make_default.set_visible(!runtime.kestrel);
+        self.restore.set_visible(runtime.can_restore);
     }
 }
 

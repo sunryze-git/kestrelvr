@@ -465,3 +465,99 @@ fn kestrel_doctor_sees_the_daemons_advertisement() {
         "{check}"
     );
 }
+
+#[test]
+fn kestrel_runtime_makes_kestrel_the_default_and_restores_the_earlier_one() {
+    let dir = TempDir::new().expect("temporary directory");
+    let (_bus, bus) = start_bus(dir.path());
+    let cli = Cli { bus };
+    let config_dir = dir.path().join("config");
+    fs::create_dir(&config_dir).expect("config directory");
+    fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o700)).expect("private");
+    fs::write(
+        config_dir.join("settings.json"),
+        "{\"listen\": \"127.0.0.1:0\"}",
+    )
+    .expect("settings written");
+    let library = dir.path().join("libopenxr_kestrel.so");
+    fs::write(&library, "").expect("library written");
+    let kestrel = dir.path().join("openxr_kestrel-dev.json");
+    let manifest = |name: &str, library: &Path| {
+        format!(
+            r#"{{"file_format_version": "1.0.0",
+                "runtime": {{"name": "{name}", "library_path": "{}"}}}}"#,
+            library.display()
+        )
+    };
+    fs::write(&kestrel, manifest("Monado", &library)).expect("manifest written");
+    let active = dir.path().join("xdg/openxr/1/active_runtime.json");
+    fs::create_dir_all(active.parent().expect("parent")).expect("directory");
+    let earlier = manifest("SteamVR", &dir.path().join("vrclient.so"));
+    fs::write(&active, &earlier).expect("manifest written");
+    let environment = [
+        ("HOME", dir.path().join("home")),
+        ("XDG_CONFIG_HOME", dir.path().join("xdg")),
+        ("XDG_CONFIG_DIRS", dir.path().join("etc")),
+        ("XDG_DATA_HOME", dir.path().join("data")),
+        ("XDG_DATA_DIRS", dir.path().join("share")),
+    ];
+    let _server = Running(
+        Command::new(sibling("kestrel-server"))
+            .args(["--session", "/nonexistent", "--runtime-manifest"])
+            .arg(&kestrel)
+            .env("DBUS_SESSION_BUS_ADDRESS", &cli.bus)
+            .env("KESTREL_CONFIG_DIR", &config_dir)
+            .envs(environment.clone())
+            .spawn()
+            .expect("kestrel-server starts"),
+    );
+    cli.wait_for_status("kestrel-server", |status| status["state"] == "idle");
+
+    let runtime = cli.json(&["runtime", "--json"]);
+    assert_eq!(runtime["kestrel"], false);
+    assert_eq!(runtime["name"], "SteamVR");
+    let text = cli.run(&["runtime"]);
+    assert!(
+        String::from_utf8_lossy(&text.stdout).contains("kestrel runtime make-default"),
+        "{text:?}"
+    );
+
+    let made = cli.run(&["runtime", "make-default"]);
+    assert!(made.status.success(), "{made:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&made.stdout),
+        "KestrelVR is the default OpenXR runtime.\n"
+    );
+    let runtime = cli.json(&["runtime", "--json"]);
+    assert_eq!(runtime["kestrel"], true);
+    assert_eq!(runtime["can_restore"], true);
+    let doctor = cli
+        .command()
+        .args(["doctor", "--json"])
+        .env_remove("XR_RUNTIME_JSON")
+        .envs(environment)
+        .output()
+        .expect("kestrel doctor runs");
+    let checks: Value = serde_json::from_slice(&doctor.stdout).expect("JSON output");
+    let openxr = checks
+        .as_array()
+        .expect("an array of checks")
+        .iter()
+        .find(|check| check["id"] == "openxr-runtime")
+        .expect("an openxr-runtime check");
+    assert_eq!(openxr["status"], "pass", "{openxr}");
+
+    let restored = cli.run(&["runtime", "restore"]);
+    assert!(restored.status.success(), "{restored:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&restored.stdout),
+        "The default OpenXR runtime is SteamVR again.\n"
+    );
+    assert_eq!(fs::read_to_string(&active).expect("restored"), earlier);
+    let again = cli.run(&["runtime", "restore"]);
+    assert_eq!(again.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&again.stderr).starts_with("kestrel: There is no earlier"),
+        "{again:?}"
+    );
+}

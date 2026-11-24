@@ -124,7 +124,7 @@ For the open point in architecture.md section 11, these results point toward kee
 
 The spike's layer is 207 lines of C++ (`instance.cpp` 112, `hmd.cpp` 74, `hmd.h` 12, `main.cpp` 9) plus 82 lines of CMake. The bridge is 2 functions.
 
-For comparison, WiVRn's equivalent pieces: `target_instance_wivrn.cpp` 106 lines, `driver/wivrn_hmd.cpp` 264, `driver/wivrn_controller.cpp` 1100, `driver/wivrn_session.cpp` 1448 (system devices, roles, network), `compositor/compositor.cpp` 836 (the `comp_base` target). WiVRn's server is about 23,500 lines of C++ in total, most of it encoding, networking and the layer squasher, which KestrelVR puts in Rust.
+For comparison, WiVRn's equivalent pieces: `target_instance_wivrn.cpp` 106 lines, `driver/wivrn_hmd.cpp` 264, `driver/wivrn_controller.cpp` 1100, `driver/wivrn_session.cpp` 1448 (system devices, roles, network), `compositor/compositor.cpp` 836 (the `comp_base` target). WiVRn's server is about 23,500 lines of C++ in total, most of it encoding, networking and the layer squasher. KestrelVR puts encoding and networking in Rust and uses Monado's layer squasher.
 
 Estimate for KestrelVR's layer at phase 1: instance and session main about 150 lines, HMD about 150, two controllers with the Touch binding profile about 500, a `comp_base` target that only paces frames and hands committed images and their poses to Rust about 600, bridge glue about 200. Roughly 1,500 to 2,000 lines, if device creation and queue sharing stay as above.
 

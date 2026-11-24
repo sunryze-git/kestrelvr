@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use kestrel_dbus::{Device, Error, Headset, PairingRequest};
+use kestrel_dbus::{Device, Error, Headset, OpenXrRuntime, PairingRequest};
 use zbus::interface;
 use zbus::message::Header;
 use zbus::object_server::SignalEmitter;
@@ -58,6 +58,14 @@ impl ServerInterface {
 
     fn stop_session(&self) {
         self.daemon.stop_session();
+    }
+
+    async fn make_default_runtime(&self) -> Result<(), Error> {
+        self.daemon.make_default_runtime().await
+    }
+
+    async fn restore_previous_runtime(&self) -> Result<(), Error> {
+        self.daemon.restore_previous_runtime().await
     }
 
     #[zbus(property(emits_changed_signal = "const"))]
@@ -121,6 +129,11 @@ impl ServerInterface {
     #[zbus(property)]
     fn stream_settings(&self) -> HashMap<String, String> {
         self.daemon.stream_settings()
+    }
+
+    #[zbus(property, name = "OpenXRRuntime")]
+    fn openxr_runtime(&self) -> OpenXrRuntime {
+        self.daemon.openxr_runtime()
     }
 
     #[zbus(signal)]

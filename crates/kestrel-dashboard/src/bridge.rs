@@ -11,7 +11,9 @@ use std::thread;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use kestrel_dbus::{BUS_NAME, Device, Headset, OBJECT_PATH, PairingRequest, ServerProxy};
+use kestrel_dbus::{
+    BUS_NAME, Device, Headset, OBJECT_PATH, OpenXrRuntime, PairingRequest, ServerProxy,
+};
 use tokio::sync::mpsc;
 use zbus::Connection;
 use zbus::fdo::{DBusProxy, PropertiesProxy};
@@ -38,6 +40,7 @@ pub struct Snapshot {
     pub settings: BTreeMap<String, String>,
     pub telemetry: HashMap<String, f64>,
     pub stream_settings: HashMap<String, String>,
+    pub openxr_runtime: OpenXrRuntime,
 }
 
 /// What the worker tells the UI.
@@ -75,6 +78,8 @@ pub enum Command {
     SetSetting { key: String, value: String },
     ResetSetting(String),
     StopSession,
+    MakeDefaultRuntime,
+    RestorePreviousRuntime,
 }
 
 /// The UI's handle on the worker.
@@ -258,6 +263,7 @@ async fn read_snapshot(server: &ServerProxy<'_>) -> zbus::Result<Snapshot> {
         settings: server.settings().await?.into_iter().collect(),
         telemetry: server.telemetry().await?,
         stream_settings: server.stream_settings().await?,
+        openxr_runtime: server.openxr_runtime().await?,
     })
 }
 
@@ -274,6 +280,7 @@ async fn update(server: &ServerProxy<'_>, snapshot: &mut Snapshot, name: &str) -
         "Settings" => snapshot.settings = server.settings().await?.into_iter().collect(),
         "Telemetry" => snapshot.telemetry = server.telemetry().await?,
         "StreamSettings" => snapshot.stream_settings = server.stream_settings().await?,
+        "OpenXRRuntime" => snapshot.openxr_runtime = server.openxr_runtime().await?,
         _ => {}
     }
     Ok(())
@@ -289,6 +296,8 @@ async fn call(server: &ServerProxy<'_>, command: &Command) -> Result<(), kestrel
         Command::SetSetting { key, value } => server.set_setting(key, value).await,
         Command::ResetSetting(key) => server.reset_setting(key).await,
         Command::StopSession => server.stop_session().await,
+        Command::MakeDefaultRuntime => server.make_default_runtime().await,
+        Command::RestorePreviousRuntime => server.restore_previous_runtime().await,
     }
 }
 
