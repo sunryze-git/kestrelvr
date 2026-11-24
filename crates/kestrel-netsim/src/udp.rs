@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use nix::sys::socket::{setsockopt, sockopt};
 
-use crate::{Impairment, Stall};
+use crate::{Impairment, RateLimit, Stall};
 
 /// How often blocked threads check whether the proxy was dropped.
 const POLL: Duration = Duration::from_millis(20);
@@ -19,7 +19,11 @@ const POLL: Duration = Duration::from_millis(20);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Stats {
     pub forwarded: u64,
+    /// Bytes of the forwarded datagrams.
+    pub forwarded_bytes: u64,
     pub dropped: u64,
+    /// Of `dropped`, those that found the rate limit's queue full.
+    pub queue_full: u64,
 }
 
 /// Relays datagrams between a client and a server on loopback.
@@ -40,7 +44,8 @@ pub struct UdpProxy {
 
 impl UdpProxy {
     /// Binds both sides on 127.0.0.1. `seed` makes the random loss and
-    /// jitter repeatable for the same sequence of datagrams.
+    /// jitter repeatable: the nth datagram of a direction meets the same
+    /// random draws in every run with the same seed and impairment.
     ///
     /// # Errors
     ///
@@ -159,6 +164,8 @@ struct DirectionState {
     stats: Stats,
     /// When `impairment` was set. Stalls are counted from here.
     impaired_since: Instant,
+    /// When the rate limit has sent every datagram queued so far.
+    link_free_at: Instant,
 }
 
 impl Direction {
@@ -171,6 +178,7 @@ impl Direction {
             rng: fastrand::Rng::with_seed(seed),
             stats: Stats::default(),
             impaired_since: Instant::now(),
+            link_free_at: Instant::now(),
         }))
     }
 
@@ -185,16 +193,21 @@ impl DirectionState {
         self.impaired_since = Instant::now();
     }
 
-    /// Decides the fate of one datagram arriving at `now`: where and after
-    /// how long to send it, or `None` to drop it.
-    fn admit(&mut self, now: Instant) -> Option<(SocketAddr, Duration)> {
+    /// Decides the fate of a datagram of `len` bytes arriving at `now`:
+    /// where and after how long to send it, or `None` to drop it.
+    ///
+    /// Every datagram takes the same three random draws, so that what one
+    /// datagram meets does not depend on what happened to earlier ones.
+    fn admit(&mut self, now: Instant, len: usize) -> Option<(SocketAddr, Duration)> {
         let Impairment {
             loss,
             burst,
+            rate_limit,
             delay,
             jitter,
             stall,
         } = self.impairment;
+        let [flip_draw, loss_draw, jitter_draw] = [(); 3].map(|()| self.rng.f64());
         let mut loss = loss;
         if let Some(burst) = burst {
             let flip = if self.in_burst {
@@ -202,29 +215,50 @@ impl DirectionState {
             } else {
                 burst.enter
             };
-            if self.rng.f64() < flip {
+            if flip_draw < flip {
                 self.in_burst = !self.in_burst;
             }
             if self.in_burst {
                 loss = burst.loss;
             }
         }
-        let dropped = self.blackhole || self.rng.f64() < loss;
-        match self.target {
-            Some(target) if !dropped => {
-                self.stats.forwarded += 1;
-                let jitter = u64::try_from(jitter.as_nanos()).unwrap_or(u64::MAX);
-                let held = stall.map_or(Duration::ZERO, |stall| self.held_for(stall, now));
-                Some((
-                    target,
-                    held + delay + Duration::from_nanos(self.rng.u64(0..=jitter)),
-                ))
+        let Some(target) = self.target.filter(|_| !self.blackhole) else {
+            self.stats.dropped += 1;
+            return None;
+        };
+        let queued = match rate_limit {
+            Some(limit) => {
+                let Some(queued) = self.enqueue(limit, now, len) else {
+                    self.stats.dropped += 1;
+                    self.stats.queue_full += 1;
+                    return None;
+                };
+                queued
             }
-            _ => {
-                self.stats.dropped += 1;
-                None
-            }
+            None => Duration::ZERO,
+        };
+        if loss_draw < loss {
+            self.stats.dropped += 1;
+            return None;
         }
+        self.stats.forwarded += 1;
+        self.stats.forwarded_bytes += u64::try_from(len).unwrap_or(u64::MAX);
+        let held = stall.map_or(Duration::ZERO, |stall| self.held_for(stall, now));
+        Some((target, queued + held + delay + jitter.mul_f64(jitter_draw)))
+    }
+
+    /// Puts a datagram of `len` bytes arriving at `now` into the rate
+    /// limit's queue and returns how long until it has been sent, or `None`
+    /// if the queue is full.
+    fn enqueue(&mut self, limit: RateLimit, now: Instant, len: usize) -> Option<Duration> {
+        let start = self.link_free_at.max(now);
+        if start - now > limit.queue {
+            return None;
+        }
+        let bits = u128::try_from(len).unwrap_or(u128::MAX) * 8;
+        let nanos = bits * 1_000_000_000 / u128::from(limit.bits_per_second.max(1));
+        self.link_free_at = start + Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
+        Some(self.link_free_at - now)
     }
 
     /// How long a datagram arriving at `now` waits for the stall to end.
@@ -253,7 +287,7 @@ fn receive(socket: &UdpSocket, direction: &Direction, queue: &Sender<Pending>, s
             continue;
         };
         let now = Instant::now();
-        let Some((target, delay)) = direction.lock().admit(now) else {
+        let Some((target, delay)) = direction.lock().admit(now, len) else {
             continue;
         };
         sequence += 1;

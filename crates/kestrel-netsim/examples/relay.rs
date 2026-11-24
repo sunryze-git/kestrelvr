@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use kestrel_netsim::{BurstLoss, Impairment, Stall, TcpProxy, UdpProxy};
+use kestrel_netsim::{BurstLoss, Impairment, Profile, Stall, TcpProxy, UdpProxy};
 
 #[derive(Parser)]
 struct Args {
@@ -22,6 +22,10 @@ struct Args {
     /// UDP address of the server.
     #[arg(long)]
     server_udp: SocketAddr,
+    /// Impair both directions as this `kestrel-netsim` profile does, instead
+    /// of with the impairment flags.
+    #[arg(long, value_parser = parse_profile, conflicts_with_all = ["loss", "burst_loss", "delay_ms", "jitter_ms", "stall_ms", "both_directions"])]
+    profile: Option<Profile>,
     /// Probability that a datagram is dropped on its own.
     #[arg(long, default_value_t = 0.0)]
     loss: f64,
@@ -56,19 +60,12 @@ struct Args {
 
 impl Args {
     fn impairment(&self) -> Impairment {
-        // A burst ends with probability 1 / length, and the starting
-        // probability makes `burst_loss` the long-run share of datagrams lost.
-        let burst = self.burst_length.map(|length| {
-            let exit = 1.0 / length;
-            BurstLoss {
-                enter: self.burst_loss * exit / (1.0 - self.burst_loss),
-                exit,
-                loss: 1.0,
-            }
-        });
         Impairment {
             loss: self.loss,
-            burst,
+            burst: self
+                .burst_length
+                .map(|length| BurstLoss::with_share(self.burst_loss, length)),
+            rate_limit: None,
             delay: Duration::from_millis(self.delay_ms),
             jitter: Duration::from_millis(self.jitter_ms),
             stall: self.stall_period_ms.map(|period_ms| Stall {
@@ -79,12 +76,24 @@ impl Args {
     }
 }
 
+fn parse_profile(name: &str) -> Result<Profile, String> {
+    Profile::named(name).ok_or_else(|| {
+        let names: Vec<_> = Profile::ALL.iter().map(|profile| profile.name).collect();
+        format!("no profile {name:?}; the profiles are {}", names.join(", "))
+    })
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     let udp = UdpProxy::new(args.seed).context("cannot bind the UDP relay")?;
-    udp.set_downstream(args.impairment());
-    if args.both_directions {
-        udp.set_upstream(args.impairment());
+    if let Some(profile) = args.profile {
+        udp.set_downstream(profile.downstream);
+        udp.set_upstream(profile.upstream);
+    } else {
+        udp.set_downstream(args.impairment());
+        if args.both_directions {
+            udp.set_upstream(args.impairment());
+        }
     }
     udp.set_server(args.server_udp);
     let tcp = TcpProxy::new(args.server_tcp).context("cannot bind the TCP relay")?;
