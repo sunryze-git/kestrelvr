@@ -21,6 +21,8 @@ pub enum Error {
     FrameTooLarge { len: usize },
     #[error("the session has ended")]
     SessionClosed,
+    #[error("the headset did not agree to audio output")]
+    AudioNotAgreed,
     #[error("every packet counter of this connection has been used")]
     CountersExhausted,
     #[error("cannot use the key store: {0}")]

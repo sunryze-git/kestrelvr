@@ -13,7 +13,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::Parser;
 use kestrel_proto::control::{
-    BitrateMode, Capabilities, Codec, CodecSet, FecSet, Hello, Settings, TrackingSet,
+    AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, Hello, Settings, TrackingSet,
 };
 use kestrel_proto::feedback::{FeedbackRecord, FrameTimes};
 use kestrel_proto::input::{Haptics, InputRecord};
@@ -106,6 +106,7 @@ fn server_config(listen: SocketAddr, keys: ServerKeys) -> ServerConfig {
             codecs: CodecSet::H265,
             fec: FecSet::REED_SOLOMON_GF16,
             tracking: TrackingSet::all(),
+            audio: AudioSet::empty(),
         },
         keys,
     );
@@ -738,6 +739,7 @@ mod tests {
                 codecs: CodecSet::H265,
                 fec: FecSet::REED_SOLOMON_GF16,
                 tracking: TrackingSet::empty(),
+                audio: AudioSet::empty(),
             },
             device_name: None,
             view_size: ViewSize { width, height },

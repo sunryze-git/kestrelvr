@@ -16,7 +16,9 @@ use kestrel_proto::control::{
     ProtocolVersion, SessionAccept, SessionRequest, SessionToken, Settings, Welcome,
 };
 use kestrel_proto::datagram::{Header, StreamId};
-use kestrel_proto::feedback::{DisplayTiming, FeedbackRecord, FrameTimes, ReceiveSample};
+use kestrel_proto::feedback::{
+    AudioPlayback, DisplayTiming, FeedbackRecord, FrameTimes, ReceiveSample,
+};
 use kestrel_proto::input::{self, Haptics, InputRecord};
 use kestrel_proto::{PROTOCOL_MAJOR, ViewSize};
 
@@ -47,6 +49,10 @@ const FRAME_QUEUE: usize = 4;
 
 /// Events queued for the application before new ones are dropped.
 const EVENT_QUEUE: usize = 1024;
+
+/// Audio packets waiting for the app: 640 ms. Later packets are dropped
+/// while the queue is full.
+const AUDIO_QUEUE: usize = 64;
 
 /// Every this many media datagrams one gets its receive time reported.
 const SAMPLE_EVERY: u64 = 8;
@@ -159,11 +165,27 @@ pub enum ClientEvent {
     Closed(CloseCause),
 }
 
-/// Where the client delivers frames and events.
+/// One packet of the audio output stream (protocol.md section 5.4), in the
+/// order it arrived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioPacket {
+    /// One more than the previous packet's, wrapping.
+    pub sequence: u32,
+    /// Position of the first sample in 48 kHz sample periods, wrapping.
+    pub timestamp: u32,
+    /// One Opus packet of 10 ms in two channels.
+    pub opus: Vec<u8>,
+}
+
+/// Where the client delivers frames, audio and events.
 #[derive(Debug)]
 pub struct ClientReceivers {
     pub left: Receiver<ReceivedFrame>,
     pub right: Receiver<ReceivedFrame>,
+    /// Audio output packets. Only a session whose audio set has
+    /// [`AudioSet::OUTPUT`](kestrel_proto::control::AudioSet::OUTPUT)
+    /// sends them.
+    pub audio: Receiver<AudioPacket>,
     pub events: Receiver<ClientEvent>,
 }
 
@@ -199,6 +221,7 @@ impl Client {
         let (events, event_receiver) = mpsc::sync_channel(EVENT_QUEUE);
         let (left, left_receiver) = mpsc::sync_channel(FRAME_QUEUE);
         let (right, right_receiver) = mpsc::sync_channel(FRAME_QUEUE);
+        let (audio, audio_receiver) = mpsc::sync_channel(AUDIO_QUEUE);
         let core = Arc::new(ClientCore {
             config,
             udp,
@@ -220,7 +243,7 @@ impl Client {
         })?;
         spawn("kestrel-client-udp", {
             let core = Arc::clone(&core);
-            move || core.receive_loop(&[left, right])
+            move || core.receive_loop(&[left, right], audio)
         })?;
         Ok((
             Self {
@@ -231,6 +254,7 @@ impl Client {
             ClientReceivers {
                 left: left_receiver,
                 right: right_receiver,
+                audio: audio_receiver,
                 events: event_receiver,
             },
         ))
@@ -277,6 +301,17 @@ impl Client {
     pub fn send_display_timing(&self, timing: DisplayTiming) -> Result<(), Error> {
         self.core.send_datagram(StreamId::FEEDBACK, |body| {
             FeedbackRecord::DisplayTiming(timing).encode(body)
+        })
+    }
+
+    /// Reports when the headset plays a sample of the audio output stream.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the client has stopped or the datagram cannot be sent.
+    pub fn send_audio_playback(&self, playback: AudioPlayback) -> Result<(), Error> {
+        self.core.send_datagram(StreamId::FEEDBACK, |body| {
+            FeedbackRecord::AudioPlayback(playback).encode(body)
         })
     }
 
@@ -758,9 +793,14 @@ impl ClientCore {
 
     /// Answers clock queries, rebuilds frames and sends feedback until the
     /// client is dropped.
-    fn receive_loop(&self, frames: &[SyncSender<ReceivedFrame>; 2]) {
+    fn receive_loop(
+        &self,
+        frames: &[SyncSender<ReceivedFrame>; 2],
+        audio: SyncSender<AudioPacket>,
+    ) {
         let mut receiver = DatagramReceiver {
             core: self,
+            audio,
             reassembler: Reassembler::new(self.config.frame_deadline),
             loss: LossTracker::new(),
             samples: Vec::new(),
@@ -808,6 +848,7 @@ impl ClientCore {
 /// State of the datagram receiver thread.
 struct DatagramReceiver<'a> {
     core: &'a ClientCore,
+    audio: SyncSender<AudioPacket>,
     reassembler: Reassembler,
     loss: LossTracker,
     samples: Vec<ReceiveSample>,
@@ -873,6 +914,19 @@ impl DatagramReceiver<'_> {
                 }
                 self.reassembler
                     .push(&header, payload, at, &mut self.outcomes);
+            }
+            Header::Audio(header) => {
+                self.loss.record(header.counter);
+                if header.stream == StreamId::AUDIO_OUTPUT {
+                    let packet = AudioPacket {
+                        sequence: header.sequence,
+                        timestamp: header.timestamp,
+                        opus: payload.to_vec(),
+                    };
+                    if let Err(TrySendError::Full(packet)) = self.audio.try_send(packet) {
+                        tracing::debug!("audio packet {} not taken by the app", packet.sequence);
+                    }
+                }
             }
             Header::Message(header) => {
                 self.loss.record(header.counter);

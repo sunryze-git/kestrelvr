@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use anyhow::Context;
 use kestrel_client::xr::{self, Headset, HeadsetOptions, XrSink};
 use kestrel_client::{DecoderFactory, EyeView, FrameSink, FrameTiming, SinkError};
-use kestrel_proto::control::{Capabilities, CodecSet, FecSet};
+use kestrel_proto::control::{AudioSet, Capabilities, CodecSet, FecSet};
 use kestrel_transport::Eye;
 
 use crate::console::{self, Snapshot};
@@ -78,6 +78,7 @@ pub fn run(
             codecs,
             fec: FecSet::REED_SOLOMON_GF16,
             tracking: headset.tracking(),
+            audio: AudioSet::empty(),
         },
         headset.view_size(),
         headset.refresh_rates_millihertz().to_vec(),

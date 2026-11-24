@@ -7,7 +7,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use kestrel_proto::control::{Capabilities, CodecSet, FecSet, TrackingSet};
+use kestrel_proto::control::{AudioSet, Capabilities, CodecSet, FecSet, TrackingSet};
 use kestrel_transport::{ClientKeys, Server, ServerConfig, ServerKeys};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -45,6 +45,7 @@ fn the_client_prints_its_code_and_stores_the_server_key() {
             codecs: CodecSet::H265,
             fec: FecSet::REED_SOLOMON_GF16,
             tracking: TrackingSet::empty(),
+            audio: AudioSet::empty(),
         },
         server_keys.clone(),
     );

@@ -1,5 +1,5 @@
-//! UDP datagram headers: the common header on every datagram and the shard
-//! header on media streams. The header is sent in the clear and
+//! UDP datagram headers: the common header on every datagram, the shard
+//! header on media streams and the audio header on audio streams. The header is sent in the clear and
 //! authenticates the encrypted body that follows it, which ends in a
 //! [`TAG_LEN`]-byte tag.
 
@@ -22,11 +22,31 @@ impl StreamId {
     pub const FEEDBACK: Self = Self(0x02);
     pub const VIDEO_LEFT: Self = Self(0x10);
     pub const VIDEO_RIGHT: Self = Self(0x11);
+    /// Opus packets of what the PC plays, server to client, from protocol
+    /// minor version 1.
+    pub const AUDIO_OUTPUT: Self = Self(0x20);
 
     /// Streams `0x10..=0x1f` carry media shards and use [`ShardHeader`].
     #[must_use]
     pub fn is_media(self) -> bool {
         self.0 & 0xf0 == 0x10
+    }
+
+    /// Streams `0x20..=0x2f` carry Opus packets and use [`AudioHeader`].
+    #[must_use]
+    pub fn is_audio(self) -> bool {
+        self.0 & 0xf0 == 0x20
+    }
+
+    /// Shortest header a datagram on this stream may have.
+    fn min_header_len(self) -> u8 {
+        if self.is_media() {
+            ShardHeader::LEN
+        } else if self.is_audio() {
+            AudioHeader::LEN
+        } else {
+            PacketHeader::LEN
+        }
     }
 }
 
@@ -97,6 +117,30 @@ impl ShardHeader {
     }
 }
 
+/// Header of a datagram on an audio stream. One Opus packet follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AudioHeader {
+    pub stream: StreamId,
+    /// See [`PacketHeader::counter`].
+    pub counter: u64,
+    /// One more than the previous packet's, wrapping.
+    pub sequence: u32,
+    /// Position of the packet's first sample in the stream, in 48 kHz
+    /// sample periods, wrapping.
+    pub timestamp: u32,
+}
+
+impl AudioHeader {
+    pub const LEN: u8 = 19;
+
+    /// Appends the header. The Opus packet follows directly.
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        write_common(out, Self::LEN, self.stream, self.counter);
+        out.put_u32(self.sequence);
+        out.put_u32(self.timestamp);
+    }
+}
+
 fn write_common(out: &mut Vec<u8>, header_len: u8, stream: StreamId, counter: u64) {
     out.put_u8(VERSION_BYTE);
     out.put_u8(header_len);
@@ -108,6 +152,7 @@ fn write_common(out: &mut Vec<u8>, header_len: u8, stream: StreamId, counter: u6
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Header {
     Media(ShardHeader),
+    Audio(AudioHeader),
     /// Clock sync, input, feedback, or a stream this version does not know,
     /// which the caller drops.
     Message(PacketHeader),
@@ -118,6 +163,7 @@ impl Header {
     pub fn stream(&self) -> StreamId {
         match self {
             Self::Media(header) => header.stream,
+            Self::Audio(header) => header.stream,
             Self::Message(header) => header.stream,
         }
     }
@@ -126,6 +172,7 @@ impl Header {
     pub fn counter(&self) -> u64 {
         match self {
             Self::Media(header) => header.counter,
+            Self::Audio(header) => header.counter,
             Self::Message(header) => header.counter,
         }
     }
@@ -147,11 +194,7 @@ impl Header {
         }
         let header_len = reader.u8()?;
         let stream = StreamId(reader.u8()?);
-        let min = if stream.is_media() {
-            ShardHeader::LEN
-        } else {
-            PacketHeader::LEN
-        };
+        let min = stream.min_header_len();
         if header_len < min {
             return Err(DecodeError::HeaderTooShort {
                 stream: stream.0,
@@ -164,6 +207,15 @@ impl Header {
             return Err(DecodeError::Truncated);
         }
         let counter = reader.u64()?;
+        if stream.is_audio() {
+            let header = AudioHeader {
+                stream,
+                counter,
+                sequence: reader.u32()?,
+                timestamp: reader.u32()?,
+            };
+            return Ok((Self::Audio(header), header_len));
+        }
         if !stream.is_media() {
             return Ok((Self::Message(PacketHeader { stream, counter }), header_len));
         }
@@ -224,9 +276,22 @@ mod tests {
             )
     }
 
+    fn audio_header() -> impl Strategy<Value = AudioHeader> {
+        (0x20u8..=0x2f, any::<u64>(), any::<u32>(), any::<u32>()).prop_map(
+            |(stream, counter, sequence, timestamp)| AudioHeader {
+                stream: StreamId(stream),
+                counter,
+                sequence,
+                timestamp,
+            },
+        )
+    }
+
     fn packet_header() -> impl Strategy<Value = PacketHeader> {
         (
-            any::<u8>().prop_filter("non-media", |s| !StreamId(*s).is_media()),
+            any::<u8>().prop_filter("message stream", |s| {
+                !StreamId(*s).is_media() && !StreamId(*s).is_audio()
+            }),
             any::<u64>(),
         )
             .prop_map(|(stream, counter)| PacketHeader {
@@ -267,6 +332,41 @@ mod tests {
         }
         .encode(&mut out);
         assert_eq!(out, [1, 11, 2, 1, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn audio_header_layout() {
+        let mut out = Vec::new();
+        AudioHeader {
+            stream: StreamId::AUDIO_OUTPUT,
+            counter: 1,
+            sequence: 0x0403_0201,
+            timestamp: 0x0807_0605,
+        }
+        .encode(&mut out);
+        assert_eq!(
+            out,
+            [1, 19, 0x20, 1, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]
+        );
+    }
+
+    #[test]
+    fn rejects_short_audio_header() {
+        let mut out = Vec::new();
+        PacketHeader {
+            stream: StreamId::AUDIO_OUTPUT,
+            counter: 0,
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&[0; TAG_LEN + 8]);
+        assert_eq!(
+            Header::decode(&out),
+            Err(DecodeError::HeaderTooShort {
+                stream: 0x20,
+                len: 11,
+                min: 19
+            })
+        );
     }
 
     #[test]
@@ -337,6 +437,23 @@ mod tests {
             prop_assert_eq!(
                 Header::decode(&out),
                 Ok((Header::Media(header), usize::from(ShardHeader::LEN)))
+            );
+        }
+
+        #[test]
+        fn audio_round_trip(
+            header in audio_header(),
+            extension in proptest::collection::vec(any::<u8>(), 0..40),
+            body in proptest::collection::vec(any::<u8>(), TAG_LEN..80),
+        ) {
+            let mut out = Vec::new();
+            header.encode(&mut out);
+            out[1] += u8::try_from(extension.len()).unwrap();
+            out.extend_from_slice(&extension);
+            out.extend_from_slice(&body);
+            prop_assert_eq!(
+                Header::decode(&out),
+                Ok((Header::Audio(header), usize::from(AudioHeader::LEN) + extension.len()))
             );
         }
 

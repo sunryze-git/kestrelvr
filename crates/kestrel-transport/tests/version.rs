@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use kestrel_proto::ViewSize;
 use kestrel_proto::control::{
-    self, Capabilities, Close, CloseReason, CodecSet, ControlMessage, FecSet, Hello,
+    self, AudioSet, Capabilities, Close, CloseReason, CodecSet, ControlMessage, FecSet, Hello,
     ProtocolVersion, Received, TrackingSet, Welcome,
 };
 use kestrel_transport::{
@@ -26,6 +26,7 @@ fn capabilities() -> Capabilities {
         codecs: CodecSet::H265,
         fec: FecSet::REED_SOLOMON_GF16,
         tracking: TrackingSet::empty(),
+        audio: AudioSet::empty(),
     }
 }
 

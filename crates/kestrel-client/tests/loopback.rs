@@ -15,7 +15,7 @@ use kestrel_client::{
 use kestrel_decode::{AccessUnit, DecodeError, DecodedFrame, Decoder, FrameStorage, Nv12Planes};
 use kestrel_netsim::TcpProxy;
 use kestrel_proto::control::{
-    BitrateMode, Capabilities, Codec, CodecSet, FecSet, Settings, TrackingSet,
+    AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, Settings, TrackingSet,
 };
 use kestrel_proto::feedback::{FeedbackRecord, FrameTimes};
 use kestrel_proto::frame::{FrameFlags, FrameMetadata};
@@ -164,6 +164,7 @@ fn capabilities(tracking: TrackingSet) -> Capabilities {
         codecs: CodecSet::H264 | CodecSet::H265,
         fec: FecSet::REED_SOLOMON_GF16,
         tracking,
+        audio: AudioSet::empty(),
     }
 }
 

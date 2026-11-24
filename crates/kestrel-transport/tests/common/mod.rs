@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use kestrel_netsim::{TcpProxy, UdpProxy};
 use kestrel_proto::control::{
-    BitrateMode, Capabilities, Codec, CodecSet, FecSet, Settings, TrackingSet,
+    AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, Settings, TrackingSet,
 };
 use kestrel_proto::frame::{FrameFlags, FrameMetadata};
 use kestrel_proto::{Fov, Pose, ViewSize};
@@ -31,6 +31,7 @@ pub fn server_capabilities() -> Capabilities {
         codecs: CodecSet::H264 | CodecSet::H265,
         fec: FecSet::REED_SOLOMON_GF16,
         tracking: TrackingSet::all(),
+        audio: AudioSet::all(),
     }
 }
 
@@ -160,6 +161,7 @@ pub fn client_config(server: SocketAddr, keys: &Keys) -> ClientConfig {
             codecs: CodecSet::H265 | CodecSet::AV1,
             fec: FecSet::REED_SOLOMON_GF16,
             tracking: TrackingSet::CONTROLLER_POSE | TrackingSet::CONTROLLER_INPUT,
+            audio: AudioSet::OUTPUT,
         },
         ViewSize {
             width: 2160,

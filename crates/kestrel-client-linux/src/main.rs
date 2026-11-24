@@ -27,7 +27,7 @@ use kestrel_decode::v4l2::{V4l2Decoder, V4l2Options};
 #[cfg(any(feature = "ffmpeg", feature = "v4l2"))]
 use kestrel_decode::{Codec, DecodeError, Decoder};
 use kestrel_proto::ViewSize;
-use kestrel_proto::control::{Capabilities, CodecSet, FecSet, TrackingSet};
+use kestrel_proto::control::{AudioSet, Capabilities, CodecSet, FecSet, TrackingSet};
 use kestrel_transport::{ClientConfig, ClientKeys, XrClock, keys};
 use tracing_subscriber::EnvFilter;
 
@@ -102,6 +102,7 @@ fn main() -> anyhow::Result<()> {
             codecs,
             fec: FecSet::REED_SOLOMON_GF16,
             tracking: TrackingSet::all(),
+            audio: AudioSet::empty(),
         },
         // Quest 2 eye size, so servers stream what a headset would get.
         ViewSize {
