@@ -22,7 +22,7 @@ use kestrel_proto::ViewSize;
 use kestrel_proto::control::{
     AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, Settings, TrackingSet,
 };
-use kestrel_session_link::{FromSession, Headset, SessionLink, Telemetry};
+use kestrel_session_link::{FromSession, Headset, SessionLink, StreamSettings, Telemetry};
 use kestrel_transport::{ClientKeys, Server, ServerConfig, ServerEvent, ServerKeys, keys};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
@@ -80,7 +80,7 @@ fn stand_in_session() {
         address: incoming.peer_addr(),
         public_key: incoming.client_key(),
     };
-    let (_session, events) = incoming
+    let (session, events) = incoming
         .accept(Settings {
             codec: Some(Codec::H265),
             view_size: Some(ViewSize {
@@ -95,14 +95,26 @@ fn stand_in_session() {
         })
         .expect("session starts");
     link.report(&FromSession::Streaming { headset });
+    link.report(&FromSession::Settings(StreamSettings::from_settings(
+        &session.settings(),
+    )));
     link.report(&FromSession::Telemetry(Telemetry {
         frame_rate: 90.0,
         keyframes: 2,
         ..Telemetry::default()
     }));
     for event in events {
-        if matches!(event, ServerEvent::Closed(_)) {
-            break;
+        match event {
+            ServerEvent::SettingsRequested(request) => {
+                let applied = session
+                    .answer_settings_request(request)
+                    .expect("request answered");
+                link.report(&FromSession::Settings(StreamSettings::from_settings(
+                    &applied,
+                )));
+            }
+            ServerEvent::Closed(_) => break,
+            _ => {}
         }
     }
     std::process::exit(0);
@@ -337,6 +349,12 @@ fn kestrel_pair_pairs_the_desktop_client_and_revoke_unpairs_it() {
     cli.wait_for_status("the statistics", |status| {
         status["telemetry"]["frame-rate"] == 90.0
     });
+    let status = cli.wait_for_status("the stream settings", |status| {
+        status["stream_settings"]["bitrate"] == "10"
+    });
+    assert_eq!(status["stream_settings"]["eye-size"], "1832x1920");
+    assert_eq!(status["stream_settings"]["bitrate-mode"], "fixed");
+    assert_eq!(status["stream_settings"]["pacing"], "0.25");
     let mut watch = Running(
         cli.command()
             .args(["status", "--watch", "--json"])
@@ -359,6 +377,7 @@ fn kestrel_pair_pairs_the_desktop_client_and_revoke_unpairs_it() {
     assert_eq!(revoked.stdout, b"Unpaired Desktop client.\n");
     let status = cli.wait_for_status("the session to end", |status| status["state"] == "idle");
     assert_eq!(status["last_error"], "");
+    assert_eq!(status["stream_settings"], serde_json::json!({}));
     assert_eq!(cli.json(&["devices", "--json"]), Value::Array(Vec::new()));
 
     let pid = Pid::from_raw(i32::try_from(server.0.id()).expect("pid fits"));

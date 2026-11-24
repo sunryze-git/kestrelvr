@@ -8,11 +8,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
-use kestrel_dbus::telemetry;
 use kestrel_dbus::{Device, Error, OBJECT_PATH, PairingRequest, PairingResult, SessionState};
+use kestrel_dbus::{stream_settings, telemetry};
 use kestrel_proto::control::ProtocolVersion;
 use kestrel_proto::discovery::{Advertisement, Fingerprint};
-use kestrel_session_link::{FromSession, Headset, PairingOutcome, Telemetry, ToSession};
+use kestrel_session_link::{
+    FromSession, Headset, PairingOutcome, StreamSettings, Telemetry, ToSession,
+};
 use kestrel_transport::{PairingCode, PublicKey, ServerKeys};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
@@ -65,6 +67,8 @@ struct State {
     to_session: Option<mpsc::UnboundedSender<ToSession>>,
     /// The `Telemetry` property.
     telemetry: HashMap<String, f64>,
+    /// The `StreamSettings` property.
+    stream_settings: HashMap<String, String>,
 }
 
 #[derive(Debug)]
@@ -97,6 +101,7 @@ enum Change {
     Devices,
     Settings,
     Telemetry,
+    StreamSettings,
 }
 
 /// A signal to emit after the state is unlocked.
@@ -154,6 +159,7 @@ impl Daemon {
                 last_request: 0,
                 to_session: None,
                 telemetry: HashMap::new(),
+                stream_settings: HashMap::new(),
             }),
             keys,
             settings_path,
@@ -234,6 +240,10 @@ impl Daemon {
 
     pub fn telemetry(&self) -> HashMap<String, f64> {
         self.state().telemetry.clone()
+    }
+
+    pub fn stream_settings(&self) -> HashMap<String, String> {
+        self.state().stream_settings.clone()
     }
 
     /// Opens or extends the pairing window for `seconds`. `owner` leaving
@@ -558,6 +568,19 @@ impl Daemon {
                         }
                     }
                 }
+                FromSession::Settings(settings) => {
+                    if matches!(
+                        state.session,
+                        SessionState::Streaming | SessionState::LinkLost
+                    ) {
+                        let values = stream_setting_values(&settings);
+                        if state.stream_settings != values {
+                            info!("the stream runs with {values:?}");
+                            state.stream_settings = values;
+                            announcements.change(Change::StreamSettings);
+                        }
+                    }
+                }
             }
         }
         self.announce(announcements).await;
@@ -667,6 +690,7 @@ impl Daemon {
                 Change::Devices => interface.devices_changed(emitter).await,
                 Change::Settings => interface.settings_changed(emitter).await,
                 Change::Telemetry => interface.telemetry_changed(emitter).await,
+                Change::StreamSettings => interface.stream_settings_changed(emitter).await,
             };
             if let Err(error) = sent {
                 debug!("cannot announce a property change: {error}");
@@ -700,6 +724,10 @@ impl State {
         if !streams && !self.telemetry.is_empty() {
             self.telemetry.clear();
             announcements.change(Change::Telemetry);
+        }
+        if !streams && !self.stream_settings.is_empty() {
+            self.stream_settings.clear();
+            announcements.change(Change::StreamSettings);
         }
         if session == SessionState::Streaming && !self.last_error.is_empty() {
             self.last_error.clear();
@@ -835,6 +863,49 @@ fn telemetry_values(live: &Telemetry) -> HashMap<String, f64> {
         .collect()
 }
 
+/// The `StreamSettings` property for the settings from the session.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "bitrates stay far below 2^52 bit/s"
+)]
+fn stream_setting_values(settings: &StreamSettings) -> HashMap<String, String> {
+    let mbps = |bps: u64| decimal(bps as f64 / 1_000_000.0);
+    [
+        (stream_settings::CODEC, settings.codec.clone()),
+        (
+            stream_settings::EYE_SIZE,
+            format!("{}x{}", settings.eye_width, settings.eye_height),
+        ),
+        (
+            stream_settings::REFRESH_RATE,
+            decimal(f64::from(settings.refresh_millihertz) / 1000.0),
+        ),
+        (stream_settings::BITRATE, mbps(settings.bitrate_bps)),
+        (
+            stream_settings::BITRATE_MODE,
+            if settings.adaptive {
+                stream_settings::ADAPTIVE
+            } else {
+                stream_settings::FIXED
+            }
+            .to_owned(),
+        ),
+        (stream_settings::MIN_BITRATE, mbps(settings.min_bitrate_bps)),
+        (stream_settings::PACING, decimal(settings.pacing)),
+        (stream_settings::MIN_PARITY, decimal(settings.min_parity)),
+        (stream_settings::MAX_PARITY, decimal(settings.max_parity)),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value))
+    .collect()
+}
+
+/// `value` with at most three decimals and no trailing zeros.
+fn decimal(value: f64) -> String {
+    let text = format!("{value:.3}");
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
 /// The `PairingFinished` result and message for `outcome`.
 fn describe(outcome: &PairingOutcome) -> (PairingResult, String) {
     match outcome {
@@ -873,6 +944,32 @@ mod tests {
     use kestrel_session_link::{Stage, StageLatency};
 
     use super::*;
+
+    #[test]
+    fn stream_settings_are_shown_in_the_units_of_kestrel_session() {
+        let values = stream_setting_values(&StreamSettings {
+            codec: "h265".into(),
+            eye_width: 2160,
+            eye_height: 2160,
+            refresh_millihertz: 89_996,
+            bitrate_bps: 50_000_000,
+            adaptive: true,
+            min_bitrate_bps: 12_500_000,
+            pacing: 0.25,
+            min_parity: 0.1,
+            max_parity: 0.3,
+        });
+        let value = |key: &str| values[key].as_str();
+        assert_eq!(value(stream_settings::EYE_SIZE), "2160x2160");
+        assert_eq!(value(stream_settings::REFRESH_RATE), "89.996");
+        assert_eq!(value(stream_settings::BITRATE), "50");
+        assert_eq!(value(stream_settings::BITRATE_MODE), "adaptive");
+        assert_eq!(value(stream_settings::MIN_BITRATE), "12.5");
+        assert_eq!(value(stream_settings::PACING), "0.25");
+        assert_eq!(value(stream_settings::MIN_PARITY), "0.1");
+        assert_eq!(value(stream_settings::MAX_PARITY), "0.3");
+        assert_eq!(decimal(0.0), "0");
+    }
 
     #[test]
     fn telemetry_keys_leave_out_what_was_not_measured() {

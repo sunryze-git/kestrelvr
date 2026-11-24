@@ -15,8 +15,7 @@ use anyhow::{Context, Result};
 use clap::builder::BoolishValueParser;
 use clap::{ArgAction, Parser, ValueEnum};
 use kestrel_proto::control::{
-    AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, Hello, Settings, Thousandths,
-    TrackingSet,
+    AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, Hello, Settings, TrackingSet,
 };
 use kestrel_proto::feedback::{FeedbackRecord, FrameTimes};
 use kestrel_proto::input::{Haptics, InputRecord};
@@ -481,7 +480,7 @@ impl StreamState {
                 info!("the headset asked for {request:?}; now streaming with {applied:?}");
                 report(
                     self.link.as_deref(),
-                    &FromSession::Settings(stream_settings(&applied)),
+                    &FromSession::Settings(StreamSettings::from_settings(&applied)),
                 );
             }
             Err(error) => warn!("cannot answer the headset's settings request: {error}"),
@@ -585,37 +584,9 @@ fn start_streaming(
     report(link, &FromSession::Streaming { headset });
     report(
         link,
-        &FromSession::Settings(stream_settings(&started.0.settings())),
+        &FromSession::Settings(StreamSettings::from_settings(&started.0.settings())),
     );
     Ok(started)
-}
-
-/// The settings in effect, as kestrel-server shows them. `settings` sets
-/// every field.
-fn stream_settings(settings: &Settings) -> StreamSettings {
-    let (eye_width, eye_height) = settings
-        .view_size
-        .map_or((0, 0), |size| (size.width, size.height));
-    let ratio = |share: Option<Thousandths>| f64::from(share.unwrap_or_default().0) / 1000.0;
-    StreamSettings {
-        codec: match settings.codec {
-            Some(Codec::H264) => "h264",
-            Some(Codec::H265) | None => "h265",
-            Some(Codec::H265TenBit) => "h265-10bit",
-            Some(Codec::Av1) => "av1",
-            Some(Codec::Av1TenBit) => "av1-10bit",
-        }
-        .into(),
-        eye_width,
-        eye_height,
-        refresh_millihertz: settings.refresh_millihertz.unwrap_or_default(),
-        bitrate_bps: settings.bitrate_bps.unwrap_or_default(),
-        adaptive: settings.bitrate_mode == Some(BitrateMode::Adaptive),
-        min_bitrate_bps: settings.min_bitrate_bps.unwrap_or_default(),
-        pacing: ratio(settings.pacing),
-        min_parity: ratio(settings.min_parity),
-        max_parity: ratio(settings.max_parity),
-    }
 }
 
 fn report(link: Option<&SessionLink>, message: &FromSession) {
@@ -871,7 +842,7 @@ mod tests {
     use std::time::Instant;
 
     use kestrel_netsim::{TcpProxy, UdpProxy};
-    use kestrel_proto::control::ProtocolVersion;
+    use kestrel_proto::control::{ProtocolVersion, Thousandths};
     use kestrel_proto::frame::{FrameFlags, FrameMetadata};
     use kestrel_proto::input::{Buttons, ControllerInput, ControllerPose};
     use kestrel_proto::{Fov, Hand, Pose, PoseFlags, Velocity};

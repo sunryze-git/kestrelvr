@@ -103,6 +103,34 @@ impl FromStr for SessionState {
     }
 }
 
+/// Keys of the `StreamSettings` property: the settings the stream runs
+/// with, each as text. The headset can change them during the stream. The
+/// property is empty while no headset streams.
+pub mod stream_settings {
+    /// `h264`, `h265`, `h265-10bit`, `av1` or `av1-10bit`.
+    pub const CODEC: &str = "codec";
+    /// Each eye's size in pixels, as `2160x2160`.
+    pub const EYE_SIZE: &str = "eye-size";
+    /// Display refresh rate in Hz.
+    pub const REFRESH_RATE: &str = "refresh-rate";
+    /// Each eye's bitrate in Mbit/s: fixed, or the most in adaptive mode.
+    pub const BITRATE: &str = "bitrate";
+    /// `adaptive` or `fixed`.
+    pub const BITRATE_MODE: &str = "bitrate-mode";
+    /// Each eye's least bitrate in Mbit/s in adaptive mode.
+    pub const MIN_BITRATE: &str = "min-bitrate";
+    /// Share of the frame interval over which a frame of the bitrate's
+    /// per-frame size is sent, 0 to 1.
+    pub const PACING: &str = "pacing";
+    /// Least parity shards per data shard, 0 to 1.
+    pub const MIN_PARITY: &str = "min-parity";
+    /// Most parity shards per data shard, 0 to 1.
+    pub const MAX_PARITY: &str = "max-parity";
+
+    pub const ADAPTIVE: &str = "adaptive";
+    pub const FIXED: &str = "fixed";
+}
+
 /// Keys of the `Telemetry` property, each a number. A key is missing when
 /// the last second had no sample for it, and the property is empty while
 /// no headset streams.
@@ -308,6 +336,11 @@ pub trait Server {
     /// second. The keys are in [`telemetry`].
     #[zbus(property)]
     fn telemetry(&self) -> zbus::Result<std::collections::HashMap<String, f64>>;
+
+    /// The settings the stream runs with. The keys are in
+    /// [`stream_settings`].
+    #[zbus(property)]
+    fn stream_settings(&self) -> zbus::Result<std::collections::HashMap<String, String>>;
 
     #[zbus(signal)]
     fn pairing_requested(&self, id: u64, name: String, address: String) -> zbus::Result<()>;
