@@ -269,6 +269,7 @@ async fn watch_status(
                     return Err(Failure::Unreachable(NOT_RUNNING.into()));
                 }
             }
+            else => return Err(Failure::Unreachable(NOT_RUNNING.into())),
         }
     }
 }
