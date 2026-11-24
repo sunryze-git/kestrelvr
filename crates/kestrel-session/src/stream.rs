@@ -12,7 +12,7 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use kestrel_proto::control::{
     AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, Hello, Settings, TrackingSet,
 };
@@ -79,16 +79,15 @@ struct Args {
     /// game content fills it, for transport tests with light content.
     #[arg(long, env = "KESTREL_PAD_FRAMES")]
     pad_frames: bool,
-    /// Each eye's bitrate in Mbit/s, or with --adaptive-bitrate the most
-    /// the congestion controller allows.
+    /// Each eye's bitrate in Mbit/s in fixed mode, or the most the
+    /// congestion controller allows in adaptive mode.
     #[arg(long, env = "KESTREL_BITRATE", default_value_t = BITRATE_MBPS)]
     bitrate: u32,
-    /// Follow the congestion controller's bitrate instead of keeping it
-    /// fixed.
-    #[arg(long, env = "KESTREL_ADAPTIVE_BITRATE")]
-    adaptive_bitrate: bool,
-    /// Each eye's least bitrate in Mbit/s with --adaptive-bitrate
-    /// [default: 10].
+    /// Whether each eye's bitrate follows the congestion controller or
+    /// stays at --bitrate.
+    #[arg(long, env = "KESTREL_BITRATE_MODE", value_enum, default_value_t = RateMode::Adaptive)]
+    bitrate_mode: RateMode,
+    /// Each eye's least bitrate in Mbit/s in adaptive mode [default: 10].
     #[arg(long, env = "KESTREL_MIN_BITRATE")]
     min_bitrate: Option<u32>,
     /// Share of the frame interval, 0 to 1, over which a frame of the
@@ -99,12 +98,24 @@ struct Args {
     /// Least parity shards per data shard, 0 to 1 [default: 0.1].
     #[arg(long, env = "KESTREL_MIN_PARITY")]
     min_parity: Option<f32>,
-    /// Most parity shards per data shard, 0 to 1 [default: 0.1]. Parity
-    /// follows the loss the headset reports between the two; equal values
-    /// fix it.
+    /// Most parity shards per data shard, 0 to 1 [default: 0.5 in
+    /// adaptive mode, 0.1 in fixed mode]. Parity follows the loss the
+    /// headset reports between the two; equal values fix it.
     #[arg(long, env = "KESTREL_MAX_PARITY")]
     max_parity: Option<f32>,
 }
+
+/// `--bitrate-mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum RateMode {
+    Adaptive,
+    Fixed,
+}
+
+/// Most parity per data shard in adaptive mode. With a fixed bitrate the
+/// parity stays at the least: loss from a full queue would raise it, and the
+/// added parity would fill the queue further (results/phase2-transport.md).
+const ADAPTIVE_MAX_PARITY: f32 = 0.5;
 
 /// Command line settings the stream uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,7 +132,7 @@ impl Default for StreamOptions {
         Self {
             pad_frames: false,
             bitrate_bps: u64::from(BITRATE_MBPS) * 1_000_000,
-            bitrate_mode: BitrateMode::Fixed,
+            bitrate_mode: BitrateMode::Adaptive,
         }
     }
 }
@@ -153,10 +164,9 @@ pub fn bind(audio: AudioSet) -> Result<(Listening, StreamOptions)> {
         StreamOptions {
             pad_frames: args.pad_frames,
             bitrate_bps: u64::from(args.bitrate) * 1_000_000,
-            bitrate_mode: if args.adaptive_bitrate {
-                BitrateMode::Adaptive
-            } else {
-                BitrateMode::Fixed
+            bitrate_mode: match args.bitrate_mode {
+                RateMode::Adaptive => BitrateMode::Adaptive,
+                RateMode::Fixed => BitrateMode::Fixed,
             },
         },
     ))
@@ -182,9 +192,11 @@ fn bind_with(
     if let Some(min_parity) = args.min_parity {
         config.min_parity_ratio = min_parity;
     }
-    if let Some(max_parity) = args.max_parity {
-        config.max_parity_ratio = max_parity;
-    }
+    config.max_parity_ratio = match (args.max_parity, args.bitrate_mode) {
+        (Some(max_parity), _) => max_parity,
+        (None, RateMode::Adaptive) => ADAPTIVE_MAX_PARITY.max(config.min_parity_ratio),
+        (None, RateMode::Fixed) => config.min_parity_ratio,
+    };
     let (server, link) = if let Some((listener, link)) = linked {
         config.pairing_off_detail = "Pairing is off on this PC. Run kestrel pair on the PC.".into();
         let server = Server::from_listener(listener, config).with_context(|| {
@@ -1086,7 +1098,7 @@ mod tests {
                 }),
                 refresh_millihertz: Some(90_000),
                 bitrate_bps: Some(50_000_000),
-                bitrate_mode: Some(BitrateMode::Fixed),
+                bitrate_mode: Some(BitrateMode::Adaptive),
             }
         );
     }
