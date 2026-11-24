@@ -195,6 +195,7 @@ impl Headset {
             usage |= xr::SwapchainUsageFlags::TRANSFER_SRC;
         }
         let [width, height] = options.size_px;
+        tracing::info!("lobby swapchain {format:?}, {width}x{height}");
         let swapchain = create_swapchain(&self._gpu, session, format, usage, (width, height))?;
         Lobby::new(&self._gpu, swapchain, format, options)
     }
