@@ -140,8 +140,20 @@ impl Server {
     ///
     /// Fails if the configuration is invalid or a socket cannot be bound.
     pub fn bind(config: ServerConfig) -> Result<Self, Error> {
-        let fec = config.fec()?;
         let listener = TcpListener::bind(config.listen)?;
+        Self::from_listener(listener, config)
+    }
+
+    /// Like [`bind`](Self::bind), but accepts headsets on `listener`, which
+    /// must be in blocking mode, instead of binding
+    /// [`ServerConfig::listen`]. The UDP socket binds the listener's IP.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the configuration is invalid or the UDP socket cannot be
+    /// bound.
+    pub fn from_listener(listener: TcpListener, config: ServerConfig) -> Result<Self, Error> {
+        let fec = config.fec()?;
         let tcp_addr = listener.local_addr()?;
         let udp = udp::bind(SocketAddr::new(tcp_addr.ip(), config.udp_port))?;
         udp.set_read_timeout(Some(POLL))?;

@@ -87,6 +87,21 @@ fn accept_timeout_returns_none_until_a_headset_arrives() {
 }
 
 #[test]
+fn a_server_accepts_on_a_listener_it_was_given() {
+    let listener = std::net::TcpListener::bind(common::loopback()).expect("listener binds");
+    let addr = listener.local_addr().expect("listener has an address");
+    let keys = common::Keys::unpaired();
+    let server = kestrel_transport::Server::from_listener(listener, common::server_config(&keys))
+        .expect("server starts");
+    assert_eq!(server.local_addr(), addr);
+    assert_eq!(server.udp_addr().ip(), addr.ip());
+    let keys = keys.paired_at(addr);
+    let client = kestrel_transport::Client::connect(common::client_config(addr, &keys))
+        .expect("client starts");
+    common::start_session(&server, client);
+}
+
+#[test]
 fn settings_with_a_codec_the_client_lacks_are_refused() {
     let link = Link::new(2, |_| {});
     let (_client, receivers) = link.connect(link.client_config());
