@@ -17,11 +17,11 @@ The first run pairs: the client prints `Pairing code: 483 920. Enter it on the P
 
 | Flag | Effect |
 |---|---|
-| `--headless` | No window. Prints a summary line every second, with the reassembly counts of that second as left/right pairs. |
+| `--headless` | No window. Prints a summary line every second, with that second's frozen and broken refreshes and reassembly counts as left/right pairs. |
 | `--openxr` | Present in the headset through the OpenXR runtime, with head and controller tracking, and print a summary line every second like `--headless`. Conflicts with `--headless` and `--motion`. |
 | `--frames N` | With `--headless` or `--openxr`: exit after the first N frames of each eye. The exit status is nonzero if any of them was not decoded. Gives up after 10 s without frames. |
 | `--snapshot DIR` | With `--frames`: save the last decoded image of each eye as `left.ppm` and `right.ppm` in `DIR`. With `--openxr`, the images are read back from the swapchains of the next frame the runtime asks to render; if no frame is drawn after the request, as while the session is not visible, nothing is saved and a warning is logged. |
-| `--stats-json FILE` | One JSON object per frame and eye (JSON Lines): outcome, keyframe flag, the server's display time and the client stage times, all as `XrTime` nanoseconds. Readers must skip lines without an `"eye"` key. Every second and at exit, one such line holds the reassembly counts so far: `{"reassembly":{"left":{"complete":…,"lost":…,"recovered":…},"right":{…}}}`. |
+| `--stats-json FILE` | One JSON object per frame and eye (JSON Lines): outcome, keyframe flag, `reference_broken`, the server's display time and the client stage times, all as `XrTime` nanoseconds. Readers must skip lines without an `"eye"` key. Every second and at exit, one line holds the display and reassembly counts so far: `{"display":{"left":{"broken":…,"frozen":…,"refreshes":…},"right":{…}},"reassembly":{"left":{"complete":…,"lost":…,"recovered":…},"right":{…}}}`. |
 | `--motion` | Turn the head 0.35 rad to each side over 8 s instead of holding it still. |
 | `--press-buttons` | Press, for the first half of each second in turn: left grip, right grip, left trigger, right trigger, X, Y, A, B. Conflicts with `--openxr`. |
 | `--udp-port PORT` | Bind this local UDP port instead of a free one. |
@@ -67,6 +67,14 @@ A held trigger or grip reads 1.0. Holding a button or the trigger also sets its 
 Each decoder thread reads reassembled frames from the transport, decodes them and queues them in a slot for the render loop, up to four per eye. The transport holds up to 32 reassembled frames per eye for its decoder thread, so that the frames a stalled Wi-Fi link releases at once are all decoded; a frame that finds the queue full is dropped, and the eye waits for a keyframe. On `DecodeError::NeedKeyframe` it sends `IdrRequest` for that frame. The decoder then drops frames until a keyframe arrives. A new decoder whose first frame is not a keyframe sends `IdrRequest` as well, because the keyframe went to the decoder it replaced, as after a codec change. A decoded frame counts as superseded when a newer frame of its eye is due at the same present, or when it is the oldest in a full slot. Its times are sent with composition left empty.
 
 Every frame index of each eye gets one `FrameRecord`, which the application takes with `take_records`. The outcome is `presented`, `superseded`, `undecodable`, `skipped` (dropped by the decoder while waiting for a keyframe) or `lost` (a gap in frame indexes: the transport could not reassemble the frame, or the server dropped it while the link was down). `Stats` sums records into a `Summary`: presented frames per second averaged over both eyes (an eye that shows nothing halves it), mean decode time, mean latency and the number of missing frames.
+
+`Client::display_stats` counts what each eye showed at each display refresh, from its first presented frame on:
+
+- `refreshes`: display refreshes, including those the render loop missed. A missed refresh shows as a gap of more than one period between two predicted display times.
+- `frozen`: refreshes that showed the eye's previous frame again because no new frame was due, missed refreshes included.
+- `broken`: refreshes that showed a new frame decoded after a frame of its eye since the last keyframe was not decoded. The stream has one reference picture, the previous frame, so such a frame can show errors from the missing reference. Each record carries this as `reference_broken`.
+
+A refresh that is frozen or broken is a visibly corrupted frame, the measure of the phase 2 exit criterion ([results/phase2-baseline.md](results/phase2-baseline.md)). With keyframe recovery the transport drops every frame after a loss until the keyframe, so `broken` stays 0 and a loss shows as frozen refreshes. The count assumes the server streams at the display rate, as `kestrel-session` does; a server at a lower rate freezes refreshes by design.
 
 `Client::reassembly_stats` returns the transport's counts per eye since the client started: frames rebuilt from data shards alone (`complete`), frames rebuilt with at least one block recovered from parity (`recovered`), and frames never rebuilt (`lost`: a block lost more shards than it has parity shards, still incomplete at the 100 ms frame deadline, overtaken by a newer frame that completed first, or not a single shard received). A frame counts when it is rebuilt, even if the transport then drops it while the eye waits for a keyframe.
 

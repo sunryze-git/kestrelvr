@@ -39,6 +39,10 @@ pub struct FrameRecord {
     /// Whether the server marked it as a keyframe. Unknown, so `false`, for
     /// lost frames.
     pub keyframe: bool,
+    /// Decoded after a frame of its eye since the last keyframe was not, so
+    /// the picture can show errors from the missing reference. `false` for
+    /// frames that were not decoded.
+    pub reference_broken: bool,
     /// The display time the server rendered the frame for, from its
     /// metadata. `None` for lost frames.
     pub display_time: Option<i64>,
@@ -53,6 +57,7 @@ impl FrameRecord {
         frame_index: u32,
         outcome: FrameOutcome,
         metadata: &FrameMetadata,
+        reference_broken: bool,
         times: FrameTimes,
     ) -> Self {
         Self {
@@ -60,6 +65,7 @@ impl FrameRecord {
             frame_index,
             outcome,
             keyframe: metadata.flags.contains(FrameFlags::KEYFRAME),
+            reference_broken: reference_broken && outcome.is_decoded(),
             display_time: Some(metadata.display_time),
             times,
         }
@@ -94,6 +100,50 @@ impl FrameRecord {
 fn span(from: Option<i64>, to: Option<i64>) -> Option<Duration> {
     let nanos = to?.checked_sub(from?)?;
     u64::try_from(nanos).ok().map(Duration::from_nanos)
+}
+
+/// What one eye showed at each display refresh, counted from its first
+/// presented frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DisplayStats {
+    /// Display refreshes, including those the render loop missed.
+    pub refreshes: u64,
+    /// Refreshes that showed the eye's previous frame again because no new
+    /// one was due, including those the render loop missed.
+    pub frozen: u64,
+    /// Refreshes that showed a new frame whose
+    /// [`reference_broken`](FrameRecord::reference_broken) is set.
+    pub broken: u64,
+}
+
+impl DisplayStats {
+    /// Refreshes that were frozen or broken: the visibly corrupted frames.
+    #[must_use]
+    pub fn corrupted(&self) -> u64 {
+        self.frozen + self.broken
+    }
+
+    /// Counts one present that follows `missed` refreshes the render loop
+    /// skipped. `new` is whether it showed a new frame and whether that
+    /// frame's reference is broken; `shown_before` whether the eye had
+    /// shown a frame before.
+    pub(crate) fn add_present(&mut self, missed: u64, new: Option<bool>, shown_before: bool) {
+        if shown_before {
+            self.refreshes += missed;
+            self.frozen += missed;
+        }
+        match new {
+            Some(reference_broken) => {
+                self.refreshes += 1;
+                self.broken += u64::from(reference_broken);
+            }
+            None if shown_before => {
+                self.refreshes += 1;
+                self.frozen += 1;
+            }
+            None => {}
+        }
+    }
 }
 
 /// Totals over a stretch of [`FrameRecord`]s.
@@ -191,6 +241,7 @@ mod tests {
             frame_index: 7,
             outcome,
             keyframe: false,
+            reference_broken: false,
             display_time: Some(display_time),
             times: FrameTimes {
                 stream: Eye::Left.stream(),
@@ -231,6 +282,40 @@ mod tests {
         assert_eq!(summary.decode, Some(Duration::from_nanos(2_043)));
         assert_eq!(summary.latency, Some(Duration::from_nanos(10_000)));
         assert_eq!(summary.client, Some(Duration::from_nanos(9_000)));
+    }
+
+    #[test]
+    fn refreshes_before_the_first_frame_are_not_counted() {
+        let mut display = DisplayStats::default();
+        display.add_present(3, None, false);
+        assert_eq!(display, DisplayStats::default());
+        display.add_present(2, Some(false), false);
+        assert_eq!(
+            display,
+            DisplayStats {
+                refreshes: 1,
+                frozen: 0,
+                broken: 0
+            }
+        );
+    }
+
+    #[test]
+    fn missed_and_repeated_refreshes_are_frozen() {
+        let mut display = DisplayStats::default();
+        display.add_present(0, Some(false), false);
+        display.add_present(0, None, true);
+        display.add_present(2, Some(false), true);
+        display.add_present(0, Some(true), true);
+        assert_eq!(
+            display,
+            DisplayStats {
+                refreshes: 6,
+                frozen: 3,
+                broken: 1
+            }
+        );
+        assert_eq!(display.corrupted(), 4);
     }
 
     #[test]

@@ -26,6 +26,8 @@ pub struct EyeFrame {
     pub metadata: FrameMetadata,
     pub decoded: DecodedFrame,
     pub(crate) times: FrameTimes,
+    /// See [`FrameRecord::reference_broken`](crate::FrameRecord::reference_broken).
+    pub(crate) reference_broken: bool,
     /// The decoder worker that produced it, so it is recycled only into
     /// that decoder.
     pub(crate) generation: u64,

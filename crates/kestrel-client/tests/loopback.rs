@@ -9,8 +9,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use kestrel_client::{
-    Client, EyeView, FrameOutcome, FrameRecord, FrameSink, FrameTiming, PoseSource, SinkError,
-    State,
+    Client, DisplayStats, EyeView, FrameOutcome, FrameRecord, FrameSink, FrameTiming, PoseSource,
+    SinkError, State,
 };
 use kestrel_decode::{AccessUnit, DecodeError, DecodedFrame, Decoder, FrameStorage, Nv12Planes};
 use kestrel_netsim::TcpProxy;
@@ -46,6 +46,13 @@ impl Decoder for FakeDecoder {
             Some(b'K') => self.awaiting_keyframe = false,
             _ if self.awaiting_keyframe => return Ok(()),
             Some(b'P') => {}
+            // A decoder that conceals the error and keeps decoding.
+            Some(b'S') => {
+                return Err(DecodeError::NeedKeyframe {
+                    frame_id: unit.frame_id,
+                    reason: "test corruption, concealed".into(),
+                });
+            }
             _ => {
                 self.awaiting_keyframe = true;
                 return Err(DecodeError::NeedKeyframe {
@@ -452,6 +459,34 @@ fn decoder_error_asks_for_a_keyframe_and_recovers() {
         Some(FrameOutcome::Presented)
     );
     assert!(harness.sink.shown.contains(&(Eye::Left, keyframe)));
+}
+
+#[test]
+fn frames_after_an_undecoded_one_count_as_broken_until_a_keyframe() {
+    let mut harness = Harness::new();
+    let mut send_and_show = |kind| {
+        let index = harness.send(Eye::Left, kind);
+        harness.run_until("the frame", |harness| {
+            harness.outcome(Eye::Left, index).is_some()
+        });
+        harness
+            .records
+            .iter()
+            .find(|record| record.eye == Eye::Left && record.frame_index == index)
+            .map(|record| (record.outcome, record.reference_broken))
+    };
+    assert_eq!(send_and_show(b'K'), Some((FrameOutcome::Presented, false)));
+    assert_eq!(
+        send_and_show(b'S'),
+        Some((FrameOutcome::Undecodable, false))
+    );
+    assert_eq!(send_and_show(b'P'), Some((FrameOutcome::Presented, true)));
+    assert_eq!(send_and_show(b'K'), Some((FrameOutcome::Presented, false)));
+    assert_eq!(send_and_show(b'P'), Some((FrameOutcome::Presented, false)));
+    let [left, right] = harness.client.display_stats();
+    assert_eq!(left.broken, 1);
+    assert!(left.refreshes > left.frozen + left.broken, "{left:?}");
+    assert_eq!(right, DisplayStats::default());
 }
 
 #[test]

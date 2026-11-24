@@ -1,6 +1,6 @@
-//! What the desktop client does with frame records and the transport's
-//! reassembly counts: per-second summaries, the `--stats-json` file and the
-//! `--frames` check.
+//! What the desktop client does with frame records, the transport's
+//! reassembly counts and the display counts: per-second summaries, the
+//! `--stats-json` file and the `--frames` check.
 
 use std::fs::File;
 use std::io::{LineWriter, Write};
@@ -9,7 +9,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use kestrel_client::{FrameOutcome, FrameRecord, Stats, Summary};
+use kestrel_client::{Client, DisplayStats, FrameOutcome, FrameRecord, Stats, Summary};
 use kestrel_transport::{Eye, ReassemblyStats};
 use serde::Serialize;
 use serde_json::json;
@@ -23,17 +23,80 @@ pub struct Telemetry {
     json: Option<LineWriter<File>>,
     stats: Stats,
     since: Instant,
-    /// Reassembly counts at the start of the current interval.
-    reassembly_since: [ReassemblyStats; 2],
+    /// Counts at the start of the current interval.
+    counts_since: Counts,
     pub check: Option<FrameCheck>,
+}
+
+/// The client's running counts per eye, left first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counts {
+    /// Frames each eye reassembled or lost in the transport.
+    pub reassembly: [ReassemblyStats; 2],
+    /// What each eye showed at each display refresh.
+    pub display: [DisplayStats; 2],
+}
+
+impl Counts {
+    pub fn of(client: &Client) -> Self {
+        Self {
+            reassembly: client.reassembly_stats(),
+            display: client.display_stats(),
+        }
+    }
+
+    /// The counts in `self` that were added after `earlier`.
+    fn since(&self, earlier: &Self) -> Self {
+        Self {
+            reassembly: [0, 1].map(|eye| {
+                let (now, earlier) = (self.reassembly[eye], earlier.reassembly[eye]);
+                ReassemblyStats {
+                    complete: now.complete - earlier.complete,
+                    recovered: now.recovered - earlier.recovered,
+                    lost: now.lost - earlier.lost,
+                }
+            }),
+            display: [0, 1].map(|eye| {
+                let (now, earlier) = (self.display[eye], earlier.display[eye]);
+                DisplayStats {
+                    refreshes: now.refreshes - earlier.refreshes,
+                    frozen: now.frozen - earlier.frozen,
+                    broken: now.broken - earlier.broken,
+                }
+            }),
+        }
+    }
+
+    /// The `--stats-json` line with these counts.
+    fn json(&self) -> serde_json::Value {
+        let reassembly = |stats: ReassemblyStats| {
+            json!({
+                "complete": stats.complete,
+                "recovered": stats.recovered,
+                "lost": stats.lost,
+            })
+        };
+        let display = |stats: DisplayStats| {
+            json!({
+                "refreshes": stats.refreshes,
+                "frozen": stats.frozen,
+                "broken": stats.broken,
+            })
+        };
+        let [left, right] = self.reassembly;
+        let [left_display, right_display] = self.display;
+        json!({
+            "reassembly": { "left": reassembly(left), "right": reassembly(right) },
+            "display": { "left": display(left_display), "right": display(right_display) },
+        })
+    }
 }
 
 /// What happened during one summary interval.
 #[derive(Debug, Clone, Copy)]
 pub struct Interval {
     pub frames: Summary,
-    /// Frames each eye reassembled or lost in the transport, left first.
-    pub reassembly: [ReassemblyStats; 2],
+    pub counts: Counts,
 }
 
 impl Telemetry {
@@ -49,7 +112,7 @@ impl Telemetry {
             json,
             stats: Stats::default(),
             since: Instant::now(),
-            reassembly_since: [ReassemblyStats::default(); 2],
+            counts_since: Counts::default(),
             check: frames.map(FrameCheck::new),
         })
     }
@@ -66,30 +129,26 @@ impl Telemetry {
     }
 
     /// The summary of the last second, once a second has passed. Then also
-    /// writes `reassembly`, the transport's counts so far, to the stats
-    /// file.
-    pub fn summary_due(
-        &mut self,
-        reassembly: [ReassemblyStats; 2],
-    ) -> anyhow::Result<Option<Interval>> {
+    /// writes `counts`, the client's counts so far, to the stats file.
+    pub fn summary_due(&mut self, counts: Counts) -> anyhow::Result<Option<Interval>> {
         let elapsed = self.since.elapsed();
         if elapsed < SUMMARY_INTERVAL {
             return Ok(None);
         }
         let interval = Interval {
             frames: self.stats.summary(elapsed),
-            reassembly: [0, 1].map(|eye| since(reassembly[eye], self.reassembly_since[eye])),
+            counts: counts.since(&self.counts_since),
         };
         self.stats = Stats::default();
         self.since = Instant::now();
-        self.reassembly_since = reassembly;
-        self.write_json(&reassembly_json(reassembly))?;
+        self.counts_since = counts;
+        self.write_json(&counts.json())?;
         Ok(Some(interval))
     }
 
-    /// Writes the transport's final counts and flushes the stats file.
-    pub fn flush(&mut self, reassembly: [ReassemblyStats; 2]) -> anyhow::Result<()> {
-        self.write_json(&reassembly_json(reassembly))?;
+    /// Writes the final counts and flushes the stats file.
+    pub fn flush(&mut self, counts: Counts) -> anyhow::Result<()> {
+        self.write_json(&counts.json())?;
         if let Some(json) = &mut self.json {
             json.flush().context("cannot write the stats file")?;
         }
@@ -104,27 +163,6 @@ impl Telemetry {
         }
         Ok(())
     }
-}
-
-/// The counts in `now` that were added after `earlier`.
-fn since(now: ReassemblyStats, earlier: ReassemblyStats) -> ReassemblyStats {
-    ReassemblyStats {
-        complete: now.complete - earlier.complete,
-        recovered: now.recovered - earlier.recovered,
-        lost: now.lost - earlier.lost,
-    }
-}
-
-/// The `--stats-json` line with the transport's counts.
-fn reassembly_json([left, right]: [ReassemblyStats; 2]) -> serde_json::Value {
-    let counts = |stats: ReassemblyStats| {
-        json!({
-            "complete": stats.complete,
-            "recovered": stats.recovered,
-            "lost": stats.lost,
-        })
-    };
-    json!({ "reassembly": { "left": counts(left), "right": counts(right) } })
 }
 
 /// Counts the first `target` frames of each eye, from the first frame that
@@ -187,6 +225,7 @@ struct JsonRecord {
     frame: u32,
     outcome: &'static str,
     keyframe: bool,
+    reference_broken: bool,
     display_time: Option<i64>,
     first_shard_received: Option<i64>,
     reassembled: Option<i64>,
@@ -214,6 +253,7 @@ impl From<&FrameRecord> for JsonRecord {
                 FrameOutcome::Lost => "lost",
             },
             keyframe: record.keyframe,
+            reference_broken: record.reference_broken,
             display_time: record.display_time,
             first_shard_received: time(times.first_shard_received),
             reassembled: time(times.reassembled),
@@ -237,6 +277,7 @@ mod tests {
             frame_index,
             outcome,
             keyframe: false,
+            reference_broken: false,
             display_time: None,
             times: FrameTimes {
                 stream: eye.stream(),
@@ -283,37 +324,52 @@ mod tests {
     }
 
     #[test]
-    fn intervals_count_reassembly_since_the_previous_one() {
+    fn intervals_count_since_the_previous_one() {
         let path = std::env::temp_dir().join(format!(
             "kestrel-client-telemetry-{}.jsonl",
             std::process::id()
         ));
         let mut telemetry = Telemetry::new(Some(&path), None).expect("file created");
-        let counts = |complete, recovered, lost| ReassemblyStats {
+        let reassembly = |complete, recovered, lost| ReassemblyStats {
             complete,
             recovered,
             lost,
         };
+        let display = |refreshes, frozen, broken| DisplayStats {
+            refreshes,
+            frozen,
+            broken,
+        };
+        let counts = |left: [u64; 6], right: [u64; 6]| Counts {
+            reassembly: [left, right].map(|[a, b, c, ..]| reassembly(a, b, c)),
+            display: [left, right].map(|[.., a, b, c]| display(a, b, c)),
+        };
         telemetry.since -= SUMMARY_INTERVAL;
         let first = telemetry
-            .summary_due([counts(80, 9, 1), counts(90, 0, 0)])
+            .summary_due(counts([80, 9, 1, 90, 2, 0], [90, 0, 0, 90, 0, 0]))
             .expect("written")
             .expect("due");
-        assert_eq!(first.reassembly, [counts(80, 9, 1), counts(90, 0, 0)]);
+        assert_eq!(
+            first.counts,
+            counts([80, 9, 1, 90, 2, 0], [90, 0, 0, 90, 0, 0])
+        );
         assert!(
             telemetry
-                .summary_due([counts(81, 9, 1), counts(91, 0, 0)])
+                .summary_due(counts([81, 9, 1, 91, 2, 0], [91, 0, 0, 91, 0, 0]))
                 .expect("written")
                 .is_none()
         );
         telemetry.since -= SUMMARY_INTERVAL;
         let second = telemetry
-            .summary_due([counts(160, 19, 1), counts(178, 1, 1)])
+            .summary_due(counts([160, 19, 1, 180, 3, 1], [178, 1, 1, 180, 2, 0]))
             .expect("written")
             .expect("due");
-        assert_eq!(second.reassembly, [counts(80, 10, 0), counts(88, 1, 1)]);
+        assert_eq!(
+            second.counts,
+            counts([80, 10, 0, 90, 1, 1], [88, 1, 1, 90, 2, 0])
+        );
         telemetry
-            .flush([counts(170, 19, 1), counts(188, 1, 1)])
+            .flush(counts([170, 19, 1, 190, 3, 1], [188, 1, 1, 190, 2, 0]))
             .expect("flushed");
 
         let lines = std::fs::read_to_string(&path).expect("file read");
@@ -322,7 +378,9 @@ mod tests {
         assert_eq!(
             lines.lines().last(),
             Some(concat!(
-                r#"{"reassembly":{"left":{"complete":170,"lost":1,"recovered":19},"#,
+                r#"{"display":{"left":{"broken":1,"frozen":3,"refreshes":190},"#,
+                r#""right":{"broken":0,"frozen":2,"refreshes":190}},"#,
+                r#""reassembly":{"left":{"complete":170,"lost":1,"recovered":19},"#,
                 r#""right":{"complete":188,"lost":1,"recovered":1}}}"#
             ))
         );

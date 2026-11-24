@@ -16,7 +16,7 @@ use kestrel_transport::{
 use crate::error::Error;
 use crate::pose::{self, PoseSource};
 use crate::sink::{EyeFrame, EyeView, FrameSink, FrameTiming};
-use crate::stats::{FrameOutcome, FrameRecord};
+use crate::stats::{DisplayStats, FrameOutcome, FrameRecord};
 use crate::worker::{Report, Shared, Slot, Worker};
 
 /// A frame stamped for later than this after the display time being
@@ -61,6 +61,8 @@ pub struct Client {
     /// The failure of the current decoders, returned by every `run_frame`
     /// until they restart.
     decoder_failure: Option<(Eye, DecodeError)>,
+    /// Predicted display time of the previous present.
+    last_display_time: Option<i64>,
     records: Vec<FrameRecord>,
     input: Vec<InputRecord>,
     audio: Option<Receiver<AudioPacket>>,
@@ -94,6 +96,7 @@ struct EyeState {
     slot: Slot,
     /// The frame presented last, kept alive for the sink.
     shown: Option<EyeFrame>,
+    display: DisplayStats,
 }
 
 impl Client {
@@ -113,6 +116,7 @@ impl Client {
             worker: None,
             slot: Slot::default(),
             shown: None,
+            display: DisplayStats::default(),
         };
         Ok(Self {
             transport: Arc::clone(&transport),
@@ -129,6 +133,7 @@ impl Client {
             generation: 0,
             decoder_codec: None,
             decoder_failure: None,
+            last_display_time: None,
             records: Vec::new(),
             input: Vec::new(),
             audio: Some(receivers.audio),
@@ -163,6 +168,12 @@ impl Client {
         self.transport.reassembly_stats()
     }
 
+    /// What each eye showed at each display refresh, left first.
+    #[must_use]
+    pub fn display_stats(&self) -> [DisplayStats; 2] {
+        self.eyes.each_ref().map(|eye| eye.display)
+    }
+
     /// Records of the frames finished since the last call.
     pub fn take_records(&mut self) -> Vec<FrameRecord> {
         mem::take(&mut self.records)
@@ -194,6 +205,14 @@ impl Client {
         let timing = sink.wait_frame().map_err(Error::Sink)?;
         let latch_time = self.shared.clock.now();
         let new = [0, 1].map(|index| self.take_due(index, &timing));
+        let missed = self.missed_refreshes(&timing);
+        for (eye, frame) in self.eyes.iter_mut().zip(&new) {
+            eye.display.add_present(
+                missed,
+                frame.as_ref().map(|frame| frame.reference_broken),
+                eye.shown.is_some(),
+            );
+        }
         let views = [0, 1].map(|index| match &new[index] {
             Some(frame) => Some(EyeView {
                 frame,
@@ -217,6 +236,7 @@ impl Client {
                 frame.frame_index,
                 FrameOutcome::Presented,
                 &frame.metadata,
+                frame.reference_broken,
                 frame.times,
             ));
             if let (Some(previous), Some(worker)) = (eye.shown.replace(frame), &eye.worker) {
@@ -266,6 +286,7 @@ impl Client {
                 frame.frame_index,
                 FrameOutcome::Superseded,
                 &frame.metadata,
+                frame.reference_broken,
                 frame.times,
             ));
             if let Some(worker) = &self.eyes[index].worker {
@@ -273,6 +294,20 @@ impl Client {
             }
         }
         newest
+    }
+
+    /// Display refreshes between the previous present and this one that the
+    /// render loop did not present at.
+    fn missed_refreshes(&mut self, timing: &FrameTiming) -> u64 {
+        let previous = self
+            .last_display_time
+            .replace(timing.predicted_display_time);
+        let period = timing.predicted_display_period_ns;
+        let Some(previous) = previous.filter(|_| period > 0) else {
+            return 0;
+        };
+        let refreshes = (timing.predicted_display_time - previous + period / 2) / period;
+        u64::try_from(refreshes - 1).unwrap_or(0)
     }
 
     /// Tells a server that paces to it when this frame took the decoded

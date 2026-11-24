@@ -106,6 +106,7 @@ impl Worker {
                         slot,
                         pending: VecDeque::new(),
                         next_index: None,
+                        references_intact: false,
                         first_frame: true,
                         output: Vec::new(),
                     };
@@ -143,6 +144,7 @@ impl Worker {
 struct FrameInfo {
     frame_index: u32,
     metadata: FrameMetadata,
+    reference_broken: bool,
     times: FrameTimes,
 }
 
@@ -155,6 +157,9 @@ struct DecodeLoop {
     /// order: KestrelVR streams have no B-frames.
     pending: VecDeque<FrameInfo>,
     next_index: Option<u32>,
+    /// Whether every frame since the last keyframe was decoded. KestrelVR
+    /// streams have one reference picture, the previous frame.
+    references_intact: bool,
     /// Whether no frame has reached this decoder yet.
     first_frame: bool,
     output: Vec<DecodedFrame>,
@@ -197,11 +202,14 @@ impl DecodeLoop {
         frame: &ReceivedFrame,
     ) -> Result<(), DecodeError> {
         self.record_gap(frame.frame_index);
+        let keyframe = frame.metadata.flags.contains(FrameFlags::KEYFRAME);
+        if keyframe {
+            self.references_intact = true;
+        }
         // A decoder started mid-stream drops frames until a keyframe without
         // an error. The keyframe the server sent at the start of the session
         // may have gone to the decoder this one replaced.
-        if mem::take(&mut self.first_frame) && !frame.metadata.flags.contains(FrameFlags::KEYFRAME)
-        {
+        if mem::take(&mut self.first_frame) && !keyframe {
             self.request_keyframe(frame.frame_index);
         }
         if self.pending.len() == MAX_PENDING
@@ -214,6 +222,7 @@ impl DecodeLoop {
         self.pending.push_back(FrameInfo {
             frame_index: frame.frame_index,
             metadata: frame.metadata,
+            reference_broken: !self.references_intact,
             times,
         });
         let unit = AccessUnit {
@@ -270,12 +279,14 @@ impl DecodeLoop {
         self.next_index = Some(frame_index.wrapping_add(1));
     }
 
-    fn lost(&self, frame_index: u32) {
+    fn lost(&mut self, frame_index: u32) {
+        self.references_intact = false;
         self.report(Report::Record(FrameRecord {
             eye: self.eye,
             frame_index,
             outcome: FrameOutcome::Lost,
             keyframe: false,
+            reference_broken: false,
             display_time: None,
             times: FrameTimes {
                 stream: self.eye.stream(),
@@ -328,6 +339,7 @@ impl DecodeLoop {
             metadata: info.metadata,
             decoded,
             times: info.times,
+            reference_broken: info.reference_broken,
             generation: self.generation,
         };
         let replaced: Vec<EyeFrame> = {
@@ -347,6 +359,7 @@ impl DecodeLoop {
                     FrameInfo {
                         frame_index: frame.frame_index,
                         metadata: frame.metadata,
+                        reference_broken: frame.reference_broken,
                         times: frame.times,
                     },
                     FrameOutcome::Superseded,
@@ -359,17 +372,21 @@ impl DecodeLoop {
     /// Reports a frame that will not be presented to the server and the
     /// application. The transport has already reported the receive stages
     /// of skipped frames, and they have nothing to add.
-    fn finish(&self, mut frame: FrameInfo, outcome: FrameOutcome) {
+    fn finish(&mut self, mut frame: FrameInfo, outcome: FrameOutcome) {
         if outcome == FrameOutcome::Skipped {
             frame.times.decode_start = None;
         } else {
             self.shared.send_frame_times(frame.times);
+        }
+        if !outcome.is_decoded() {
+            self.references_intact = false;
         }
         self.report(Report::Record(FrameRecord::new(
             self.eye,
             frame.frame_index,
             outcome,
             &frame.metadata,
+            frame.reference_broken,
             frame.times,
         )));
     }

@@ -23,4 +23,4 @@ pub use client::{AudioLink, Client, DecoderFactory, State};
 pub use error::Error;
 pub use pose::PoseSource;
 pub use sink::{EyeFrame, EyeView, FrameSink, FrameTiming, SinkError};
-pub use stats::{FrameOutcome, FrameRecord, Stats, Summary};
+pub use stats::{DisplayStats, FrameOutcome, FrameRecord, Stats, Summary};
