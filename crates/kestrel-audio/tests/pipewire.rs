@@ -135,3 +135,18 @@ fn a_capture_records_the_virtual_source() {
     assert!(times.windows(2).all(|pair| pair[0] <= pair[1]));
     assert!((rms - 0.354).abs() < 0.03, "RMS {rms}");
 }
+
+#[test]
+#[ignore = "needs a running PipeWire daemon and session manager"]
+fn a_capture_of_a_missing_node_records_nothing() {
+    let missing = format!("kestrelvr.test-missing-{}", std::process::id());
+    let quanta = Arc::new(Mutex::new(0usize));
+    let capture = Capture::start("KestrelVR test", Some(&missing), {
+        let quanta = Arc::clone(&quanta);
+        move |_, _| *quanta.lock().unwrap() += 1
+    })
+    .expect("the capture starts");
+    thread::sleep(Duration::from_secs(1));
+    drop(capture);
+    assert_eq!(*quanta.lock().unwrap(), 0);
+}

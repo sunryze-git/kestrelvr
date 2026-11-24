@@ -175,7 +175,9 @@ pub struct Capture {
 
 impl Capture {
     /// Starts recording under the application name `name` from the node
-    /// named `target`, or from the default input. `on_samples` runs on
+    /// named `target`, or from the default input. With a `target` that
+    /// does not exist, the session manager removes the stream instead of
+    /// recording the default input. `on_samples` runs on
     /// PipeWire's data thread with each quantum of interleaved stereo
     /// samples at 48 kHz and when its first sample was captured, on
     /// `CLOCK_MONOTONIC` in nanoseconds: the graph cycle's time less the
@@ -205,6 +207,10 @@ impl Capture {
                 };
                 if let Some(target) = &target {
                     properties.insert(*pw::keys::TARGET_OBJECT, target.as_str());
+                    // Without this, WirePlumber links a stream whose target
+                    // does not exist to the default input: a real
+                    // microphone.
+                    properties.insert("node.dont-fallback", "true");
                 }
                 properties
             })?;
