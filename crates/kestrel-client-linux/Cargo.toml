@@ -27,7 +27,7 @@ clap.workspace = true
 font8x8.workspace = true
 glam.workspace = true
 kestrel-audio = { workspace = true, features = ["pipewire"] }
-kestrel-client = { workspace = true, features = ["openxr"] }
+kestrel-client = { workspace = true, features = ["lobby", "openxr"] }
 kestrel-decode.workspace = true
 kestrel-proto.workspace = true
 kestrel-transport.workspace = true

@@ -1,12 +1,14 @@
 //! `kestrel-client`: the KestrelVR client on Linux. It presents the stream
 //! in a headset through OpenXR, as on the Steam Frame, shows both eyes in a
-//! desktop window, or runs headless and prints statistics.
+//! desktop window, or runs headless and prints statistics. In the headset
+//! without a server it starts in the lobby, where the user picks a PC.
 
 mod audio;
 mod console;
 mod controls;
 mod discover;
 mod headless;
+mod lobby;
 mod microphone;
 mod openxr;
 mod pacer;
@@ -48,8 +50,8 @@ use crate::telemetry::Telemetry;
 #[command(version, about, group(ArgGroup::new("console").args(["headless", "openxr"])))]
 struct Args {
     /// Server address as HOST:PORT, or the name of a PC that --discover
-    /// lists.
-    #[arg(required_unless_present = "discover")]
+    /// lists. With --openxr and no server, the headset shows the lobby.
+    #[arg(required_unless_present_any = ["discover", "openxr"])]
     server: Option<String>,
     /// List the PCs that advertise KestrelVR on the local network, then
     /// exit.
@@ -168,7 +170,18 @@ fn main() -> anyhow::Result<()> {
     let keys = ClientKeys::open(&config_dir)?;
     let choices = saved_choices(&config_dir);
     let Some(server) = &args.server else {
-        return discover::list(args.mdns_interface.as_deref(), &keys);
+        if args.discover {
+            return discover::list(args.mdns_interface.as_deref(), &keys);
+        }
+        if args.frames.is_some() || args.pair {
+            bail!("--frames and --pair need a SERVER; without one, pair and connect in the lobby");
+        }
+        let (codecs, decoders) = decoders()?;
+        return lobby::run(&lobby::Setup {
+            args: &args,
+            codecs,
+            decoders,
+        });
     };
     let target = Target::resolve(server, args.mdns_interface.as_deref(), &keys)?;
     let (codecs, decoders) = decoders()?;
@@ -261,11 +274,7 @@ fn client_config(
     // Keep trying until the user stops the client.
     config.reconnect_window = Duration::MAX;
     if let Some(port) = args.udp_port {
-        let any: IpAddr = match server {
-            SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
-            SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
-        };
-        config.udp_bind = SocketAddr::new(any, port);
+        config.udp_bind = udp_bind(server, port);
     }
     config.advertised_udp_port = args.advertise_udp_port;
     settings::configure(&mut config, choices);
@@ -273,6 +282,15 @@ fn client_config(
         config.view_size = view_size;
     }
     config
+}
+
+/// The local UDP address on `port` for a connection to `server`.
+fn udp_bind(server: SocketAddr, port: u16) -> SocketAddr {
+    let any: IpAddr = match server {
+        SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    SocketAddr::new(any, port)
 }
 
 /// Starts the client, telling the user how to pair if the server does not

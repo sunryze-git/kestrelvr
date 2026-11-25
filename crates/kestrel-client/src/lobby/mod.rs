@@ -18,7 +18,7 @@ mod kit;
 mod model;
 mod prefs;
 #[cfg(test)]
-mod raster;
+pub(crate) mod raster;
 #[cfg(test)]
 pub(crate) mod scenes;
 mod screens;
