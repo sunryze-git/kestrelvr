@@ -214,7 +214,7 @@ The buffer formats' exact layout (UBWC compression or not) is unverified.
   - The renderer's NV12 sampler with a fixed `VkFormat` (`crates/kestrel-client/src/xr/renderer.rs`) needs a path that builds the conversion, sampler and pipeline from the buffer's external format.
 - **Decode latency is about 4 ms** at the recommended eye size with any of the low-latency settings or none.
 - **Decoder capacity.** Two decoders at once keep up at 90 and 120 fps at that size. At the full panel size and 120 fps they fall behind on some frames.
-- **The client must request a refresh rate.** The runtime starts it at 72 or 90 Hz on its own. `XR_FB_display_refresh_rate` requests take effect within about 40 ms.
+- **The runtime picks the starting refresh rate and can change it unasked.** The stream follows the headset's rate (protocol 1.5, `docs/session.md`). A rate the user chooses has to be requested after FOCUSED, or again when `XrEventDataDisplayRefreshRateChangedFB` reports a rate the client did not ask for. Requests take effect within about 40 ms.
 - **The clock base needs no conversion.** `XrTime` is `CLOCK_MONOTONIC` in nanoseconds, the base `kestrel-transport` uses (`crates/kestrel-transport/src/time.rs`).
 - **The existing controller bindings work** on Touch Plus without the `XR_META_touch_controller_plus` profile, and haptics arrive.
 - **mDNS discovery works without JNI** for a multicast lock, at least in the foreground.

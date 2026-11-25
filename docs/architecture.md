@@ -258,7 +258,8 @@ The Quest 3 and Quest 3S use the same Android client. Their differences from the
 
 Measured on a Quest 3 ([results/quest3-probe.md](results/quest3-probe.md)):
 
-- The runtime recommends 1680x1760 per eye and offers 72, 80, 90 and 120 Hz. It starts at 72 or 90 Hz on its own, so the client requests the stream's rate through `XR_FB_display_refresh_rate`.
+- The runtime recommends 1680x1760 per eye and offers 72, 80, 90 and 120 Hz. It picks the starting rate itself. In one run it switched to 72 Hz 27 ms after FOCUSED without a request. The stream follows the headset's rate (protocol 1.5, [session.md](session.md#display-rate)), so a rate the user chooses has to be requested through `XR_FB_display_refresh_rate` once the session is focused. Requests took effect within about 40 ms.
+- Two decoders at 2064x2208 and 120 fps fall behind. The runtime's 1680x1760 is therefore the eye size base ([client.md](client.md#eye-size)), not the panel's native size.
 - A Vulkan 1.3 instance and device with the renderer's features work through `XR_KHR_vulkan_enable2`, although the runtime reports 1.2.0 as its highest tested version.
 - `XrTime` equals `CLOCK_MONOTONIC` in nanoseconds.
 - The Touch Plus controllers bind through `oculus/touch_controller`, and haptics arrive.
