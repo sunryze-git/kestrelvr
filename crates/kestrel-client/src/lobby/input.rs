@@ -13,6 +13,10 @@ use kestrel_proto::{Hand, Pose, PoseFlags};
 /// repeatedly.
 const TRIGGER_PRESS: f32 = 0.7;
 const TRIGGER_RELEASE: f32 = 0.3;
+/// Trigger value below which the pointer counts as aimed. The controller
+/// starts to tilt as the trigger travels, so a press lands where the pointer
+/// was when the pull began.
+const TRIGGER_AIMED: f32 = 0.1;
 
 /// Thumbstick deflection below this does not scroll.
 const SCROLL_DEAD_ZONE: f32 = 0.25;
@@ -193,6 +197,8 @@ pub struct PointerRouter {
     /// Whether egui holds the primary button down.
     pressed: bool,
     position: Option<Pos2>,
+    /// Where the pointer was the last time the owner's trigger was at rest.
+    aimed: Option<Pos2>,
     menu_held: bool,
 }
 
@@ -203,6 +209,7 @@ impl Default for PointerRouter {
             held: [false; 2],
             pressed: false,
             position: None,
+            aimed: None,
             menu_held: false,
         }
     }
@@ -245,6 +252,7 @@ impl PointerRouter {
                     self.pressed = false;
                 }
                 self.owner = hand;
+                self.aimed = None;
             }
         }
 
@@ -271,18 +279,40 @@ impl PointerRouter {
                 }
                 routed.events.push(Event::PointerGone);
             }
+            self.aimed = None;
             return routed;
         };
-        if self.position != Some(position) {
-            routed.events.push(Event::PointerMoved(position));
-        }
-        self.position = Some(position);
-        let pressed = self.held[self.owner as usize];
-        if pressed != self.pressed {
-            routed.events.push(button(position, pressed));
-            self.pressed = pressed;
-        }
         routed.pointer = Some(position);
+        let pressed = self.held[self.owner as usize];
+        // Pulling a trigger tilts the controller by a degree or two, which
+        // moves the pointer further than egui lets a click move. While the
+        // trigger is held, egui keeps the pointer where the press began, so
+        // the release lands on the control that was pressed.
+        if self.pressed && pressed {
+            return routed;
+        }
+        if self.pressed
+            && let Some(press) = self.position
+        {
+            routed.events.push(button(press, false));
+            self.pressed = false;
+        }
+        if owner.trigger < TRIGGER_AIMED || self.aimed.is_none() {
+            self.aimed = Some(position);
+        }
+        let at = if pressed {
+            self.aimed.unwrap_or(position)
+        } else {
+            position
+        };
+        if self.position != Some(at) {
+            routed.events.push(Event::PointerMoved(at));
+        }
+        self.position = Some(at);
+        if pressed {
+            routed.events.push(button(at, true));
+            self.pressed = true;
+        }
         routed
     }
 }

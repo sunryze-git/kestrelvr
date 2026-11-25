@@ -296,4 +296,66 @@ mod tests {
         }
         assert_eq!(scene.lobby.screen(), Screen::Pcs);
     }
+
+    /// A hard trigger pull tilts the controller, so the pointer moves well
+    /// past egui's click distance between press and release.
+    #[test]
+    fn a_press_that_moves_the_pointer_still_clicks() {
+        let Some(fonts) = Fonts::for_test() else {
+            return;
+        };
+        let config = tempfile::tempdir().unwrap();
+        let started = Instant::now();
+        let mut scene = scenes::all(config.path(), started)
+            .into_iter()
+            .find(|scene| scene.name == "3a-connecting")
+            .expect("the connecting scene");
+        let mut ui = LobbyUi::new(&fonts, 8192, started);
+        let mut now = started;
+        for (pointer, trigger) in [
+            (pos2(80.0, 25.0), 0.0),
+            (pos2(80.0, 25.0), 1.0),
+            (pos2(80.0, 160.0), 1.0),
+            (pos2(80.0, 160.0), 0.0),
+        ] {
+            let mut input = scenes::input(Some(pointer), false);
+            input.hands[1].trigger = trigger;
+            if let Some(mut drawn) = ui.frame(&mut scene.lobby, &input, now).drawn {
+                drawn.textures.clear();
+            }
+            now += Duration::from_millis(100);
+        }
+        assert_eq!(scene.lobby.screen(), Screen::Pcs);
+    }
+
+    /// The controller tilts while the trigger travels to the press point,
+    /// so the press lands where the pointer was when the pull began.
+    #[test]
+    fn a_press_lands_where_the_pull_began() {
+        let Some(fonts) = Fonts::for_test() else {
+            return;
+        };
+        let config = tempfile::tempdir().unwrap();
+        let started = Instant::now();
+        let mut scene = scenes::all(config.path(), started)
+            .into_iter()
+            .find(|scene| scene.name == "3a-connecting")
+            .expect("the connecting scene");
+        let mut ui = LobbyUi::new(&fonts, 8192, started);
+        let mut now = started;
+        for (pointer, trigger) in [
+            (pos2(80.0, 25.0), 0.0),
+            (pos2(80.0, 90.0), 0.4),
+            (pos2(80.0, 160.0), 1.0),
+            (pos2(80.0, 160.0), 0.0),
+        ] {
+            let mut input = scenes::input(Some(pointer), false);
+            input.hands[1].trigger = trigger;
+            if let Some(mut drawn) = ui.frame(&mut scene.lobby, &input, now).drawn {
+                drawn.textures.clear();
+            }
+            now += Duration::from_millis(100);
+        }
+        assert_eq!(scene.lobby.screen(), Screen::Pcs);
+    }
 }
