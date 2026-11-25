@@ -142,22 +142,24 @@ pub fn load(dir: &Path) -> Result<Settings, SettingsFileError> {
 ///
 /// Fails if the directory cannot be created or the file written.
 pub fn save(dir: &Path, choices: &Settings) -> Result<(), SettingsFileError> {
-    let path = dir.join(FILE_NAME);
-    let write_error = |source| SettingsFileError::Write {
-        path: path.clone(),
-        source,
-    };
-    fs::create_dir_all(dir).map_err(write_error)?;
-    let mut json = serde_json::to_vec_pretty(&SettingsFile::from(*choices))
-        .map_err(|error| write_error(error.into()))?;
+    save_json(dir, FILE_NAME, &SettingsFile::from(*choices)).map_err(|source| {
+        SettingsFileError::Write {
+            path: dir.join(FILE_NAME),
+            source,
+        }
+    })
+}
+
+/// Writes `value` as JSON to `name` in `dir`, creating the directory. A
+/// rename replaces the file whole, so a crash leaves the old or the new.
+pub(crate) fn save_json(dir: &Path, name: &str, value: &impl Serialize) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let mut json = serde_json::to_vec_pretty(value)?;
     json.push(b'\n');
-    // A rename replaces the file whole, so a crash leaves the old or the new.
-    let temp = dir.join(format!(".{FILE_NAME}.tmp"));
-    let mut file = fs::File::create(&temp).map_err(write_error)?;
-    file.write_all(&json)
-        .and_then(|()| file.sync_all())
-        .map_err(write_error)?;
-    fs::rename(&temp, &path).map_err(write_error)
+    let temp = dir.join(format!(".{name}.tmp"));
+    let mut file = fs::File::create(&temp)?;
+    file.write_all(&json).and_then(|()| file.sync_all())?;
+    fs::rename(&temp, dir.join(name))
 }
 
 /// `stream-settings.json`. Every key is optional; a missing one leaves the
