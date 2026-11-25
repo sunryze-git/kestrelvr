@@ -249,6 +249,23 @@ The Quest 2 joins with the other Android headsets in phase 4. Its differences fr
 - 1832x1920 per eye, 60 to 120 Hz. No eye tracking; optical hand tracking later.
 - Final OS 2.13 in early 2027, critical fixes until the end of 2027.
 
+The Quest 3 and Quest 3S use the same Android client. Their differences from the Quest 2 ([research.md](research.md#quest-3-and-quest-3s)):
+
+- Quest 3: 2064x2208 per eye. Quest 3S: 1832x1920 per eye, as on the Quest 2. Both reach 120 Hz.
+- Snapdragon XR2 Gen 2 and Android 14.
+- AV1 hardware decode on the Quest 3. The server encodes only H.265 so far.
+- Colour passthrough through `XR_FB_passthrough`. The runtime offers it only when the manifest declares `com.oculus.feature.PASSTHROUGH`. No eye tracking.
+
+Measured on a Quest 3 ([results/quest3-probe.md](results/quest3-probe.md)):
+
+- The runtime recommends 1680x1760 per eye and offers 72, 80, 90 and 120 Hz. It starts at 72 or 90 Hz on its own, so the client requests the stream's rate through `XR_FB_display_refresh_rate`.
+- A Vulkan 1.3 instance and device with the renderer's features work through `XR_KHR_vulkan_enable2`, although the runtime reports 1.2.0 as its highest tested version.
+- `XrTime` equals `CLOCK_MONOTONIC` in nanoseconds.
+- The Touch Plus controllers bind through `oculus/touch_controller`, and haptics arrive.
+- MediaCodec output imports into Vulkan through an external format, 0x1fa for 8-bit and 0x28e for 10-bit. This works for H.264, H.265 8-bit and 10-bit, and AV1. The renderer therefore needs a YCbCr conversion built from the external format, with the range set to full.
+- Decode takes about 4 ms per picture at 1680x1760 and holds no frames, with or without the low-latency component and keys. Two decoders keep up at 120 fps at that size. At 2064x2208 and 120 fps, 7 to 12% of pictures took longer than a frame interval.
+- `mdns-sd` finds the PC without a Wi-Fi multicast lock while the app is in the foreground.
+
 Shared design:
 
 - Crate split: `kestrel-client` holds the OpenXR session, renderer, transport, clock sync and telemetry. `kestrel-decode` defines a `Decoder` trait with `mediacodec`, `v4l2` and `ffmpeg` (desktop development) backends behind cargo features; `mediacodec` arrives with the Android headsets. Thin binary crates per platform (`kestrel-client-linux`, later `kestrel-client-android`) only wire them together.
@@ -308,7 +325,7 @@ Rust is the default. A part is written in C++ only when C++ is clearly the bette
 - **Everything else on the server: Rust.** Transport, FEC, congestion control, clock sync, pose prediction, telemetry, protocol, audio, encoder control, the daemon and the CLI. Network parsing is the main attack surface, and memory safety there is worth the boundary.
 - **Boundary:** the `cxx` crate generates a typed, checked bridge between the C++ layer and the Rust core. The bridge stays narrow: submit frame, get predicted pose, push input, report timing.
 - **Compositor stage and encoding:** in Rust with `ash` on the session's `VkDevice`, taking Monado's queue mutex for every submission to its queue. The Rust core creates the Vulkan 1.3 instance and device, with an encode queue per eye where the hardware has two, and the C++ layer passes them to Monado with `vk_init_from_given`, as WiVRn does ([session.md](session.md)). `kestrel-encode` implements the conversion and H.265 encoding behind a caller-supplied queue lock ([encode.md](encode.md)). The compute pass of section 5 is not written yet.
-- **Client: Rust.** For the Android headsets of phase 4, ALVR shows that MediaCodec decoding works in pure Rust. The non-Rust pieces there would be the Android manifest, possibly a minimal Gradle project for packaging, and the vendor OpenXR loader.
+- **Client: Rust.** For the Android headsets of phase 4, ALVR shows that MediaCodec decoding works in pure Rust. The non-Rust pieces there are the Android manifest and the Khronos OpenXR loader for Android. On a Quest 3, cargo-apk packaged both without Gradle ([results/quest3-probe.md](results/quest3-probe.md)).
 - **Build:** the `kestrel-session` binary has a CMake top level that builds the pinned Monado and the C++ layer and links the Rust core through Corrosion. Every other crate builds with plain Cargo. `cargo xtask` wraps multi-step jobs (the Frame cross-build in the Steam Runtime container, the loopback harness and, later, APK packaging).
 
 ### Crate layout
@@ -362,7 +379,7 @@ Sources are in research.md section 8.
 
 - Vulkan bindings: `ash` pinned to a git revision of master (headers 1.4.352), because the latest release, 0.38 (April 2024, headers 1.3.281), predates `VK_KHR_video_encode_av1` and `VK_KHR_video_encode_intra_refresh`. Switch to the crates.io release once one includes them. `vulkanalia` 0.35 has both extensions and was the alternative; `ash` won on ecosystem size.
 - `ndk` 0.9.0 (April 2024) covers MediaCodec and ImageReader. ALVR pins `android-activity` to `=0.6.0` because 0.6.1 causes freezes with one of its dependencies; test before upgrading.
-- `cargo-apk` is deprecated. Use `cargo-ndk` with a minimal Gradle project, or `xbuild`.
+- `cargo-apk` is marked deprecated in favour of `xbuild`. Version 0.10.0 from nixpkgs still built and signed the Quest 3 probe APK with its manifest ([results/quest3-probe.md](results/quest3-probe.md)). The client's packaging tool is not chosen yet. The other options are `cargo-ndk` with a minimal Gradle project, and `xbuild`.
 - V4L2 stateful decode: raw ioctls through `nix`, as in `kestrel-probe`. `v4l2r` (0.0.8, July 2026) runs bindgen against the system `videodev2.h` at build time and declares its license only as a file, so it would need a header path on NixOS and in cross builds and a `cargo-deny` clarification, for about 15 ioctls.
 
 ### Contributions
