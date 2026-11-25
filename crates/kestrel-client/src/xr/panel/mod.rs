@@ -736,7 +736,7 @@ mod tests {
         if let Some(dir) = &shots {
             std::fs::create_dir_all(dir).expect("the shots directory can be created");
         }
-        let mut headset = Headset::new(HeadsetOptions::default()).expect("an OpenXR session");
+        let mut headset = Headset::new(&HeadsetOptions::default()).expect("an OpenXR session");
         headset
             .add_panel(PanelOptions {
                 size_px: LobbyUi::size_px(),

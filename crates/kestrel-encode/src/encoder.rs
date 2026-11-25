@@ -17,6 +17,7 @@ use crate::{
     device::{Device, Queue},
     error::{Error, VkResultExt as _},
     h265::{self, BlockSizes, FrameType, Picture, Sequence},
+    limits::Limits,
 };
 
 /// How long `encode` waits for the GPU before giving up on a frame.
@@ -40,6 +41,9 @@ pub struct Config {
     pub height: u32,
     /// Frames per second, used by rate control.
     pub frame_rate: u32,
+    /// The highest frame rate [`Encoder::set_frame_rate`] may set. The stream's level is the
+    /// lowest that allows it, or the driver's highest if none does.
+    pub max_frame_rate: u32,
     /// Constant bitrate in bits per second. Clamped to the driver's maximum. It is also the
     /// most [`Encoder::set_bitrate`] allows, as the stream's level is chosen for it.
     pub bitrate: u64,
@@ -117,9 +121,8 @@ pub struct Encoder {
     idr_requested: bool,
     /// The frame the next P picture references instead of the last one.
     recover_from: Option<u64>,
-    /// The bitrate rate control was last set to on the session, or `None` before the first
-    /// frame.
-    session_bitrate: Option<u64>,
+    /// The rate control last set on the session, or `None` before the first frame.
+    session_rate: Option<Rate>,
     /// The bitrate the stream's level was chosen for.
     max_bitrate: u64,
 }
@@ -251,39 +254,36 @@ impl Encoder {
             width: config.width,
             height: config.height,
         };
-        let (min, max) = (caps.video.min_coded_extent, caps.video.max_coded_extent);
-        let coded = caps
-            .coded_extent(picture, 1 << h265::MIN_CB_LOG2)
-            .filter(|coded| {
-                coded.width >= min.width
-                    && coded.height >= min.height
-                    && coded.width <= max.width
-                    && coded.height <= max.height
-            })
-            .ok_or_else(|| {
-                Error::Unsupported(format!(
-                    "the encoder supports pictures from {}x{} to {}x{}; {}x{} is outside that \
-                     range",
-                    min.width, min.height, max.width, max.height, config.width, config.height
-                ))
-            })?;
+        let limits = Limits::from_capabilities(&caps);
+        let coded = limits.coded(config.width, config.height).ok_or_else(|| {
+            let (min, max) = (limits.min_coded, limits.max_coded);
+            Error::Unsupported(format!(
+                "the encoder supports pictures from {}x{} to {}x{}; {}x{} is outside that range",
+                min.width, min.height, max.width, max.height, config.width, config.height
+            ))
+        })?;
 
         let mut config = config;
-        if config.bitrate > caps.encode.max_bitrate {
+        if config.bitrate > limits.max_bitrate {
             warn!(
                 requested = config.bitrate,
-                max = caps.encode.max_bitrate,
+                max = limits.max_bitrate,
                 "bitrate above the driver's maximum, clamping"
             );
-            config.bitrate = caps.encode.max_bitrate;
+            config.bitrate = limits.max_bitrate;
         }
-        let level = h265::level_idc(coded, config.frame_rate, config.bitrate)
-            .filter(|level| *level <= caps.h265.max_level_idc)
+        let level = limits
+            .level_up_to(
+                coded,
+                config.frame_rate,
+                config.max_frame_rate,
+                config.bitrate,
+            )
             .ok_or_else(|| {
                 Error::Unsupported(format!(
                     "no H.265 level up to the driver's maximum ({}) allows {}x{} at {} Hz and \
                      {} bit/s",
-                    caps.h265.max_level_idc,
+                    limits.max_level_idc,
                     coded.width,
                     coded.height,
                     config.frame_rate,
@@ -333,7 +333,7 @@ impl Encoder {
             references: References::new(dpb_slots),
             idr_requested: true,
             recover_from: None,
-            session_bitrate: None,
+            session_rate: None,
             max_bitrate: config.bitrate,
         })
     }
@@ -348,6 +348,13 @@ impl Encoder {
     /// with. Rate control keeps its state, so the stream needs no IDR picture.
     pub fn set_bitrate(&mut self, bitrate: u64) {
         self.config.bitrate = bitrate.clamp(1, self.max_bitrate);
+    }
+
+    /// Sets the frame rate rate control plans for, from the next frame on, as
+    /// [`set_bitrate`](Self::set_bitrate) does. The stream's level stays the one chosen for
+    /// [`Config::max_frame_rate`].
+    pub fn set_frame_rate(&mut self, frame_rate: u32) {
+        self.config.frame_rate = frame_rate.max(1);
     }
 
     /// Makes the next frame an IDR picture.
@@ -489,7 +496,7 @@ impl Encoder {
         self.resources.submit(input.wait)?;
         // The control command that sets rate control runs once submitted, even if this frame
         // later fails.
-        self.session_bitrate = Some(self.config.bitrate);
+        self.session_rate = Some(self.rate());
         self.resources.wait_idle(FRAME_TIMEOUT)?;
         self.feedback()
     }
@@ -610,15 +617,14 @@ impl Encoder {
 
         // Begin restates the rate control in effect on the session; a control command sets a
         // new one.
-        let current_layers = self
-            .session_bitrate
-            .map(|bitrate| [self.rate_control_layer(bitrate)]);
-        let mut current_rate_control = current_layers
-            .as_ref()
-            .map(|layers| self.rate_control(layers));
+        let current_layers = self.session_rate.map(|rate| [rate_control_layer(rate)]);
+        let mut current_rate_control = self
+            .session_rate
+            .zip(current_layers.as_ref())
+            .map(|(rate, layers)| rate_control(rate, layers));
         let mut current_rate_control_h265 = rate_control_h265();
-        let new_layers = [self.rate_control_layer(self.config.bitrate)];
-        let mut new_rate_control = self.rate_control(&new_layers);
+        let new_layers = [rate_control_layer(self.rate())];
+        let mut new_rate_control = rate_control(self.rate(), &new_layers);
         let mut new_rate_control_h265 = rate_control_h265();
 
         let slice_segments = [vk::VideoEncodeH265NaluSliceSegmentInfoKHR::default()
@@ -651,8 +657,8 @@ impl Encoder {
                     .push(&mut current_rate_control_h265);
             }
             device.video_queue.cmd_begin_video_coding(cmd, &begin_info);
-            if self.session_bitrate != Some(self.config.bitrate) {
-                let flags = if self.session_bitrate.is_none() {
+            if self.session_rate != Some(self.rate()) {
+                let flags = if self.session_rate.is_none() {
                     vk::VideoCodingControlFlagsKHR::RESET
                         | vk::VideoCodingControlFlagsKHR::ENCODE_RATE_CONTROL
                 } else {
@@ -688,28 +694,12 @@ impl Encoder {
             .image_view_binding(view)
     }
 
-    fn rate_control_layer(&self, bitrate: u64) -> vk::VideoEncodeRateControlLayerInfoKHR<'static> {
-        vk::VideoEncodeRateControlLayerInfoKHR::default()
-            .average_bitrate(bitrate)
-            .max_bitrate(bitrate)
-            .frame_rate_numerator(self.config.frame_rate)
-            .frame_rate_denominator(1)
-    }
-
-    fn rate_control<'a>(
-        &self,
-        layers: &'a [vk::VideoEncodeRateControlLayerInfoKHR<'static>],
-    ) -> vk::VideoEncodeRateControlInfoKHR<'a> {
-        vk::VideoEncodeRateControlInfoKHR::default()
-            .rate_control_mode(vk::VideoEncodeRateControlModeFlagsKHR::CBR)
-            .layers(layers)
-            .virtual_buffer_size_in_ms(self.virtual_buffer_ms())
-            .initial_virtual_buffer_size_in_ms(self.virtual_buffer_ms())
-    }
-
-    /// The rate control buffer: one frame interval, rounded up to whole milliseconds.
-    fn virtual_buffer_ms(&self) -> u32 {
-        1000_u32.div_ceil(self.config.frame_rate)
+    /// The rate control the configuration asks for.
+    fn rate(&self) -> Rate {
+        Rate {
+            bitrate: self.config.bitrate,
+            frame_rate: self.config.frame_rate,
+        }
     }
 
     /// Begins the encode command buffer: query resets, the start timestamp and the layout
@@ -754,7 +744,7 @@ impl Encoder {
                     .image(resources.picture.image)
                     .subresource_range(color_range(0, 1)),
             ];
-            if self.session_bitrate.is_none() {
+            if self.session_rate.is_none() {
                 image_barriers.push(
                     vk::ImageMemoryBarrier2::default()
                         .dst_stage_mask(vk::PipelineStageFlags2::VIDEO_ENCODE_KHR)
@@ -893,6 +883,35 @@ impl Drop for Encoder {
         // SAFETY: no submission is pending.
         unsafe { self.converter.destroy(self.resources.device.device()) };
     }
+}
+
+/// What rate control is set up for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Rate {
+    bitrate: u64,
+    frame_rate: u32,
+}
+
+fn rate_control_layer(rate: Rate) -> vk::VideoEncodeRateControlLayerInfoKHR<'static> {
+    vk::VideoEncodeRateControlLayerInfoKHR::default()
+        .average_bitrate(rate.bitrate)
+        .max_bitrate(rate.bitrate)
+        .frame_rate_numerator(rate.frame_rate)
+        .frame_rate_denominator(1)
+}
+
+/// Constant bitrate with a virtual buffer of one frame interval, rounded up to whole
+/// milliseconds.
+fn rate_control<'a>(
+    rate: Rate,
+    layers: &'a [vk::VideoEncodeRateControlLayerInfoKHR<'static>],
+) -> vk::VideoEncodeRateControlInfoKHR<'a> {
+    let buffer_ms = 1000_u32.div_ceil(rate.frame_rate);
+    vk::VideoEncodeRateControlInfoKHR::default()
+        .rate_control_mode(vk::VideoEncodeRateControlModeFlagsKHR::CBR)
+        .layers(layers)
+        .virtual_buffer_size_in_ms(buffer_ms)
+        .initial_virtual_buffer_size_in_ms(buffer_ms)
 }
 
 /// No reference pattern flag: those require a regular GOP, and IDRs come on request.

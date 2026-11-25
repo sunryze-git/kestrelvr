@@ -4,7 +4,7 @@
 use std::mem;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::num::NonZeroI64;
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, RangeInclusive};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
@@ -14,10 +14,11 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::builder::BoolishValueParser;
 use clap::{ArgAction, Parser, ValueEnum};
+use kestrel_encode::Limits;
 use kestrel_proto::control::{
     AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, Hello, Settings, TrackingSet,
 };
-use kestrel_proto::feedback::{FeedbackRecord, FrameTimes};
+use kestrel_proto::feedback::{FeedbackRecord, FrameTimes, frame_rate};
 use kestrel_proto::input::{Haptics, InputRecord};
 use kestrel_proto::{DEFAULT_PORT, ViewSize};
 use kestrel_session_link::{FromSession, Headset, SessionLink, SharedServer, StreamSettings};
@@ -39,7 +40,18 @@ const DEFAULT_EYE_SIZE: ViewSize = ViewSize {
     height: 1920,
 };
 
-const REFRESH_MILLIHERTZ: u32 = 90_000;
+/// Display rate when the headset names neither the rate it displays at
+/// nor a single rate it offers.
+const DEFAULT_REFRESH_MILLIHERTZ: u32 = 90_000;
+
+/// The highest display rate the Steam Frame lists (frame.md). The stream's
+/// H.265 level allows it, so the stream keeps to its level when the display
+/// rate rises mid-stream.
+const LEVEL_FRAME_RATE: u32 = 144;
+
+/// Display rates a headset may name: those of the display periods its
+/// display timing records may hold (protocol.md section 7).
+const REFRESH_RANGE_MILLIHERTZ: RangeInclusive<u32> = 10_000..=1_000_000;
 
 /// Longest headset name Monado's system and device names hold, in bytes,
 /// leaving room for the terminating NUL.
@@ -123,7 +135,8 @@ enum RateMode {
     Fixed,
 }
 
-/// Command line settings the stream uses.
+/// What the stream is set up with: the command line's settings and what
+/// the GPU's encoder takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamOptions {
     /// See `--pad-frames`.
@@ -133,6 +146,9 @@ pub struct StreamOptions {
     pub bitrate_mode: BitrateMode,
     /// See `--microphone`.
     pub microphone: bool,
+    /// The sizes the encoder takes, which hold the eye size the headset
+    /// asks for. `None` holds it to nothing.
+    pub encoder_limits: Option<Limits>,
 }
 
 impl Default for StreamOptions {
@@ -142,6 +158,7 @@ impl Default for StreamOptions {
             bitrate_bps: u64::from(BITRATE_MBPS) * 1_000_000,
             bitrate_mode: BitrateMode::Adaptive,
             microphone: false,
+            encoder_limits: None,
         }
     }
 }
@@ -178,6 +195,7 @@ pub fn bind(audio: AudioSet) -> Result<(Listening, StreamOptions)> {
                 RateMode::Fixed => BitrateMode::Fixed,
             },
             microphone: args.microphone,
+            encoder_limits: None,
         },
     ))
 }
@@ -325,7 +343,13 @@ impl Stream {
         report(link.as_deref(), &FromSession::Waiting);
         let incoming =
             accept_headset(&server, cancel)?.context("stopped while waiting for a headset")?;
-        let config = stream_config(incoming.hello());
+        let config = stream_config(incoming.hello(), |width, height, frame_rate| {
+            options
+                .encoder_limits
+                .map_or(Some((width, height)), |limits| {
+                    limits.largest(width, height, frame_rate, options.bitrate_bps)
+                })
+        });
         let identity = headset_identity(incoming.hello());
         let microphone = wants_microphone(link.as_deref(), options);
         let (session, events) =
@@ -368,20 +392,23 @@ impl Stream {
         self.state.identity.clone()
     }
 
-    /// Encoder settings for each eye, at the most bitrate.
+    /// Encoder settings for each eye, at the most bitrate and the rate the
+    /// stream started at.
     pub fn encoder_config(&self) -> kestrel_encode::Config {
+        let frame_rate = frame_rate(self.state.config.refresh_millihertz);
         kestrel_encode::Config {
             width: self.state.config.eye_width,
             height: self.state.config.eye_height,
-            frame_rate: self.state.config.refresh_millihertz.div_ceil(1000),
+            frame_rate,
+            max_frame_rate: frame_rate.max(LEVEL_FRAME_RATE),
             bitrate: self.state.options.bitrate_bps,
         }
     }
 
     /// The size every frame is padded to with `--pad-frames`: the share of
-    /// one frame of `bitrate`, the encoder's bitrate now.
-    pub fn padded_frame_size(&self, bitrate: u64) -> Option<usize> {
-        let frame_rate = u64::from(self.encoder_config().frame_rate.max(1));
+    /// one frame of `bitrate` at `frame_rate`, the encoder's settings now.
+    pub fn padded_frame_size(&self, bitrate: u64, frame_rate: u32) -> Option<usize> {
+        let frame_rate = u64::from(frame_rate.max(1));
         self.state
             .options
             .pad_frames
@@ -456,9 +483,17 @@ impl StreamState {
             return Ok(None);
         };
         let microphone = wants_microphone(self.link.as_deref(), self.options);
+        let refresh_millihertz = hello_refresh_millihertz(incoming.hello())
+            .or(self.session().settings().refresh_millihertz)
+            .unwrap_or(self.config.refresh_millihertz);
+        frame_pacer().set_stream_rate(refresh_millihertz);
+        let config = StreamConfig {
+            refresh_millihertz,
+            ..self.config
+        };
         let (session, events) = start_streaming(
             incoming,
-            &self.config,
+            &config,
             self.options,
             microphone,
             self.link.as_deref(),
@@ -484,6 +519,28 @@ impl StreamState {
                 );
             }
             Err(error) => warn!("cannot answer the headset's settings request: {error}"),
+        }
+    }
+
+    /// Streams at the headset's new display rate: the encoders and the
+    /// transport take it from the session's settings, and the headset and
+    /// kestrel-server are told.
+    fn follow_display_rate(&self, refresh_millihertz: u32) {
+        info!(
+            "the headset's display refreshes at {} Hz; streaming at that rate",
+            f64::from(refresh_millihertz) / 1000.0
+        );
+        let session = self.session();
+        let sent = session.send_settings(Settings {
+            refresh_millihertz: Some(refresh_millihertz),
+            ..Settings::default()
+        });
+        match sent {
+            Ok(()) => report(
+                self.link.as_deref(),
+                &FromSession::Settings(StreamSettings::from_settings(&session.settings())),
+            ),
+            Err(error) => warn!("cannot change the stream's refresh rate: {error}"),
         }
     }
 
@@ -595,19 +652,50 @@ fn report(link: Option<&SessionLink>, message: &FromSession) {
     }
 }
 
+/// The rate the headset's display refreshes at, as `hello` names it
+/// (protocol.md section 4.9): the rate it displays at now, or else the only
+/// rate it offers.
+fn hello_refresh_millihertz(hello: &Hello) -> Option<u32> {
+    let plausible = |millihertz: &u32| REFRESH_RANGE_MILLIHERTZ.contains(millihertz);
+    let only_offered = match hello.refresh_rates_millihertz.as_slice() {
+        [only] => Some(*only),
+        _ => None,
+    };
+    hello
+        .display_refresh_millihertz
+        .filter(plausible)
+        .or(only_offered.filter(plausible))
+}
+
 /// The headset's eye size, rounded down to even sizes for the encoder, at
-/// 90 Hz.
-fn stream_config(hello: &Hello) -> StreamConfig {
+/// the headset's display rate. `largest` gives the largest size the encoder
+/// takes within a width and height at a frame rate, which the eye size is
+/// lowered to.
+fn stream_config(
+    hello: &Hello,
+    largest: impl FnOnce(u32, u32, u32) -> Option<(u32, u32)>,
+) -> StreamConfig {
     let reported = hello.view_size;
     let size = if reported.width == 0 || reported.height == 0 {
         DEFAULT_EYE_SIZE
     } else {
         reported
     };
+    let asked = (u32::from(size.width & !1), u32::from(size.height & !1));
+    let refresh_millihertz = hello_refresh_millihertz(hello).unwrap_or(DEFAULT_REFRESH_MILLIHERTZ);
+    let rate = frame_rate(refresh_millihertz);
+    let (eye_width, eye_height) = largest(asked.0, asked.1, rate).unwrap_or(asked);
+    if (eye_width, eye_height) != asked {
+        warn!(
+            "the encoder takes at most {eye_width}x{eye_height} per eye at {rate} Hz; streaming \
+             that instead of the {}x{} the headset asked for",
+            asked.0, asked.1
+        );
+    }
     StreamConfig {
-        eye_width: u32::from(size.width & !1),
-        eye_height: u32::from(size.height & !1),
-        refresh_millihertz: REFRESH_MILLIHERTZ,
+        eye_width,
+        eye_height,
+        refresh_millihertz,
     }
 }
 
@@ -740,7 +828,7 @@ fn handle_event(event: &ServerEvent, state: &StreamState) {
         ServerEvent::Feedback(FeedbackRecord::DisplayTiming(timing)) => {
             if let Some(clock) = clock() {
                 let server_ns = |xr_time| clock.to_server_ns(xr_time).cast_signed();
-                frame_pacer().set_headset_timing(
+                let changed = frame_pacer().set_headset_timing(
                     HeadsetTiming {
                         display_ns: server_ns(timing.predicted_display_time),
                         period_ns: timing.predicted_display_period_ns,
@@ -748,6 +836,9 @@ fn handle_event(event: &ServerEvent, state: &StreamState) {
                     },
                     monotonic_ns().cast_signed(),
                 );
+                if let Some(refresh_millihertz) = changed {
+                    state.follow_display_rate(refresh_millihertz);
+                }
             }
         }
         ServerEvent::Feedback(
@@ -843,6 +934,7 @@ mod tests {
 
     use kestrel_netsim::{TcpProxy, UdpProxy};
     use kestrel_proto::control::{ProtocolVersion, Thousandths};
+    use kestrel_proto::feedback::DisplayTiming;
     use kestrel_proto::frame::{FrameFlags, FrameMetadata};
     use kestrel_proto::input::{Buttons, ControllerInput, ControllerPose};
     use kestrel_proto::{Fov, Hand, Pose, PoseFlags, Velocity};
@@ -1340,12 +1432,13 @@ mod tests {
             view_size: ViewSize { width, height },
             refresh_rates_millihertz: vec![72_000, 90_000],
             vendor_id: None,
+            display_refresh_millihertz: None,
         }
     }
 
     #[test]
     fn stream_follows_the_headset_eye_size_rounded_to_even() {
-        let config = stream_config(&hello(2161, 2160));
+        let config = stream_config(&hello(2161, 2160), |width, height, _| Some((width, height)));
         assert_eq!(
             config,
             StreamConfig {
@@ -1403,8 +1496,117 @@ mod tests {
     }
 
     #[test]
+    fn the_stream_runs_at_the_display_rate_the_headset_names() {
+        let rate = |display: Option<u32>, offered: &[u32]| {
+            stream_config(
+                &Hello {
+                    display_refresh_millihertz: display,
+                    refresh_rates_millihertz: offered.to_vec(),
+                    ..hello(2160, 2160)
+                },
+                |width, height, _| Some((width, height)),
+            )
+            .refresh_millihertz
+        };
+        assert_eq!(rate(Some(120_000), &[72_000, 90_000]), 120_000);
+        assert_eq!(rate(Some(120_000), &[]), 120_000);
+        // A headset of protocol 1.4 or older names no current rate.
+        assert_eq!(rate(None, &[120_000]), 120_000);
+        assert_eq!(rate(None, &[72_000, 90_000, 120_000]), 90_000);
+        assert_eq!(rate(None, &[]), 90_000);
+        assert_eq!(rate(Some(0), &[72_000]), 72_000);
+        assert_eq!(rate(Some(5_000_000), &[]), 90_000);
+        assert_eq!(rate(None, &[0]), 90_000);
+    }
+
+    #[test]
+    fn the_stream_follows_the_headsets_display_rate() {
+        let keys = paired_keys();
+        let server =
+            Server::bind(server_config(loopback(), keys.server.clone())).expect("server binds");
+        let mut config = client_config(server.local_addr(), &keys);
+        config.display_refresh_millihertz = Some(120_000);
+        let (client, receivers) = Client::connect(config).expect("client starts");
+        let (daemon, session_end) = UnixStream::pair().expect("socket pair");
+        let listening = Listening {
+            server: Arc::new(Mutex::new(server)),
+            link: Some(SessionLink::new(session_end)),
+        };
+        let stream = Stream::start(
+            listening,
+            StreamOptions::default(),
+            &AtomicBool::new(false),
+            || {},
+        )
+        .expect("stream starts");
+        frame_pacer().set_stream_rate(stream.config().refresh_millihertz);
+        wait_for_connected(&receivers);
+        assert_eq!(stream.config().refresh_millihertz, 120_000);
+        assert_eq!(stream.encoder_config().frame_rate, 120);
+        assert_eq!(stream.encoder_config().max_frame_rate, 144);
+        wait_until("a clock sync", || stream.session().clock_offset().is_some());
+
+        // The user switched the headset to 90 Hz.
+        let clock = XrClock::monotonic();
+        let deadline = Instant::now() + TIMEOUT;
+        let answer = loop {
+            let now = clock.now();
+            client
+                .send_display_timing(DisplayTiming {
+                    predicted_display_time: now,
+                    predicted_display_period_ns: 11_111_111,
+                    latch_time: now,
+                })
+                .expect("display timing sent");
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "the stream kept its rate");
+            match receivers.events.recv_timeout(Duration::from_millis(10)) {
+                Ok(ClientEvent::Settings(settings)) => break settings,
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                Err(error) => panic!("client stopped: {error}"),
+            }
+        };
+        assert_eq!(answer.refresh_millihertz, Some(90_000));
+        assert_eq!(stream.session().settings().refresh_millihertz, Some(90_000));
+        assert_eq!(
+            frame_pacer()
+                .predict(monotonic_ns().cast_signed())
+                .refresh_millihertz,
+            90_000
+        );
+
+        let reports = BufReader::new(daemon).lines().map(|line| {
+            kestrel_session_link::decode::<FromSession>(&line.expect("readable"))
+                .expect("a message")
+        });
+        let rates: Vec<u32> = reports
+            .filter_map(|message| match message {
+                FromSession::Settings(settings) => Some(settings.refresh_millihertz),
+                _ => None,
+            })
+            .take(2)
+            .collect();
+        assert_eq!(rates, [120_000, 90_000]);
+    }
+
+    #[test]
+    fn the_eye_size_is_lowered_to_what_the_encoder_takes() {
+        let mut asked = None;
+        let config = stream_config(&hello(4320, 4320), |width, height, frame_rate| {
+            asked = Some((width, height, frame_rate));
+            Some((4206, 4206))
+        });
+        assert_eq!(asked, Some((4320, 4320, 90)));
+        assert_eq!((config.eye_width, config.eye_height), (4206, 4206));
+        // A size the encoder cannot take at all is left for the encoder to
+        // refuse with its reason.
+        let config = stream_config(&hello(4320, 4320), |_, _, _| None);
+        assert_eq!((config.eye_width, config.eye_height), (4320, 4320));
+    }
+
+    #[test]
     fn missing_eye_size_falls_back_to_quest_2() {
-        let config = stream_config(&hello(0, 1920));
+        let config = stream_config(&hello(0, 1920), |width, height, _| Some((width, height)));
         assert_eq!((config.eye_width, config.eye_height), (1832, 1920));
     }
 }

@@ -1,5 +1,6 @@
 use std::{ffi::c_void, ptr};
 
+use ash::khr;
 use ash::vk::{self, TaggedStructure as _, native};
 
 use crate::{
@@ -70,31 +71,11 @@ impl Capabilities {
         encode_family_index: u32,
         profile: &Profile,
     ) -> Result<Self, Error> {
-        // The chain is linked through raw pointers so the results keep no borrow and can be
-        // stored; the links are cleared once the call returns.
-        let mut h265 = vk::VideoEncodeH265CapabilitiesKHR::default();
-        let mut encode = vk::VideoEncodeCapabilitiesKHR::default();
-        let mut video = vk::VideoCapabilitiesKHR::default();
-        encode.p_next = ptr::from_mut(&mut h265).cast::<c_void>();
-        video.p_next = ptr::from_mut(&mut encode).cast::<c_void>();
-        // SAFETY: the profile is valid and the output chain points to live structures.
-        let result = unsafe {
-            device
-                .video_queue_instance
-                .get_physical_device_video_capabilities(
-                    device.physical_device(),
-                    profile.info(),
-                    &mut video,
-                )
-        };
-        video.p_next = ptr::null_mut();
-        encode.p_next = ptr::null_mut();
-        result.map_err(|result| {
-            Error::Unsupported(format!(
-                "the GPU cannot encode H.265 Main 8-bit 4:2:0 \
-                 (vkGetPhysicalDeviceVideoCapabilitiesKHR returned {result})"
-            ))
-        })?;
+        let (video, encode, h265) = video_capabilities(
+            &device.video_queue_instance,
+            device.physical_device(),
+            profile,
+        )?;
 
         let input_formats: Vec<_> =
             video_format_properties(device, profile, vk::ImageUsageFlags::VIDEO_ENCODE_SRC_KHR)?
@@ -170,25 +151,45 @@ impl Capabilities {
         }
         Ok(())
     }
+}
 
-    /// Coded size for a picture: the picture rounded up to the access granularities and to the
-    /// minimum coding block. `None` if rounding up overflows.
-    pub(crate) fn coded_extent(
-        &self,
-        extent: vk::Extent2D,
-        min_cb_size: u32,
-    ) -> Option<vk::Extent2D> {
-        let width_alignment = min_cb_size
-            .max(self.video.picture_access_granularity.width)
-            .max(self.encode.encode_input_picture_granularity.width);
-        let height_alignment = min_cb_size
-            .max(self.video.picture_access_granularity.height)
-            .max(self.encode.encode_input_picture_granularity.height);
-        Some(vk::Extent2D {
-            width: extent.width.checked_next_multiple_of(width_alignment)?,
-            height: extent.height.checked_next_multiple_of(height_alignment)?,
-        })
-    }
+/// The video, encode and H.265 capabilities of `physical_device` for `profile`.
+pub(crate) fn video_capabilities(
+    video_queue: &khr::video_queue::Instance,
+    physical_device: vk::PhysicalDevice,
+    profile: &Profile,
+) -> Result<
+    (
+        vk::VideoCapabilitiesKHR<'static>,
+        vk::VideoEncodeCapabilitiesKHR<'static>,
+        vk::VideoEncodeH265CapabilitiesKHR<'static>,
+    ),
+    Error,
+> {
+    // The chain is linked through raw pointers so the results keep no borrow and can be
+    // stored; the links are cleared once the call returns.
+    let mut h265 = vk::VideoEncodeH265CapabilitiesKHR::default();
+    let mut encode = vk::VideoEncodeCapabilitiesKHR::default();
+    let mut video = vk::VideoCapabilitiesKHR::default();
+    encode.p_next = ptr::from_mut(&mut h265).cast::<c_void>();
+    video.p_next = ptr::from_mut(&mut encode).cast::<c_void>();
+    // SAFETY: the profile is valid and the output chain points to live structures.
+    let result = unsafe {
+        video_queue.get_physical_device_video_capabilities(
+            physical_device,
+            profile.info(),
+            &mut video,
+        )
+    };
+    video.p_next = ptr::null_mut();
+    encode.p_next = ptr::null_mut();
+    result.map_err(|result| {
+        Error::Unsupported(format!(
+            "the GPU cannot encode H.265 Main 8-bit 4:2:0 \
+             (vkGetPhysicalDeviceVideoCapabilitiesKHR returned {result})"
+        ))
+    })?;
+    Ok((video, encode, h265))
 }
 
 fn video_format_properties(

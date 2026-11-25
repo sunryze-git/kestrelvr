@@ -5,6 +5,7 @@ use kestrel_proto::control::{BitrateMode, Settings};
 
 use super::super::kit::{ACCENT_TEXT, ButtonKind, Kit, LINE, PANEL, ROW, SURFACE, TEXT_2, Text};
 use super::super::model::{Connection, Lobby, Page};
+use super::settings::hertz;
 
 pub(super) fn menu(kit: &mut Kit<'_>, lobby: &mut Lobby) {
     let Connection::Streaming { pc, info } = lobby.connection().clone() else {
@@ -82,16 +83,15 @@ pub(super) fn menu(kit: &mut Kit<'_>, lobby: &mut Lobby) {
     }
 }
 
-/// The three boxes with the stream's latency, refresh rate and bitrate.
+/// The three boxes with the stream's latency, the display's measured
+/// refresh rate and the bitrate.
 fn stats(kit: &Kit<'_>, lobby: &Lobby, settings: &Settings, menu: Rect) {
     let none = || "\u{2013}".to_owned();
     let latency = lobby
         .stats()
         .latency
         .map_or_else(none, |latency| format!("{} ms", latency.as_millis()));
-    let refresh = settings
-        .refresh_millihertz
-        .map_or_else(none, |rate| format!("{} Hz", (rate + 500) / 1000));
+    let refresh = lobby.display_refresh_millihertz().map_or_else(none, hertz);
     let bitrate = settings
         .bitrate_bps
         .map_or_else(none, |bps| format!("{} Mbit/s", bps / 1_000_000));

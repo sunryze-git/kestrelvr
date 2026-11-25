@@ -23,6 +23,7 @@ use kestrel_encode::{Device, Encoder, FrameType};
 use kestrel_proto::control::{
     AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, Settings, TrackingSet,
 };
+use kestrel_proto::feedback;
 use kestrel_proto::frame::{FrameFlags, FrameMetadata};
 use kestrel_proto::input::{Haptics, InputRecord};
 use kestrel_proto::{Fov, Hand, Pose, ViewSize};
@@ -231,10 +232,12 @@ impl TestServer {
             microphone: None,
             ..Default::default()
         })?;
+        let frame_rate = feedback::frame_rate(config.refresh_millihertz);
         let encoder_config = kestrel_encode::Config {
             width: config.width,
             height: config.height,
-            frame_rate: config.refresh_millihertz.div_ceil(1000),
+            frame_rate,
+            max_frame_rate: frame_rate,
             bitrate: config.bitrate_bps,
         };
         let queues = self.device.encode_queues().len();

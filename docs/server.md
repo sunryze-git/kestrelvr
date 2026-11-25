@@ -85,7 +85,7 @@ Each side writes one JSON object per line. The daemon's first message is always 
 | Session | `streaming` | `headset` with `name`, `address`, `public_key` | A headset authenticated and the session streams to it |
 | Session | `link-lost`, `link-up` | | The headset's link was lost or resumed |
 | Session | `telemetry` | The fields of `kestrel_session_link::Telemetry` | The stream's statistics over the last second, sent about once a second while a headset streams or its link is lost |
-| Session | `settings` | The fields of `kestrel_session_link::StreamSettings` | The settings the stream runs with, sent when a headset starts streaming and after each change the headset asks for |
+| Session | `settings` | The fields of `kestrel_session_link::StreamSettings` | The settings the stream runs with, sent when a headset starts streaming, after each change the headset asks for, and when the headset's display rate changes |
 
 The session writes with `MSG_NOSIGNAL`, because the C++ `main` of `kestrel-session` does not ignore SIGPIPE. If the daemon closes the link, the session turns pairing off and keeps streaming.
 
@@ -186,7 +186,7 @@ The stages are those of the session's log, with both eyes' encodes as one: `comm
 
 ### Stream settings
 
-The session starts each stream with its own settings ([session.md](session.md#running)), and a headset can change some of them during the stream ([session.md](session.md#settings-from-the-headset)). The session sends the daemon the settings in effect at the start and after each change, and the daemon sets `StreamSettings` to them. The daemon's own settings do not change.
+The session starts each stream with its own settings ([session.md](session.md#running)), a headset can change some of them during the stream ([session.md](session.md#settings-from-the-headset)), and the refresh rate follows the headset's display ([session.md](session.md#display-rate)). The session sends the daemon the settings in effect at the start and after each change, and the daemon sets `StreamSettings` to them. The daemon's own settings do not change.
 
 | Key | Value |
 |---|---|

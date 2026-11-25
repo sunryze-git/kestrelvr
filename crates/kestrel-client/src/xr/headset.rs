@@ -13,13 +13,17 @@ use super::panel::{Panel, PanelOptions};
 use super::renderer::{Renderer, TARGET_FORMATS, Target, color_range};
 use super::sink::{EyeSwapchain, SinkParts, VIEW_CONFIGURATION, XrSink};
 use super::{Call as _, Error};
+use crate::display::EyeBase;
 
 /// How the headset is set up.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct HeadsetOptions {
     /// Create swapchains the GPU can copy from, so that
     /// [`XrSink::capture_next_frame`] works.
     pub capture: bool,
+    /// The native size per eye of the displays the platform can read, from
+    /// a [`PanelSource`](crate::display::PanelSource).
+    pub panels: Vec<ViewSize>,
 }
 
 /// An OpenXR session on the headset, split into the frame sink and the pose
@@ -28,9 +32,10 @@ pub struct Headset {
     pub sink: XrSink,
     pub poses: XrPoses,
     instance: xr::Instance,
+    runtime_name: String,
     system_name: String,
     vendor_id: u32,
-    view_size: ViewSize,
+    eye_base: EyeBase,
     refresh_rates_millihertz: Vec<u32>,
     /// Declared last: the session and everything drawn with the device must
     /// be gone before the device is destroyed.
@@ -48,8 +53,12 @@ impl Headset {
     /// Fails if the loader cannot be loaded, the runtime lacks
     /// `XR_KHR_vulkan_enable2` or `XR_KHR_convert_timespec_time`, there is no
     /// stereo headset, or the GPU lacks what the renderer needs.
-    pub fn new(options: HeadsetOptions) -> Result<Self, Error> {
+    pub fn new(options: &HeadsetOptions) -> Result<Self, Error> {
         let instance = create_instance()?;
+        let runtime_name = instance
+            .properties()
+            .call("xrGetInstanceProperties")?
+            .runtime_name;
         let system = instance
             .system(xr::FormFactor::HEAD_MOUNTED_DISPLAY)
             .call("xrGetSystem")?;
@@ -61,7 +70,20 @@ impl Headset {
             properties.system_name,
             properties.vendor_id
         );
-        let view_sizes = recommended_view_sizes(&instance, system)?;
+        let views = view_sizes(&instance, system)?;
+        let eye_base = EyeBase::choose(&options.panels, views.recommended);
+        tracing::info!(
+            "eye size base {}x{} ({:?}); the runtime recommends {}x{}",
+            eye_base.size.width,
+            eye_base.size.height,
+            eye_base.source,
+            views.recommended.width,
+            views.recommended.height
+        );
+        let swapchain_size = (
+            u32::from(eye_base.size.width).min(views.max.0),
+            u32::from(eye_base.size.height).min(views.max.1),
+        );
         let blend_modes = blend_modes(&instance, system)?;
 
         let gpu = Gpu::through_openxr(&instance, system)?;
@@ -77,8 +99,8 @@ impl Headset {
             usage |= xr::SwapchainUsageFlags::TRANSFER_SRC;
         }
         let swapchains = [
-            create_swapchain(&gpu, &session, format, usage, view_sizes[0])?,
-            create_swapchain(&gpu, &session, format, usage, view_sizes[1])?,
+            create_swapchain(&gpu, &session, format, usage, swapchain_size)?,
+            create_swapchain(&gpu, &session, format, usage, swapchain_size)?,
         ];
         let renderer = Renderer::new(&gpu, format)?;
         let refresh_rates = if instance.exts().fb_display_refresh_rate.is_some() {
@@ -88,6 +110,7 @@ impl Headset {
         } else {
             Vec::new()
         };
+        tracing::info!("OpenXR display refresh rates {refresh_rates:?} Hz");
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
@@ -115,20 +138,16 @@ impl Headset {
             blend_modes,
             swapchains,
             renderer,
-            refresh_rates,
             capture: options.capture,
         });
-        let (width, height) = view_sizes[0];
         Ok(Self {
             sink,
             poses,
             instance,
+            runtime_name,
             system_name: properties.system_name,
             vendor_id: properties.vendor_id,
-            view_size: ViewSize {
-                width: u16::try_from(width).unwrap_or(u16::MAX),
-                height: u16::try_from(height).unwrap_or(u16::MAX),
-            },
+            eye_base,
             refresh_rates_millihertz,
             _gpu: gpu,
         })
@@ -139,6 +158,12 @@ impl Headset {
     pub fn clock(&self) -> XrClock {
         let instance = self.instance.clone();
         XrClock::new(move || super::now(&instance))
+    }
+
+    /// The OpenXR runtime's name.
+    #[must_use]
+    pub fn runtime_name(&self) -> &str {
+        &self.runtime_name
     }
 
     /// The headset's name as the runtime reports it.
@@ -153,10 +178,12 @@ impl Headset {
         self.vendor_id
     }
 
-    /// The runtime's recommended render size per eye, for the server.
+    /// The eye size the stream is a share of: the panel's native size, or
+    /// else the runtime's recommended size. The eye swapchains have this
+    /// size, within the runtime's largest.
     #[must_use]
-    pub fn view_size(&self) -> ViewSize {
-        self.view_size
+    pub fn eye_base(&self) -> EyeBase {
+        self.eye_base
     }
 
     /// The display refresh rates the runtime reports, in millihertz. Empty
@@ -214,7 +241,7 @@ impl std::fmt::Debug for Headset {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Headset")
             .field("sink", &self.sink)
-            .field("view_size", &self.view_size)
+            .field("eye_base", &self.eye_base)
             .finish_non_exhaustive()
     }
 }
@@ -273,11 +300,15 @@ fn create_instance() -> Result<xr::Instance, Error> {
     Ok(instance)
 }
 
-/// The recommended image size of the left and right view.
-fn recommended_view_sizes(
-    instance: &xr::Instance,
-    system: xr::SystemId,
-) -> Result<[(u32, u32); 2], Error> {
+/// The image sizes the runtime gives for the views.
+struct ViewSizes {
+    /// The left view's recommended size.
+    recommended: ViewSize,
+    /// The largest width and height both views allow.
+    max: (u32, u32),
+}
+
+fn view_sizes(instance: &xr::Instance, system: xr::SystemId) -> Result<ViewSizes, Error> {
     let views = instance
         .enumerate_view_configuration_views(system, VIEW_CONFIGURATION)
         .call("xrEnumerateViewConfigurationViews")?;
@@ -287,12 +318,16 @@ fn recommended_view_sizes(
             views.len()
         )));
     };
-    Ok([left, right].map(|view| {
-        (
-            view.recommended_image_rect_width,
-            view.recommended_image_rect_height,
-        )
-    }))
+    Ok(ViewSizes {
+        recommended: ViewSize {
+            width: u16::try_from(left.recommended_image_rect_width).unwrap_or(u16::MAX),
+            height: u16::try_from(left.recommended_image_rect_height).unwrap_or(u16::MAX),
+        },
+        max: (
+            left.max_image_rect_width.min(right.max_image_rect_width),
+            left.max_image_rect_height.min(right.max_image_rect_height),
+        ),
+    })
 }
 
 /// The environment blend modes of the view configuration, at least one.

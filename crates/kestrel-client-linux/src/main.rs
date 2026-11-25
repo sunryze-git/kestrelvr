@@ -160,6 +160,11 @@ const QUEST_2_EYE_SIZE: ViewSize = ViewSize {
     height: 1920,
 };
 
+/// The refresh rates a desktop client offers, in millihertz, and the one
+/// it uses unless the saved settings choose another.
+const DESKTOP_REFRESH_RATES: [u32; 3] = [72_000, 90_000, 120_000];
+const DESKTOP_REFRESH_MILLIHERTZ: u32 = 90_000;
+
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
@@ -204,7 +209,15 @@ fn main() -> anyhow::Result<()> {
         },
         &choices,
         QUEST_2_EYE_SIZE,
-        vec![72_000, 90_000, 120_000],
+        DESKTOP_REFRESH_RATES.to_vec(),
+    );
+    // The desktop sinks tick at the rate the server answers, which a
+    // server of protocol 1.5 takes from this.
+    config.display_refresh_millihertz = Some(
+        choices
+            .refresh_millihertz
+            .filter(|rate| DESKTOP_REFRESH_RATES.contains(rate))
+            .unwrap_or(DESKTOP_REFRESH_MILLIHERTZ),
     );
     config.device_name = Some("Desktop client".into());
     config.clock = clock.clone();

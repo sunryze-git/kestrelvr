@@ -25,7 +25,8 @@ use nix::unistd::Pid;
 use crate::report::{self, RunResult, Setup};
 use crate::{run, target_dir, workspace_root};
 
-/// The stream's refresh rate. `kestrel-session` streams at 90 Hz.
+/// The stream's refresh rate: the headless client names 90 Hz, and
+/// `kestrel-session` streams at the rate the client names.
 const REFRESH_HZ: u32 = 90;
 
 /// Time for the server, the client and the app to start, on top of the
