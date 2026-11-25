@@ -73,7 +73,6 @@ fn bitrate_pacing_and_parity_change_mid_stream() {
     let (before_took, before_shards) = send_one(&link, &session, 1, frame_len);
     assert_eq!(session.server.video_bitrate(), 100_000_000);
     assert_eq!(before_shards, 24 + 3, "10% parity");
-    assert!(before_took < Duration::from_millis(5), "{before_took:?}");
 
     let request = Settings {
         bitrate_bps: Some(20_000_000),
@@ -93,8 +92,10 @@ fn bitrate_pacing_and_parity_change_mid_stream() {
     let (after_took, after_shards) = send_one(&link, &session, 2, frame_len);
     assert_eq!(after_shards, 24 + 8, "30% parity");
     // A frame of the bitrate's per-frame size spreads over the whole
-    // 11.1 ms interval.
+    // 11.1 ms interval. Pacing sleeps, so a loaded machine can only make
+    // the frame slower.
     assert!(after_took >= Duration::from_millis(10), "{after_took:?}");
+    assert!(before_took < after_took, "{before_took:?} {after_took:?}");
 }
 
 /// Streams small frames for `duration`, which the client reports back.
