@@ -92,6 +92,10 @@ nix develop --command cargo nextest run -p kestrel-encode --run-ignored only --n
 
 Each encoding test encodes moving content, checks the frame types and Annex B framing, decodes the stream with `ffmpeg` and `ffprobe` (frame count, size, profile, colour range), and compares every decoded frame with a CPU BT.709 conversion of the source using ffmpeg's `psnr` filter. Replacing the shader's BT.709 luma weights with BT.601 ones drops the mean PSNR to 29.5 dB, and limited range luma drops it to 34.0 dB; both fail the 40 dB threshold. The Vulkan validation layers (1.4.363) report no errors on these tests. Without the quality level in the session parameters, they report `VUID-vkCmdEncodeVideoKHR-None-08318` for the frames encoded at level 3.
 
+## Picture quality
+
+`crates/kestrel-encode/examples/quality.rs` encodes a lossless clip with the encoder as the session does: upload, conversion to NV12 and Vulkan Video encode. It records each frame's size and GPU times, decodes the stream with ffmpeg and scores every frame with libvmaf against the clip converted to YUV 4:2:0 the way the conversion shader does it, with the same function the GPU tests use. The scores then measure compression alone. Its documentation comment lists the options and outputs. The dev shell's ffmpeg has no libvmaf, so it runs with nixpkgs' `ffmpeg-full`.
+
 ## Not implemented
 
 - GPUs whose drivers do not allow storage writes to the encode input picture need an intermediate image and a plane copy. WiVRn's code takes that path on NVIDIA. `Encoder::new` returns `Error::Unsupported` when the image format query rejects storage use; this is untested on other drivers.

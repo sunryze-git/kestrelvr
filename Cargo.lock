@@ -2058,9 +2058,13 @@ dependencies = [
 name = "kestrel-encode"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
  "ash",
+ "clap",
+ "serde_json",
  "thiserror 2.0.21",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
