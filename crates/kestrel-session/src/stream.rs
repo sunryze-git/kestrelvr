@@ -49,6 +49,11 @@ const DEFAULT_EYE_SIZE: ViewSize = ViewSize {
 /// nor a single rate it offers.
 const DEFAULT_REFRESH_MILLIHERTZ: u32 = 90_000;
 
+/// The highest display rate the Steam Frame lists (frame.md). The stream's
+/// H.265 level allows it, so the stream keeps to its level when the display
+/// rate rises mid-stream.
+const LEVEL_FRAME_RATE: u32 = 144;
+
 /// Display rates a headset may name: those of the display periods its
 /// display timing records may hold (protocol.md section 7).
 const REFRESH_RANGE_MILLIHERTZ: RangeInclusive<u32> = 10_000..=1_000_000;
@@ -395,10 +400,12 @@ impl Stream {
     /// Encoder settings for each eye, at the most bitrate and the rate the
     /// stream started at.
     pub fn encoder_config(&self) -> kestrel_encode::Config {
+        let frame_rate = frame_rate(self.state.config.refresh_millihertz);
         kestrel_encode::Config {
             width: self.state.config.eye_width,
             height: self.state.config.eye_height,
-            frame_rate: frame_rate(self.state.config.refresh_millihertz),
+            frame_rate,
+            max_frame_rate: frame_rate.max(LEVEL_FRAME_RATE),
             bitrate: self.state.options.bitrate_bps,
         }
     }
@@ -1549,6 +1556,7 @@ mod tests {
         wait_for_connected(&receivers);
         assert_eq!(stream.config().refresh_millihertz, 120_000);
         assert_eq!(stream.encoder_config().frame_rate, 120);
+        assert_eq!(stream.encoder_config().max_frame_rate, 144);
         wait_until("a clock sync", || stream.session().clock_offset().is_some());
 
         // The user switched the headset to 90 Hz.

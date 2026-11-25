@@ -93,6 +93,23 @@ impl Limits {
             .filter(|level| *level <= self.max_level_idc)
     }
 
+    /// The level for `coded` at `bitrate` and frame rates from `frame_rate` up to
+    /// `max_frame_rate`: the lowest that allows `max_frame_rate`, or else the driver's highest if
+    /// that allows `frame_rate`.
+    pub(crate) fn level_up_to(
+        &self,
+        coded: vk::Extent2D,
+        frame_rate: u32,
+        max_frame_rate: u32,
+        bitrate: u64,
+    ) -> Option<native::StdVideoH265LevelIdc> {
+        self.level(coded, frame_rate.max(max_frame_rate), bitrate)
+            .or_else(|| {
+                self.level(coded, frame_rate, bitrate)
+                    .map(|_| self.max_level_idc)
+            })
+    }
+
     /// Whether the encoder takes `width` by `height` pictures at `frame_rate` and `bitrate`.
     #[must_use]
     pub fn allows(&self, width: u32, height: u32, frame_rate: u32, bitrate: u64) -> bool {
@@ -174,6 +191,25 @@ mod tests {
             RX_9070_XT.largest(2160, 2160, 144, BITRATE),
             Some((2160, 2160))
         );
+    }
+
+    #[test]
+    fn the_level_allows_the_highest_frame_rate_where_a_level_does() {
+        let level = |width, height, max_frame_rate| {
+            let coded = RX_9070_XT.coded(width, height).unwrap();
+            RX_9070_XT.level_up_to(coded, 90, max_frame_rate, BITRATE)
+        };
+        // 2176x2160 coded at 90 Hz needs level 5.1 and at 144 Hz level 5.2.
+        assert_eq!(
+            level(2160, 2160, 90),
+            Some(native::StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_5_1)
+        );
+        assert_eq!(
+            level(2160, 2160, 144),
+            Some(native::StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_5_2)
+        );
+        assert_eq!(level(4320, 4320, 144), Some(RX_9070_XT.max_level_idc));
+        assert_eq!(level(8192, 4352, 144), None);
     }
 
     #[test]

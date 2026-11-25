@@ -111,6 +111,8 @@ In one run on the RX 9070 XT, the headless client named 120 Hz in `Hello`, from 
 
 `kestrel_encode::Limits::probe` reads what the GPU's H.265 encoder takes from `vkGetPhysicalDeviceVideoCapabilitiesKHR`: the smallest and largest coded size, the alignment a picture is padded to, the highest level and the most bitrate. `Limits::largest` scales both sides of the headset's eye size by the same share, in steps of 0.1%, until the padded size fits the coded sizes and a level up to the highest allows it at the stream's frame rate and `--bitrate`. The session logs the size it lowered to, streams it, and names it in `Settings` field 2, where the headset and `kestrel status` show it.
 
+The display rate can rise mid-stream, so each encoder's level is the lowest that allows the eye size at 144 Hz, the Steam Frame's highest rate, or at the starting rate if that is higher. When no level up to the driver's highest allows that, the level is the driver's highest. The eye size is lowered only for the starting rate.
+
 RADV in Mesa 26.3.1 on the RX 9070 XT lists coded sizes from 384x128 to 8192x4352, pads pictures to 64x16 and encodes up to level 6.1, which allows 2,139,095,040 luma samples a second. The largest square eye sizes that ask for 4320x4320 (200% of the Steam Frame's panel) are 4320x4320 at 90 Hz, 4206x4206 at 120 Hz and 3840x3840 at 144 Hz. An encoder created at each of those sizes started, and one 64 pixels larger on each side failed (`the_limits_say_which_sizes_an_encoder_takes` in `kestrel-encode`'s tests). With the headless client asking for 4320x4320 at 120 Hz and `hello_xr` rendering, the session logged the lowered size, created both encoders at 4206x4206 (coded 4224x4208), and the client's `Settings` named 4206x4206. Asked for 4320x4320 at 90 Hz, it streamed that size. The desktop client's software decoder took about 12 ms per eye at those sizes, so the client received 45 to 60 fps per eye. Whether the Frame's decoder takes sizes above 2488x2488 has not been tested.
 
 ## Settings from the headset
@@ -287,7 +289,8 @@ Both `layers` runs streamed at 90 fps per eye with no missing frames. The eye th
 - UNORM swapchains look darker in place than composited ([Composited](#composited)).
 - Cylinder and equirect2 layers have not been tested, and neither has WayVR.
 - A headset that asks for another codec keeps H.265.
-- After the display rate changes, the H.265 level stays the one chosen for the starting rate, and `xrEnumerateDisplayRefreshRatesFB` keeps listing the starting rate.
+- An eye size near the encoder's limit at the starting rate can exceed the driver's highest H.265 level when the display rate rises, as 4206x4206 does at 144 Hz. How the Steam Frame's decoder takes such a stream has not been tested.
+- After the display rate changes, `xrEnumerateDisplayRefreshRatesFB` keeps listing the starting rate.
 - The controllers have no `XR_EXT_palm_pose` or grip surface pose.
 - After `Error::Timeout` the encoder's GPU work may still read the image, but `layer_commit` releases it anyway.
 - The sink and the source are not made the defaults while a headset streams ([audio.md](audio.md#pipewire)).

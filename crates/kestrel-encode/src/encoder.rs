@@ -39,8 +39,11 @@ pub struct Config {
     pub width: u32,
     /// Picture height in pixels. Must be even.
     pub height: u32,
-    /// Frames per second, used by rate control. The stream's level is chosen for it.
+    /// Frames per second, used by rate control.
     pub frame_rate: u32,
+    /// The highest frame rate [`Encoder::set_frame_rate`] may set. The stream's level is the
+    /// lowest that allows it, or the driver's highest if none does.
+    pub max_frame_rate: u32,
     /// Constant bitrate in bits per second. Clamped to the driver's maximum. It is also the
     /// most [`Encoder::set_bitrate`] allows, as the stream's level is chosen for it.
     pub bitrate: u64,
@@ -270,7 +273,12 @@ impl Encoder {
             config.bitrate = limits.max_bitrate;
         }
         let level = limits
-            .level(coded, config.frame_rate, config.bitrate)
+            .level_up_to(
+                coded,
+                config.frame_rate,
+                config.max_frame_rate,
+                config.bitrate,
+            )
             .ok_or_else(|| {
                 Error::Unsupported(format!(
                     "no H.265 level up to the driver's maximum ({}) allows {}x{} at {} Hz and \
@@ -344,7 +352,7 @@ impl Encoder {
 
     /// Sets the frame rate rate control plans for, from the next frame on, as
     /// [`set_bitrate`](Self::set_bitrate) does. The stream's level stays the one chosen for
-    /// the frame rate the encoder was created with.
+    /// [`Config::max_frame_rate`].
     pub fn set_frame_rate(&mut self, frame_rate: u32) {
         self.config.frame_rate = frame_rate.max(1);
     }

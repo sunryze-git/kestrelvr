@@ -235,6 +235,7 @@ impl TestServer {
             width: config.width,
             height: config.height,
             frame_rate: config.refresh_millihertz.div_ceil(1000),
+            max_frame_rate: config.refresh_millihertz.div_ceil(1000),
             bitrate: config.bitrate_bps,
         };
         let queues = self.device.encode_queues().len();

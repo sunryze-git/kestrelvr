@@ -104,6 +104,7 @@ fn recovers_from_an_older_frame() {
             width: case.width,
             height: case.height,
             frame_rate: FRAME_RATE,
+            max_frame_rate: FRAME_RATE,
             bitrate: case.bitrate.into(),
         },
     )
@@ -199,6 +200,7 @@ fn follows_a_bitrate_change_without_a_keyframe() {
             width: case.width,
             height: case.height,
             frame_rate: FRAME_RATE,
+            max_frame_rate: FRAME_RATE,
             bitrate: high.into(),
         },
     )
@@ -290,6 +292,7 @@ fn follows_a_frame_rate_change_without_a_keyframe() {
             width: case.width,
             height: case.height,
             frame_rate: FRAME_RATE,
+            max_frame_rate: faster,
             bitrate: bitrate.into(),
         },
     )
@@ -405,6 +408,7 @@ fn rejects_what_the_device_cannot_use() {
         width: u32::MAX - 1,
         height: 1920,
         frame_rate: FRAME_RATE,
+        max_frame_rate: FRAME_RATE,
         bitrate: STREAMING_BITRATE.into(),
     };
     assert!(matches!(
@@ -448,6 +452,7 @@ fn the_limits_say_which_sizes_an_encoder_takes() {
                 width,
                 height,
                 frame_rate,
+                max_frame_rate: frame_rate,
                 bitrate,
             },
         )
@@ -574,6 +579,7 @@ fn encode_stream(
             width: case.width,
             height: case.height,
             frame_rate: FRAME_RATE,
+            max_frame_rate: FRAME_RATE,
             bitrate: case.bitrate.into(),
         },
     )
