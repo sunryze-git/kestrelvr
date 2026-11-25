@@ -190,6 +190,9 @@ mod ffi {
         /// When the headset shows the frame. Apps render for this time.
         display_time_ns: i64,
         display_period_ns: i64,
+        /// The rate the headset's display refreshes at, which the stream
+        /// follows.
+        refresh_millihertz: u32,
     }
 
     unsafe extern "C++" {
@@ -388,6 +391,7 @@ fn predict_frame(now_ns: i64) -> ffi::FramePrediction {
         wake_up_time_ns: prediction.wake_up_ns,
         display_time_ns: prediction.display_ns,
         display_period_ns: prediction.period_ns,
+        refresh_millihertz: prediction.refresh_millihertz,
     }
 }
 
