@@ -1,5 +1,6 @@
 //! The OpenXR frame loop: `xrWaitFrame`, drawing into the swapchains and
-//! `xrEndFrame` with a projection layer.
+//! `xrEndFrame` with a projection layer, and with the lobby's quad layers
+//! on top where it has a panel.
 
 use std::f32::consts::FRAC_PI_2;
 use std::fmt;
@@ -10,6 +11,8 @@ use kestrel_proto::frame::FrameMetadata;
 use openxr as xr;
 
 use super::input::to_posef;
+#[cfg(feature = "lobby")]
+use super::panel::Panel;
 use super::renderer::{Picture, Renderer, Target};
 use super::{Call as _, Error};
 use crate::sink::{EyeView, FrameSink, FrameTiming, SinkError};
@@ -39,9 +42,9 @@ pub struct FrameCounts {
     pub waited: u64,
     /// `xrEndFrame` calls that submitted the projection layer.
     pub projected: u64,
-    /// `xrEndFrame` calls without layers, because the runtime asked not to
-    /// render, an eye had no picture yet or the server sent an unusable
-    /// pose or field of view.
+    /// `xrEndFrame` calls without a projection layer, because the runtime
+    /// asked not to render, an eye had no picture yet or the server sent an
+    /// unusable pose or field of view. The lobby's quads may still be shown.
     pub empty: u64,
 }
 
@@ -49,7 +52,7 @@ impl fmt::Display for FrameCounts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} frames waited, {} ended with a projection layer, {} ended without layers",
+            "{} frames waited, {} ended with a projection layer, {} ended without one",
             self.waited, self.projected, self.empty
         )
     }
@@ -63,9 +66,13 @@ pub struct XrSink {
     waiter: xr::FrameWaiter,
     stream: xr::FrameStream<xr::Vulkan>,
     space: xr::Space,
-    blend_mode: xr::EnvironmentBlendMode,
+    blend_modes: Vec<xr::EnvironmentBlendMode>,
+    /// Show the room behind the lobby where the runtime can.
+    passthrough: bool,
     swapchains: [EyeSwapchain; 2],
     renderer: Renderer,
+    #[cfg(feature = "lobby")]
+    panel: Option<Panel>,
     events: xr::EventDataBuffer,
     running: bool,
     should_render: bool,
@@ -99,7 +106,7 @@ pub(crate) struct SinkParts {
     pub waiter: xr::FrameWaiter,
     pub stream: xr::FrameStream<xr::Vulkan>,
     pub space: xr::Space,
-    pub blend_mode: xr::EnvironmentBlendMode,
+    pub blend_modes: Vec<xr::EnvironmentBlendMode>,
     pub swapchains: [EyeSwapchain; 2],
     pub renderer: Renderer,
     pub refresh_rates: Vec<f32>,
@@ -114,9 +121,12 @@ impl XrSink {
             waiter: parts.waiter,
             stream: parts.stream,
             space: parts.space,
-            blend_mode: parts.blend_mode,
+            blend_modes: parts.blend_modes,
+            passthrough: false,
             swapchains: parts.swapchains,
             renderer: parts.renderer,
+            #[cfg(feature = "lobby")]
+            panel: None,
             events: xr::EventDataBuffer::new(),
             running: false,
             should_render: false,
@@ -133,6 +143,28 @@ impl XrSink {
     #[must_use]
     pub fn counts(&self) -> FrameCounts {
         self.counts
+    }
+
+    /// Whether the runtime blends layers with the room behind the display
+    /// (`XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND`).
+    #[must_use]
+    pub fn has_passthrough(&self) -> bool {
+        self.blend_modes
+            .contains(&xr::EnvironmentBlendMode::ALPHA_BLEND)
+    }
+
+    /// Shows the room behind frames without a projection layer, such as
+    /// the lobby's, where the runtime can. Frames with the stream stay
+    /// opaque.
+    pub fn set_passthrough(&mut self, on: bool) {
+        self.passthrough = on;
+    }
+
+    /// Whether the runtime asked for the frame [`wait_frame`](FrameSink::wait_frame)
+    /// began to be rendered.
+    #[must_use]
+    pub fn should_render(&self) -> bool {
+        self.should_render
     }
 
     /// Copies both swapchain images back after the next frame that is
@@ -191,19 +223,85 @@ impl XrSink {
         Ok(self.running)
     }
 
-    fn end_without_layers(&mut self, display_time: xr::Time) -> Result<i64, Error> {
-        self.stream
-            .end(display_time, self.blend_mode, &[])
-            .call("xrEndFrame")?;
-        self.counts.empty += 1;
-        Ok(super::now(&self.instance))
+    /// The blend mode for a frame with or without the stream's projection
+    /// layer: the room shows behind the lobby only.
+    fn blend_mode(&self, projected: bool) -> xr::EnvironmentBlendMode {
+        if !projected && self.passthrough && self.has_passthrough() {
+            return xr::EnvironmentBlendMode::ALPHA_BLEND;
+        }
+        if self.blend_modes.contains(&xr::EnvironmentBlendMode::OPAQUE) {
+            return xr::EnvironmentBlendMode::OPAQUE;
+        }
+        self.blend_modes[0]
     }
 
-    fn end_with_layer(
+    /// Draws each eye's picture into its swapchain, when there are both,
+    /// then ends the frame with the projection layer and the lobby's quads.
+    fn end(
         &mut self,
         display_time: xr::Time,
-        eyes: [EyeView<'_>; 2],
+        eyes: Option<[EyeView<'_>; 2]>,
     ) -> Result<i64, Error> {
+        let targets = match eyes {
+            Some(eyes) => Some(self.draw_eyes(eyes)?),
+            None => None,
+        };
+        let composited = super::now(&self.instance);
+        let views = eyes.zip(targets).map(|(eyes, targets)| {
+            [0, 1].map(|index| {
+                let metadata = &eyes[index].frame.metadata;
+                let target = &targets[index];
+                xr::CompositionLayerProjectionView::new()
+                    .pose(to_posef(&metadata.view_pose))
+                    .fov(xr::Fovf {
+                        angle_left: metadata.fov.angle_left,
+                        angle_right: metadata.fov.angle_right,
+                        angle_up: metadata.fov.angle_up,
+                        angle_down: metadata.fov.angle_down,
+                    })
+                    .sub_image(
+                        xr::SwapchainSubImage::new()
+                            .swapchain(&self.swapchains[index].swapchain)
+                            .image_rect(xr::Rect2Di {
+                                offset: xr::Offset2Di { x: 0, y: 0 },
+                                extent: xr::Extent2Di {
+                                    width: i32::try_from(target.extent.width).unwrap_or(i32::MAX),
+                                    height: i32::try_from(target.extent.height).unwrap_or(i32::MAX),
+                                },
+                            }),
+                    )
+            })
+        });
+        let projection = views.as_ref().map(|views| {
+            xr::CompositionLayerProjection::new()
+                .space(&self.space)
+                .views(views)
+        });
+        let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::Vulkan>> = Vec::new();
+        if let Some(projection) = &projection {
+            layers.push(projection);
+        }
+        #[cfg(feature = "lobby")]
+        let quads: Vec<_> = self
+            .panel
+            .iter()
+            .flat_map(|panel| panel.layers(&self.space))
+            .collect();
+        #[cfg(feature = "lobby")]
+        layers.extend(quads.iter().map(|quad| &**quad));
+        let blend_mode = self.blend_mode(projection.is_some());
+        self.stream
+            .end(display_time, blend_mode, &layers)
+            .call("xrEndFrame")?;
+        if projection.is_some() {
+            self.counts.projected += 1;
+        } else {
+            self.counts.empty += 1;
+        }
+        Ok(composited)
+    }
+
+    fn draw_eyes(&mut self, eyes: [EyeView<'_>; 2]) -> Result<[Target; 2], Error> {
         let [left, right] = &mut self.swapchains;
         let targets = [left.acquire()?, right.acquire()?];
         let pictures = eyes.map(|view| {
@@ -226,39 +324,24 @@ impl XrSink {
         if let Some(images) = drawn? {
             self.capture = Capture::Done(images);
         }
-        let composited = super::now(&self.instance);
+        Ok(targets)
+    }
+}
 
-        let views = [0, 1].map(|index| {
-            let metadata = &eyes[index].frame.metadata;
-            let target = &targets[index];
-            xr::CompositionLayerProjectionView::new()
-                .pose(to_posef(&metadata.view_pose))
-                .fov(xr::Fovf {
-                    angle_left: metadata.fov.angle_left,
-                    angle_right: metadata.fov.angle_right,
-                    angle_up: metadata.fov.angle_up,
-                    angle_down: metadata.fov.angle_down,
-                })
-                .sub_image(
-                    xr::SwapchainSubImage::new()
-                        .swapchain(&self.swapchains[index].swapchain)
-                        .image_rect(xr::Rect2Di {
-                            offset: xr::Offset2Di { x: 0, y: 0 },
-                            extent: xr::Extent2Di {
-                                width: i32::try_from(target.extent.width).unwrap_or(i32::MAX),
-                                height: i32::try_from(target.extent.height).unwrap_or(i32::MAX),
-                            },
-                        }),
-                )
-        });
-        let layer = xr::CompositionLayerProjection::new()
-            .space(&self.space)
-            .views(&views);
-        self.stream
-            .end(display_time, self.blend_mode, &[&layer])
-            .call("xrEndFrame")?;
-        self.counts.projected += 1;
-        Ok(composited)
+#[cfg(feature = "lobby")]
+impl XrSink {
+    pub(crate) fn add_panel(&mut self, panel: Panel) {
+        self.panel = Some(panel);
+    }
+
+    /// The lobby's panel, once [`Headset::add_panel`](super::Headset::add_panel)
+    /// added it.
+    pub fn panel_mut(&mut self) -> Option<&mut Panel> {
+        self.panel.as_mut()
+    }
+
+    pub(crate) fn session(&self) -> &xr::Session<xr::Vulkan> {
+        &self.session
     }
 }
 
@@ -341,13 +424,13 @@ impl FrameSink for XrSink {
         eyes: [Option<EyeView<'_>>; 2],
     ) -> Result<i64, SinkError> {
         let display_time = xr::Time::from_nanos(timing.predicted_display_time);
-        let composited = match eyes {
+        let eyes = match eyes {
             [Some(left), Some(right)] if self.should_render && views_are_valid(&[left, right]) => {
-                self.end_with_layer(display_time, [left, right])?
+                Some([left, right])
             }
-            _ => self.end_without_layers(display_time)?,
+            _ => None,
         };
-        Ok(composited)
+        Ok(self.end(display_time, eyes)?)
     }
 }
 
@@ -371,7 +454,7 @@ impl Drop for XrSink {
 
 impl EyeSwapchain {
     /// Acquires the next image and waits until it can be drawn into.
-    fn acquire(&mut self) -> Result<Target, Error> {
+    pub(crate) fn acquire(&mut self) -> Result<Target, Error> {
         let index = self
             .swapchain
             .acquire_image()

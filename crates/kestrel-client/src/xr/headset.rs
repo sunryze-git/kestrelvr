@@ -8,6 +8,8 @@ use openxr as xr;
 
 use super::gpu::Gpu;
 use super::input::XrPoses;
+#[cfg(feature = "lobby")]
+use super::panel::{Panel, PanelOptions};
 use super::renderer::{Renderer, TARGET_FORMATS, Target, color_range};
 use super::sink::{EyeSwapchain, SinkParts, VIEW_CONFIGURATION, XrSink};
 use super::{Call as _, Error};
@@ -60,7 +62,7 @@ impl Headset {
             properties.vendor_id
         );
         let view_sizes = recommended_view_sizes(&instance, system)?;
-        let blend_mode = blend_mode(&instance, system)?;
+        let blend_modes = blend_modes(&instance, system)?;
 
         let gpu = Gpu::through_openxr(&instance, system)?;
         // SAFETY: the handles are valid, and `Headset` keeps `gpu` until the session and
@@ -110,7 +112,7 @@ impl Headset {
             waiter,
             stream,
             space: sink_space,
-            blend_mode,
+            blend_modes,
             swapchains,
             renderer,
             refresh_rates,
@@ -169,6 +171,42 @@ impl Headset {
     #[must_use]
     pub fn tracking(&self) -> TrackingSet {
         TrackingSet::CONTROLLER_POSE | TrackingSet::CONTROLLER_INPUT | TrackingSet::HAPTICS
+    }
+}
+
+#[cfg(feature = "lobby")]
+impl Headset {
+    /// Creates the lobby's panel on the session's device and adds it to the
+    /// sink, which shows it on top of every frame while it is shown.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the swapchains or the painter cannot be created.
+    #[expect(
+        clippy::used_underscore_binding,
+        reason = "`_gpu` is otherwise only kept alive"
+    )]
+    pub fn add_panel(&mut self, options: PanelOptions) -> Result<(), Error> {
+        let session = self.sink.session();
+        let format = swapchain_format(session)?;
+        let mut usage = xr::SwapchainUsageFlags::COLOR_ATTACHMENT;
+        if options.capture {
+            usage |= xr::SwapchainUsageFlags::TRANSFER_SRC;
+        }
+        let [width, height] = options.size_px;
+        let quad = create_swapchain(&self._gpu, session, format, usage, (width, height))?;
+        let extent = super::panel::RAY_EXTENT;
+        let ray = create_swapchain(
+            &self._gpu,
+            session,
+            format,
+            xr::SwapchainUsageFlags::COLOR_ATTACHMENT,
+            (extent.width, extent.height),
+        )?;
+        tracing::info!("lobby panel {width}x{height} in {format:?}");
+        let panel = Panel::new(&self._gpu, quad, ray, format, options)?;
+        self.sink.add_panel(panel);
+        Ok(())
     }
 }
 
@@ -257,20 +295,21 @@ fn recommended_view_sizes(
     }))
 }
 
-fn blend_mode(
+/// The environment blend modes of the view configuration, at least one.
+fn blend_modes(
     instance: &xr::Instance,
     system: xr::SystemId,
-) -> Result<xr::EnvironmentBlendMode, Error> {
+) -> Result<Vec<xr::EnvironmentBlendMode>, Error> {
     let modes = instance
         .enumerate_environment_blend_modes(system, VIEW_CONFIGURATION)
         .call("xrEnumerateEnvironmentBlendModes")?;
-    if modes.contains(&xr::EnvironmentBlendMode::OPAQUE) {
-        return Ok(xr::EnvironmentBlendMode::OPAQUE);
+    if modes.is_empty() {
+        return Err(Error::Unsupported(
+            "the headset reports no blend modes".to_owned(),
+        ));
     }
-    modes
-        .first()
-        .copied()
-        .ok_or_else(|| Error::Unsupported("the headset reports no blend modes".to_owned()))
+    tracing::info!("OpenXR environment blend modes {modes:?}");
+    Ok(modes)
 }
 
 /// `STAGE` where the runtime has one, else `LOCAL`.
