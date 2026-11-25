@@ -55,6 +55,8 @@
             monado
             # dbus-daemon, for the private buses of the kestrel-server tests
             dbus
+            # the headset lobby's fonts, which Steam Linux Runtime 4 ships
+            dejavu_fonts
             # kestrel-dashboard, and the icons it uses when run from the shell
             gtk4
             libadwaita
@@ -62,6 +64,7 @@
           ];
           env = {
             LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
+            KESTREL_FONT_DIR = "${pkgs.dejavu_fonts}/share/fonts/truetype";
             # The Nix clang wrapper adds host glibc paths, which breaks linking against the
             # Steam Runtime sysroot in `cargo xtask frame-build`.
             CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER = "${pkgs.llvmPackages.clang-unwrapped}/bin/clang";

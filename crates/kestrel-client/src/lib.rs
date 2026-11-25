@@ -15,6 +15,8 @@
 mod client;
 pub mod discovery;
 mod error;
+#[cfg(feature = "lobby")]
+pub mod lobby;
 mod pose;
 pub mod settings;
 mod sink;
