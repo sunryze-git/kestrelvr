@@ -9,6 +9,7 @@ use std::thread::{self, JoinHandle};
 use anyhow::{Context, Result, bail};
 use ash::vk::{self, Handle as _};
 use kestrel_encode::{Device, Encoder, FrameType, InputImage};
+use kestrel_proto::feedback;
 use kestrel_proto::frame::{FrameFlags, FrameMetadata};
 use kestrel_proto::{Fov, Pose};
 use kestrel_transport::{Eye, ServerSession, monotonic_ns};
@@ -16,7 +17,7 @@ use tracing::{info, warn};
 
 use crate::ffi;
 use crate::recovery::{Answer, Recovery};
-use crate::stream::{self, Stream};
+use crate::stream::Stream;
 use crate::telemetry::EyeFrame;
 
 /// An eye's share of a committed frame.
@@ -230,7 +231,7 @@ impl Worker {
     /// follows the headset's display.
     fn follow_frame_rate(&mut self, session: &ServerSession) {
         if let Some(refresh_millihertz) = session.settings().refresh_millihertz {
-            let wanted = stream::frame_rate(refresh_millihertz);
+            let wanted = feedback::frame_rate(refresh_millihertz);
             if wanted != self.encoder.config().frame_rate {
                 info!("{:?} eye encodes at {wanted} frames per second", self.eye);
                 self.encoder.set_frame_rate(wanted);

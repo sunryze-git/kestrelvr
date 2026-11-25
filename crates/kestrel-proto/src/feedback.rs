@@ -101,6 +101,12 @@ pub fn refresh_millihertz(period_ns: i64) -> Option<u32> {
     u32::try_from(millihertz).ok()
 }
 
+/// Whole frames per second at `refresh_millihertz`, for an encoder.
+#[must_use]
+pub fn frame_rate(refresh_millihertz: u32) -> u32 {
+    (refresh_millihertz.saturating_add(500) / 1000).max(1)
+}
+
 /// Whether two refresh rates in millihertz are the same display rate:
 /// within half a hertz. No headset offers two display modes this close.
 #[must_use]
@@ -278,6 +284,15 @@ mod tests {
         assert_eq!(refresh_millihertz(999_999), None);
         assert_eq!(refresh_millihertz(100_000_001), None);
         assert_eq!(refresh_millihertz(0), None);
+    }
+
+    #[test]
+    fn frame_rates_round_to_whole_frames() {
+        assert_eq!(frame_rate(90_000), 90);
+        assert_eq!(frame_rate(90_001), 90);
+        assert_eq!(frame_rate(119_997), 120);
+        assert_eq!(frame_rate(72_499), 72);
+        assert_eq!(frame_rate(0), 1);
     }
 
     #[test]

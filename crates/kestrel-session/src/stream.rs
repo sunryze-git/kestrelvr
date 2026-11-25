@@ -18,7 +18,7 @@ use kestrel_encode::Limits;
 use kestrel_proto::control::{
     AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, Hello, Settings, TrackingSet,
 };
-use kestrel_proto::feedback::{FeedbackRecord, FrameTimes};
+use kestrel_proto::feedback::{FeedbackRecord, FrameTimes, frame_rate};
 use kestrel_proto::input::{Haptics, InputRecord};
 use kestrel_proto::{DEFAULT_PORT, ViewSize};
 use kestrel_session_link::{FromSession, Headset, SessionLink, SharedServer, StreamSettings};
@@ -33,11 +33,6 @@ use crate::pacing::HeadsetTiming;
 use crate::pose::Motion;
 use crate::telemetry::{self, ClientTimes, LinkState, Telemetry};
 use crate::{HEAD_POSES, audio, controllers, frame_pacer, microphone, recovery};
-
-/// Whole frames per second at `refresh_millihertz`, for the encoder.
-pub fn frame_rate(refresh_millihertz: u32) -> u32 {
-    (refresh_millihertz.saturating_add(500) / 1000).max(1)
-}
 
 /// Eye size when the headset reports none: the Quest 2's.
 const DEFAULT_EYE_SIZE: ViewSize = ViewSize {
@@ -1522,14 +1517,6 @@ mod tests {
         assert_eq!(rate(Some(0), &[72_000]), 72_000);
         assert_eq!(rate(Some(5_000_000), &[]), 90_000);
         assert_eq!(rate(None, &[0]), 90_000);
-    }
-
-    #[test]
-    fn frame_rates_round_to_whole_frames() {
-        assert_eq!(frame_rate(90_000), 90);
-        assert_eq!(frame_rate(119_997), 120);
-        assert_eq!(frame_rate(72_499), 72);
-        assert_eq!(frame_rate(0), 1);
     }
 
     #[test]
