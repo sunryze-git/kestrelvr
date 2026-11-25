@@ -7,6 +7,7 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::mem;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -33,6 +34,10 @@ use crate::{Args, play, saved_choices, udp_bind};
 /// How long a connection tries to reach the PC, from the first attempt or
 /// from losing the link, before the lobby says the PC is not answering.
 const RECONNECT_WINDOW: Duration = Duration::from_secs(15);
+
+/// Most network changes the lobby takes in one frame, so that a host that
+/// floods the network with advertisements cannot stall frames.
+const MAX_EVENTS_PER_FRAME: usize = 16;
 
 /// The window the in-stream menu's median latency covers.
 const LATENCY_WINDOW: Duration = Duration::from_secs(1);
@@ -199,7 +204,11 @@ fn follow_network(browser: Option<&Browser>, lobby: &mut Lobby) {
     let Some(browser) = browser else {
         return;
     };
-    while let Some(event) = browser.next_event(Duration::ZERO) {
+    let mut found = Vec::new();
+    for _ in 0..MAX_EVENTS_PER_FRAME {
+        let Some(event) = browser.next_event(Duration::ZERO) else {
+            break;
+        };
         match event {
             DiscoveryEvent::Found(server) => {
                 tracing::info!(
@@ -209,13 +218,19 @@ fn follow_network(browser: Option<&Browser>, lobby: &mut Lobby) {
                         .address()
                         .map_or_else(|| "no address".to_owned(), |address| address.to_string())
                 );
-                lobby.pc_found(&server);
+                found.push(server);
             }
             DiscoveryEvent::Lost { instance } => {
                 tracing::info!("{instance} withdrew its advertisement");
+                if !found.is_empty() {
+                    lobby.pcs_found(&mem::take(&mut found));
+                }
                 lobby.pc_lost(&instance);
             }
         }
+    }
+    if !found.is_empty() {
+        lobby.pcs_found(&found);
     }
 }
 

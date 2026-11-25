@@ -131,9 +131,7 @@ fn lobby(config: &Path) -> Lobby {
     keys.add_server("192.168.1.20:9770", Some("desk-pc"), DESK_PC_KEY)
         .expect("the key is stored");
     let mut lobby = Lobby::new(keys, headset(), Settings::default(), Prefs::default());
-    for server in network() {
-        lobby.pc_found(&server);
-    }
+    lobby.pcs_found(&network());
     lobby
 }
 

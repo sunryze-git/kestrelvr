@@ -12,12 +12,13 @@ use kestrel_proto::control::{
 };
 use kestrel_proto::discovery::Fingerprint;
 use kestrel_proto::{PROTOCOL_MAJOR, PROTOCOL_MINOR, ViewSize};
+use kestrel_transport::keys::PairedServer;
 use kestrel_transport::{ClientKeys, CloseCause, PublicKey, SessionInfo};
 
 use super::address::{AddressForm, Field, Key};
 use super::prefs::{AUDIO_BUFFER_MS, Prefs};
 use crate::State;
-use crate::discovery::DiscoveredServer;
+use crate::discovery::{DiscoveredServer, MAX_SERVERS};
 use crate::settings::Setting;
 
 /// How long a pairing code stays valid on the PC (protocol.md section 9.3).
@@ -88,22 +89,23 @@ impl Pc {
     /// Looks up the stored key: by the advertised fingerprint for a PC
     /// found on the network, so a PC paired at another address counts, or
     /// by address.
-    fn find_key(&mut self, keys: &ClientKeys) {
-        let servers = match keys.servers() {
-            Ok(servers) => servers,
-            Err(error) => {
-                tracing::warn!("cannot read the paired PCs: {error}");
-                Vec::new()
-            }
-        };
-        self.key = servers
-            .into_iter()
+    fn find_key(&mut self, paired: &[PairedServer]) {
+        self.key = paired
+            .iter()
             .find(|server| match self.fingerprint {
                 Some(fingerprint) => server.public_key.fingerprint() == fingerprint,
                 None => server.address == self.key_address,
             })
             .map(|server| server.public_key);
     }
+}
+
+/// The paired PCs in the key store, or none if it cannot be read.
+fn paired(keys: &ClientKeys) -> Vec<PairedServer> {
+    keys.servers().unwrap_or_else(|error| {
+        tracing::warn!("cannot read the paired PCs: {error}");
+        Vec::new()
+    })
 }
 
 /// What the lobby asks the application to do.
@@ -380,20 +382,25 @@ impl Lobby {
 
     // The network and the connection.
 
-    /// Adds a PC that advertised itself, or updates it.
-    pub fn pc_found(&mut self, server: &DiscoveredServer) {
-        let Some(mut pc) = Pc::discovered(server) else {
-            return;
-        };
-        pc.find_key(&self.keys);
-        if let Some(known) = self
-            .pcs
-            .iter_mut()
-            .find(|known| known.instance == pc.instance)
-        {
-            *known = pc;
-        } else {
-            self.pcs.push(pc);
+    /// Adds PCs that advertised themselves, or updates them. The list keeps
+    /// at most [`MAX_SERVERS`], so a host that floods the network with
+    /// advertisements cannot grow it without bound.
+    pub fn pcs_found(&mut self, servers: &[DiscoveredServer]) {
+        let paired = paired(&self.keys);
+        for server in servers {
+            let Some(mut pc) = Pc::discovered(server) else {
+                continue;
+            };
+            pc.find_key(&paired);
+            if let Some(known) = self
+                .pcs
+                .iter_mut()
+                .find(|known| known.instance == pc.instance)
+            {
+                *known = pc;
+            } else if self.pcs.len() < MAX_SERVERS {
+                self.pcs.push(pc);
+            }
         }
         // Paired PCs first, PCs that cannot connect last.
         self.pcs
@@ -635,7 +642,7 @@ impl Lobby {
             } => *retry,
         };
         let mut pc = pc.clone();
-        pc.find_key(&self.keys);
+        pc.find_key(&paired(&self.keys));
         let pair = retry == Retry::Pair || !pc.is_paired();
         self.start(pc, pair);
     }
@@ -662,15 +669,16 @@ impl Lobby {
             self.commands.push(Command::SavePrefs(self.prefs));
         }
         let mut pc = Pc::manual(address.into());
-        pc.find_key(&self.keys);
+        pc.find_key(&paired(&self.keys));
         let pair = !pc.is_paired();
         self.page = Page::Pcs;
         self.start(pc, pair);
     }
 
     fn refresh_paired(&mut self) {
+        let paired = paired(&self.keys);
         for pc in &mut self.pcs {
-            pc.find_key(&self.keys);
+            pc.find_key(&paired);
         }
         self.changed = true;
     }
@@ -1136,8 +1144,10 @@ mod tests {
             Settings::default(),
             Prefs::default(),
         );
-        lobby.pc_found(&server("workshop", "192.168.1.31:9770", 4, WORKSHOP_KEY));
-        lobby.pc_found(&server("desk-pc", "192.168.1.20:9770", 4, DESK_PC_KEY));
+        lobby.pcs_found(&[
+            server("workshop", "192.168.1.31:9770", 4, WORKSHOP_KEY),
+            server("desk-pc", "192.168.1.20:9770", 4, DESK_PC_KEY),
+        ]);
         lobby.take_changed();
         (lobby, FakeTransport::new(&keys))
     }
@@ -1394,12 +1404,29 @@ mod tests {
     }
 
     #[test]
+    fn the_list_keeps_at_most_max_servers_pcs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut lobby, _) = lobby(dir.path());
+        let flood: Vec<_> = (0..100)
+            .map(|index| {
+                let name = format!("flood-{index}");
+                server(&name, "192.168.1.66:9770", 4, PublicKey([7; 32]))
+            })
+            .collect();
+        lobby.pcs_found(&flood);
+        assert_eq!(lobby.pcs().len(), MAX_SERVERS);
+        lobby.pcs_found(&[server("desk-pc", "192.168.1.21:9770", 4, DESK_PC_KEY)]);
+        assert_eq!(lobby.pcs().len(), MAX_SERVERS);
+        assert_eq!(lobby.pcs()[0].address.to_string(), "192.168.1.21:9770");
+    }
+
+    #[test]
     fn incompatible_pcs_do_not_connect() {
         let dir = tempfile::tempdir().unwrap();
         let (mut lobby, _) = lobby(dir.path());
         let mut newer = server("living-room", "192.168.1.44:9770", 0, PublicKey([9; 32]));
         newer.advertisement.version.major = PROTOCOL_MAJOR + 1;
-        lobby.pc_found(&newer);
+        lobby.pcs_found(&[newer]);
         assert_eq!(lobby.pcs()[2].name, "living-room");
         lobby.connect(2);
         assert_eq!(lobby.take_commands(), []);
