@@ -506,7 +506,7 @@ impl<'a> Kit<'a> {
     }
 
     fn stepper_value_width(&self, value: &str) -> f32 {
-        self.width(Text::new(value, 28.0)).max(190.0)
+        (self.width(Text::new(value, 28.0)) + 2.0 * 24.0).max(190.0)
     }
 
     /// A switch whose right edge is at `right`, centred on `y`. Returns
