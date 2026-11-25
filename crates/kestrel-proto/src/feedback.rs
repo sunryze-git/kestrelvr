@@ -3,6 +3,7 @@
 //! once per frame. Uses the same record rules as [`input`](crate::input).
 
 use std::num::NonZeroI64;
+use std::ops::RangeInclusive;
 
 use crate::codec::{Put, Reader, decode_known, put_record};
 use crate::datagram::StreamId;
@@ -83,6 +84,34 @@ pub struct DisplayTiming {
     /// When the client took the newest decoded frame of each eye for this
     /// display time. Frames decoded later miss it.
     pub latch_time: i64,
+}
+
+/// Display periods a [`DisplayTiming`] record may hold: 1 ms to 100 ms
+/// (protocol.md section 7).
+pub const DISPLAY_PERIOD_RANGE_NS: RangeInclusive<i64> = 1_000_000..=100_000_000;
+
+/// The refresh rate of a display period, in millihertz, or `None` for a
+/// period outside [`DISPLAY_PERIOD_RANGE_NS`].
+#[must_use]
+pub fn refresh_millihertz(period_ns: i64) -> Option<u32> {
+    if !DISPLAY_PERIOD_RANGE_NS.contains(&period_ns) {
+        return None;
+    }
+    let millihertz = (1_000_000_000_000 + period_ns / 2) / period_ns;
+    u32::try_from(millihertz).ok()
+}
+
+/// Whole frames per second at `refresh_millihertz`, for an encoder.
+#[must_use]
+pub fn frame_rate(refresh_millihertz: u32) -> u32 {
+    (refresh_millihertz.saturating_add(500) / 1000).max(1)
+}
+
+/// Whether two refresh rates in millihertz are the same display rate:
+/// within half a hertz. No headset offers two display modes this close.
+#[must_use]
+pub fn same_refresh_rate(a: u32, b: u32) -> bool {
+    a.abs_diff(b) < 500
 }
 
 /// When the headset plays one sample of
@@ -243,6 +272,37 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn display_periods_give_their_refresh_rate() {
+        assert_eq!(refresh_millihertz(11_111_111), Some(90_000));
+        assert_eq!(refresh_millihertz(8_333_333), Some(120_000));
+        assert_eq!(refresh_millihertz(6_944_444), Some(144_000));
+        assert_eq!(refresh_millihertz(13_888_889), Some(72_000));
+        assert_eq!(refresh_millihertz(1_000_000), Some(1_000_000));
+        assert_eq!(refresh_millihertz(100_000_000), Some(10_000));
+        assert_eq!(refresh_millihertz(999_999), None);
+        assert_eq!(refresh_millihertz(100_000_001), None);
+        assert_eq!(refresh_millihertz(0), None);
+    }
+
+    #[test]
+    fn frame_rates_round_to_whole_frames() {
+        assert_eq!(frame_rate(90_000), 90);
+        assert_eq!(frame_rate(90_001), 90);
+        assert_eq!(frame_rate(119_997), 120);
+        assert_eq!(frame_rate(72_499), 72);
+        assert_eq!(frame_rate(0), 1);
+    }
+
+    #[test]
+    fn rates_within_half_a_hertz_are_the_same() {
+        assert!(same_refresh_rate(120_000, 120_000));
+        assert!(same_refresh_rate(120_000, 119_501));
+        assert!(same_refresh_rate(119_997, 120_001));
+        assert!(!same_refresh_rate(90_000, 90_500));
+        assert!(!same_refresh_rate(72_000, 90_000));
+    }
 
     fn record() -> impl Strategy<Value = FeedbackRecord> {
         let stage = any::<Option<NonZeroI64>>;

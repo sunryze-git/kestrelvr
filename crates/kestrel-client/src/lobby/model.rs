@@ -11,6 +11,7 @@ use kestrel_proto::control::{
     CloseReason, Codec, CodecSet, ProtocolVersion, Settings, Thousandths,
 };
 use kestrel_proto::discovery::Fingerprint;
+use kestrel_proto::feedback;
 use kestrel_proto::{PROTOCOL_MAJOR, PROTOCOL_MINOR, ViewSize};
 use kestrel_transport::keys::PairedServer;
 use kestrel_transport::{ClientKeys, CloseCause, PublicKey, SessionInfo};
@@ -19,6 +20,7 @@ use super::address::{AddressForm, Field, Key};
 use super::prefs::{AUDIO_BUFFER_MS, Prefs};
 use crate::State;
 use crate::discovery::{DiscoveredServer, MAX_SERVERS};
+use crate::display::EyeBase;
 use crate::settings::Setting;
 
 /// How long a pairing code stays valid on the PC (protocol.md section 9.3).
@@ -118,6 +120,8 @@ pub enum Command {
     Disconnect,
     /// Ask the PC for these settings during the stream.
     RequestSettings(Settings),
+    /// Switch the headset's display to this refresh rate, in millihertz.
+    SetRefreshRate(u32),
     /// Save the stream settings for the next connection.
     SaveChoices(Settings),
     /// Save the lobby's own choices.
@@ -127,11 +131,14 @@ pub enum Command {
 /// What the headset offers, for the settings pages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadsetInfo {
-    /// The runtime's recommended eye size.
-    pub view_size: ViewSize,
+    /// The eye size that is 100%: the panel's native size, or the
+    /// runtime's recommended size.
+    pub eye_base: EyeBase,
     /// Display refresh rates the runtime offers, in millihertz; empty where
     /// it does not say.
     pub refresh_rates_millihertz: Vec<u32>,
+    /// The OpenXR runtime's name, `XrInstanceProperties::runtimeName`.
+    pub runtime_name: String,
     /// Codecs this client decodes.
     pub codecs: CodecSet,
     /// Whether the runtime can show the room behind the panel.
@@ -211,6 +218,10 @@ pub enum Screen {
     Hidden,
 }
 
+/// The protocol minor version from which the PC follows the headset's
+/// display rate (protocol.md section 4.9).
+const DISPLAY_RATE_MINOR: u16 = 5;
+
 /// Measured over the last second of the stream, for the in-stream menu.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct StreamStats {
@@ -223,7 +234,6 @@ pub struct StreamStats {
 pub mod defaults {
     use kestrel_proto::control::{BitrateMode, Thousandths};
 
-    pub const REFRESH_MILLIHERTZ: u32 = 90_000;
     pub const BITRATE_BPS: u64 = 50_000_000;
     pub const BITRATE_MODE: BitrateMode = BitrateMode::Adaptive;
     pub const MIN_BITRATE_BPS: u64 = 10_000_000;
@@ -231,9 +241,6 @@ pub mod defaults {
     pub const MIN_PARITY: Thousandths = Thousandths(100);
     pub const MAX_PARITY: Thousandths = Thousandths(100);
 }
-
-/// Refresh rates offered where the runtime does not list its own.
-const FALLBACK_REFRESH_MILLIHERTZ: [u32; 3] = [72_000, 90_000, 120_000];
 
 /// Bitrate steps and bounds, per eye.
 pub const BITRATE_STEP_BPS: u64 = 10_000_000;
@@ -244,23 +251,52 @@ pub const MIN_BITRATES_BPS: std::ops::RangeInclusive<u64> = 5_000_000..=100_000_
 pub const SHARE_STEP: u16 = 50;
 pub const AUDIO_BUFFER_STEP_MS: u16 = 10;
 
-/// Eye sizes offered, as shares of the recommended size; `None` is the
-/// recommended size itself.
-pub const EYE_SCALES: [Option<f32>; 4] = [Some(0.7), Some(0.85), None, Some(1.15)];
+/// Eye sizes offered, in percent of the base, and the step between them.
+pub const EYE_PERCENTS: std::ops::RangeInclusive<u16> = 50..=200;
+pub const EYE_PERCENT_STEP: u16 = 5;
 
-/// The eye size at `scale` of `recommended`, in multiples of 8 pixels.
+/// Eye sizes are multiples of the smallest H.265 coding block.
+const EYE_ALIGNMENT: u32 = 8;
+
+/// The eye size at `percent` of `base`: each side scaled and rounded to
+/// the nearest multiple of 8 pixels.
 #[must_use]
-pub fn scaled_eye(recommended: ViewSize, scale: f32) -> ViewSize {
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "eye sizes are small positive numbers"
-    )]
-    let side = |value: u16| ((f32::from(value) * scale / 8.0).round() as u16).max(1) * 8;
+pub fn eye_size_at(base: ViewSize, percent: u16) -> ViewSize {
+    let side = |value: u16| {
+        let scaled = u32::from(value) * u32::from(percent);
+        let blocks = (scaled + 50 * EYE_ALIGNMENT) / (100 * EYE_ALIGNMENT);
+        u16::try_from(blocks.max(1) * EYE_ALIGNMENT).unwrap_or(u16::MAX)
+    };
     ViewSize {
-        width: side(recommended.width),
-        height: side(recommended.height),
+        width: side(base.width),
+        height: side(base.height),
     }
+}
+
+/// The share of `base` that `size` is, to the nearest step within
+/// [`EYE_PERCENTS`].
+#[must_use]
+pub fn eye_percent(base: ViewSize, size: ViewSize) -> u16 {
+    if base.width == 0 {
+        return 100;
+    }
+    let step = u32::from(EYE_PERCENT_STEP);
+    let base_width = u32::from(base.width);
+    let steps = (u32::from(size.width) * 100 / step + base_width / 2) / base_width;
+    let percent = u16::try_from(steps * step).unwrap_or(u16::MAX);
+    percent.clamp(*EYE_PERCENTS.start(), *EYE_PERCENTS.end())
+}
+
+/// The PC streamed from last, for the settings pages.
+#[derive(Debug, Clone)]
+struct LastSession {
+    name: String,
+    version: ProtocolVersion,
+    codecs: CodecSet,
+    /// The eye size the headset asked for.
+    asked: ViewSize,
+    /// The eye size the PC streamed.
+    streamed: Option<ViewSize>,
 }
 
 /// The lobby's state.
@@ -275,17 +311,39 @@ pub struct Lobby {
     choices: Settings,
     prefs: Prefs,
     headset: HeadsetInfo,
+    /// The display refresh rate the render loop measured last, in
+    /// millihertz.
+    display_millihertz: Option<u32>,
+    /// The runtime's own menu has the controllers.
+    runtime_has_controllers: bool,
     keys: ClientKeys,
-    /// The name, version and codecs of the PC streamed from last.
-    last_session: Option<(String, ProtocolVersion, CodecSet)>,
+    last_session: Option<LastSession>,
     stats: StreamStats,
     commands: Vec<Command>,
     changed: bool,
 }
 
 impl Lobby {
+    /// A lobby on `headset` with the saved `choices` and `prefs`. If the
+    /// runtime offers the chosen refresh rate, the first command switches
+    /// the display to it. A chosen eye size equal to the base is cleared, so
+    /// the eye size follows the base.
     #[must_use]
-    pub fn new(keys: ClientKeys, headset: HeadsetInfo, choices: Settings, prefs: Prefs) -> Self {
+    pub fn new(
+        keys: ClientKeys,
+        headset: HeadsetInfo,
+        mut choices: Settings,
+        prefs: Prefs,
+    ) -> Self {
+        if choices.view_size == Some(headset.eye_base.size) {
+            choices.view_size = None;
+        }
+        let commands = choices
+            .refresh_millihertz
+            .filter(|rate| switchable_rates(&headset).contains(rate))
+            .map(Command::SetRefreshRate)
+            .into_iter()
+            .collect();
         Self {
             connection: Connection::Idle,
             page: Page::Pcs,
@@ -298,10 +356,12 @@ impl Lobby {
             choices,
             prefs,
             headset,
+            display_millihertz: None,
+            runtime_has_controllers: false,
             keys,
             last_session: None,
             stats: StreamStats::default(),
-            commands: Vec::new(),
+            commands,
             changed: true,
         }
     }
@@ -519,11 +579,13 @@ impl Lobby {
     fn stream_started(&mut self, pc: &Pc, info: &SessionInfo) {
         self.page = Page::Menu;
         self.menu_open = false;
-        self.last_session = Some((
-            pc.name.clone(),
-            info.server_version,
-            info.capabilities.codecs,
-        ));
+        self.last_session = Some(LastSession {
+            name: pc.name.clone(),
+            version: info.server_version,
+            codecs: info.capabilities.codecs,
+            asked: self.eye_size(),
+            streamed: info.settings.view_size,
+        });
         self.refresh_paired();
     }
 
@@ -549,6 +611,45 @@ impl Lobby {
             pc,
         };
         self.changed = true;
+    }
+
+    /// The display period of the render loop's latest frame.
+    pub fn display_period(&mut self, period_ns: i64) {
+        let Some(rate) = feedback::refresh_millihertz(period_ns) else {
+            return;
+        };
+        if self
+            .display_millihertz
+            .is_none_or(|shown| !feedback::same_refresh_rate(shown, rate))
+        {
+            self.display_millihertz = Some(rate);
+            self.changed = true;
+        }
+    }
+
+    /// The rate the headset's display refreshes at, in millihertz: as the
+    /// render loop measured it, or else the only rate the runtime offers.
+    #[must_use]
+    pub fn display_refresh_millihertz(&self) -> Option<u32> {
+        self.display_millihertz
+            .or(match self.headset.refresh_rates_millihertz.as_slice() {
+                [only] => Some(*only),
+                _ => None,
+            })
+    }
+
+    /// Whether the runtime's own menu has the controllers, so that the
+    /// panel takes no input: the session is visible without input focus.
+    pub fn set_runtime_has_controllers(&mut self, held: bool) {
+        if self.runtime_has_controllers != held {
+            self.runtime_has_controllers = held;
+            self.changed = true;
+        }
+    }
+
+    #[must_use]
+    pub fn runtime_has_controllers(&self) -> bool {
+        self.runtime_has_controllers
     }
 
     /// New measurements for the in-stream menu.
@@ -697,7 +798,7 @@ impl Lobby {
             _ => self
                 .last_session
                 .as_ref()
-                .map(|(name, version, codecs)| (name.as_str(), *version, *codecs)),
+                .map(|last| (last.name.as_str(), last.version, last.codecs)),
         }
     }
 
@@ -708,12 +809,20 @@ impl Lobby {
         (!setting.is_offered_by(version)).then(|| format!("Needs a newer KestrelVR on {name}"))
     }
 
+    /// Why the refresh rate cannot be chosen: a PC before protocol 1.5
+    /// sets the display to the rate it streams at.
+    #[must_use]
+    pub fn refresh_rate_reason(&self) -> Option<String> {
+        let (name, version, _) = self.settings_pc()?;
+        (version.major != PROTOCOL_MAJOR || version.minor < DISPLAY_RATE_MINOR)
+            .then(|| format!("Needs a newer KestrelVR on {name}"))
+    }
+
     /// The settings in effect: the PC's during a stream, else the saved
     /// choices over the defaults.
     #[must_use]
     pub fn effective(&self) -> Settings {
         let defaults = Settings {
-            refresh_millihertz: Some(defaults::REFRESH_MILLIHERTZ),
             bitrate_bps: Some(defaults::BITRATE_BPS),
             bitrate_mode: Some(defaults::BITRATE_MODE),
             min_bitrate_bps: Some(defaults::MIN_BITRATE_BPS),
@@ -739,14 +848,20 @@ impl Lobby {
         }
     }
 
-    /// Refresh rates to choose from, in millihertz.
+    /// Refresh rates the headset can switch to, in millihertz. Empty when
+    /// the runtime lists fewer than two.
     #[must_use]
     pub fn refresh_rates(&self) -> Vec<u32> {
-        if self.headset.refresh_rates_millihertz.len() >= 2 {
-            self.headset.refresh_rates_millihertz.clone()
-        } else {
-            FALLBACK_REFRESH_MILLIHERTZ.to_vec()
-        }
+        switchable_rates(&self.headset)
+    }
+
+    /// Switches the headset's display to `rate` and keeps the choice. The
+    /// PC follows the display.
+    pub fn choose_refresh_rate(&mut self, rate: u32) {
+        self.choices.refresh_millihertz = Some(rate);
+        self.commands.push(Command::SaveChoices(self.choices));
+        self.commands.push(Command::SetRefreshRate(rate));
+        self.changed = true;
     }
 
     /// Changes stream settings: saves them for the next connection and,
@@ -794,29 +909,39 @@ impl Lobby {
         });
     }
 
-    /// Chooses the eye size as a share of the recommended size; `None` is
-    /// the recommended size.
-    pub fn choose_eye_scale(&mut self, scale: Option<f32>) {
-        let size = scale.map_or(self.headset.view_size, |scale| {
-            scaled_eye(self.headset.view_size, scale)
-        });
+    /// The eye size the next stream asks for: the choice, or the base.
+    #[must_use]
+    pub fn eye_size(&self) -> ViewSize {
+        self.choices.view_size.unwrap_or(self.headset.eye_base.size)
+    }
+
+    /// The share of the base the eye size is, in percent.
+    #[must_use]
+    pub fn eye_percent(&self) -> u16 {
+        eye_percent(self.headset.eye_base.size, self.eye_size())
+    }
+
+    /// Chooses the eye size at `percent` of the base. At 100% the choice is
+    /// cleared, so the eye size follows the base.
+    pub fn choose_eye_percent(&mut self, percent: u16) {
+        let percent = percent.clamp(*EYE_PERCENTS.start(), *EYE_PERCENTS.end());
+        self.choices.view_size = None;
         self.change(Settings {
-            view_size: Some(size),
+            view_size: (percent != 100).then(|| eye_size_at(self.headset.eye_base.size, percent)),
             ..Settings::default()
         });
     }
 
-    /// The eye scale chosen, if the chosen size is one of the offered
-    /// ones.
+    /// The PC whose encoder streamed a smaller eye size than the headset
+    /// asked for, and that size, if the eye size chosen now is larger.
     #[must_use]
-    pub fn eye_scale(&self) -> Option<Option<f32>> {
-        let chosen = self.choices.view_size.unwrap_or(self.headset.view_size);
-        EYE_SCALES.into_iter().find(|scale| {
-            let size = scale.map_or(self.headset.view_size, |scale| {
-                scaled_eye(self.headset.view_size, scale)
-            });
-            size == chosen
-        })
+    pub fn eye_size_limit(&self) -> Option<(&str, ViewSize)> {
+        let last = self.last_session.as_ref()?;
+        let streamed = last.streamed?;
+        let above = |size: ViewSize| {
+            (size.width & !1) > streamed.width || (size.height & !1) > streamed.height
+        };
+        (above(last.asked) && above(self.eye_size())).then_some((last.name.as_str(), streamed))
     }
 
     /// Moves a stepper by `steps` steps.
@@ -877,7 +1002,13 @@ impl Lobby {
                     ..Settings::default()
                 }
             }
-            Setting::Codec | Setting::EyeSize | Setting::RefreshRate | Setting::BitrateMode => {
+            Setting::EyeSize => {
+                let step = i32::from(EYE_PERCENT_STEP);
+                let percent = i32::from(self.eye_percent()) + steps * step;
+                self.choose_eye_percent(u16::try_from(percent.max(0)).unwrap_or(u16::MAX));
+                return;
+            }
+            Setting::Codec | Setting::RefreshRate | Setting::BitrateMode => {
                 return;
             }
         };
@@ -936,6 +1067,15 @@ impl Lobby {
             }));
         }
         self.changed = true;
+    }
+}
+
+/// The refresh rates the runtime offers, if it offers a choice.
+fn switchable_rates(headset: &HeadsetInfo) -> Vec<u32> {
+    if headset.refresh_rates_millihertz.len() >= 2 {
+        headset.refresh_rates_millihertz.clone()
+    } else {
+        Vec::new()
     }
 }
 
@@ -1037,17 +1177,22 @@ mod tests {
     use kestrel_proto::discovery::Advertisement;
 
     use super::*;
+    use crate::display::EyeBaseSource;
 
     const DESK_PC_KEY: PublicKey = PublicKey([7; 32]);
     const WORKSHOP_KEY: PublicKey = PublicKey([8; 32]);
 
     fn headset() -> HeadsetInfo {
         HeadsetInfo {
-            view_size: ViewSize {
-                width: 2160,
-                height: 2160,
+            eye_base: EyeBase {
+                size: ViewSize {
+                    width: 2160,
+                    height: 2160,
+                },
+                source: EyeBaseSource::Panel,
             },
             refresh_rates_millihertz: Vec::new(),
+            runtime_name: "SteamVR/OpenXR".to_owned(),
             codecs: CodecSet::H264 | CodecSet::H265,
             passthrough: true,
         }
@@ -1094,6 +1239,8 @@ mod tests {
         script: VecDeque<State>,
         requests: Vec<Settings>,
         saved: Vec<Settings>,
+        /// Refresh rates the display was switched to.
+        switched: Vec<u32>,
     }
 
     impl FakeTransport {
@@ -1104,6 +1251,7 @@ mod tests {
                 script: VecDeque::new(),
                 requests: Vec::new(),
                 saved: Vec::new(),
+                switched: Vec::new(),
             }
         }
 
@@ -1117,6 +1265,7 @@ mod tests {
                         self.script.clear();
                     }
                     Command::RequestSettings(settings) => self.requests.push(settings),
+                    Command::SetRefreshRate(rate) => self.switched.push(rate),
                     Command::SaveChoices(choices) => self.saved.push(choices),
                     Command::SavePrefs(_) => {}
                 }
@@ -1352,7 +1501,7 @@ mod tests {
         assert_eq!(lobby.effective().bitrate_bps, Some(50_000_000));
         lobby.step(Setting::Bitrate, -1);
         lobby.change(Settings {
-            refresh_millihertz: Some(120_000),
+            codec: Some(Codec::H264),
             ..Settings::default()
         });
         transport.step(&mut lobby, now);
@@ -1365,10 +1514,87 @@ mod tests {
         );
         let saved = transport.saved.last().unwrap();
         assert_eq!(saved.bitrate_bps, Some(40_000_000));
-        assert_eq!(saved.refresh_millihertz, Some(120_000));
-        // Refresh rate waits for the next stream, so the page shows the
+        assert_eq!(saved.codec, Some(Codec::H264));
+        // The codec waits for the next stream, so the page shows the
         // choice.
-        assert_eq!(lobby.effective().refresh_millihertz, Some(120_000));
+        assert_eq!(lobby.effective().codec, Some(Codec::H264));
+    }
+
+    #[test]
+    fn a_runtime_that_offers_rates_switches_the_display_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = ClientKeys::open(dir.path()).unwrap();
+        let rates = vec![72_000, 90_000, 120_000];
+        let info = HeadsetInfo {
+            refresh_rates_millihertz: rates.clone(),
+            ..headset()
+        };
+        let saved = Settings {
+            refresh_millihertz: Some(120_000),
+            ..Settings::default()
+        };
+        let mut lobby = Lobby::new(keys.clone(), info.clone(), saved, Prefs::default());
+        assert_eq!(lobby.refresh_rates(), rates);
+        assert_eq!(lobby.take_commands(), [Command::SetRefreshRate(120_000)]);
+
+        lobby.pcs_found(&[server("desk-pc", "192.168.1.20:9770", 5, DESK_PC_KEY)]);
+        lobby.connect(0);
+        lobby.client_state(&State::Streaming(session(5)), Instant::now());
+        lobby.take_commands();
+        lobby.choose_refresh_rate(72_000);
+        assert_eq!(
+            lobby.take_commands(),
+            [
+                Command::SaveChoices(Settings {
+                    refresh_millihertz: Some(72_000),
+                    ..Settings::default()
+                }),
+                Command::SetRefreshRate(72_000),
+            ]
+        );
+
+        assert_eq!(lobby.refresh_rate_reason(), None);
+        lobby.client_state(&State::Streaming(session(4)), Instant::now());
+        assert_eq!(
+            lobby.refresh_rate_reason().as_deref(),
+            Some("Needs a newer KestrelVR on desk-pc")
+        );
+
+        // A saved rate the runtime does not offer is left alone.
+        let other = Settings {
+            refresh_millihertz: Some(144_000),
+            ..Settings::default()
+        };
+        let mut lobby = Lobby::new(keys, info, other, Prefs::default());
+        assert_eq!(lobby.take_commands(), []);
+    }
+
+    #[test]
+    fn a_runtime_with_one_rate_offers_no_choice_and_shows_the_measured_rate() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = ClientKeys::open(dir.path()).unwrap();
+        let info = HeadsetInfo {
+            refresh_rates_millihertz: vec![120_000],
+            ..headset()
+        };
+        let saved = Settings {
+            refresh_millihertz: Some(90_000),
+            ..Settings::default()
+        };
+        let mut lobby = Lobby::new(keys, info, saved, Prefs::default());
+        assert_eq!(lobby.take_commands(), []);
+        assert_eq!(lobby.refresh_rates(), Vec::<u32>::new());
+        assert_eq!(lobby.display_refresh_millihertz(), Some(120_000));
+
+        lobby.display_period(8_333_333);
+        lobby.take_changed();
+        lobby.display_period(8_333_334);
+        assert!(!lobby.take_changed(), "the same rate redraws nothing");
+        lobby.display_period(11_111_111);
+        assert!(lobby.take_changed());
+        assert_eq!(lobby.display_refresh_millihertz(), Some(90_000));
+        lobby.display_period(0);
+        assert_eq!(lobby.display_refresh_millihertz(), Some(90_000));
     }
 
     #[test]
@@ -1472,24 +1698,92 @@ mod tests {
     }
 
     #[test]
-    fn eye_scales_are_multiples_of_eight_of_the_recommended_size() {
-        let recommended = ViewSize {
+    fn eye_sizes_step_by_five_percent_of_the_base_in_multiples_of_eight() {
+        let frame = ViewSize {
             width: 2160,
             height: 2160,
         };
-        assert_eq!(
-            scaled_eye(recommended, 0.7),
-            ViewSize {
-                width: 1512,
-                height: 1512
-            }
-        );
-        assert_eq!(scaled_eye(recommended, 1.15).width, 2488);
+        let size = |width, height| ViewSize { width, height };
+        assert_eq!(eye_size_at(frame, 100), frame);
+        assert_eq!(eye_size_at(frame, 115), size(2488, 2488));
+        assert_eq!(eye_size_at(frame, 50), size(1080, 1080));
+        assert_eq!(eye_size_at(frame, 200), size(4320, 4320));
+        // Each side rounds to 8 pixels, so the aspect ratio stays within a
+        // block: 1832x1920 at 85% is 1557.2x1632.
+        assert_eq!(eye_size_at(size(1832, 1920), 85), size(1560, 1632));
+        assert_eq!(eye_percent(frame, size(2488, 2488)), 115);
+        assert_eq!(eye_percent(frame, size(1840, 1840)), 85);
+        assert_eq!(eye_percent(frame, size(64, 64)), 50);
+        assert_eq!(eye_percent(frame, size(9000, 9000)), 200);
+
         let dir = tempfile::tempdir().unwrap();
         let (mut lobby, _) = lobby(dir.path());
-        assert_eq!(lobby.eye_scale(), Some(None));
-        lobby.choose_eye_scale(Some(0.85));
-        assert_eq!(lobby.eye_scale(), Some(Some(0.85)));
-        assert_eq!(lobby.choices().view_size.unwrap().width, 1840);
+        assert_eq!(lobby.eye_percent(), 100);
+        lobby.step(Setting::EyeSize, 3);
+        assert_eq!(lobby.eye_percent(), 115);
+        assert_eq!(lobby.choices().view_size, Some(size(2488, 2488)));
+        lobby.step(Setting::EyeSize, 40);
+        assert_eq!(lobby.eye_size(), size(4320, 4320));
+        lobby.step(Setting::EyeSize, -100);
+        assert_eq!(lobby.eye_size(), size(1080, 1080));
+        // Native clears the choice, so the eye size follows the base.
+        lobby.choose_eye_percent(100);
+        assert_eq!(lobby.choices().view_size, None);
+        assert_eq!(lobby.eye_size(), frame);
+        lobby.step(Setting::EyeSize, -1);
+        lobby.step(Setting::EyeSize, 1);
+        assert_eq!(lobby.choices().view_size, None);
+
+        let saved = Settings {
+            view_size: Some(frame),
+            ..Settings::default()
+        };
+        let keys = ClientKeys::open(dir.path()).unwrap();
+        let lobby = Lobby::new(keys, headset(), saved, Prefs::default());
+        assert_eq!(lobby.choices().view_size, None);
+    }
+
+    #[test]
+    fn a_pc_that_streamed_a_smaller_eye_size_names_its_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut lobby, _) = lobby(dir.path());
+        let size = |side| ViewSize {
+            width: side,
+            height: side,
+        };
+        lobby.choose_eye_percent(200);
+        lobby.pcs_found(&[server("desk-pc", "192.168.1.20:9770", 5, DESK_PC_KEY)]);
+        lobby.connect(0);
+        let mut limited = session(5);
+        limited.settings.view_size = Some(size(4206));
+        lobby.client_state(&State::Streaming(limited), Instant::now());
+        assert_eq!(lobby.eye_size_limit(), Some(("desk-pc", size(4206))));
+        lobby.cancel();
+        assert_eq!(lobby.eye_size_limit(), Some(("desk-pc", size(4206))));
+        // A size the PC took says nothing.
+        lobby.choose_eye_percent(150);
+        assert_eq!(lobby.eye_size_limit(), None);
+
+        lobby.connect(0);
+        let mut full = session(5);
+        full.settings.view_size = Some(size(3240));
+        lobby.client_state(&State::Streaming(full), Instant::now());
+        lobby.choose_eye_percent(200);
+        assert_eq!(lobby.eye_size_limit(), None);
+    }
+
+    #[test]
+    fn the_runtime_taking_the_controllers_redraws_the_panel() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut lobby, _) = lobby(dir.path());
+        lobby.take_changed();
+        assert!(!lobby.runtime_has_controllers());
+        lobby.set_runtime_has_controllers(false);
+        assert!(!lobby.take_changed());
+        lobby.set_runtime_has_controllers(true);
+        assert!(lobby.take_changed());
+        assert!(lobby.runtime_has_controllers());
+        lobby.set_runtime_has_controllers(false);
+        assert!(lobby.take_changed());
     }
 }

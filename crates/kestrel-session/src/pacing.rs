@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
 
+use kestrel_proto::feedback;
 use kestrel_transport::Eye;
 
 /// Least time between a frame's decode end and the latch it is meant for,
@@ -42,7 +43,12 @@ const LATCH_SAMPLES: usize = 90;
 const PENDING_FRAMES: usize = 16;
 
 /// Display periods the headset may report: 1 ms to 100 ms.
-const PERIOD_RANGE_NS: RangeInclusive<i64> = 1_000_000..=100_000_000;
+const PERIOD_RANGE_NS: RangeInclusive<i64> = feedback::DISPLAY_PERIOD_RANGE_NS;
+
+/// Records in a row whose period shows another display rate before the
+/// pacer takes it, so that one odd record during a mode switch does not
+/// change what apps are told.
+const RATE_CHANGE_RECORDS: u32 = 10;
 
 /// How far a reported display time or latch may be from the server's clock.
 /// A larger gap means a bad clock sync or a corrupt record.
@@ -51,9 +57,10 @@ const MAX_TIMING_SKEW_NS: i64 = 1_000_000_000;
 /// The compositor never waits longer than this many periods for a commit.
 const MAX_WAKE_PERIODS: i64 = 4;
 
-/// The 90 Hz frame interval, used until the session starts and when the
-/// pacer fails.
+/// The 90 Hz frame interval and rate, used until the session starts and
+/// when the pacer fails.
 const DEFAULT_PERIOD_NS: i64 = 11_111_111;
+const DEFAULT_REFRESH_MILLIHERTZ: u32 = 90_000;
 
 /// The headset's display timing in server time: a display time, the period
 /// of later ones, and the latch, when the headset takes decoded frames for
@@ -87,6 +94,9 @@ pub struct FramePrediction {
     /// When the headset will show the frame. Apps render for this time.
     pub display_ns: i64,
     pub period_ns: i64,
+    /// The headset's display refresh rate in millihertz, as the pacer last
+    /// took it.
+    pub refresh_millihertz: u32,
 }
 
 /// Places frames on the headset's display grid. Until the headset reports
@@ -94,6 +104,7 @@ pub struct FramePrediction {
 #[derive(Debug)]
 pub struct FramePacer {
     stream_period_ns: i64,
+    display_rate: DisplayRate,
     /// The display times frames are placed on, with the earliest recent
     /// latch.
     grid: Option<HeadsetTiming>,
@@ -125,6 +136,7 @@ impl FramePacer {
     pub const fn new() -> Self {
         Self {
             stream_period_ns: DEFAULT_PERIOD_NS,
+            display_rate: DisplayRate::new(DEFAULT_REFRESH_MILLIHERTZ),
             grid: None,
             latch_offsets: VecDeque::new(),
             pipeline: VecDeque::new(),
@@ -138,20 +150,22 @@ impl FramePacer {
     }
 
     /// Paces at `refresh_millihertz` until the headset reports its display
-    /// timing.
+    /// timing, and takes it as the headset's display rate.
     pub fn set_stream_rate(&mut self, refresh_millihertz: u32) {
         self.stream_period_ns = 1_000_000_000_000 / i64::from(refresh_millihertz.max(1));
+        self.display_rate = DisplayRate::new(refresh_millihertz);
     }
 
     /// Takes the headset's latest display timing, ignoring records that
-    /// cannot be right at `now_ns`.
-    pub fn set_headset_timing(&mut self, timing: HeadsetTiming, now_ns: i64) {
+    /// cannot be right at `now_ns`. Returns the headset's new display rate
+    /// in millihertz when the record makes the pacer take one.
+    pub fn set_headset_timing(&mut self, timing: HeadsetTiming, now_ns: i64) -> Option<u32> {
         let near_now = |time_ns: i64| time_ns.abs_diff(now_ns) <= MAX_TIMING_SKEW_NS.unsigned_abs();
         if !PERIOD_RANGE_NS.contains(&timing.period_ns)
             || !near_now(timing.display_ns)
             || !near_now(timing.latch_ns)
         {
-            return;
+            return None;
         }
         if self.latch_offsets.len() == LATCH_SAMPLES {
             self.latch_offsets.pop_front();
@@ -165,6 +179,7 @@ impl FramePacer {
             latch_ns: timing.display_ns + latch_offset_ns,
             ..timing
         });
+        self.display_rate.observe(timing.period_ns)
     }
 
     /// Records when the client finished decoding `eye` of `sent`. Once both
@@ -261,6 +276,7 @@ impl FramePacer {
                 .clamp(now_ns, now_ns + MAX_WAKE_PERIODS * grid.period_ns),
             display_ns,
             period_ns: grid.period_ns,
+            refresh_millihertz: self.display_rate.millihertz,
         }
     }
 }
@@ -275,6 +291,47 @@ pub fn unpaced(now_ns: i64) -> FramePrediction {
         wake_up_ns,
         display_ns: wake_up_ns + DEFAULT_PIPELINE_NS + MIN_MARGIN_NS,
         period_ns: DEFAULT_PERIOD_NS,
+        refresh_millihertz: DEFAULT_REFRESH_MILLIHERTZ,
+    }
+}
+
+/// The headset's display refresh rate, which follows the display period of
+/// its records once another rate has held for [`RATE_CHANGE_RECORDS`].
+#[derive(Debug, Clone, Copy)]
+struct DisplayRate {
+    millihertz: u32,
+    /// Another rate the latest records showed, and in how many records in
+    /// a row.
+    other: Option<(u32, u32)>,
+}
+
+impl DisplayRate {
+    const fn new(millihertz: u32) -> Self {
+        Self {
+            millihertz,
+            other: None,
+        }
+    }
+
+    /// Notes one record's display period. Returns the new rate when it
+    /// changes.
+    fn observe(&mut self, period_ns: i64) -> Option<u32> {
+        let rate = feedback::refresh_millihertz(period_ns)?;
+        let same = feedback::same_refresh_rate;
+        if same(rate, self.millihertz) {
+            self.other = None;
+            return None;
+        }
+        let records = match self.other {
+            Some((other, records)) if same(rate, other) => records + 1,
+            _ => 1,
+        };
+        if records < RATE_CHANGE_RECORDS {
+            self.other = Some((rate, records));
+            return None;
+        }
+        *self = Self::new(rate);
+        Some(rate)
     }
 }
 
@@ -523,6 +580,49 @@ mod tests {
         for latch_ns in [now_ns - 2_000 * MS, now_ns + 2_000 * MS, i64::MIN, i64::MAX] {
             assert!(rejected(HeadsetTiming { latch_ns, ..valid }), "{latch_ns}");
         }
+    }
+
+    /// Feeds `records` display timing records with `period_ns` and returns
+    /// what the last one returned.
+    fn report_period(pacer: &mut FramePacer, period_ns: i64, records: u32) -> Option<u32> {
+        let mut changed = None;
+        for _ in 0..records {
+            changed = pacer
+                .set_headset_timing(headset(100 * MS, 100 * MS).with_period(period_ns), 100 * MS);
+        }
+        changed
+    }
+
+    #[test]
+    fn the_display_rate_follows_another_rate_after_ten_records() {
+        let mut pacer = FramePacer::new();
+        pacer.set_stream_rate(90_000);
+        assert_eq!(pacer.predict(100 * MS).refresh_millihertz, 90_000);
+        assert_eq!(report_period(&mut pacer, 8_333_333, 9), None);
+        assert_eq!(pacer.predict(100 * MS).refresh_millihertz, 90_000);
+        assert_eq!(report_period(&mut pacer, 8_333_333, 1), Some(120_000));
+        assert_eq!(pacer.predict(100 * MS).refresh_millihertz, 120_000);
+        assert_eq!(report_period(&mut pacer, 8_333_333, 20), None);
+    }
+
+    #[test]
+    fn a_record_of_the_current_rate_restarts_the_count() {
+        let mut pacer = FramePacer::new();
+        pacer.set_stream_rate(90_000);
+        assert_eq!(report_period(&mut pacer, 8_333_333, 9), None);
+        assert_eq!(report_period(&mut pacer, PERIOD, 1), None);
+        assert_eq!(report_period(&mut pacer, 8_333_333, 9), None);
+        assert_eq!(report_period(&mut pacer, 13_888_889, 9), None);
+        assert_eq!(pacer.predict(100 * MS).refresh_millihertz, 90_000);
+    }
+
+    #[test]
+    fn periods_within_half_a_hertz_are_the_same_rate() {
+        let mut pacer = FramePacer::new();
+        pacer.set_stream_rate(90_000);
+        // 90.4 Hz.
+        assert_eq!(report_period(&mut pacer, 11_061_947, 30), None);
+        assert_eq!(pacer.predict(100 * MS).refresh_millihertz, 90_000);
     }
 
     #[test]

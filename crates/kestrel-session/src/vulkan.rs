@@ -147,6 +147,18 @@ impl Vulkan {
         }
     }
 
+    /// What the encoders can take on this device.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the device cannot encode H.265.
+    pub fn encode_limits(&self) -> Result<kestrel_encode::Limits> {
+        // SAFETY: the instance is this struct's, created from `entry` with Vulkan 1.3, and the
+        // physical device is one of its devices.
+        unsafe { kestrel_encode::Limits::probe(&self.entry, &self.instance, self.physical_device) }
+            .context("cannot read what the encoder takes")
+    }
+
     /// The device as the encoders see it. Queue 0 of the main family is
     /// Monado's, guarded by `main_queue_lock`. Each encode queue has its own
     /// lock, so the eyes encode in parallel.

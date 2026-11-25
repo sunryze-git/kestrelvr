@@ -9,6 +9,7 @@ use std::thread::{self, JoinHandle};
 use anyhow::{Context, Result, bail};
 use ash::vk::{self, Handle as _};
 use kestrel_encode::{Device, Encoder, FrameType, InputImage};
+use kestrel_proto::feedback;
 use kestrel_proto::frame::{FrameFlags, FrameMetadata};
 use kestrel_proto::{Fov, Pose};
 use kestrel_transport::{Eye, ServerSession, monotonic_ns};
@@ -195,6 +196,7 @@ impl Worker {
             }
             self.sent_to = Arc::downgrade(&session);
             self.follow_bitrate(&session);
+            self.follow_frame_rate(&session);
             let encode_start_ns = monotonic_ns();
             // SAFETY: the compositor passes a live image of the session's
             // device, created with SAMPLED usage, in the layout it names and
@@ -225,6 +227,18 @@ impl Worker {
         }
     }
 
+    /// Sets the encoder's rate control to the session's refresh rate, which
+    /// follows the headset's display.
+    fn follow_frame_rate(&mut self, session: &ServerSession) {
+        if let Some(refresh_millihertz) = session.settings().refresh_millihertz {
+            let wanted = feedback::frame_rate(refresh_millihertz);
+            if wanted != self.encoder.config().frame_rate {
+                info!("{:?} eye encodes at {wanted} frames per second", self.eye);
+                self.encoder.set_frame_rate(wanted);
+            }
+        }
+    }
+
     fn send(
         &mut self,
         session: &ServerSession,
@@ -251,8 +265,12 @@ impl Worker {
                 .and_then(|number| self.recovery.frame_index(number)),
         };
         let padded;
-        let bitrate_bps = self.encoder.config().bitrate;
-        let data = match self.stream.padded_frame_size(bitrate_bps) {
+        let kestrel_encode::Config {
+            bitrate: bitrate_bps,
+            frame_rate,
+            ..
+        } = self.encoder.config();
+        let data = match self.stream.padded_frame_size(bitrate_bps, frame_rate) {
             Some(size) if frame.data.len() < size => {
                 padded = padded_to(&frame.data, size);
                 &padded

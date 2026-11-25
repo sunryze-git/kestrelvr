@@ -14,8 +14,10 @@ mod device;
 mod encoder;
 mod error;
 mod h265;
+mod limits;
 
 pub use device::{Device, Queue, QueueLock, REQUIRED_DEVICE_EXTENSIONS, RawDevice};
 pub use encoder::{Config, EncodedFrame, Encoder, InputImage, SemaphoreWait, Timing};
 pub use error::Error;
 pub use h265::FrameType;
+pub use limits::Limits;

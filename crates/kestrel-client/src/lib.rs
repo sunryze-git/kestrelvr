@@ -9,11 +9,13 @@
 //! newest decoded frame of each eye, present, then sample the pose and send
 //! it. Every decoded frame's stage times go back to the server as feedback
 //! and to the application as [`FrameRecord`]s. [`discovery`] lists the
-//! servers that advertise themselves on the local network, and
-//! [`settings`] keeps the stream settings the user chose on the headset.
+//! servers that advertise themselves on the local network, [`display`]
+//! finds the eye size the stream is a share of, and [`settings`] keeps the
+//! stream settings the user chose on the headset.
 
 mod client;
 pub mod discovery;
+pub mod display;
 mod error;
 #[cfg(feature = "lobby")]
 pub mod lobby;

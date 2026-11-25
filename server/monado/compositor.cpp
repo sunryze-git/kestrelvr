@@ -6,6 +6,7 @@
 
 #include "math/m_api.h"
 #include "multi/comp_multi_interface.h"
+#include "multi/comp_multi_private.h"
 #include "os/os_time.h"
 #include "util/comp_base.h"
 #include "util/comp_swapchain.h"
@@ -20,6 +21,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -73,6 +75,12 @@ struct Compositor {
     xrt_view_config view_config;
     xrt_system_compositor_info sys_info;
     xrt_device *head;
+    // comp_multi's system compositor, which delivers events to apps. Its
+    // thread calls predict_frame before this is set.
+    std::atomic<xrt_system_compositor *> system;
+    // The headset's display rate as the last prediction gave it. Apps read
+    // it from their IPC threads.
+    std::atomic<uint32_t> refresh_millihertz;
     // Owned. A std::unique_ptr would make the struct non-standard-layout,
     // which compositor() needs.
     LayerSquasher *squasher;
@@ -351,11 +359,35 @@ xrt_result_t compositor_begin_session(xrt_compositor * /*xc*/,
 
 xrt_result_t compositor_end_session(xrt_compositor * /*xc*/) { return XRT_SUCCESS; }
 
-xrt_result_t compositor_predict_frame(xrt_compositor * /*xc*/, int64_t *out_frame_id,
+float to_hz(uint32_t millihertz) { return static_cast<float>(millihertz) / 1000.0F; }
+
+// Sends every app XrEventDataDisplayRefreshRateChangedFB.
+void notify_refresh_rate_change(Compositor &c, uint32_t from_millihertz, uint32_t to_millihertz) {
+    xrt_system_compositor *system = c.system.load();
+    if (system == nullptr) {
+        return;
+    }
+    struct multi_system_compositor *msc = multi_system_compositor(system);
+    os_mutex_lock(&msc->list_and_timing_lock);
+    for (struct multi_compositor *client : msc->clients) {
+        if (client != nullptr) {
+            xrt_syscomp_notify_display_refresh_changed(
+                system, &client->base.base, to_hz(from_millihertz), to_hz(to_millihertz));
+        }
+    }
+    os_mutex_unlock(&msc->list_and_timing_lock);
+}
+
+xrt_result_t compositor_predict_frame(xrt_compositor *xc, int64_t *out_frame_id,
                                       int64_t *out_wake_time_ns, int64_t *out_predicted_gpu_time_ns,
                                       int64_t *out_predicted_display_time_ns,
                                       int64_t *out_predicted_display_period_ns) {
+    Compositor &c = compositor(xc);
     const FramePrediction prediction = predict_frame(os_monotonic_get_ns());
+    const uint32_t previous = c.refresh_millihertz.exchange(prediction.refresh_millihertz);
+    if (previous != prediction.refresh_millihertz) {
+        notify_refresh_rate_change(c, previous, prediction.refresh_millihertz);
+    }
     *out_frame_id = prediction.frame_id;
     *out_wake_time_ns = prediction.wake_up_time_ns;
     *out_predicted_gpu_time_ns = 0;
@@ -409,7 +441,7 @@ void compositor_destroy(xrt_compositor *xc) {
 
 xrt_result_t compositor_get_display_refresh_rate(xrt_compositor *xc,
                                                  float *out_display_refresh_rate_hz) {
-    *out_display_refresh_rate_hz = compositor(xc).sys_info.refresh_rates_hz[0];
+    *out_display_refresh_rate_hz = to_hz(compositor(xc).refresh_millihertz.load());
     return XRT_SUCCESS;
 }
 
@@ -430,7 +462,7 @@ xrt_result_t compositor_get_view_config(xrt_compositor_native *xcn, xrt_view_typ
 
 bool init_vulkan(Compositor &c) {
     vk_bundle *vk = &c.base.vk;
-    const VulkanDevice device = create_vulkan_device();
+    const VulkanDevice device = vulkan_device();
     VkResult ret = vk_init_from_given(
         vk, reinterpret_cast<PFN_vkGetInstanceProcAddr>(device.get_instance_proc_addr),
         reinterpret_cast<VkInstance>(device.instance),
@@ -520,6 +552,7 @@ xrt_result_t create_system_compositor(xrt_device *head, const StreamConfig &conf
     iface.request_display_refresh_rate = compositor_request_display_refresh_rate;
     c->config = config;
     c->head = head;
+    c->refresh_millihertz = config.refresh_millihertz;
     comp_base_init(&c->base);
 
     bool ready = false;
@@ -549,8 +582,12 @@ xrt_result_t create_system_compositor(xrt_device *head, const StreamConfig &conf
         compositor_destroy(&iface);
         return xret;
     }
-    return comp_multi_create_system_compositor(&c->base.base, upaf, compositor_get_view_config,
+    xret = comp_multi_create_system_compositor(&c->base.base, upaf, compositor_get_view_config,
                                                &c->sys_info, false, out_xsysc);
+    if (xret == XRT_SUCCESS) {
+        c->system = *out_xsysc;
+    }
+    return xret;
 }
 
 } // namespace kestrel

@@ -473,6 +473,37 @@ fn session_ends_when_the_grace_period_runs_out() {
 }
 
 #[test]
+fn hello_names_the_display_rate_the_render_loop_reported_last() {
+    let link = Link::new(15, |config| config.grace_period = Duration::from_secs(1));
+    let mut config = link.client_config();
+    config.display_refresh_millihertz = Some(90_000);
+    let (client, receivers) = link.connect(config);
+    let incoming = link.server.accept().expect("client arrives");
+    assert_eq!(incoming.hello().display_refresh_millihertz, Some(90_000));
+    let (_session, events) = incoming.accept(settings()).expect("session starts");
+    wait_for(&receivers.events, "the session", |event| {
+        matches!(event, ClientEvent::Connected { .. }).then_some(())
+    });
+    client
+        .send_display_timing(DisplayTiming {
+            predicted_display_time: 0,
+            predicted_display_period_ns: 8_333_333,
+            latch_time: 0,
+        })
+        .expect("display timing sent");
+
+    link.tcp.set_stalled(true);
+    link.udp.set_blackhole(true);
+    wait_for(&events, "the end of the session", |event| {
+        matches!(event, ServerEvent::Closed(_)).then_some(())
+    });
+    link.tcp.set_stalled(false);
+    link.udp.set_blackhole(false);
+    let incoming = link.server.accept().expect("client comes back");
+    assert_eq!(incoming.hello().display_refresh_millihertz, Some(120_000));
+}
+
+#[test]
 fn new_headset_replaces_a_session_waiting_for_its_client() {
     let link = Link::new(14, |_| {});
     let session = link.session();

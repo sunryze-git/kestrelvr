@@ -1,20 +1,22 @@
 //! Settings and Advanced: groups of rows, each with a name, an optional
 //! "Next stream" tag, a line under it and a control on the right.
 
-use egui::{Color32, Id, Rect, pos2, vec2};
+use egui::{Align2, Color32, Id, Rect, pos2, vec2};
 use kestrel_proto::control::{BitrateMode, Codec, CodecSet, Settings, Thousandths};
+use kestrel_proto::feedback;
 
 use super::super::kit::{
     ButtonKind, Kit, NORMAL_LINE, PANEL, SCROLLBAR, SURFACE, Segments, TEXT, TEXT_2, TEXT_3, Text,
 };
 use super::super::model::{
-    AUDIO_BUFFER_STEP_MS, BITRATES_BPS, EYE_SCALES, Lobby, MIN_BITRATES_BPS, Page, defaults,
+    AUDIO_BUFFER_STEP_MS, BITRATES_BPS, EYE_PERCENTS, Lobby, MIN_BITRATES_BPS, Page,
 };
 use super::super::prefs::AUDIO_BUFFER_MS;
 use super::{
     HEADER, RIGHT, SIDE, ScreenState, TWO_LINES, advanced_button, back_header, group_title, list,
     row_text, tab_header,
 };
+use crate::display::EyeBaseSource;
 use crate::settings::Setting;
 
 /// A row of a settings page.
@@ -39,10 +41,20 @@ enum Control {
         can_step: [bool; 2],
         step: Step,
     },
+    /// The eye size's stepper, with a button left of it that goes back to
+    /// 100%.
+    EyeSize {
+        value: String,
+        can_step: [bool; 2],
+        reset: &'static str,
+        can_reset: bool,
+    },
     Switch {
         on: bool,
         toggle: Toggle,
     },
+    /// A value the headset cannot change here.
+    Value(String),
 }
 
 /// What choosing a segment sets.
@@ -50,7 +62,6 @@ enum Control {
 enum Choice {
     Refresh(Vec<u32>),
     Codec,
-    EyeScale,
     Mode,
 }
 
@@ -72,21 +83,18 @@ enum Action {
     Choose(Choice, usize),
     Step(Step, i32),
     Toggle(Toggle, bool),
+    ResetEyeSize,
     Reset,
 }
 
 fn apply(lobby: &mut Lobby, action: Action) {
     match action {
-        Action::Choose(Choice::Refresh(rates), index) => lobby.change(Settings {
-            refresh_millihertz: Some(rates[index]),
-            ..Settings::default()
-        }),
+        Action::Choose(Choice::Refresh(rates), index) => lobby.choose_refresh_rate(rates[index]),
         Action::Choose(Choice::Codec, index) => {
             lobby.choose_codec(
                 [None, Some(Codec::H264), Some(Codec::H265), Some(Codec::Av1)][index],
             );
         }
-        Action::Choose(Choice::EyeScale, index) => lobby.choose_eye_scale(EYE_SCALES[index]),
         Action::Choose(Choice::Mode, index) => lobby.change(Settings {
             bitrate_mode: Some(if index == 0 {
                 BitrateMode::Adaptive
@@ -100,6 +108,7 @@ fn apply(lobby: &mut Lobby, action: Action) {
         Action::Toggle(Toggle::Microphone, on) => lobby.set_microphone(on),
         Action::Toggle(Toggle::Passthrough, on) => lobby.set_passthrough(on),
         Action::Toggle(Toggle::TenBit, on) => lobby.choose_ten_bit(on),
+        Action::ResetEyeSize => lobby.choose_eye_percent(100),
         Action::Reset => lobby.reset_advanced(),
     }
 }
@@ -158,14 +167,20 @@ fn draw_row(kit: &mut Kit<'_>, row: &Row, rect: Rect) -> Option<Action> {
     let name_color = if row.off { TEXT_3 } else { TEXT };
     let tag = row.next_stream.then_some("Next stream");
     let sub = (!row.sub.is_empty()).then_some((row.sub.as_str(), TEXT_2));
-    row_text(
-        kit,
-        rect,
-        rect.left() + 28.0,
-        Text::new(row.name, 30.0).color(name_color),
-        tag,
-        sub,
-    );
+    let left = rect.left() + 28.0;
+    let control_width = match &row.control {
+        Control::EyeSize { value, reset, .. } => {
+            kit.stepper_width(value) + 16.0 + kit.button_width(reset, ButtonKind::Normal, 28.0)
+        }
+        _ => 0.0,
+    };
+    let name = Text::new(row.name, 30.0).color(name_color);
+    let name = if control_width > 0.0 {
+        name.max_width(control - control_width - 24.0 - left)
+    } else {
+        name
+    };
+    row_text(kit, rect, left, name, tag, sub);
     let id = Id::unique(("setting", row.name));
     match &row.control {
         Control::Segments {
@@ -195,9 +210,42 @@ fn draw_row(kit: &mut Kit<'_>, row: &Row, rect: Rect) -> Option<Action> {
             let steps = kit.stepper(control, y, value, *can_step, !row.off, id)?;
             Some(Action::Step(*step, steps))
         }
+        Control::EyeSize {
+            value,
+            can_step,
+            reset,
+            can_reset,
+        } => {
+            let steps = kit.stepper(control, y, value, *can_step, !row.off, id);
+            let width = kit.button_width(reset, ButtonKind::Normal, 28.0);
+            let button = Rect::from_min_size(
+                pos2(control - kit.stepper_width(value) - 16.0 - width, y - 36.0),
+                vec2(width, 72.0),
+            );
+            let reset = kit.button(
+                button,
+                reset,
+                ButtonKind::Normal,
+                *can_reset && !row.off,
+                id.with("reset"),
+            );
+            if reset {
+                Some(Action::ResetEyeSize)
+            } else {
+                steps.map(|steps| Action::Step(Step::Setting(Setting::EyeSize), steps))
+            }
+        }
         Control::Switch { on, toggle } => kit
             .switch(control, y, *on, !row.off, id)
             .then_some(Action::Toggle(*toggle, !*on)),
+        Control::Value(value) => {
+            kit.text(
+                pos2(control, y),
+                Align2::RIGHT_CENTER,
+                Text::new(value, 28.0).color(TEXT),
+            );
+            None
+        }
     }
 }
 
@@ -222,34 +270,75 @@ pub(super) fn settings(kit: &mut Kit<'_>, lobby: &mut Lobby) {
     }
 }
 
+/// `millihertz` in whole hertz, as the lobby shows rates.
+pub(super) fn hertz(millihertz: u32) -> String {
+    format!("{} Hz", (millihertz + 500) / 1000)
+}
+
+/// The refresh rate row: the rates the runtime can switch to, or the rate
+/// the display shows and where it is set.
+fn refresh_row(lobby: &Lobby) -> Row {
+    let rates = lobby.refresh_rates();
+    let shown = lobby
+        .display_refresh_millihertz()
+        .or(lobby.choices().refresh_millihertz);
+    if rates.is_empty() {
+        let runtime = lobby.headset().runtime_name.as_str();
+        let sub = if runtime.starts_with("SteamVR") {
+            "Set in SteamVR\u{2019}s settings for kestrel-client".to_owned()
+        } else if runtime.is_empty() {
+            "Set by the headset\u{2019}s runtime".to_owned()
+        } else {
+            format!("Set by {runtime}")
+        };
+        return Row {
+            name: "Refresh rate",
+            next_stream: false,
+            sub,
+            off: false,
+            control: Control::Value(shown.map_or_else(|| "\u{2013}".to_owned(), hertz)),
+        };
+    }
+    let reason = lobby.refresh_rate_reason();
+    Row {
+        name: "Refresh rate",
+        next_stream: false,
+        off: reason.is_some(),
+        sub: reason.unwrap_or_default(),
+        control: Control::Segments {
+            options: rates.iter().map(|rate| (hertz(*rate), true)).collect(),
+            selected: shown.and_then(|shown| {
+                rates
+                    .iter()
+                    .position(|rate| feedback::same_refresh_rate(*rate, shown))
+            }),
+            small: false,
+            choice: Choice::Refresh(rates),
+        },
+    }
+}
+
+/// What the eye size row calls the runtime.
+fn runtime_label(lobby: &Lobby) -> &str {
+    let runtime = lobby.headset().runtime_name.as_str();
+    if runtime.starts_with("SteamVR") {
+        "SteamVR"
+    } else if runtime.is_empty() {
+        "the runtime"
+    } else {
+        runtime
+    }
+}
+
 fn settings_rows(lobby: &Lobby) -> Vec<(&'static str, Vec<Row>)> {
     let prefs = lobby.prefs();
-    let rates = lobby.refresh_rates();
-    let refresh = lobby
-        .choices()
-        .refresh_millihertz
-        .unwrap_or(defaults::REFRESH_MILLIHERTZ);
     let bitrate = lobby.effective().bitrate_bps.unwrap_or(0);
     let passthrough = lobby.headset().passthrough;
     vec![
         (
             "Stream",
             vec![
-                Row {
-                    name: "Refresh rate",
-                    next_stream: true,
-                    sub: String::new(),
-                    off: false,
-                    control: Control::Segments {
-                        options: rates
-                            .iter()
-                            .map(|rate| (format!("{} Hz", (rate + 500) / 1000), true))
-                            .collect(),
-                        selected: rates.iter().position(|rate| rate.abs_diff(refresh) < 500),
-                        small: false,
-                        choice: Choice::Refresh(rates),
-                    },
-                },
+                refresh_row(lobby),
                 Row {
                     name: "Bitrate",
                     next_stream: false,
@@ -412,7 +501,6 @@ fn video_rows(lobby: &Lobby) -> Vec<Row> {
     } else {
         Some("This headset has no 10-bit decoder".to_owned())
     };
-    let eye = lobby.choices().view_size.unwrap_or(headset.view_size);
     vec![
         Row {
             name: "Codec",
@@ -446,23 +534,50 @@ fn video_rows(lobby: &Lobby) -> Vec<Row> {
                 toggle: Toggle::TenBit,
             },
         },
-        Row {
-            name: "Eye resolution",
-            next_stream: true,
-            sub: format!("{} \u{d7} {} per eye", eye.width, eye.height),
-            off: false,
-            control: Control::Segments {
-                options: ["70%", "85%", "Recommended", "115%"]
-                    .map(|label| (label.to_owned(), true))
-                    .to_vec(),
-                selected: lobby
-                    .eye_scale()
-                    .and_then(|scale| EYE_SCALES.iter().position(|offered| *offered == scale)),
-                small: true,
-                choice: Choice::EyeScale,
-            },
-        },
+        eye_size_row(lobby),
     ]
+}
+
+/// The eye size: its pixels per eye, as a share of the base, and the PC's
+/// limit when its encoder streamed less than the headset asked for.
+fn eye_size_row(lobby: &Lobby) -> Row {
+    let eye = lobby.eye_size();
+    let percent = lobby.eye_percent();
+    let (reset, at_base, of_base) = match lobby.headset().eye_base.source {
+        EyeBaseSource::Panel => (
+            "Native",
+            "The panel\u{2019}s native size".to_owned(),
+            "the panel\u{2019}s native size",
+        ),
+        EyeBaseSource::Runtime => (
+            "Recommended",
+            format!("Recommended by {}", runtime_label(lobby)),
+            "the recommended size",
+        ),
+    };
+    let sub = match lobby.eye_size_limit() {
+        Some((pc, limit)) => format!(
+            "{pc} encodes at most {} \u{d7} {}",
+            limit.width, limit.height
+        ),
+        None if percent == 100 => at_base,
+        None => format!("{percent}% of {of_base}"),
+    };
+    Row {
+        name: "Eye resolution",
+        next_stream: true,
+        sub,
+        off: false,
+        control: Control::EyeSize {
+            value: format!("{} \u{d7} {}", eye.width, eye.height),
+            can_step: [
+                percent > *EYE_PERCENTS.start(),
+                percent < *EYE_PERCENTS.end(),
+            ],
+            reset,
+            can_reset: lobby.choices().view_size.is_some(),
+        },
+    }
 }
 
 fn bitrate_rows(lobby: &Lobby) -> Vec<Row> {
@@ -557,5 +672,128 @@ fn audio_row(lobby: &Lobby) -> Row {
             ],
             step: Step::AudioBuffer,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kestrel_proto::ViewSize;
+    use kestrel_transport::ClientKeys;
+
+    use super::super::super::model::HeadsetInfo;
+    use super::super::super::prefs::Prefs;
+    use super::*;
+    use crate::display::EyeBase;
+
+    fn lobby(dir: &std::path::Path, rates: Vec<u32>, runtime: &str) -> Lobby {
+        let headset = HeadsetInfo {
+            eye_base: EyeBase {
+                size: ViewSize {
+                    width: 2160,
+                    height: 2160,
+                },
+                source: EyeBaseSource::Panel,
+            },
+            refresh_rates_millihertz: rates,
+            runtime_name: runtime.to_owned(),
+            codecs: CodecSet::H265,
+            passthrough: false,
+        };
+        let keys = ClientKeys::open(dir).unwrap();
+        Lobby::new(keys, headset, Settings::default(), Prefs::default())
+    }
+
+    #[test]
+    fn several_rates_are_offered_with_the_measured_one_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lobby = lobby(dir.path(), vec![72_000, 90_000, 120_000], "Monado");
+        lobby.display_period(8_333_333);
+        let row = refresh_row(&lobby);
+        assert!(!row.next_stream && !row.off);
+        let Control::Segments {
+            options, selected, ..
+        } = row.control
+        else {
+            panic!("expected a choice of rates");
+        };
+        let labels: Vec<&str> = options.iter().map(|(label, _)| label.as_str()).collect();
+        assert_eq!(labels, ["72 Hz", "90 Hz", "120 Hz"]);
+        assert_eq!(selected, Some(2));
+    }
+
+    #[test]
+    fn a_single_rate_is_shown_with_where_it_is_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut steamvr = lobby(dir.path(), vec![120_000], "SteamVR/OpenXR");
+        let row = refresh_row(&steamvr);
+        assert_eq!(
+            row.sub,
+            "Set in SteamVR\u{2019}s settings for kestrel-client"
+        );
+        assert!(matches!(&row.control, Control::Value(value) if value == "120 Hz"));
+        steamvr.display_period(11_111_111);
+        let row = refresh_row(&steamvr);
+        assert!(matches!(&row.control, Control::Value(value) if value == "90 Hz"));
+
+        let unknown = lobby(dir.path(), Vec::new(), "");
+        let row = refresh_row(&unknown);
+        assert_eq!(row.sub, "Set by the headset\u{2019}s runtime");
+        assert!(matches!(&row.control, Control::Value(value) if value == "\u{2013}"));
+
+        let other = lobby(dir.path(), Vec::new(), "Monado");
+        assert_eq!(refresh_row(&other).sub, "Set by Monado");
+    }
+
+    #[test]
+    fn the_eye_size_row_names_its_pixels_and_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut panel = lobby(dir.path(), Vec::new(), "SteamVR/OpenXR");
+        let row = eye_size_row(&panel);
+        assert_eq!(row.sub, "The panel\u{2019}s native size");
+        let Control::EyeSize {
+            value,
+            can_step,
+            reset,
+            can_reset,
+        } = row.control
+        else {
+            panic!("expected the eye size stepper");
+        };
+        assert_eq!(value, "2160 \u{d7} 2160");
+        assert_eq!(
+            (can_step, reset, can_reset),
+            ([true, true], "Native", false)
+        );
+
+        apply(&mut panel, Action::Step(Step::Setting(Setting::EyeSize), 1));
+        let row = eye_size_row(&panel);
+        assert_eq!(row.sub, "105% of the panel\u{2019}s native size");
+        assert!(
+            matches!(&row.control, Control::EyeSize { value, can_reset: true, .. } if value == "2272 \u{d7} 2272")
+        );
+        apply(&mut panel, Action::ResetEyeSize);
+        assert_eq!(panel.choices().view_size, None);
+
+        let mut headset = lobby(dir.path(), Vec::new(), "SteamVR/OpenXR")
+            .headset()
+            .clone();
+        headset.eye_base.source = EyeBaseSource::Runtime;
+        let keys = ClientKeys::open(dir.path()).unwrap();
+        let mut runtime = Lobby::new(keys, headset, Settings::default(), Prefs::default());
+        assert_eq!(eye_size_row(&runtime).sub, "Recommended by SteamVR");
+        apply(
+            &mut runtime,
+            Action::Step(Step::Setting(Setting::EyeSize), -10),
+        );
+        let row = eye_size_row(&runtime);
+        assert_eq!(row.sub, "50% of the recommended size");
+        assert!(matches!(
+            row.control,
+            Control::EyeSize {
+                can_step: [false, true],
+                reset: "Recommended",
+                ..
+            }
+        ));
     }
 }

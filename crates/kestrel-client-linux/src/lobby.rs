@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use kestrel_client::discovery::{Browser, DiscoveryEvent};
+use kestrel_client::display::{DrmPanels, PanelSource as _};
 use kestrel_client::lobby::{
     Command, ControllerState, Fonts, HeadsetInfo, Lobby, LobbyUi, Pc, Prefs, Screen, StreamStats,
 };
@@ -98,20 +99,18 @@ pub fn run(setup: &Setup<'_>) -> anyhow::Result<()> {
     let config_dir = keys::default_dir()?;
     let keys = ClientKeys::open(&config_dir)?;
     let fonts = Fonts::load()?;
-    let mut headset =
-        Headset::new(HeadsetOptions::default()).context("cannot start the OpenXR session")?;
+    let mut headset = Headset::new(&HeadsetOptions {
+        capture: false,
+        panels: DrmPanels::system().eye_sizes(),
+    })
+    .context("cannot start the OpenXR session")?;
     headset
         .add_panel(PanelOptions {
             size_px: LobbyUi::size_px(),
             capture: false,
         })
         .context("cannot create the lobby's panel")?;
-    let info = HeadsetInfo {
-        view_size: headset.view_size(),
-        refresh_rates_millihertz: headset.refresh_rates_millihertz().to_vec(),
-        codecs: setup.codecs,
-        passthrough: headset.sink.has_passthrough(),
-    };
+    let info = headset_info(&headset, setup.codecs);
     let prefs = Prefs::load(&config_dir).unwrap_or_else(|error| {
         tracing::warn!("{error}; the lobby starts with its defaults");
         Prefs::default()
@@ -154,7 +153,7 @@ pub fn run(setup: &Setup<'_>) -> anyhow::Result<()> {
             lobby.stream_stats(stats);
         }
         for command in lobby.take_commands() {
-            connector.execute(command, &mut session, &mut lobby);
+            connector.execute(command, &mut session, &mut lobby, &mut headset.sink);
         }
 
         let mut frames = LobbyFrames {
@@ -199,6 +198,18 @@ pub fn run(setup: &Setup<'_>) -> anyhow::Result<()> {
     drop(session);
     tracing::info!("OpenXR frames: {}", headset.sink.counts());
     result
+}
+
+/// What the settings pages need to know about `headset`, which decodes
+/// `codecs`.
+fn headset_info(headset: &Headset, codecs: CodecSet) -> HeadsetInfo {
+    HeadsetInfo {
+        eye_base: headset.eye_base(),
+        refresh_rates_millihertz: headset.refresh_rates_millihertz().to_vec(),
+        runtime_name: headset.runtime_name().to_owned(),
+        codecs,
+        passthrough: headset.sink.has_passthrough(),
+    }
 }
 
 /// Follows the PCs found on the network.
@@ -249,7 +260,13 @@ struct Connector<'a> {
 }
 
 impl Connector<'_> {
-    fn execute(&self, command: Command, session: &mut Option<Session>, lobby: &mut Lobby) {
+    fn execute(
+        &self,
+        command: Command,
+        session: &mut Option<Session>,
+        lobby: &mut Lobby,
+        sink: &mut dyn FrameSink,
+    ) {
         match command {
             Command::Connect { pc, pair } => {
                 // The old connection goes before the new one binds its socket.
@@ -267,6 +284,7 @@ impl Connector<'_> {
                     tracing::warn!("settings not asked for: {error}");
                 }
             }
+            Command::SetRefreshRate(millihertz) => sink.set_refresh_rate(millihertz),
             Command::SaveChoices(choices) => {
                 if let Err(error) = settings::save(self.config_dir, &choices) {
                     tracing::warn!("{error}");
@@ -308,7 +326,7 @@ impl Connector<'_> {
                 tracking: self.tracking,
                 audio: Audio::capabilities(audio.as_ref()) | microphone,
             },
-            headset.view_size,
+            headset.eye_base.size,
             headset.refresh_rates_millihertz.clone(),
             self.keys.clone(),
         );
@@ -322,6 +340,7 @@ impl Connector<'_> {
         config.advertised_udp_port = args.advertise_udp_port;
         config.device_name = Some(self.device_name.clone());
         config.vendor_id = Some(self.vendor_id);
+        config.display_refresh_millihertz = lobby.display_refresh_millihertz();
         config.clock = self.clock.clone();
         settings::configure(&mut config, lobby.choices());
         tracing::info!(
@@ -415,6 +434,10 @@ impl FrameSink for LobbyFrames<'_, '_> {
 
     fn wait_frame(&mut self) -> Result<FrameTiming, SinkError> {
         let timing = self.sink.wait_frame()?;
+        self.lobby
+            .display_period(timing.predicted_display_period_ns);
+        self.lobby
+            .set_runtime_has_controllers(self.sink.runtime_has_controllers());
         self.update_lobby(timing.predicted_display_time)?;
         Ok(timing)
     }
@@ -484,6 +507,7 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
 
     use clap::Parser as _;
+    use kestrel_client::display::{EyeBase, EyeBaseSource};
     use kestrel_client::lobby::Connection;
     use kestrel_client::lobby::address::Key;
     use kestrel_proto::ViewSize;
@@ -569,8 +593,12 @@ mod tests {
             clock: XrClock::monotonic(),
         };
         let info = HeadsetInfo {
-            view_size: EYE,
+            eye_base: EyeBase {
+                size: EYE,
+                source: EyeBaseSource::Runtime,
+            },
             refresh_rates_millihertz: vec![90_000],
+            runtime_name: String::new(),
             codecs,
             passthrough: false,
         };
@@ -586,7 +614,7 @@ mod tests {
         while !lobby.is_streaming() {
             assert!(Instant::now() < deadline, "{:?}", lobby.connection());
             for command in lobby.take_commands() {
-                connector.execute(command, &mut session, &mut lobby);
+                connector.execute(command, &mut session, &mut lobby, &mut sink);
             }
             if let Some(session) = &mut session {
                 session.client.run_frame(&mut sink, &mut NoPoses).unwrap();
@@ -625,7 +653,7 @@ mod tests {
         assert_eq!(lobby.screen(), Screen::Menu);
         lobby.cancel();
         for command in lobby.take_commands() {
-            connector.execute(command, &mut session, &mut lobby);
+            connector.execute(command, &mut session, &mut lobby, &mut sink);
         }
         assert!(session.is_none());
         assert_eq!(lobby.screen(), Screen::Pcs);
