@@ -311,13 +311,25 @@ impl Panel {
 
     /// Draws egui's tessellated output into the next swapchain image and
     /// releases it, without waiting for the GPU unless a capture was
-    /// requested.
+    /// requested. Clears `textures` once applied.
     ///
     /// # Errors
     ///
     /// Fails if a Vulkan or OpenXR call fails or the previous draw did not
     /// finish within a second.
     pub fn draw(
+        &mut self,
+        textures: &mut TexturesDelta,
+        primitives: &[ClippedPrimitive],
+        pixels_per_point: f32,
+    ) -> Result<DrawStats, Error> {
+        let drawn = self.draw_frame(textures, primitives, pixels_per_point);
+        self.freed.extend(textures.free.iter().copied());
+        textures.clear();
+        drawn
+    }
+
+    fn draw_frame(
         &mut self,
         textures: &TexturesDelta,
         primitives: &[ClippedPrimitive],
@@ -364,7 +376,6 @@ impl Panel {
             .release_image()
             .call("xrReleaseSwapchainImage");
         stats.submit = started.elapsed();
-        self.freed.extend(textures.free.iter().copied());
         let drawn = submitted.and(released);
         if let Some(read_back) = read_back {
             let image = drawn.and_then(|()| self.wait()).map(|_| PanelImage {
