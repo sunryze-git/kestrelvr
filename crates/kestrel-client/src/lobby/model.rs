@@ -20,6 +20,7 @@ use super::address::{AddressForm, Field, Key};
 use super::prefs::{AUDIO_BUFFER_MS, Prefs};
 use crate::State;
 use crate::discovery::{DiscoveredServer, MAX_SERVERS};
+use crate::display::EyeBase;
 use crate::settings::Setting;
 
 /// How long a pairing code stays valid on the PC (protocol.md section 9.3).
@@ -130,8 +131,9 @@ pub enum Command {
 /// What the headset offers, for the settings pages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadsetInfo {
-    /// The runtime's recommended eye size.
-    pub view_size: ViewSize,
+    /// The eye size that is 100%: the panel's native size, or the
+    /// runtime's recommended size.
+    pub eye_base: EyeBase,
     /// Display refresh rates the runtime offers, in millihertz; empty where
     /// it does not say.
     pub refresh_rates_millihertz: Vec<u32>,
@@ -249,23 +251,52 @@ pub const MIN_BITRATES_BPS: std::ops::RangeInclusive<u64> = 5_000_000..=100_000_
 pub const SHARE_STEP: u16 = 50;
 pub const AUDIO_BUFFER_STEP_MS: u16 = 10;
 
-/// Eye sizes offered, as shares of the recommended size; `None` is the
-/// recommended size itself.
-pub const EYE_SCALES: [Option<f32>; 4] = [Some(0.7), Some(0.85), None, Some(1.15)];
+/// Eye sizes offered, in percent of the base, and the step between them.
+pub const EYE_PERCENTS: std::ops::RangeInclusive<u16> = 50..=200;
+pub const EYE_PERCENT_STEP: u16 = 5;
 
-/// The eye size at `scale` of `recommended`, in multiples of 8 pixels.
+/// Eye sizes are multiples of the smallest H.265 coding block.
+const EYE_ALIGNMENT: u32 = 8;
+
+/// The eye size at `percent` of `base`: each side scaled and rounded to
+/// the nearest multiple of 8 pixels.
 #[must_use]
-pub fn scaled_eye(recommended: ViewSize, scale: f32) -> ViewSize {
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "eye sizes are small positive numbers"
-    )]
-    let side = |value: u16| ((f32::from(value) * scale / 8.0).round() as u16).max(1) * 8;
+pub fn eye_size_at(base: ViewSize, percent: u16) -> ViewSize {
+    let side = |value: u16| {
+        let scaled = u32::from(value) * u32::from(percent);
+        let blocks = (scaled + 50 * EYE_ALIGNMENT) / (100 * EYE_ALIGNMENT);
+        u16::try_from(blocks.max(1) * EYE_ALIGNMENT).unwrap_or(u16::MAX)
+    };
     ViewSize {
-        width: side(recommended.width),
-        height: side(recommended.height),
+        width: side(base.width),
+        height: side(base.height),
     }
+}
+
+/// The share of `base` that `size` is, to the nearest step within
+/// [`EYE_PERCENTS`].
+#[must_use]
+pub fn eye_percent(base: ViewSize, size: ViewSize) -> u16 {
+    if base.width == 0 {
+        return 100;
+    }
+    let step = u32::from(EYE_PERCENT_STEP);
+    let base_width = u32::from(base.width);
+    let steps = (u32::from(size.width) * 100 / step + base_width / 2) / base_width;
+    let percent = u16::try_from(steps * step).unwrap_or(u16::MAX);
+    percent.clamp(*EYE_PERCENTS.start(), *EYE_PERCENTS.end())
+}
+
+/// The PC streamed from last, for the settings pages.
+#[derive(Debug, Clone)]
+struct LastSession {
+    name: String,
+    version: ProtocolVersion,
+    codecs: CodecSet,
+    /// The eye size the headset asked for.
+    asked: ViewSize,
+    /// The eye size the PC streamed.
+    streamed: Option<ViewSize>,
 }
 
 /// The lobby's state.
@@ -284,8 +315,7 @@ pub struct Lobby {
     /// millihertz.
     display_millihertz: Option<u32>,
     keys: ClientKeys,
-    /// The name, version and codecs of the PC streamed from last.
-    last_session: Option<(String, ProtocolVersion, CodecSet)>,
+    last_session: Option<LastSession>,
     stats: StreamStats,
     commands: Vec<Command>,
     changed: bool,
@@ -537,11 +567,13 @@ impl Lobby {
     fn stream_started(&mut self, pc: &Pc, info: &SessionInfo) {
         self.page = Page::Menu;
         self.menu_open = false;
-        self.last_session = Some((
-            pc.name.clone(),
-            info.server_version,
-            info.capabilities.codecs,
-        ));
+        self.last_session = Some(LastSession {
+            name: pc.name.clone(),
+            version: info.server_version,
+            codecs: info.capabilities.codecs,
+            asked: self.eye_size(),
+            streamed: info.settings.view_size,
+        });
         self.refresh_paired();
     }
 
@@ -740,7 +772,7 @@ impl Lobby {
             _ => self
                 .last_session
                 .as_ref()
-                .map(|(name, version, codecs)| (name.as_str(), *version, *codecs)),
+                .map(|last| (last.name.as_str(), last.version, last.codecs)),
         }
     }
 
@@ -842,29 +874,39 @@ impl Lobby {
         });
     }
 
-    /// Chooses the eye size as a share of the recommended size; `None` is
-    /// the recommended size.
-    pub fn choose_eye_scale(&mut self, scale: Option<f32>) {
-        let size = scale.map_or(self.headset.view_size, |scale| {
-            scaled_eye(self.headset.view_size, scale)
-        });
+    /// The eye size the next stream asks for: the choice, or the base.
+    #[must_use]
+    pub fn eye_size(&self) -> ViewSize {
+        self.choices.view_size.unwrap_or(self.headset.eye_base.size)
+    }
+
+    /// The share of the base the eye size is, in percent.
+    #[must_use]
+    pub fn eye_percent(&self) -> u16 {
+        eye_percent(self.headset.eye_base.size, self.eye_size())
+    }
+
+    /// Chooses the eye size at `percent` of the base. At 100% the choice is
+    /// cleared, so the eye size follows the base.
+    pub fn choose_eye_percent(&mut self, percent: u16) {
+        let percent = percent.clamp(*EYE_PERCENTS.start(), *EYE_PERCENTS.end());
+        self.choices.view_size = None;
         self.change(Settings {
-            view_size: Some(size),
+            view_size: (percent != 100).then(|| eye_size_at(self.headset.eye_base.size, percent)),
             ..Settings::default()
         });
     }
 
-    /// The eye scale chosen, if the chosen size is one of the offered
-    /// ones.
+    /// The PC whose encoder streamed a smaller eye size than the headset
+    /// asked for, and that size, if the eye size chosen now is larger.
     #[must_use]
-    pub fn eye_scale(&self) -> Option<Option<f32>> {
-        let chosen = self.choices.view_size.unwrap_or(self.headset.view_size);
-        EYE_SCALES.into_iter().find(|scale| {
-            let size = scale.map_or(self.headset.view_size, |scale| {
-                scaled_eye(self.headset.view_size, scale)
-            });
-            size == chosen
-        })
+    pub fn eye_size_limit(&self) -> Option<(&str, ViewSize)> {
+        let last = self.last_session.as_ref()?;
+        let streamed = last.streamed?;
+        let above = |size: ViewSize| {
+            (size.width & !1) > streamed.width || (size.height & !1) > streamed.height
+        };
+        (above(last.asked) && above(self.eye_size())).then_some((last.name.as_str(), streamed))
     }
 
     /// Moves a stepper by `steps` steps.
@@ -925,7 +967,13 @@ impl Lobby {
                     ..Settings::default()
                 }
             }
-            Setting::Codec | Setting::EyeSize | Setting::RefreshRate | Setting::BitrateMode => {
+            Setting::EyeSize => {
+                let step = i32::from(EYE_PERCENT_STEP);
+                let percent = i32::from(self.eye_percent()) + steps * step;
+                self.choose_eye_percent(u16::try_from(percent.max(0)).unwrap_or(u16::MAX));
+                return;
+            }
+            Setting::Codec | Setting::RefreshRate | Setting::BitrateMode => {
                 return;
             }
         };
@@ -1094,15 +1142,19 @@ mod tests {
     use kestrel_proto::discovery::Advertisement;
 
     use super::*;
+    use crate::display::EyeBaseSource;
 
     const DESK_PC_KEY: PublicKey = PublicKey([7; 32]);
     const WORKSHOP_KEY: PublicKey = PublicKey([8; 32]);
 
     fn headset() -> HeadsetInfo {
         HeadsetInfo {
-            view_size: ViewSize {
-                width: 2160,
-                height: 2160,
+            eye_base: EyeBase {
+                size: ViewSize {
+                    width: 2160,
+                    height: 2160,
+                },
+                source: EyeBaseSource::Panel,
             },
             refresh_rates_millihertz: Vec::new(),
             runtime_name: "SteamVR/OpenXR".to_owned(),
@@ -1604,24 +1656,69 @@ mod tests {
     }
 
     #[test]
-    fn eye_scales_are_multiples_of_eight_of_the_recommended_size() {
-        let recommended = ViewSize {
+    fn eye_sizes_step_by_five_percent_of_the_base_in_multiples_of_eight() {
+        let frame = ViewSize {
             width: 2160,
             height: 2160,
         };
-        assert_eq!(
-            scaled_eye(recommended, 0.7),
-            ViewSize {
-                width: 1512,
-                height: 1512
-            }
-        );
-        assert_eq!(scaled_eye(recommended, 1.15).width, 2488);
+        let size = |width, height| ViewSize { width, height };
+        assert_eq!(eye_size_at(frame, 100), frame);
+        assert_eq!(eye_size_at(frame, 115), size(2488, 2488));
+        assert_eq!(eye_size_at(frame, 50), size(1080, 1080));
+        assert_eq!(eye_size_at(frame, 200), size(4320, 4320));
+        // Each side rounds to 8 pixels, so the aspect ratio stays within a
+        // block: 1832x1920 at 85% is 1557.2x1632.
+        assert_eq!(eye_size_at(size(1832, 1920), 85), size(1560, 1632));
+        assert_eq!(eye_percent(frame, size(2488, 2488)), 115);
+        assert_eq!(eye_percent(frame, size(1840, 1840)), 85);
+        assert_eq!(eye_percent(frame, size(64, 64)), 50);
+        assert_eq!(eye_percent(frame, size(9000, 9000)), 200);
+
         let dir = tempfile::tempdir().unwrap();
         let (mut lobby, _) = lobby(dir.path());
-        assert_eq!(lobby.eye_scale(), Some(None));
-        lobby.choose_eye_scale(Some(0.85));
-        assert_eq!(lobby.eye_scale(), Some(Some(0.85)));
-        assert_eq!(lobby.choices().view_size.unwrap().width, 1840);
+        assert_eq!(lobby.eye_percent(), 100);
+        lobby.step(Setting::EyeSize, 3);
+        assert_eq!(lobby.eye_percent(), 115);
+        assert_eq!(lobby.choices().view_size, Some(size(2488, 2488)));
+        lobby.step(Setting::EyeSize, 40);
+        assert_eq!(lobby.eye_size(), size(4320, 4320));
+        lobby.step(Setting::EyeSize, -100);
+        assert_eq!(lobby.eye_size(), size(1080, 1080));
+        // Native clears the choice, so the eye size follows the base.
+        lobby.choose_eye_percent(100);
+        assert_eq!(lobby.choices().view_size, None);
+        assert_eq!(lobby.eye_size(), frame);
+        lobby.step(Setting::EyeSize, -1);
+        lobby.step(Setting::EyeSize, 1);
+        assert_eq!(lobby.choices().view_size, None);
+    }
+
+    #[test]
+    fn a_pc_that_streamed_a_smaller_eye_size_names_its_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut lobby, _) = lobby(dir.path());
+        let size = |side| ViewSize {
+            width: side,
+            height: side,
+        };
+        lobby.choose_eye_percent(200);
+        lobby.pcs_found(&[server("desk-pc", "192.168.1.20:9770", 5, DESK_PC_KEY)]);
+        lobby.connect(0);
+        let mut limited = session(5);
+        limited.settings.view_size = Some(size(4216));
+        lobby.client_state(&State::Streaming(limited), Instant::now());
+        assert_eq!(lobby.eye_size_limit(), Some(("desk-pc", size(4216))));
+        lobby.cancel();
+        assert_eq!(lobby.eye_size_limit(), Some(("desk-pc", size(4216))));
+        // A size the PC took says nothing.
+        lobby.choose_eye_percent(150);
+        assert_eq!(lobby.eye_size_limit(), None);
+
+        lobby.connect(0);
+        let mut full = session(5);
+        full.settings.view_size = Some(size(3240));
+        lobby.client_state(&State::Streaming(full), Instant::now());
+        lobby.choose_eye_percent(200);
+        assert_eq!(lobby.eye_size_limit(), None);
     }
 }

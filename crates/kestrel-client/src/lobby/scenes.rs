@@ -22,6 +22,8 @@ use super::prefs::Prefs;
 use super::ui::{Drawn, LobbyUi};
 use crate::State;
 use crate::discovery::DiscoveredServer;
+use crate::display::{EyeBase, EyeBaseSource};
+use crate::settings::Setting;
 
 /// The design's page is the panel's 1280 by 800 pixels at this offset.
 const DESIGN_OFFSET: egui::Vec2 = egui::vec2(320.0, 200.0);
@@ -41,9 +43,12 @@ pub struct Scene {
 #[must_use]
 pub fn headset() -> HeadsetInfo {
     HeadsetInfo {
-        view_size: ViewSize {
-            width: 2160,
-            height: 2160,
+        eye_base: EyeBase {
+            size: ViewSize {
+                width: 2160,
+                height: 2160,
+            },
+            source: EyeBaseSource::Panel,
         },
         refresh_rates_millihertz: vec![72_000, 90_000, 120_000],
         runtime_name: "Monado".to_owned(),
@@ -264,6 +269,46 @@ pub fn all(config: &Path, now: Instant) -> Vec<Scene> {
         "4e-settings-fixed-rate",
         fixed_rate,
         Some(design(1538.0, 428.0)),
+        0.0,
+    );
+
+    let mut limited = lobby(config);
+    limited.choose_eye_percent(200);
+    limited.connect(0);
+    let mut limited_session = session(5, BitrateMode::Adaptive);
+    limited_session.settings.view_size = Some(ViewSize {
+        width: 4216,
+        height: 4216,
+    });
+    limited.client_state(&State::Streaming(limited_session), now);
+    limited.cancel();
+    limited.show_page(Page::Advanced);
+    scene(
+        "4f-advanced-eye-size-limit",
+        limited,
+        Some(design(1066.0, 560.0)),
+        0.0,
+    );
+
+    let mut recommended = lobby_on(
+        config,
+        HeadsetInfo {
+            eye_base: EyeBase {
+                size: ViewSize {
+                    width: 1728,
+                    height: 1728,
+                },
+                source: EyeBaseSource::Runtime,
+            },
+            ..steam_frame()
+        },
+    );
+    recommended.step(Setting::EyeSize, 3);
+    recommended.show_page(Page::Advanced);
+    scene(
+        "4g-advanced-recommended-size",
+        recommended,
+        Some(design(1066.0, 560.0)),
         0.0,
     );
 

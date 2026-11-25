@@ -461,7 +461,7 @@ impl<'a> Kit<'a> {
         enabled: bool,
         id: Id,
     ) -> Option<i32> {
-        let value_width = self.width(Text::new(value, 28.0)).max(190.0);
+        let value_width = self.stepper_value_width(value);
         let plus = Rect::from_center_size(pos2(right - 36.0, y), vec2(72.0, 72.0));
         let value_rect = Rect::from_min_max(
             pos2(plus.left() - 8.0 - value_width, y - 36.0),
@@ -498,6 +498,15 @@ impl<'a> Kit<'a> {
             Text::new(value, 28.0).color(dim(TEXT)),
         );
         stepped
+    }
+
+    /// The width of a stepper showing `value`.
+    pub fn stepper_width(&self, value: &str) -> f32 {
+        72.0 + 8.0 + self.stepper_value_width(value) + 8.0 + 72.0
+    }
+
+    fn stepper_value_width(&self, value: &str) -> f32 {
+        self.width(Text::new(value, 28.0)).max(190.0)
     }
 
     /// A switch whose right edge is at `right`, centred on `y`. Returns

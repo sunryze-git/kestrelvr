@@ -204,7 +204,7 @@ pub fn run(setup: &Setup<'_>) -> anyhow::Result<()> {
 /// `codecs`.
 fn headset_info(headset: &Headset, codecs: CodecSet) -> HeadsetInfo {
     HeadsetInfo {
-        view_size: headset.eye_base().size,
+        eye_base: headset.eye_base(),
         refresh_rates_millihertz: headset.refresh_rates_millihertz().to_vec(),
         runtime_name: headset.runtime_name().to_owned(),
         codecs,
@@ -326,7 +326,7 @@ impl Connector<'_> {
                 tracking: self.tracking,
                 audio: Audio::capabilities(audio.as_ref()) | microphone,
             },
-            headset.view_size,
+            headset.eye_base.size,
             headset.refresh_rates_millihertz.clone(),
             self.keys.clone(),
         );
@@ -505,6 +505,7 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
 
     use clap::Parser as _;
+    use kestrel_client::display::{EyeBase, EyeBaseSource};
     use kestrel_client::lobby::Connection;
     use kestrel_client::lobby::address::Key;
     use kestrel_proto::ViewSize;
@@ -590,7 +591,10 @@ mod tests {
             clock: XrClock::monotonic(),
         };
         let info = HeadsetInfo {
-            view_size: EYE,
+            eye_base: EyeBase {
+                size: EYE,
+                source: EyeBaseSource::Runtime,
+            },
             refresh_rates_millihertz: vec![90_000],
             runtime_name: String::new(),
             codecs,
