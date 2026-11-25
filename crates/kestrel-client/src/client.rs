@@ -217,6 +217,19 @@ impl Client {
         }
     }
 
+    /// Asks the server to change the stream's settings, and asks again at
+    /// the start of each new session. The answer, which may differ, shows
+    /// in [`State::Streaming`] once a later [`run_frame`](Self::run_frame)
+    /// handles it. Fields the server's protocol version lacks are left out
+    /// ([`settings::Setting::is_offered_by`](crate::settings::Setting::is_offered_by)).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the client has stopped.
+    pub fn request_settings(&self, settings: Settings) -> Result<(), Error> {
+        Ok(self.transport.request_settings(settings)?)
+    }
+
     /// The bound UDP address.
     #[must_use]
     pub fn local_udp_addr(&self) -> SocketAddr {
@@ -465,14 +478,7 @@ impl Client {
             sink.set_refresh_rate(refresh);
         }
         let codec_changed = settings.codec.is_some() && settings.codec != current.codec;
-        *current = Settings {
-            codec: settings.codec.or(current.codec),
-            view_size: settings.view_size.or(current.view_size),
-            refresh_millihertz: settings.refresh_millihertz.or(current.refresh_millihertz),
-            bitrate_bps: settings.bitrate_bps.or(current.bitrate_bps),
-            bitrate_mode: settings.bitrate_mode.or(current.bitrate_mode),
-            microphone: settings.microphone.or(current.microphone),
-        };
+        *current = current.merged(settings);
         if codec_changed {
             for eye in &mut self.eyes {
                 eye.shown = None;

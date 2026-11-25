@@ -296,6 +296,7 @@ async fn read_status(server: &ServerProxy<'_>) -> Result<output::Status, Failure
             .get("microphone")
             .is_some_and(|value| value == "on"),
         telemetry: server.telemetry().await?,
+        stream_settings: server.stream_settings().await?,
     })
 }
 

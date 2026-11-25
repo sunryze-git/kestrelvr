@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use kestrel_proto::control::{BitrateMode, Codec, Settings, Thousandths};
 use kestrel_transport::{PairingCode, PairingError, PairingRequest, PublicKey, Server};
 use nix::fcntl::{FcntlArg, FdFlag, fcntl};
 use nix::sys::socket::{self, MsgFlags, sockopt};
@@ -86,6 +87,62 @@ pub enum FromSession {
     /// The stream's statistics over the last second, sent about once a
     /// second while a headset streams or its link is lost.
     Telemetry(Telemetry),
+    /// The settings in effect, sent when a headset starts streaming and
+    /// whenever it changes them.
+    Settings(StreamSettings),
+}
+
+/// The settings a stream runs with.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StreamSettings {
+    /// `h264`, `h265`, `h265-10bit`, `av1` or `av1-10bit`.
+    pub codec: String,
+    pub eye_width: u16,
+    pub eye_height: u16,
+    pub refresh_millihertz: u32,
+    /// Each eye's bitrate in bit/s: fixed, or the most in adaptive mode.
+    pub bitrate_bps: u64,
+    /// Whether each eye's bitrate follows the congestion controller.
+    pub adaptive: bool,
+    /// Each eye's least bitrate in bit/s in adaptive mode.
+    pub min_bitrate_bps: u64,
+    /// Share of the frame interval over which a frame of the bitrate's
+    /// per-frame size is sent, 0 to 1.
+    pub pacing: f64,
+    /// Least parity shards per data shard, 0 to 1.
+    pub min_parity: f64,
+    /// Most parity shards per data shard, 0 to 1.
+    pub max_parity: f64,
+}
+
+impl StreamSettings {
+    /// The settings in `settings`, which sets every field.
+    #[must_use]
+    pub fn from_settings(settings: &Settings) -> Self {
+        let (eye_width, eye_height) = settings
+            .view_size
+            .map_or((0, 0), |size| (size.width, size.height));
+        let ratio = |share: Option<Thousandths>| f64::from(share.unwrap_or_default().0) / 1000.0;
+        Self {
+            codec: match settings.codec {
+                Some(Codec::H264) => "h264",
+                Some(Codec::H265) | None => "h265",
+                Some(Codec::H265TenBit) => "h265-10bit",
+                Some(Codec::Av1) => "av1",
+                Some(Codec::Av1TenBit) => "av1-10bit",
+            }
+            .into(),
+            eye_width,
+            eye_height,
+            refresh_millihertz: settings.refresh_millihertz.unwrap_or_default(),
+            bitrate_bps: settings.bitrate_bps.unwrap_or_default(),
+            adaptive: settings.bitrate_mode == Some(BitrateMode::Adaptive),
+            min_bitrate_bps: settings.min_bitrate_bps.unwrap_or_default(),
+            pacing: ratio(settings.pacing),
+            min_parity: ratio(settings.min_parity),
+            max_parity: ratio(settings.max_parity),
+        }
+    }
 }
 
 /// The stream's statistics over about one second. Latencies are in

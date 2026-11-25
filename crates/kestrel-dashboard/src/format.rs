@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 
-use kestrel_dbus::{OpenXrRuntime, SessionState, telemetry};
+use kestrel_dbus::{OpenXrRuntime, SessionState, stream_settings, telemetry};
 
 use crate::bridge::Snapshot;
 
@@ -114,6 +114,81 @@ pub fn mbps(value: f64) -> String {
 
 pub fn count(value: f64) -> String {
     format!("{value:.0}")
+}
+
+/// The rows of the `StreamSettings` property, in order, as titles and
+/// values. A row is left out when the daemon does not name its values.
+pub fn stream_settings(values: &HashMap<String, String>) -> Vec<(&'static str, String)> {
+    let text = |key: &str| values.get(key).map(String::as_str);
+    let number = |key: &str| text(key).and_then(|value| value.parse::<f64>().ok());
+    let mut rows = Vec::new();
+    if let Some(codec) = text(stream_settings::CODEC) {
+        rows.push(("Codec", codec_name(codec).to_owned()));
+    }
+    if let Some((width, height)) =
+        text(stream_settings::EYE_SIZE).and_then(|size| size.split_once('x'))
+    {
+        rows.push(("Eye size", format!("{width} × {height} pixels")));
+    }
+    if let Some(refresh) = text(stream_settings::REFRESH_RATE) {
+        rows.push(("Refresh rate", format!("{refresh} Hz")));
+    }
+    match (
+        text(stream_settings::BITRATE_MODE),
+        text(stream_settings::BITRATE),
+        text(stream_settings::MIN_BITRATE),
+    ) {
+        (Some(stream_settings::ADAPTIVE), Some(most), Some(least)) => {
+            rows.push((
+                "Bitrate",
+                format!("Adaptive, {least} to {most} Mbit/s per eye"),
+            ));
+        }
+        (Some(_), Some(bitrate), _) => {
+            rows.push(("Bitrate", format!("Fixed at {bitrate} Mbit/s per eye")));
+        }
+        _ => {}
+    }
+    if let Some(pacing) = number(stream_settings::PACING) {
+        rows.push((
+            "Pacing",
+            if pacing == 0.0 {
+                "Off, each frame is sent at once".to_owned()
+            } else {
+                format!("Over {}% of the frame interval", percent(pacing))
+            },
+        ));
+    }
+    if let (Some(least), Some(most)) = (
+        number(stream_settings::MIN_PARITY),
+        number(stream_settings::MAX_PARITY),
+    ) {
+        let (least, most) = (percent(least), percent(most));
+        let range = if least == most {
+            least
+        } else {
+            format!("{least} to {most}")
+        };
+        rows.push(("Parity", format!("{range}% of data shards")));
+    }
+    rows
+}
+
+fn codec_name(codec: &str) -> &str {
+    match codec {
+        "h264" => "H.264",
+        "h265" => "H.265",
+        "h265-10bit" => "H.265 10-bit",
+        "av1" => "AV1",
+        "av1-10bit" => "AV1 10-bit",
+        other => other,
+    }
+}
+
+/// `share` in percent, with a decimal only where it has one.
+fn percent(share: f64) -> String {
+    let text = format!("{:.1}", share * 100.0);
+    text.strip_suffix(".0").unwrap_or(&text).to_owned()
 }
 
 /// A stage of the `Telemetry` property and its label.
@@ -269,6 +344,54 @@ mod tests {
         let mut partial = values;
         partial.remove("commit-to-presented-p50-ms");
         assert_eq!(breakdown(&partial), None);
+    }
+
+    #[test]
+    fn stream_settings_read_as_rows() {
+        let values = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect()
+        };
+        let adaptive = values(&[
+            ("codec", "h265"),
+            ("eye-size", "2160x2160"),
+            ("refresh-rate", "90"),
+            ("bitrate", "50"),
+            ("bitrate-mode", "adaptive"),
+            ("min-bitrate", "10"),
+            ("pacing", "0.125"),
+            ("min-parity", "0.1"),
+            ("max-parity", "0.3"),
+        ]);
+        assert_eq!(
+            stream_settings(&adaptive),
+            [
+                ("Codec", "H.265".to_owned()),
+                ("Eye size", "2160 × 2160 pixels".to_owned()),
+                ("Refresh rate", "90 Hz".to_owned()),
+                ("Bitrate", "Adaptive, 10 to 50 Mbit/s per eye".to_owned()),
+                ("Pacing", "Over 12.5% of the frame interval".to_owned()),
+                ("Parity", "10 to 30% of data shards".to_owned()),
+            ]
+        );
+        let fixed = values(&[
+            ("bitrate", "30"),
+            ("bitrate-mode", "fixed"),
+            ("pacing", "0"),
+            ("min-parity", "0.1"),
+            ("max-parity", "0.1"),
+        ]);
+        assert_eq!(
+            stream_settings(&fixed),
+            [
+                ("Bitrate", "Fixed at 30 Mbit/s per eye".to_owned()),
+                ("Pacing", "Off, each frame is sent at once".to_owned()),
+                ("Parity", "10% of data shards".to_owned()),
+            ]
+        );
+        assert_eq!(stream_settings(&HashMap::new()), Vec::new());
     }
 
     #[test]

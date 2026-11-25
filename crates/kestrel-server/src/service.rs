@@ -126,6 +126,11 @@ impl ServerInterface {
         self.daemon.telemetry()
     }
 
+    #[zbus(property)]
+    fn stream_settings(&self) -> HashMap<String, String> {
+        self.daemon.stream_settings()
+    }
+
     #[zbus(property, name = "OpenXRRuntime")]
     fn openxr_runtime(&self) -> OpenXrRuntime {
         self.daemon.openxr_runtime()

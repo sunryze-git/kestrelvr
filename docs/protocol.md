@@ -2,7 +2,7 @@
 
 This is the wire format between `kestrel-session` on the PC (server) and the headset client (client). The design behind it is in [architecture.md](architecture.md) section 6, and the threat model in [security.md](security.md).
 
-This document is version 1.3, which `kestrel-proto` and `kestrel-transport` implement. The TCP-only wired mode is not part of it.
+This document is version 1.4, which `kestrel-proto` and `kestrel-transport` implement. The TCP-only wired mode is not part of it.
 
 ## 1. Conventions
 
@@ -27,6 +27,7 @@ The protocol version is a major and a minor number, both `u16`.
 | 1 | the headset vendor id in `Hello` and the audio set in `Hello` and `Welcome` (section 4.5), early recovery requests (section 4.11), in-order shard sending (section 5.2), the audio output stream (section 5.4), the audio playback feedback record (section 7) |
 | 2 | recovery from a reference frame: the reference field in `RecoveryRequest` (section 4.11) and in frame metadata (section 5.3) |
 | 3 | the microphone: its bit in the audio set (section 4.5), the microphone setting (section 4.9), the microphone stream (section 5.4), the audio capture feedback record (section 7) |
+| 4 | settings from the headset: the least bitrate, pacing and parity fields of `Settings` and `SettingsRequest`, and the server's answer to `SettingsRequest` (section 4.9) |
 
 These parts are frozen across all major versions, so any two builds can recognize a mismatch: the control framing (section 4.1), message types `0x0001` to `0x0003`, field 1 of `Hello` and `Welcome`, and fields 1 to 3 of `Close`.
 
@@ -75,6 +76,7 @@ A peer that receives a malformed frame, or a message it does not expect in the c
 | `version` | major `u16`, minor `u16` |
 | `view_size` | width `u16`, height `u16`, in pixels per eye |
 | `token` | 16 bytes |
+| `thousandths` | `u16`, a share from 0 to 1 in thousandths: 250 is 0.25 |
 
 ### 4.3 Message types
 
@@ -244,7 +246,7 @@ Each side sends datagrams to the peer's TCP address and the UDP port the peer na
 
 When the link is lost (section 4.10), the server keeps the session for a grace period (target 30 s) so the OpenXR app keeps running. A client that reconnects within it authenticates as on any connection and sends the token from its last `SessionAccept`. If the token names a live session that the same client key started, the server sets `resumed` and makes the next frame of every video stream a keyframe. Otherwise it starts a new session and sets `resumed` to false. Headset sleep, Wi-Fi drops and address changes all go through this path.
 
-After `SessionAccept`, the server sends `Settings` with every field set. Packet counters (section 5.1) start at 0 in both directions at the connection's only `SessionAccept`, under the datagram keys of that connection (section 9.6). Frame indexes (section 5.2) continue across a resume, so frames the server dropped while the link was lost leave a gap; a new session starts them at 0. Audio sequence numbers and timestamps (section 5.4) may start anywhere.
+After `SessionAccept`, the server sends `Settings` with every field of the lower of both versions set, field 6 aside (section 4.9). Packet counters (section 5.1) start at 0 in both directions at the connection's only `SessionAccept`, under the datagram keys of that connection (section 9.6). Frame indexes (section 5.2) continue across a resume, so frames the server dropped while the link was lost leave a gap; a new session starts them at 0. Audio sequence numbers and timestamps (section 5.4) may start anywhere.
 
 ### 4.9 Settings
 
@@ -258,8 +260,22 @@ After `SessionAccept`, the server sends `Settings` with every field set. Packet 
 | 4 | bitrate of each video stream in bit/s: fixed, or the upper bound when adaptive | `u64` |
 | 5 | bitrate mode: 0 fixed, 1 adaptive | `u8` |
 | 6 | microphone on | `bool` |
+| 7 | least bitrate of each video stream in bit/s when adaptive | `u64` |
+| 8 | pacing: share of the frame interval over which the server sends a frame of the bitrate's per-frame size. A smaller frame takes proportionally less time, a larger one the same time, and 0 sends each frame at once. | `thousandths` |
+| 9 | least parity shards per data shard | `thousandths` |
+| 10 | most parity shards per data shard | `thousandths` |
 
-The server is authoritative. `Settings` states what is in effect; the codec is always one from the `Welcome` codec set. In adaptive mode the server sets each stream's bitrate below the bound from the client's feedback (section 7) and sends no `Settings` for those changes. The client sends `SettingsRequest` when the user changes a setting on the headset, and the server answers with `Settings` showing what it applied, which may differ from the request.
+Fields 7 to 10 are from version 1.4. A side sends them only to a peer of version 1.4 or later, so a client learns from `Welcome`'s version which settings it can ask for.
+
+The server is authoritative. `Settings` states what is in effect; the codec is always one from the `Welcome` codec set. In adaptive mode the server sets each stream's bitrate between the least bitrate and the bound from the client's feedback (section 7) and sends no `Settings` for those changes. Each FEC block gets the parity that the loss the client reports calls for ([architecture.md](architecture.md) section 5), within the least and most parity; equal values fix it. The client sends `SettingsRequest` when the user changes a setting on the headset, and the server answers with `Settings` showing what it applied, which may differ from the request.
+
+A server of version 1.4 or later answers each `SettingsRequest` with a `Settings` that sets every field it would send after `SessionAccept`. It handles the request in this order:
+
+1. It ignores fields the client's version does not have, and field 6, which only the PC changes.
+2. It lowers fields 8 to 10 to at most 1000 and holds fields 4 and 7 within the bitrates it supports, such as no more than its encoder was set up for.
+3. If the least bitrate is then above the bitrate, or the least parity above the most, it sets the one of the pair the request left out to the other's value. If the request set both, it lowers the least to the most.
+4. It applies fields 4, 5 and 7 to 10 from the next frame it sends.
+5. Fields 1 to 3 decide the encoder's setup and what apps render, so the server may keep them until the session ends. Its answer then holds the values in effect. A client that wants another eye size for its next session sends that size in `Hello` field 6.
 
 The server sets field 6 in the `Settings` after `SessionAccept` when bit 1 is in `Welcome`'s audio set, and leaves it out otherwise. The client opens its microphone and sends the microphone stream only while the last field 6 it received is true; absent counts as false. When field 6 changes to false, the client stops capturing at once, and the server drops microphone packets that arrive after it sent the change.
 

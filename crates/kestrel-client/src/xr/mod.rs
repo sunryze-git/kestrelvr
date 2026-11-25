@@ -11,6 +11,9 @@ mod gpu;
 mod headset;
 mod import;
 mod input;
+mod memory;
+#[cfg(feature = "lobby")]
+pub mod panel;
 mod renderer;
 mod sink;
 

@@ -74,6 +74,7 @@ With `XRT_COMPOSITOR_LOG=debug` the session logs the mean and largest CPU and GP
 - Controller poses and buttons are converted to server time the same way and kept per hand ([Controllers](#controllers)).
 - Audio playback reports go into the telemetry as `audio_latency` ([Audio](#audio)).
 - `RecoveryRequested` queues the request for that eye's encoder thread, which answers it before the next frame: with a frame that references the frame the client names, if the encoder still holds it, otherwise with an IDR picture. The thread ignores a request whose first undecodable frame was sent before its last answer, or for a request that names no frame before its last IDR picture ([protocol.md](protocol.md) section 4.11). Each request is logged as `asked to recover`, and each answer that references a frame other than the one before it as `recovers from frame`. `Resumed` makes the next frame of both eyes an IDR picture.
+- `SettingsRequested` is answered as [protocol.md](protocol.md) section 4.9 says ([Settings from the headset](#settings-from-the-headset)).
 - `LinkLost` pauses encoding: `submit_frame` returns at once until `Resumed`.
 - `FrameTimes` feedback goes into the telemetry and, with the frame's commit time, into the pacer. `DisplayTiming` feedback goes into the pacer.
 - `Closed(Replaced)` means a headset without the session's token connected during the grace period ([protocol.md](protocol.md) section 4.8), for example a restarted client process. The session accepts it with the first headset's settings, since Monado's HMD keeps that eye size and refresh rate, and streams to it; Monado and the apps keep running. Each encoder makes its first frame for the new headset an IDR picture.
@@ -91,6 +92,10 @@ Every bridge function catches panics and returns them as errors. The C++ layer c
 - The next frame is the first display time on the grid whose latch is at least the estimate plus the margin away, and at least half a period after the previous frame. The compositor wakes the estimate plus the margin before that latch. Apps render for the display time, so head poses are predicted for when the headset shows the frame, and the frame metadata carries that time.
 
 Frames decoded more than half a period before their display time wait in the client ([client.md](client.md#core-loop)), so an estimate that is too high costs latency, not frames. The latch and decode end are both headset times converted with the same offset, so a clock sync error cancels out. Until the client reports its timing, frames follow a grid at the stream's refresh rate that starts at the first prediction, with the latch at the display time.
+
+## Settings from the headset
+
+The bitrate, bitrate mode, least bitrate, pacing and parity bounds a headset of protocol 1.4 or later asks for apply from the next frame: the encoder takes the new bitrate, the congestion controller keeps the send rate between the new least and most, and each FEC block gets parity within the new bounds. The bitrate a headset asks for is held to at most `--bitrate`, because the encoder's H.265 level was chosen for that bitrate. The codec, eye size and refresh rate stay those the session started with, since Monado's HMD keeps them, and the answer names the values in effect. The event thread logs each request with the settings now in effect, and sends those settings to kestrel-server, which shows them in its `StreamSettings` property ([server.md](server.md#stream-settings)). They also go there when a headset starts streaming.
 
 ## Controllers
 
@@ -158,6 +163,8 @@ libpipewire finds the PipeWire socket in `$XDG_RUNTIME_DIR`. A session started w
 | `--min-parity RATIO`, `--max-parity RATIO` | `KESTREL_MIN_PARITY`, `KESTREL_MAX_PARITY` | Least and most parity shards per data shard. Between them each block gets the parity the loss the headset reports calls for; equal values fix it. Both are 0.1 by default: loss from a full queue raises the parity, which fills the queue further. With a fixed bitrate this kept a queue full ([results/phase2-transport.md](results/phase2-transport.md)); with adaptive bitrate and a most of 0.5, it held a 2 ms queue at about 6% loss in 2 of 6 runs ([results/phase2-adaptive-bitrate.md](results/phase2-adaptive-bitrate.md)). |
 | `--pad-frames` | `KESTREL_PAD_FRAMES` | Pad every frame with a filler data NAL unit to the encoder bitrate's share of one frame, 69,444 bytes at 50 Mbit/s and 90 Hz, as RADV's CBR does before `kestrel-encode` removes it ([encode.md](encode.md)). `hello_xr` frames are about 6 KB at 2160x2160, while Beat Saber's averaged up to 79 KB over 5 s ([results/phase1-beatsaber.md](results/phase1-beatsaber.md)), and the number of shards per frame decides what loss and FEC do to it. Frames already larger, such as keyframes, are left as they are. |
 | | `KESTREL_CONFIG_DIR` | Key store directory instead of `$XDG_CONFIG_HOME/kestrelvr`. Session and client may share one, since their files differ. |
+
+`--bitrate`, `--bitrate-mode`, `--min-bitrate`, `--pacing`, `--min-parity` and `--max-parity` set what a stream starts with. A headset can change them during the stream ([Settings from the headset](#settings-from-the-headset)). Pacing and parity are rounded to thousandths, as the protocol carries them.
 
 ### Impaired links
 
@@ -257,7 +264,7 @@ Both `layers` runs streamed at 90 fps per eye with no missing frames. The eye th
 - There is no foveation or compute pass of KestrelVR's own. Composited frames are written by Monado's squasher and then converted by the encoder, two passes where section 5 of [architecture.md](architecture.md) plans one.
 - UNORM swapchains look darker in place than composited ([Composited](#composited)).
 - Cylinder and equirect2 layers have not been tested, and neither has WayVR.
-- `SettingsRequested`.
+- A headset that asks for another codec or refresh rate keeps H.265 at 90 Hz.
 - The controllers have no `XR_EXT_palm_pose` or grip surface pose.
 - After `Error::Timeout` the encoder's GPU work may still read the image, but `layer_commit` releases it anyway.
 - The sink and the source are not made the defaults while a headset streams ([audio.md](audio.md#pipewire)).

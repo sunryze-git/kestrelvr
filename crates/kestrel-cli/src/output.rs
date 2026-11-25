@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 
-use kestrel_dbus::{Device, Headset, OpenXrRuntime, PairingRequest, SessionState, telemetry};
+use kestrel_dbus::{
+    Device, Headset, OpenXrRuntime, PairingRequest, SessionState, stream_settings, telemetry,
+};
 use serde_json::{Value, json};
 
 /// What `kestrel status` shows.
@@ -23,6 +25,8 @@ pub struct Status {
     pub microphone: bool,
     /// The `Telemetry` property.
     pub telemetry: HashMap<String, f64>,
+    /// The `StreamSettings` property.
+    pub stream_settings: HashMap<String, String>,
 }
 
 /// A headset's name for messages.
@@ -91,15 +95,81 @@ pub fn status_text(status: &Status) -> String {
         rows.push(("Last error".to_owned(), status.last_error.clone()));
     }
     let mut text = table(&rows);
-    if !status.telemetry.is_empty() {
+    if !status.telemetry.is_empty() || !status.stream_settings.is_empty() {
         text.push('\n');
-        text.push_str(&telemetry_text(&status.telemetry));
+        text.push_str(&stream_text(&status.stream_settings, &status.telemetry));
     }
     text
 }
 
-/// The stream's statistics: rates and counts, then a latency table.
-fn telemetry_text(values: &HashMap<String, f64>) -> String {
+/// The rows of the settings the stream runs with, as far as the daemon
+/// names them.
+fn stream_setting_rows(settings: &HashMap<String, String>) -> Vec<(String, String)> {
+    let value = |key: &str| settings.get(key).map(String::as_str);
+    let mut rows = Vec::new();
+    if let (Some(codec), Some(size), Some(refresh)) = (
+        value(stream_settings::CODEC),
+        value(stream_settings::EYE_SIZE),
+        value(stream_settings::REFRESH_RATE),
+    ) {
+        rows.push((
+            "Stream".to_owned(),
+            format!("{}, {size} per eye at {refresh} Hz", codec_name(codec)),
+        ));
+    }
+    match (
+        value(stream_settings::BITRATE_MODE),
+        value(stream_settings::BITRATE),
+        value(stream_settings::MIN_BITRATE),
+    ) {
+        (Some(stream_settings::ADAPTIVE), Some(most), Some(least)) => rows.push((
+            "Bitrate".to_owned(),
+            format!("adaptive, {least} to {most} Mbit/s per eye"),
+        )),
+        (Some(_), Some(bitrate), _) => rows.push((
+            "Bitrate".to_owned(),
+            format!("fixed at {bitrate} Mbit/s per eye"),
+        )),
+        _ => {}
+    }
+    if let Some(pacing) = value(stream_settings::PACING) {
+        rows.push((
+            "Pacing".to_owned(),
+            if pacing == "0" {
+                "off, each frame sent at once".to_owned()
+            } else {
+                format!("{pacing} of the frame interval")
+            },
+        ));
+    }
+    if let (Some(least), Some(most)) = (
+        value(stream_settings::MIN_PARITY),
+        value(stream_settings::MAX_PARITY),
+    ) {
+        let range = if least == most {
+            least.to_owned()
+        } else {
+            format!("{least} to {most}")
+        };
+        rows.push(("Parity".to_owned(), format!("{range} per data shard")));
+    }
+    rows
+}
+
+fn codec_name(codec: &str) -> &str {
+    match codec {
+        "h264" => "H.264",
+        "h265" => "H.265",
+        "h265-10bit" => "H.265 10-bit",
+        "av1" => "AV1",
+        "av1-10bit" => "AV1 10-bit",
+        other => other,
+    }
+}
+
+/// The settings the stream runs with and its statistics: rates and
+/// counts, then a latency table.
+fn stream_text(settings: &HashMap<String, String>, values: &HashMap<String, f64>) -> String {
     let value = |key: &str| values.get(key).copied();
     let parts = |parts: &[Option<String>]| parts.iter().flatten().cloned().collect::<Vec<_>>();
     let video = parts(&[
@@ -120,15 +190,17 @@ fn telemetry_text(values: &HashMap<String, f64>) -> String {
             .map(|count| plural(count, "recovery frame", "recovery frames")),
         value(telemetry::KEYFRAMES).map(|count| plural(count, "keyframe", "keyframes")),
     ]);
-    let rows: Vec<(String, String)> = [
-        ("Video", video),
-        ("Network", network),
-        ("Recovery", recovery),
-    ]
-    .into_iter()
-    .filter(|(_, parts)| !parts.is_empty())
-    .map(|(label, parts)| (label.to_owned(), parts.join(", ")))
-    .collect();
+    let mut rows = stream_setting_rows(settings);
+    rows.extend(
+        [
+            ("Video", video),
+            ("Network", network),
+            ("Recovery", recovery),
+        ]
+        .into_iter()
+        .filter(|(_, parts)| !parts.is_empty())
+        .map(|(label, parts)| (label.to_owned(), parts.join(", "))),
+    );
     let mut text = table(&rows);
     let latencies: Vec<(String, f64, f64)> = telemetry::STAGES
         .iter()
@@ -198,6 +270,10 @@ pub fn status_json(status: &Status) -> String {
         "microphone": status.microphone,
         "last_error": status.last_error,
         "telemetry": status.telemetry.iter().collect::<std::collections::BTreeMap<_, _>>(),
+        "stream_settings": status
+            .stream_settings
+            .iter()
+            .collect::<std::collections::BTreeMap<_, _>>(),
     }))
 }
 
@@ -352,6 +428,7 @@ mod tests {
             paired_devices: 1,
             microphone: false,
             telemetry: HashMap::new(),
+            stream_settings: HashMap::new(),
         }
     }
 
@@ -407,10 +484,25 @@ mod tests {
             ]
             .map(|(key, value)| (key.to_owned(), value)),
         );
+        let stream_settings = HashMap::from(
+            [
+                ("codec", "h265"),
+                ("eye-size", "2160x2160"),
+                ("refresh-rate", "90"),
+                ("bitrate", "50"),
+                ("bitrate-mode", "adaptive"),
+                ("min-bitrate", "10"),
+                ("pacing", "0.25"),
+                ("min-parity", "0.1"),
+                ("max-parity", "0.3"),
+            ]
+            .map(|(key, value)| (key.to_owned(), value.to_owned())),
+        );
         let streaming = Status {
             pairing: false,
             pairing_requests: Vec::new(),
             telemetry,
+            stream_settings,
             ..status()
         };
         assert_eq!(
@@ -422,6 +514,10 @@ mod tests {
              Paired:      1 headset\n\
              Microphone:  off\n\
              \n\
+             Stream:   H.265, 2160x2160 per eye at 90 Hz\n\
+             Bitrate:  adaptive, 10 to 50 Mbit/s per eye\n\
+             Pacing:   0.25 of the frame interval\n\
+             Parity:   0.1 to 0.3 per data shard\n\
              Video:    90.0 fps per eye, 41.2 Mbit/s\n\
              Network:  43.0 Mbit/s received, 0.50% loss, parity 0.10, rate lowered once\n\
              Recovery: 3 requests, 1 recovery frame, 2 keyframes\n\
@@ -432,6 +528,28 @@ mod tests {
         );
         let value: Value = serde_json::from_str(&status_json(&streaming)).unwrap();
         assert_eq!(value["telemetry"]["keyframes"], 2.0);
+        assert_eq!(value["stream_settings"]["pacing"], "0.25");
+    }
+
+    #[test]
+    fn a_fixed_bitrate_and_parity_read_as_one_value() {
+        let settings = HashMap::from(
+            [
+                ("bitrate", "30"),
+                ("bitrate-mode", "fixed"),
+                ("min-bitrate", "10"),
+                ("pacing", "0"),
+                ("min-parity", "0.1"),
+                ("max-parity", "0.1"),
+            ]
+            .map(|(key, value)| (key.to_owned(), value.to_owned())),
+        );
+        assert_eq!(
+            table(&stream_setting_rows(&settings)),
+            "Bitrate: fixed at 30 Mbit/s per eye\n\
+             Pacing:  off, each frame sent at once\n\
+             Parity:  0.1 per data shard\n"
+        );
     }
 
     #[test]

@@ -65,6 +65,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         bitrate_bps: Some(100_000_000),
         bitrate_mode: Some(BitrateMode::Fixed),
         microphone: None,
+        ..Default::default()
     })?;
     while !matches!(receivers.events.recv()?, ClientEvent::Connected { .. }) {}
 

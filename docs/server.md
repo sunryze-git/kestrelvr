@@ -85,6 +85,7 @@ Each side writes one JSON object per line. The daemon's first message is always 
 | Session | `streaming` | `headset` with `name`, `address`, `public_key` | A headset authenticated and the session streams to it |
 | Session | `link-lost`, `link-up` | | The headset's link was lost or resumed |
 | Session | `telemetry` | The fields of `kestrel_session_link::Telemetry` | The stream's statistics over the last second, sent about once a second while a headset streams or its link is lost |
+| Session | `settings` | The fields of `kestrel_session_link::StreamSettings` | The settings the stream runs with, sent when a headset starts streaming and after each change the headset asks for |
 
 The session writes with `MSG_NOSIGNAL`, because the C++ `main` of `kestrel-session` does not ignore SIGPIPE. If the daemon closes the link, the session turns pairing off and keeps streaming.
 
@@ -157,6 +158,7 @@ All are read-only and announce changes with `PropertiesChanged`, except `Version
 | `Devices` | `a(sss)` | Public key, device name and pairing time (RFC 3339, UTC) of each paired headset, read from `headsets.json` |
 | `Settings` | `a{ss}` | Every setting and its current value |
 | `Telemetry` | `a{sd}` | The stream's statistics over the last second ([Telemetry](#telemetry)); empty unless `State` is `streaming` or `link-lost` |
+| `StreamSettings` | `a{ss}` | The settings the stream runs with ([Stream settings](#stream-settings)); empty unless `State` is `streaming` or `link-lost` |
 | `OpenXRRuntime` | `(bsssb)` | Whether the active OpenXR runtime is KestrelVR's, its name from its manifest, the path of that manifest, the path of KestrelVR's manifest, and whether `RestorePreviousRuntime` has a runtime to return to ([Runtime switching](#runtime-switching)). A path is empty when there is no such file. |
 
 Device names are empty when the headset sent none.
@@ -181,6 +183,23 @@ The session measures the stream as [session.md](session.md#telemetry) describes 
 | `STAGE-p50-ms`, `STAGE-p99-ms` | Median and 99th percentile of a stage in milliseconds |
 
 The stages are those of the session's log, with both eyes' encodes as one: `commit-to-encode`, `encode`, `gpu-encode`, `send`, `commit-to-sent`, `commit-to-received`, `decode`, `commit-to-decoded`, `commit-to-presented`, `audio` and `microphone`. Over one second at 90 Hz a stage has about 180 samples, so its p99 is close to the slowest frame. `kestrel_dbus::telemetry` has the key names.
+
+### Stream settings
+
+The session starts each stream with its own settings ([session.md](session.md#running)), and a headset can change some of them during the stream ([session.md](session.md#settings-from-the-headset)). The session sends the daemon the settings in effect at the start and after each change, and the daemon sets `StreamSettings` to them. The daemon's own settings do not change.
+
+| Key | Value |
+|---|---|
+| `codec` | `h264`, `h265`, `h265-10bit`, `av1` or `av1-10bit` |
+| `eye-size` | Each eye's size in pixels, such as `2160x2160` |
+| `refresh-rate` | Display refresh rate in Hz |
+| `bitrate` | Each eye's bitrate in Mbit/s: fixed, or the most in adaptive mode |
+| `bitrate-mode` | `adaptive` or `fixed` |
+| `min-bitrate` | Each eye's least bitrate in Mbit/s in adaptive mode |
+| `pacing` | Share of the frame interval, 0 to 1, over which a frame of the bitrate's per-frame size is sent |
+| `min-parity`, `max-parity` | Least and most parity shards per data shard, 0 to 1 |
+
+Numbers have at most three decimals. `kestrel_dbus::stream_settings` has the key names.
 
 ### Signals
 
@@ -210,7 +229,7 @@ The daemon keeps the settings that were set in `settings.json` in the key direct
 
 | Command | Effect |
 |---|---|
-| `kestrel status [--json] [--watch]` | Session state, listening address, key fingerprint, pairing with each waiting request, the number of paired headsets, whether the `microphone` setting is on and, while a headset streams, its statistics. `--watch` prints it again on each change, about once a second while a headset streams; with `--json`, one object per line |
+| `kestrel status [--json] [--watch]` | Session state, listening address, key fingerprint, pairing with each waiting request, the number of paired headsets, whether the `microphone` setting is on and, while a headset streams, the stream's settings and statistics. `--watch` prints it again on each change, about once a second while a headset streams; with `--json`, one object per line |
 | `kestrel pair [--timeout SECONDS]` | Turns pairing on (5 minutes by default), prompts for the code of each request and exits once a headset has paired |
 | `kestrel pair stop` | Turns pairing off and turns away the waiting requests |
 | `kestrel pair reject ID` | Turns away a request, by the number `kestrel status` shows |
@@ -236,7 +255,7 @@ Paired with Steam Frame.
 
 `kestrel pair` reads codes from standard input, so a script can pipe one in. A malformed code prompts again; a wrong code ends that request and waits for the next.
 
-While a headset streams, `kestrel status` adds its statistics:
+While a headset streams, `kestrel status` adds the stream's settings and statistics:
 
 ```
 $ kestrel status
@@ -247,6 +266,10 @@ Pairing:     off
 Paired:      1 headset
 Microphone:  off
 
+Stream:   H.265, 2160x2160 per eye at 90 Hz
+Bitrate:  adaptive, 10 to 50 Mbit/s per eye
+Pacing:   0.25 of the frame interval
+Parity:   0.1 per data shard
 Video:    90.0 fps per eye, 41.2 Mbit/s
 Network:  43.0 Mbit/s received, 0.50% loss, parity 0.10, rate lowered once
 Recovery: 3 requests, 1 recovery frame, 2 keyframes
@@ -275,7 +298,7 @@ The checks run in the `kestrel` process, in the `kestrel-doctor` crate, so they 
 ## Tests
 
 - `crates/kestrel-server/tests/dbus.rs` starts `kestrel-server` on a private bus from `dbus-daemon` (in the dev shell), with its home and XDG directories in a temporary directory, and checks settings, devices, the pairing window, code checks, a session program that cannot start, a second daemon, the mDNS advertisement, browsed on a port of its own, and making KestrelVR the default OpenXR runtime and restoring the earlier one.
-- `crates/kestrel-cli/tests/end_to_end.rs` runs `kestrel-server`, `kestrel pair` and `kestrel-client --pair` as separate processes on loopback and a private bus, then lists, inspects and revokes the headset with `kestrel`. The daemon's session program is the test binary itself, which pairs and accepts the headset through `kestrel-session-link` and `kestrel-transport` but streams nothing, so the test needs no GPU. It needs the workspace's binaries built, as `cargo nextest run --workspace` does.
+- `crates/kestrel-cli/tests/end_to_end.rs` runs `kestrel-server`, `kestrel pair` and `kestrel-client --pair` as separate processes on loopback and a private bus, then lists, inspects and revokes the headset with `kestrel`. The daemon's session program is the test binary itself, which pairs and accepts the headset through `kestrel-session-link` and `kestrel-transport`, answers its settings requests and reports the stream's settings, but streams nothing, so the test needs no GPU. It needs the workspace's binaries built, as `cargo nextest run --workspace` does.
 - `crates/kestrel-cli/tests/end_to_end.rs` also runs `kestrel doctor --json` without and with a daemon on a private bus and mDNS port, and checks the `mdns` check. `crates/kestrel-doctor` tests the other checks against files in temporary directories.
 - `crates/kestrel-cli/tests/end_to_end.rs` runs `kestrel runtime`, `make-default` and `restore` against a daemon with temporary XDG directories, and checks that `kestrel doctor` then passes `openxr-runtime`. `crates/kestrel-runtime` tests the loader's search order, relative library paths, and replacing and restoring a file, a symbolic link and a missing file.
 - `crates/kestrel-session-link` tests pairing through the link against a transport server and client.

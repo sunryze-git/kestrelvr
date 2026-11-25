@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use anyhow::Context;
 use kestrel_client::xr::{self, Headset, HeadsetOptions, XrSink};
 use kestrel_client::{DecoderFactory, EyeView, FrameSink, FrameTiming, SinkError};
-use kestrel_proto::control::{Capabilities, CodecSet, FecSet};
+use kestrel_proto::control::{Capabilities, CodecSet, FecSet, Settings};
 use kestrel_transport::{ClientKeys, Eye};
 
 use crate::console::{self, Snapshot};
@@ -64,6 +64,7 @@ pub fn run(
     args: &Args,
     target: &Target,
     keys: ClientKeys,
+    choices: &Settings,
     codecs: CodecSet,
     decoders: DecoderFactory,
     telemetry: Telemetry,
@@ -83,6 +84,7 @@ pub fn run(
             tracking: headset.tracking(),
             audio: args.audio_set(audio.as_ref()),
         },
+        choices,
         headset.view_size(),
         headset.refresh_rates_millihertz().to_vec(),
     );

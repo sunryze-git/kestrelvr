@@ -24,7 +24,7 @@ The SLR4 arm64 SDK and Platform runtime ship only the shared Khronos loader, `li
 
 ## Run the client on the Frame
 
-`kestrel-client` is the client of [client.md](client.md). Start it inside SLR4 like the probe, with `--openxr` and the server's address as launch options, for example `%command% --openxr 192.168.1.20:9870`. It decodes both eyes with the Iris decoder and samples the decoded dmabufs in place ([client.md](client.md#openxr)).
+`kestrel-client` is the client of [client.md](client.md). Start it inside SLR4 like the probe, with `%command% --openxr` as launch options to pick a PC in the lobby ([lobby.md](lobby.md)), or with the server's address to connect at once, for example `%command% --openxr 192.168.1.20:9870`. It decodes both eyes with the Iris decoder and samples the decoded dmabufs in place ([client.md](client.md#openxr)).
 
 From a terminal, pair once and then run a frame check against `kestrel-session` ([session.md](session.md#running)):
 
@@ -58,7 +58,7 @@ Cargo prints the path of the binary, under `target/aarch64-unknown-linux-gnu/rel
   ./kestrel_client-<hash> --ignored --test-threads 1 --nocapture renderer
 ```
 
-All three renderer tests pass on Turnip ([results/frame-client.md](results/frame-client.md)). SLR4 and SteamOS 0.5.10 ship no Khronos validation layer, so they ran without one.
+All three renderer tests pass on Turnip ([results/frame-client.md](results/frame-client.md)). The same binary holds the lobby's headset test, which draws every lobby screen into a quad layer and reads it back ([lobby.md](lobby.md#tests)). Copy it as `kestrel-client`, so SteamVR applies the client's settings, and run it with `--ignored --exact xr::panel::tests::lobby_screens_on_the_headset --nocapture`. SLR4 and SteamOS 0.5.10 ship no Khronos validation layer, so they ran without one.
 
 ## Run the probe on the Frame
 

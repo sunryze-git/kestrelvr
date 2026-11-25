@@ -1,0 +1,1495 @@
+//! What the lobby shows and what it asks the application to do. The model
+//! does no I/O besides reading the key store: the application feeds it the
+//! PCs found on the network and the connection's state, and carries out its
+//! [`Command`]s.
+
+use std::mem;
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use kestrel_proto::control::{
+    CloseReason, Codec, CodecSet, ProtocolVersion, Settings, Thousandths,
+};
+use kestrel_proto::discovery::Fingerprint;
+use kestrel_proto::{PROTOCOL_MAJOR, PROTOCOL_MINOR, ViewSize};
+use kestrel_transport::keys::PairedServer;
+use kestrel_transport::{ClientKeys, CloseCause, PublicKey, SessionInfo};
+
+use super::address::{AddressForm, Field, Key};
+use super::prefs::{AUDIO_BUFFER_MS, Prefs};
+use crate::State;
+use crate::discovery::{DiscoveredServer, MAX_SERVERS};
+use crate::settings::Setting;
+
+/// How long a pairing code stays valid on the PC (protocol.md section 9.3).
+pub const PAIRING_TIME: Duration = Duration::from_secs(120);
+
+/// A PC in the list, found on the network or entered by address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pc {
+    pub name: String,
+    pub address: SocketAddr,
+    /// What the PC's key is stored under once paired: the address as
+    /// entered, or as found.
+    pub key_address: String,
+    /// The protocol version it advertises; `None` for a PC entered by
+    /// address.
+    pub version: Option<ProtocolVersion>,
+    /// The fingerprint it advertises.
+    pub fingerprint: Option<Fingerprint>,
+    /// The stored key of a paired PC.
+    pub key: Option<PublicKey>,
+    /// The DNS-SD instance name of a PC found on the network.
+    pub instance: Option<String>,
+}
+
+impl Pc {
+    /// A PC from its advertisement, or `None` if it advertised no address.
+    #[must_use]
+    pub fn discovered(server: &DiscoveredServer) -> Option<Self> {
+        let address = server.address()?;
+        Some(Self {
+            name: server.instance.clone(),
+            address,
+            key_address: address.to_string(),
+            version: Some(server.advertisement.version),
+            fingerprint: Some(server.advertisement.fingerprint),
+            key: None,
+            instance: Some(server.instance.clone()),
+        })
+    }
+
+    /// A PC entered by address.
+    #[must_use]
+    pub fn manual(address: SocketAddr) -> Self {
+        Self {
+            name: address.ip().to_string(),
+            address,
+            key_address: address.to_string(),
+            version: None,
+            fingerprint: None,
+            key: None,
+            instance: None,
+        }
+    }
+
+    #[must_use]
+    pub fn is_paired(&self) -> bool {
+        self.key.is_some()
+    }
+
+    /// Whether this client can connect: the major versions match, or the
+    /// version is not known.
+    #[must_use]
+    pub fn is_compatible(&self) -> bool {
+        self.version
+            .is_none_or(|version| version.major == PROTOCOL_MAJOR)
+    }
+
+    /// Looks up the stored key: by the advertised fingerprint for a PC
+    /// found on the network, so a PC paired at another address counts, or
+    /// by address.
+    fn find_key(&mut self, paired: &[PairedServer]) {
+        self.key = paired
+            .iter()
+            .find(|server| match self.fingerprint {
+                Some(fingerprint) => server.public_key.fingerprint() == fingerprint,
+                None => server.address == self.key_address,
+            })
+            .map(|server| server.public_key);
+    }
+}
+
+/// The paired PCs in the key store, or none if it cannot be read.
+fn paired(keys: &ClientKeys) -> Vec<PairedServer> {
+    keys.servers().unwrap_or_else(|error| {
+        tracing::warn!("cannot read the paired PCs: {error}");
+        Vec::new()
+    })
+}
+
+/// What the lobby asks the application to do.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    /// Connect to `pc`, pairing first if `pair` is set. The application
+    /// reports the connection's state with [`Lobby::client_state`].
+    Connect { pc: Pc, pair: bool },
+    /// Drop the connection.
+    Disconnect,
+    /// Ask the PC for these settings during the stream.
+    RequestSettings(Settings),
+    /// Save the stream settings for the next connection.
+    SaveChoices(Settings),
+    /// Save the lobby's own choices.
+    SavePrefs(Prefs),
+}
+
+/// What the headset offers, for the settings pages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadsetInfo {
+    /// The runtime's recommended eye size.
+    pub view_size: ViewSize,
+    /// Display refresh rates the runtime offers, in millihertz; empty where
+    /// it does not say.
+    pub refresh_rates_millihertz: Vec<u32>,
+    /// Codecs this client decodes.
+    pub codecs: CodecSet,
+    /// Whether the runtime can show the room behind the panel.
+    pub passthrough: bool,
+}
+
+/// Why a connection failed, for the error screens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Failure {
+    /// The PC did not answer within the reconnect window.
+    NotAnswering,
+    /// The PC has no key for this headset.
+    Refused,
+    Other {
+        title: String,
+        body: String,
+        retry: Option<Retry>,
+    },
+}
+
+/// What the error screen's button does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retry {
+    Connect,
+    Pair,
+}
+
+/// Where the connection stands.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Connection {
+    Idle,
+    Connecting {
+        pc: Pc,
+        pair: bool,
+    },
+    Pairing {
+        pc: Pc,
+        digits: [u8; 6],
+        expires: Instant,
+    },
+    Streaming {
+        pc: Pc,
+        info: Box<SessionInfo>,
+    },
+    Reconnecting {
+        pc: Pc,
+        info: Box<SessionInfo>,
+    },
+    Failed {
+        pc: Pc,
+        failure: Failure,
+    },
+}
+
+/// A page the user moves between. In a stream the menu is the first page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Pcs,
+    AddManually,
+    Settings,
+    Advanced,
+    Menu,
+}
+
+/// What the panel shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Pcs,
+    AddManually,
+    Pairing,
+    Connecting,
+    Failed,
+    Settings,
+    Advanced,
+    Menu,
+    /// The stream plays without the panel.
+    Hidden,
+}
+
+/// Measured over the last second of the stream, for the in-stream menu.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct StreamStats {
+    /// Median of the presented frames' latency.
+    pub latency: Option<Duration>,
+}
+
+/// The value the settings pages show for a setting nobody chose yet:
+/// `kestrel-session`'s defaults.
+pub mod defaults {
+    use kestrel_proto::control::{BitrateMode, Thousandths};
+
+    pub const REFRESH_MILLIHERTZ: u32 = 90_000;
+    pub const BITRATE_BPS: u64 = 50_000_000;
+    pub const BITRATE_MODE: BitrateMode = BitrateMode::Adaptive;
+    pub const MIN_BITRATE_BPS: u64 = 10_000_000;
+    pub const PACING: Thousandths = Thousandths(250);
+    pub const MIN_PARITY: Thousandths = Thousandths(100);
+    pub const MAX_PARITY: Thousandths = Thousandths(100);
+}
+
+/// Refresh rates offered where the runtime does not list its own.
+const FALLBACK_REFRESH_MILLIHERTZ: [u32; 3] = [72_000, 90_000, 120_000];
+
+/// Bitrate steps and bounds, per eye.
+pub const BITRATE_STEP_BPS: u64 = 10_000_000;
+pub const BITRATES_BPS: std::ops::RangeInclusive<u64> = 10_000_000..=200_000_000;
+pub const MIN_BITRATE_STEP_BPS: u64 = 5_000_000;
+pub const MIN_BITRATES_BPS: std::ops::RangeInclusive<u64> = 5_000_000..=100_000_000;
+/// Pacing and parity move in steps of 5%.
+pub const SHARE_STEP: u16 = 50;
+pub const AUDIO_BUFFER_STEP_MS: u16 = 10;
+
+/// Eye sizes offered, as shares of the recommended size; `None` is the
+/// recommended size itself.
+pub const EYE_SCALES: [Option<f32>; 4] = [Some(0.7), Some(0.85), None, Some(1.15)];
+
+/// The eye size at `scale` of `recommended`, in multiples of 8 pixels.
+#[must_use]
+pub fn scaled_eye(recommended: ViewSize, scale: f32) -> ViewSize {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "eye sizes are small positive numbers"
+    )]
+    let side = |value: u16| ((f32::from(value) * scale / 8.0).round() as u16).max(1) * 8;
+    ViewSize {
+        width: side(recommended.width),
+        height: side(recommended.height),
+    }
+}
+
+/// The lobby's state.
+#[derive(Debug)]
+pub struct Lobby {
+    connection: Connection,
+    page: Page,
+    menu_open: bool,
+    pcs: Vec<Pc>,
+    search_error: Option<String>,
+    form: AddressForm,
+    choices: Settings,
+    prefs: Prefs,
+    headset: HeadsetInfo,
+    keys: ClientKeys,
+    /// The name, version and codecs of the PC streamed from last.
+    last_session: Option<(String, ProtocolVersion, CodecSet)>,
+    stats: StreamStats,
+    commands: Vec<Command>,
+    changed: bool,
+}
+
+impl Lobby {
+    #[must_use]
+    pub fn new(keys: ClientKeys, headset: HeadsetInfo, choices: Settings, prefs: Prefs) -> Self {
+        Self {
+            connection: Connection::Idle,
+            page: Page::Pcs,
+            menu_open: false,
+            pcs: Vec::new(),
+            search_error: None,
+            form: prefs
+                .manual_address
+                .map_or_else(AddressForm::default, AddressForm::with),
+            choices,
+            prefs,
+            headset,
+            keys,
+            last_session: None,
+            stats: StreamStats::default(),
+            commands: Vec::new(),
+            changed: true,
+        }
+    }
+
+    /// What the panel shows.
+    #[must_use]
+    pub fn screen(&self) -> Screen {
+        match &self.connection {
+            Connection::Connecting { .. } | Connection::Reconnecting { .. } => Screen::Connecting,
+            Connection::Pairing { .. } => Screen::Pairing,
+            Connection::Failed { .. } => Screen::Failed,
+            Connection::Streaming { .. } if !self.menu_open => Screen::Hidden,
+            Connection::Idle | Connection::Streaming { .. } => match self.page {
+                Page::Pcs => Screen::Pcs,
+                Page::AddManually => Screen::AddManually,
+                Page::Settings => Screen::Settings,
+                Page::Advanced => Screen::Advanced,
+                Page::Menu => Screen::Menu,
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn connection(&self) -> &Connection {
+        &self.connection
+    }
+
+    #[must_use]
+    pub fn pcs(&self) -> &[Pc] {
+        &self.pcs
+    }
+
+    #[must_use]
+    pub fn search_error(&self) -> Option<&str> {
+        self.search_error.as_deref()
+    }
+
+    #[must_use]
+    pub fn form(&self) -> &AddressForm {
+        &self.form
+    }
+
+    #[must_use]
+    pub fn prefs(&self) -> &Prefs {
+        &self.prefs
+    }
+
+    #[must_use]
+    pub fn choices(&self) -> &Settings {
+        &self.choices
+    }
+
+    #[must_use]
+    pub fn headset(&self) -> &HeadsetInfo {
+        &self.headset
+    }
+
+    #[must_use]
+    pub fn stats(&self) -> StreamStats {
+        self.stats
+    }
+
+    /// Whether a stream runs, with or without the menu over it.
+    #[must_use]
+    pub fn is_streaming(&self) -> bool {
+        matches!(self.connection, Connection::Streaming { .. })
+    }
+
+    /// The commands since the last call.
+    pub fn take_commands(&mut self) -> Vec<Command> {
+        mem::take(&mut self.commands)
+    }
+
+    /// Whether anything shown changed since the last call.
+    pub fn take_changed(&mut self) -> bool {
+        mem::replace(&mut self.changed, false)
+    }
+
+    // The network and the connection.
+
+    /// Adds PCs that advertised themselves, or updates them. The list keeps
+    /// at most [`MAX_SERVERS`], so a host that floods the network with
+    /// advertisements cannot grow it without bound.
+    pub fn pcs_found(&mut self, servers: &[DiscoveredServer]) {
+        let paired = paired(&self.keys);
+        for server in servers {
+            let Some(mut pc) = Pc::discovered(server) else {
+                continue;
+            };
+            pc.find_key(&paired);
+            if let Some(known) = self
+                .pcs
+                .iter_mut()
+                .find(|known| known.instance == pc.instance)
+            {
+                *known = pc;
+            } else if self.pcs.len() < MAX_SERVERS {
+                self.pcs.push(pc);
+            }
+        }
+        // Paired PCs first, PCs that cannot connect last.
+        self.pcs
+            .sort_by_key(|pc| (!pc.is_compatible(), !pc.is_paired(), pc.name.to_lowercase()));
+        self.changed = true;
+    }
+
+    /// Removes a PC that withdrew its advertisement.
+    pub fn pc_lost(&mut self, instance: &str) {
+        self.pcs
+            .retain(|pc| pc.instance.as_deref() != Some(instance));
+        self.changed = true;
+    }
+
+    /// Searching the network failed; the list says why.
+    pub fn search_failed(&mut self, error: String) {
+        self.search_error = Some(error);
+        self.changed = true;
+    }
+
+    /// Follows the connection's state, as [`Client::state`](crate::Client::state)
+    /// reports it, at `now`.
+    pub fn client_state(&mut self, state: &State, now: Instant) {
+        let connection = mem::replace(&mut self.connection, Connection::Idle);
+        let (next, changed) = match (connection, state) {
+            (Connection::Pairing { pc, .. }, State::Connecting) => {
+                (Connection::Connecting { pc, pair: false }, true)
+            }
+            (Connection::Connecting { pc, .. }, State::Pairing(code)) => (
+                Connection::Pairing {
+                    pc,
+                    digits: digits(code),
+                    expires: now + PAIRING_TIME,
+                },
+                true,
+            ),
+            (
+                Connection::Pairing {
+                    pc,
+                    digits: shown,
+                    expires,
+                },
+                State::Pairing(code),
+            ) => {
+                let new = digits(code);
+                let expires = if new == shown {
+                    expires
+                } else {
+                    now + PAIRING_TIME
+                };
+                (
+                    Connection::Pairing {
+                        pc,
+                        digits: new,
+                        expires,
+                    },
+                    new != shown,
+                )
+            }
+            (
+                Connection::Connecting { pc, .. } | Connection::Pairing { pc, .. },
+                State::Streaming(info),
+            ) => {
+                self.stream_started(&pc, info);
+                (
+                    Connection::Streaming {
+                        pc,
+                        info: Box::new(info.clone()),
+                    },
+                    true,
+                )
+            }
+            (
+                Connection::Reconnecting { pc, info: shown }
+                | Connection::Streaming { pc, info: shown },
+                State::Streaming(info),
+            ) => {
+                let changed = *shown != *info;
+                (
+                    Connection::Streaming {
+                        pc,
+                        info: Box::new(info.clone()),
+                    },
+                    changed,
+                )
+            }
+            (Connection::Streaming { pc, info }, State::Reconnecting) => {
+                (Connection::Reconnecting { pc, info }, true)
+            }
+            (Connection::Streaming { pc, .. }, State::Closed(cause)) if is_normal_end(cause) => {
+                self.page = Page::Pcs;
+                self.menu_open = false;
+                tracing::info!("the stream from {} ended", pc.name);
+                (Connection::Idle, true)
+            }
+            (
+                Connection::Connecting { pc, .. }
+                | Connection::Pairing { pc, .. }
+                | Connection::Reconnecting { pc, .. }
+                | Connection::Streaming { pc, .. },
+                State::Closed(cause),
+            ) => {
+                let failure = failure(&pc.name, cause);
+                self.page = Page::Pcs;
+                self.menu_open = false;
+                (Connection::Failed { pc, failure }, true)
+            }
+            (connection, _) => (connection, false),
+        };
+        self.connection = next;
+        if changed {
+            self.changed = true;
+        }
+    }
+
+    fn stream_started(&mut self, pc: &Pc, info: &SessionInfo) {
+        self.page = Page::Menu;
+        self.menu_open = false;
+        self.last_session = Some((
+            pc.name.clone(),
+            info.server_version,
+            info.capabilities.codecs,
+        ));
+        self.refresh_paired();
+    }
+
+    /// The connection could not start, or the stream stopped for a reason
+    /// other than the session ending, such as a decoder failure.
+    pub fn connection_failed(&mut self, error: &str) {
+        let pc = match mem::replace(&mut self.connection, Connection::Idle) {
+            Connection::Connecting { pc, .. }
+            | Connection::Pairing { pc, .. }
+            | Connection::Reconnecting { pc, .. }
+            | Connection::Streaming { pc, .. }
+            | Connection::Failed { pc, .. } => pc,
+            Connection::Idle => return,
+        };
+        self.page = Page::Pcs;
+        self.menu_open = false;
+        self.connection = Connection::Failed {
+            failure: Failure::Other {
+                title: format!("Cannot stream from {}", pc.name),
+                body: sentence(error),
+                retry: Some(Retry::Connect),
+            },
+            pc,
+        };
+        self.changed = true;
+    }
+
+    /// New measurements for the in-stream menu.
+    pub fn stream_stats(&mut self, stats: StreamStats) {
+        if self.stats != stats {
+            self.stats = stats;
+            self.changed = self.menu_open;
+        }
+    }
+
+    // What the user does.
+
+    /// The left menu button: opens or closes the in-stream menu.
+    pub fn menu_button(&mut self) {
+        if self.is_streaming() {
+            self.menu_open = !self.menu_open;
+            self.page = Page::Menu;
+            self.changed = true;
+        }
+    }
+
+    /// Closes the in-stream menu.
+    pub fn resume(&mut self) {
+        self.menu_open = false;
+        self.changed = true;
+    }
+
+    pub fn show_page(&mut self, page: Page) {
+        self.page = page;
+        self.changed = true;
+    }
+
+    /// The header's back button.
+    pub fn back(&mut self) {
+        match (self.screen(), self.is_streaming()) {
+            (Screen::Advanced, _) => self.page = Page::Settings,
+            (Screen::Settings, true) => self.page = Page::Menu,
+            (Screen::AddManually, _) => self.page = Page::Pcs,
+            (Screen::Pairing | Screen::Connecting | Screen::Failed, _) => self.cancel(),
+            _ => {}
+        }
+        self.changed = true;
+    }
+
+    /// Connects to the listed PC at `index`, pairing first if it is not
+    /// paired.
+    pub fn connect(&mut self, index: usize) {
+        if let Some(pc) = self.pcs.get(index).cloned()
+            && pc.is_compatible()
+        {
+            let pair = !pc.is_paired();
+            self.start(pc, pair);
+        }
+    }
+
+    fn start(&mut self, pc: Pc, pair: bool) {
+        self.commands.push(Command::Connect {
+            pc: pc.clone(),
+            pair,
+        });
+        self.connection = Connection::Connecting { pc, pair };
+        self.changed = true;
+    }
+
+    /// Cancel on the connecting and pairing screens, and Disconnect in the
+    /// in-stream menu.
+    pub fn cancel(&mut self) {
+        if !matches!(
+            self.connection,
+            Connection::Idle | Connection::Failed { .. }
+        ) {
+            self.commands.push(Command::Disconnect);
+        }
+        self.connection = Connection::Idle;
+        self.page = Page::Pcs;
+        self.menu_open = false;
+        self.changed = true;
+    }
+
+    /// The error screen's button: Try Again or Pair Again.
+    pub fn retry(&mut self) {
+        let Connection::Failed { pc, failure } = &self.connection else {
+            return;
+        };
+        let retry = match failure {
+            Failure::NotAnswering => Retry::Connect,
+            Failure::Refused => Retry::Pair,
+            Failure::Other { retry: None, .. } => return,
+            Failure::Other {
+                retry: Some(retry), ..
+            } => *retry,
+        };
+        let mut pc = pc.clone();
+        pc.find_key(&paired(&self.keys));
+        let pair = retry == Retry::Pair || !pc.is_paired();
+        self.start(pc, pair);
+    }
+
+    /// A key of the Add Manually number pad.
+    pub fn press_key(&mut self, key: Key) {
+        self.form.press(key);
+        self.changed = true;
+    }
+
+    /// Focuses a field of the Add Manually form.
+    pub fn focus(&mut self, field: Field) {
+        self.form.focus = field;
+        self.changed = true;
+    }
+
+    /// Connect on the Add Manually form.
+    pub fn connect_manually(&mut self) {
+        let Some(address) = self.form.address() else {
+            return;
+        };
+        if self.prefs.manual_address != Some(address) {
+            self.prefs.manual_address = Some(address);
+            self.commands.push(Command::SavePrefs(self.prefs));
+        }
+        let mut pc = Pc::manual(address.into());
+        pc.find_key(&paired(&self.keys));
+        let pair = !pc.is_paired();
+        self.page = Page::Pcs;
+        self.start(pc, pair);
+    }
+
+    fn refresh_paired(&mut self) {
+        let paired = paired(&self.keys);
+        for pc in &mut self.pcs {
+            pc.find_key(&paired);
+        }
+        self.changed = true;
+    }
+
+    // Settings.
+
+    /// The PC whose support the settings pages show: the one streaming, or
+    /// the one streamed from last. Its name, version and the codecs both
+    /// sides share.
+    #[must_use]
+    pub fn settings_pc(&self) -> Option<(&str, ProtocolVersion, CodecSet)> {
+        match &self.connection {
+            Connection::Streaming { pc, info } | Connection::Reconnecting { pc, info } => {
+                Some((&pc.name, info.server_version, info.capabilities.codecs))
+            }
+            _ => self
+                .last_session
+                .as_ref()
+                .map(|(name, version, codecs)| (name.as_str(), *version, *codecs)),
+        }
+    }
+
+    /// Whether the PC takes `setting`, and if not, the reason to show.
+    #[must_use]
+    pub fn unsupported_reason(&self, setting: Setting) -> Option<String> {
+        let (name, version, _) = self.settings_pc()?;
+        (!setting.is_offered_by(version)).then(|| format!("Needs a newer KestrelVR on {name}"))
+    }
+
+    /// The settings in effect: the PC's during a stream, else the saved
+    /// choices over the defaults.
+    #[must_use]
+    pub fn effective(&self) -> Settings {
+        let defaults = Settings {
+            refresh_millihertz: Some(defaults::REFRESH_MILLIHERTZ),
+            bitrate_bps: Some(defaults::BITRATE_BPS),
+            bitrate_mode: Some(defaults::BITRATE_MODE),
+            min_bitrate_bps: Some(defaults::MIN_BITRATE_BPS),
+            pacing: Some(defaults::PACING),
+            min_parity: Some(defaults::MIN_PARITY),
+            max_parity: Some(defaults::MAX_PARITY),
+            ..Settings::default()
+        };
+        let chosen = defaults.merged(self.choices);
+        match &self.connection {
+            Connection::Streaming { info, .. } | Connection::Reconnecting { info, .. } => {
+                // Settings that wait for the next stream show the choice.
+                let live = Settings {
+                    codec: None,
+                    view_size: None,
+                    refresh_millihertz: None,
+                    microphone: None,
+                    ..info.settings
+                };
+                chosen.merged(live)
+            }
+            _ => chosen,
+        }
+    }
+
+    /// Refresh rates to choose from, in millihertz.
+    #[must_use]
+    pub fn refresh_rates(&self) -> Vec<u32> {
+        if self.headset.refresh_rates_millihertz.len() >= 2 {
+            self.headset.refresh_rates_millihertz.clone()
+        } else {
+            FALLBACK_REFRESH_MILLIHERTZ.to_vec()
+        }
+    }
+
+    /// Changes stream settings: saves them for the next connection and,
+    /// during a stream, asks the PC for those it applies at once.
+    pub fn change(&mut self, change: Settings) {
+        self.choices = self.choices.merged(change);
+        self.commands.push(Command::SaveChoices(self.choices));
+        if self.is_streaming() {
+            let live = Settings {
+                codec: None,
+                view_size: None,
+                refresh_millihertz: None,
+                microphone: None,
+                ..change
+            };
+            if !live.is_empty() {
+                self.commands.push(Command::RequestSettings(live));
+            }
+        }
+        self.changed = true;
+    }
+
+    /// Chooses the codec: `None` lets the PC choose.
+    pub fn choose_codec(&mut self, codec: Option<Codec>) {
+        self.choices.codec = None;
+        self.change(Settings {
+            codec,
+            ..Settings::default()
+        });
+    }
+
+    /// Turns 10-bit colour on or off for the chosen codec, or for H.265
+    /// when the PC chooses.
+    pub fn choose_ten_bit(&mut self, on: bool) {
+        let codec = match (self.choices.codec, on) {
+            (Some(Codec::Av1 | Codec::Av1TenBit), true) => Codec::Av1TenBit,
+            (_, true) => Codec::H265TenBit,
+            (Some(Codec::Av1 | Codec::Av1TenBit), false) => Codec::Av1,
+            (Some(Codec::H264), false) => Codec::H264,
+            (_, false) => Codec::H265,
+        };
+        self.change(Settings {
+            codec: Some(codec),
+            ..Settings::default()
+        });
+    }
+
+    /// Chooses the eye size as a share of the recommended size; `None` is
+    /// the recommended size.
+    pub fn choose_eye_scale(&mut self, scale: Option<f32>) {
+        let size = scale.map_or(self.headset.view_size, |scale| {
+            scaled_eye(self.headset.view_size, scale)
+        });
+        self.change(Settings {
+            view_size: Some(size),
+            ..Settings::default()
+        });
+    }
+
+    /// The eye scale chosen, if the chosen size is one of the offered
+    /// ones.
+    #[must_use]
+    pub fn eye_scale(&self) -> Option<Option<f32>> {
+        let chosen = self.choices.view_size.unwrap_or(self.headset.view_size);
+        EYE_SCALES.into_iter().find(|scale| {
+            let size = scale.map_or(self.headset.view_size, |scale| {
+                scaled_eye(self.headset.view_size, scale)
+            });
+            size == chosen
+        })
+    }
+
+    /// Moves a stepper by `steps` steps.
+    pub fn step(&mut self, setting: Setting, steps: i32) {
+        let effective = self.effective();
+        let share = |value: Option<Thousandths>, low: u16, high: u16| {
+            let value = i32::from(value.map_or(0, |share| share.0));
+            let stepped =
+                (value + steps * i32::from(SHARE_STEP)).clamp(i32::from(low), i32::from(high));
+            Thousandths(u16::try_from(stepped).unwrap_or(high))
+        };
+        let rate = |value: Option<u64>, step: u64, range: &std::ops::RangeInclusive<u64>| {
+            let value = value.unwrap_or(*range.start());
+            let stepped = if steps >= 0 {
+                value.saturating_add(step * u64::from(steps.unsigned_abs()))
+            } else {
+                value.saturating_sub(step * u64::from(steps.unsigned_abs()))
+            };
+            stepped.clamp(*range.start(), *range.end())
+        };
+        let change = match setting {
+            Setting::Bitrate => Settings {
+                bitrate_bps: Some(rate(effective.bitrate_bps, BITRATE_STEP_BPS, &BITRATES_BPS)),
+                ..Settings::default()
+            },
+            Setting::MinBitrate => Settings {
+                min_bitrate_bps: Some(rate(
+                    effective.min_bitrate_bps,
+                    MIN_BITRATE_STEP_BPS,
+                    &MIN_BITRATES_BPS,
+                )),
+                ..Settings::default()
+            },
+            Setting::Pacing => Settings {
+                pacing: Some(share(effective.pacing, 0, 1000)),
+                ..Settings::default()
+            },
+            // The other bound follows, so the least stays at most the most.
+            Setting::MinParity => {
+                let least = share(effective.min_parity, 0, 1000);
+                Settings {
+                    min_parity: Some(least),
+                    max_parity: effective
+                        .max_parity
+                        .filter(|most| most.0 < least.0)
+                        .map(|_| least),
+                    ..Settings::default()
+                }
+            }
+            Setting::MaxParity => {
+                let most = share(effective.max_parity, 0, 1000);
+                Settings {
+                    min_parity: effective
+                        .min_parity
+                        .filter(|least| least.0 > most.0)
+                        .map(|_| most),
+                    max_parity: Some(most),
+                    ..Settings::default()
+                }
+            }
+            Setting::Codec | Setting::EyeSize | Setting::RefreshRate | Setting::BitrateMode => {
+                return;
+            }
+        };
+        self.change(change);
+    }
+
+    /// Moves the audio buffer by `steps` steps.
+    pub fn step_audio_buffer(&mut self, steps: i32) {
+        let value = i32::from(self.prefs.audio_buffer_ms) + steps * i32::from(AUDIO_BUFFER_STEP_MS);
+        let value = value.clamp(
+            i32::from(*AUDIO_BUFFER_MS.start()),
+            i32::from(*AUDIO_BUFFER_MS.end()),
+        );
+        self.prefs.audio_buffer_ms = u16::try_from(value).unwrap_or(*AUDIO_BUFFER_MS.end());
+        self.commands.push(Command::SavePrefs(self.prefs));
+        self.changed = true;
+    }
+
+    pub fn set_microphone(&mut self, on: bool) {
+        self.prefs.microphone = on;
+        self.commands.push(Command::SavePrefs(self.prefs));
+        self.changed = true;
+    }
+
+    pub fn set_passthrough(&mut self, on: bool) {
+        self.prefs.passthrough = on;
+        self.commands.push(Command::SavePrefs(self.prefs));
+        self.changed = true;
+    }
+
+    /// Reset Advanced Settings: the codec, eye size, bitrate mode, minimum
+    /// bitrate, pacing, error correction and audio buffer go back to their
+    /// defaults. During a stream the PC is asked for the defaults at once.
+    pub fn reset_advanced(&mut self) {
+        self.choices = Settings {
+            codec: None,
+            view_size: None,
+            bitrate_mode: None,
+            min_bitrate_bps: None,
+            pacing: None,
+            min_parity: None,
+            max_parity: None,
+            ..self.choices
+        };
+        self.commands.push(Command::SaveChoices(self.choices));
+        self.prefs.audio_buffer_ms = Prefs::default().audio_buffer_ms;
+        self.commands.push(Command::SavePrefs(self.prefs));
+        if self.is_streaming() {
+            self.commands.push(Command::RequestSettings(Settings {
+                bitrate_mode: Some(defaults::BITRATE_MODE),
+                min_bitrate_bps: Some(defaults::MIN_BITRATE_BPS),
+                pacing: Some(defaults::PACING),
+                min_parity: Some(defaults::MIN_PARITY),
+                max_parity: Some(defaults::MAX_PARITY),
+                ..Settings::default()
+            }));
+        }
+        self.changed = true;
+    }
+}
+
+/// The six digits of a pairing code.
+fn digits(code: &kestrel_transport::PairingCode) -> [u8; 6] {
+    let mut digits = [0; 6];
+    for (slot, digit) in digits.iter_mut().zip(
+        code.to_string()
+            .bytes()
+            .filter(u8::is_ascii_digit)
+            .map(|byte| byte - b'0'),
+    ) {
+        *slot = digit;
+    }
+    digits
+}
+
+/// Whether the session ended because someone ended it, which returns to the
+/// lobby without an error.
+fn is_normal_end(cause: &CloseCause) -> bool {
+    matches!(cause, CloseCause::Peer { reason, .. } if *reason == CloseReason::NORMAL)
+}
+
+/// `text` as a sentence: capitalised and ending with a full stop.
+fn sentence(text: &str) -> String {
+    let mut chars = text.chars();
+    let mut sentence: String = match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => return String::new(),
+    };
+    if !sentence.ends_with(['.', '!', '?']) {
+        sentence.push('.');
+    }
+    sentence
+}
+
+/// The error screen for a session that ended with `cause`.
+fn failure(name: &str, cause: &CloseCause) -> Failure {
+    let other = |title: String, body: String, retry| Failure::Other { title, body, retry };
+    match cause {
+        CloseCause::LinkLost => Failure::NotAnswering,
+        CloseCause::Peer { reason, .. } if *reason == CloseReason::AUTH_FAILED => Failure::Refused,
+        CloseCause::Peer { reason, .. } if *reason == CloseReason::BUSY => other(
+            format!("{name} is busy"),
+            format!("Another headset is streaming from {name}."),
+            Some(Retry::Connect),
+        ),
+        CloseCause::Peer { reason, .. } if *reason == CloseReason::PAIRING_FAILED => other(
+            format!("Pairing with {name} failed"),
+            "The code was not entered in time, or the pairing was rejected on the PC.".to_owned(),
+            Some(Retry::Pair),
+        ),
+        CloseCause::PairingFailed(detail) => other(
+            format!("Pairing with {name} failed"),
+            sentence(detail),
+            Some(Retry::Pair),
+        ),
+        CloseCause::VersionMismatch { peer, .. } => other(
+            format!("{name} runs another version"),
+            format!(
+                "{name} uses protocol {}.{} and this headset {PROTOCOL_MAJOR}.{PROTOCOL_MINOR}. \
+                 Update KestrelVR on the one with the older version.",
+                peer.major, peer.minor
+            ),
+            None,
+        ),
+        CloseCause::Replaced => other(
+            format!("Another headset took over {name}"),
+            "Its session replaced this one.".to_owned(),
+            Some(Retry::Connect),
+        ),
+        CloseCause::AuthFailed => other(
+            format!("{name} did not prove its key"),
+            "It does not hold the key this headset paired with. Pair again if KestrelVR was \
+             reinstalled on the PC."
+                .to_owned(),
+            Some(Retry::Pair),
+        ),
+        CloseCause::KeyStore(error) => other(
+            format!("Cannot save the key of {name}"),
+            sentence(error),
+            Some(Retry::Pair),
+        ),
+        CloseCause::Peer { reason, detail } => other(
+            format!("{name} closed the connection"),
+            detail
+                .as_deref()
+                .map_or_else(|| format!("Reason {}.", reason.0), sentence),
+            Some(Retry::Connect),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use kestrel_proto::control::{AudioSet, Capabilities, FecSet, TrackingSet};
+    use kestrel_proto::discovery::Advertisement;
+
+    use super::*;
+
+    const DESK_PC_KEY: PublicKey = PublicKey([7; 32]);
+    const WORKSHOP_KEY: PublicKey = PublicKey([8; 32]);
+
+    fn headset() -> HeadsetInfo {
+        HeadsetInfo {
+            view_size: ViewSize {
+                width: 2160,
+                height: 2160,
+            },
+            refresh_rates_millihertz: Vec::new(),
+            codecs: CodecSet::H264 | CodecSet::H265,
+            passthrough: true,
+        }
+    }
+
+    fn server(name: &str, address: &str, minor: u16, key: PublicKey) -> DiscoveredServer {
+        DiscoveredServer {
+            instance: name.to_owned(),
+            advertisement: Advertisement {
+                name: name.to_owned(),
+                version: ProtocolVersion { major: 1, minor },
+                fingerprint: key.fingerprint(),
+                udp_port: None,
+            },
+            addresses: vec![address.parse().unwrap()],
+        }
+    }
+
+    fn session(minor: u16) -> SessionInfo {
+        SessionInfo {
+            server_version: ProtocolVersion { major: 1, minor },
+            server_name: None,
+            capabilities: Capabilities {
+                codecs: CodecSet::H265,
+                fec: FecSet::REED_SOLOMON_GF16,
+                tracking: TrackingSet::all(),
+                audio: AudioSet::OUTPUT,
+            },
+            settings: Settings {
+                codec: Some(Codec::H265),
+                bitrate_bps: Some(50_000_000),
+                refresh_millihertz: Some(90_000),
+                ..Settings::default()
+            },
+        }
+    }
+
+    /// Stands in for the transport: carries out the lobby's commands and
+    /// plays a script of connection states, as `Client::state` would
+    /// report them. Pairing stores the PC's key, as the transport does.
+    struct FakeTransport {
+        keys: ClientKeys,
+        connected: Option<(Pc, bool)>,
+        script: VecDeque<State>,
+        requests: Vec<Settings>,
+        saved: Vec<Settings>,
+    }
+
+    impl FakeTransport {
+        fn new(keys: &ClientKeys) -> Self {
+            Self {
+                keys: keys.clone(),
+                connected: None,
+                script: VecDeque::new(),
+                requests: Vec::new(),
+                saved: Vec::new(),
+            }
+        }
+
+        /// Runs the lobby's commands, then reports the next scripted state.
+        fn step(&mut self, lobby: &mut Lobby, now: Instant) {
+            for command in lobby.take_commands() {
+                match command {
+                    Command::Connect { pc, pair } => self.connected = Some((pc, pair)),
+                    Command::Disconnect => {
+                        self.connected = None;
+                        self.script.clear();
+                    }
+                    Command::RequestSettings(settings) => self.requests.push(settings),
+                    Command::SaveChoices(choices) => self.saved.push(choices),
+                    Command::SavePrefs(_) => {}
+                }
+            }
+            if let Some(state) = self.script.pop_front() {
+                if matches!(state, State::Connecting)
+                    && let Some((pc, true)) = &self.connected
+                {
+                    self.keys
+                        .add_server(&pc.key_address, Some(&pc.name), WORKSHOP_KEY)
+                        .unwrap();
+                }
+                lobby.client_state(&state, now);
+            }
+        }
+    }
+
+    fn lobby(dir: &std::path::Path) -> (Lobby, FakeTransport) {
+        let keys = ClientKeys::open(dir).unwrap();
+        keys.add_server("192.168.1.20:9770", Some("desk-pc"), DESK_PC_KEY)
+            .unwrap();
+        let mut lobby = Lobby::new(
+            keys.clone(),
+            headset(),
+            Settings::default(),
+            Prefs::default(),
+        );
+        lobby.pcs_found(&[
+            server("workshop", "192.168.1.31:9770", 4, WORKSHOP_KEY),
+            server("desk-pc", "192.168.1.20:9770", 4, DESK_PC_KEY),
+        ]);
+        lobby.take_changed();
+        (lobby, FakeTransport::new(&keys))
+    }
+
+    #[test]
+    fn paired_pcs_come_first_and_each_knows_whether_it_is_paired() {
+        let dir = tempfile::tempdir().unwrap();
+        let (lobby, _) = lobby(dir.path());
+        let pcs: Vec<(&str, bool)> = lobby
+            .pcs()
+            .iter()
+            .map(|pc| (pc.name.as_str(), pc.is_paired()))
+            .collect();
+        assert_eq!(pcs, [("desk-pc", true), ("workshop", false)]);
+        assert_eq!(lobby.screen(), Screen::Pcs);
+    }
+
+    #[test]
+    fn pairing_shows_the_code_then_streams_and_the_menu_disconnects() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut lobby, mut transport) = lobby(dir.path());
+        let start = Instant::now();
+        let code: kestrel_transport::PairingCode = "483920".parse().unwrap();
+        transport.script = [
+            State::Connecting,
+            State::Pairing(code),
+            State::Pairing("483920".parse().unwrap()),
+            State::Connecting,
+            State::Streaming(session(4)),
+        ]
+        .into();
+
+        lobby.connect(1);
+        assert_eq!(lobby.screen(), Screen::Connecting);
+        transport.step(&mut lobby, start);
+        let (pc, pair) = transport.connected.clone().unwrap();
+        assert_eq!((pc.name.as_str(), pair), ("workshop", true));
+        assert_eq!(lobby.screen(), Screen::Connecting);
+
+        transport.step(&mut lobby, start + Duration::from_secs(1));
+        assert_eq!(lobby.screen(), Screen::Pairing);
+        let Connection::Pairing {
+            digits, expires, ..
+        } = lobby.connection().clone()
+        else {
+            panic!("{:?}", lobby.connection());
+        };
+        assert_eq!(digits, [4, 8, 3, 9, 2, 0]);
+        assert_eq!(expires, start + Duration::from_secs(1) + PAIRING_TIME);
+        // The same code again keeps its expiry.
+        transport.step(&mut lobby, start + Duration::from_secs(5));
+        assert!(matches!(
+            lobby.connection(),
+            Connection::Pairing { expires: same, .. } if *same == expires
+        ));
+
+        transport.step(&mut lobby, start + Duration::from_secs(30));
+        assert_eq!(lobby.screen(), Screen::Connecting);
+        transport.step(&mut lobby, start + Duration::from_secs(31));
+        assert_eq!(lobby.screen(), Screen::Hidden);
+        assert!(lobby.pcs().iter().all(Pc::is_paired), "{:?}", lobby.pcs());
+
+        lobby.menu_button();
+        assert_eq!(lobby.screen(), Screen::Menu);
+        lobby.show_page(Page::Settings);
+        assert_eq!(lobby.screen(), Screen::Settings);
+        lobby.back();
+        assert_eq!(lobby.screen(), Screen::Menu);
+        lobby.cancel();
+        transport.step(&mut lobby, start + Duration::from_secs(40));
+        assert_eq!(transport.connected, None);
+        assert_eq!(lobby.screen(), Screen::Pcs);
+    }
+
+    #[test]
+    fn a_pc_that_does_not_answer_can_be_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut lobby, mut transport) = lobby(dir.path());
+        let now = Instant::now();
+        transport.script = [State::Connecting, State::Closed(CloseCause::LinkLost)].into();
+        lobby.connect(0);
+        transport.step(&mut lobby, now);
+        transport.step(&mut lobby, now);
+        assert_eq!(lobby.screen(), Screen::Failed);
+        assert!(matches!(
+            lobby.connection(),
+            Connection::Failed {
+                failure: Failure::NotAnswering,
+                ..
+            }
+        ));
+        lobby.retry();
+        transport.step(&mut lobby, now);
+        let (pc, pair) = transport.connected.clone().unwrap();
+        assert_eq!((pc.name.as_str(), pair), ("desk-pc", false));
+        assert_eq!(lobby.screen(), Screen::Connecting);
+    }
+
+    #[test]
+    fn a_pc_that_refuses_the_headset_is_paired_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut lobby, mut transport) = lobby(dir.path());
+        let now = Instant::now();
+        transport.script = [State::Closed(CloseCause::Peer {
+            reason: CloseReason::AUTH_FAILED,
+            detail: Some("unknown key".to_owned()),
+        })]
+        .into();
+        lobby.connect(0);
+        transport.step(&mut lobby, now);
+        assert!(matches!(
+            lobby.connection(),
+            Connection::Failed {
+                failure: Failure::Refused,
+                ..
+            }
+        ));
+        lobby.retry();
+        transport.step(&mut lobby, now);
+        assert_eq!(
+            transport.connected.clone().map(|(_, pair)| pair),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn the_end_of_a_stream_returns_to_the_list_and_a_lost_link_reconnects() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut lobby, mut transport) = lobby(dir.path());
+        let now = Instant::now();
+        transport.script = [
+            State::Streaming(session(4)),
+            State::Reconnecting,
+            State::Streaming(session(4)),
+            State::Closed(CloseCause::Peer {
+                reason: CloseReason::NORMAL,
+                detail: None,
+            }),
+        ]
+        .into();
+        lobby.connect(0);
+        transport.step(&mut lobby, now);
+        lobby.menu_button();
+        lobby.show_page(Page::Settings);
+        transport.step(&mut lobby, now);
+        assert_eq!(lobby.screen(), Screen::Connecting);
+        assert!(matches!(
+            lobby.connection(),
+            Connection::Reconnecting { .. }
+        ));
+        // A resumed session keeps the page the menu was on.
+        transport.step(&mut lobby, now);
+        assert_eq!(lobby.screen(), Screen::Settings);
+        transport.step(&mut lobby, now);
+        assert_eq!(lobby.screen(), Screen::Pcs);
+        assert_eq!(lobby.connection(), &Connection::Idle);
+    }
+
+    #[test]
+    fn other_failures_name_the_pc_and_say_what_to_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut lobby, mut transport) = lobby(dir.path());
+        transport.script = [State::Closed(CloseCause::PairingFailed(
+            "the code did not match".to_owned(),
+        ))]
+        .into();
+        lobby.connect(1);
+        transport.step(&mut lobby, Instant::now());
+        let Connection::Failed { failure, .. } = lobby.connection() else {
+            panic!("{:?}", lobby.connection());
+        };
+        assert_eq!(
+            failure,
+            &Failure::Other {
+                title: "Pairing with workshop failed".to_owned(),
+                body: "The code did not match.".to_owned(),
+                retry: Some(Retry::Pair),
+            }
+        );
+        lobby.connection_failed("the left eye decoder failed: no decoder");
+        assert!(matches!(lobby.connection(), Connection::Failed { .. }));
+    }
+
+    #[test]
+    fn settings_changed_in_a_stream_are_asked_for_at_once_and_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut lobby, mut transport) = lobby(dir.path());
+        let now = Instant::now();
+
+        lobby.step(Setting::Bitrate, 1);
+        transport.step(&mut lobby, now);
+        assert_eq!(
+            transport.saved.last().unwrap().bitrate_bps,
+            Some(60_000_000)
+        );
+        assert_eq!(transport.requests, []);
+
+        transport.script = [State::Streaming(session(4))].into();
+        lobby.connect(0);
+        transport.step(&mut lobby, now);
+        // The PC streams at 50 Mbit/s whatever was saved.
+        assert_eq!(lobby.effective().bitrate_bps, Some(50_000_000));
+        lobby.step(Setting::Bitrate, -1);
+        lobby.change(Settings {
+            refresh_millihertz: Some(120_000),
+            ..Settings::default()
+        });
+        transport.step(&mut lobby, now);
+        assert_eq!(
+            transport.requests,
+            [Settings {
+                bitrate_bps: Some(40_000_000),
+                ..Settings::default()
+            }]
+        );
+        let saved = transport.saved.last().unwrap();
+        assert_eq!(saved.bitrate_bps, Some(40_000_000));
+        assert_eq!(saved.refresh_millihertz, Some(120_000));
+        // Refresh rate waits for the next stream, so the page shows the
+        // choice.
+        assert_eq!(lobby.effective().refresh_millihertz, Some(120_000));
+    }
+
+    #[test]
+    fn error_correction_bounds_stay_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut lobby, _) = lobby(dir.path());
+        lobby.step(Setting::MinParity, 2);
+        assert_eq!(lobby.choices().min_parity, Some(Thousandths(200)));
+        assert_eq!(lobby.choices().max_parity, Some(Thousandths(200)));
+        lobby.step(Setting::MaxParity, -3);
+        assert_eq!(lobby.choices().min_parity, Some(Thousandths(50)));
+        assert_eq!(lobby.choices().max_parity, Some(Thousandths(50)));
+        lobby.step(Setting::Pacing, -10);
+        assert_eq!(lobby.choices().pacing, Some(Thousandths(0)));
+    }
+
+    #[test]
+    fn an_older_pc_dims_the_settings_it_lacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut lobby, mut transport) = lobby(dir.path());
+        assert_eq!(lobby.unsupported_reason(Setting::Pacing), None);
+        transport.script = [State::Streaming(session(3))].into();
+        lobby.connect(0);
+        transport.step(&mut lobby, Instant::now());
+        assert_eq!(
+            lobby.unsupported_reason(Setting::Pacing).as_deref(),
+            Some("Needs a newer KestrelVR on desk-pc")
+        );
+        assert_eq!(lobby.unsupported_reason(Setting::Bitrate), None);
+        // The lobby remembers the PC after the stream.
+        lobby.cancel();
+        assert!(lobby.unsupported_reason(Setting::MaxParity).is_some());
+    }
+
+    #[test]
+    fn the_list_keeps_at_most_max_servers_pcs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut lobby, _) = lobby(dir.path());
+        let flood: Vec<_> = (0..100)
+            .map(|index| {
+                let name = format!("flood-{index}");
+                server(&name, "192.168.1.66:9770", 4, PublicKey([7; 32]))
+            })
+            .collect();
+        lobby.pcs_found(&flood);
+        assert_eq!(lobby.pcs().len(), MAX_SERVERS);
+        lobby.pcs_found(&[server("desk-pc", "192.168.1.21:9770", 4, DESK_PC_KEY)]);
+        assert_eq!(lobby.pcs().len(), MAX_SERVERS);
+        assert_eq!(lobby.pcs()[0].address.to_string(), "192.168.1.21:9770");
+    }
+
+    #[test]
+    fn incompatible_pcs_do_not_connect() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut lobby, _) = lobby(dir.path());
+        let mut newer = server("living-room", "192.168.1.44:9770", 0, PublicKey([9; 32]));
+        newer.advertisement.version.major = PROTOCOL_MAJOR + 1;
+        lobby.pcs_found(&[newer]);
+        assert_eq!(lobby.pcs()[2].name, "living-room");
+        lobby.connect(2);
+        assert_eq!(lobby.take_commands(), []);
+        assert_eq!(lobby.screen(), Screen::Pcs);
+        lobby.pc_lost("living-room");
+        assert_eq!(lobby.pcs().len(), 2);
+    }
+
+    #[test]
+    fn an_address_entered_by_hand_connects_and_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut lobby, mut transport) = lobby(dir.path());
+        lobby.show_page(Page::AddManually);
+        lobby.focus(Field::Ip);
+        lobby.press_key(Key::Clear);
+        for key in "192.168.1.20".chars() {
+            lobby.press_key(match key {
+                '.' => Key::Dot,
+                digit => Key::Digit(u8::try_from(digit.to_digit(10).unwrap()).unwrap()),
+            });
+        }
+        lobby.connect_manually();
+        let commands = lobby.take_commands();
+        assert!(matches!(
+            &commands[0],
+            Command::SavePrefs(prefs) if prefs.manual_address == Some("192.168.1.20:9770".parse().unwrap())
+        ));
+        // desk-pc's key is stored under this address.
+        assert!(matches!(&commands[1], Command::Connect { pair: false, pc } if pc.is_paired()));
+        transport.script = [State::Connecting].into();
+        transport.step(&mut lobby, Instant::now());
+        assert_eq!(lobby.screen(), Screen::Connecting);
+        let again = Lobby::new(
+            ClientKeys::open(dir.path()).unwrap(),
+            headset(),
+            Settings::default(),
+            Prefs {
+                manual_address: Some("192.168.1.20:9770".parse().unwrap()),
+                ..Prefs::default()
+            },
+        );
+        assert_eq!(again.form().ip, "192.168.1.20");
+    }
+
+    #[test]
+    fn eye_scales_are_multiples_of_eight_of_the_recommended_size() {
+        let recommended = ViewSize {
+            width: 2160,
+            height: 2160,
+        };
+        assert_eq!(
+            scaled_eye(recommended, 0.7),
+            ViewSize {
+                width: 1512,
+                height: 1512
+            }
+        );
+        assert_eq!(scaled_eye(recommended, 1.15).width, 2488);
+        let dir = tempfile::tempdir().unwrap();
+        let (mut lobby, _) = lobby(dir.path());
+        assert_eq!(lobby.eye_scale(), Some(None));
+        lobby.choose_eye_scale(Some(0.85));
+        assert_eq!(lobby.eye_scale(), Some(Some(0.85)));
+        assert_eq!(lobby.choices().view_size.unwrap().width, 1840);
+    }
+}

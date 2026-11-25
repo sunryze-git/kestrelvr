@@ -1,0 +1,351 @@
+//! The lobby in the state of each screen of the approved design, for the
+//! screen renders and the panel tests on a headset.
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use egui::{Pos2, pos2};
+use kestrel_proto::ViewSize;
+use kestrel_proto::control::{
+    AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, ProtocolVersion, Settings,
+    TrackingSet,
+};
+use kestrel_proto::discovery::{Advertisement, Fingerprint};
+use kestrel_transport::{ClientKeys, PublicKey, SessionInfo};
+
+use super::address::Key;
+use super::fonts::Fonts;
+use super::input::{ControllerState, HandInput, QuadPlacement};
+use super::kit::PANEL;
+use super::model::{HeadsetInfo, Lobby, Page, StreamStats};
+use super::prefs::Prefs;
+use super::ui::{Drawn, LobbyUi};
+use crate::State;
+use crate::discovery::DiscoveredServer;
+
+/// The design's page is the panel's 1280 by 800 pixels at this offset.
+const DESIGN_OFFSET: egui::Vec2 = egui::vec2(320.0, 200.0);
+
+/// A screen to draw: its design file's name, the lobby in that state, the
+/// pointer's position in the design's page and how far to scroll.
+pub struct Scene {
+    pub name: &'static str,
+    pub lobby: Lobby,
+    pub pointer: Option<Pos2>,
+    /// Pixels to scroll down before drawing.
+    pub scroll: f32,
+}
+
+/// The headset the designs assume: the Steam Frame at 2160 by 2160 per
+/// eye, decoding H.264 and H.265.
+#[must_use]
+pub fn headset() -> HeadsetInfo {
+    HeadsetInfo {
+        view_size: ViewSize {
+            width: 2160,
+            height: 2160,
+        },
+        refresh_rates_millihertz: Vec::new(),
+        codecs: CodecSet::H264 | CodecSet::H265,
+        passthrough: true,
+    }
+}
+
+const DESK_PC_KEY: PublicKey = PublicKey([7; 32]);
+
+fn server(
+    name: &str,
+    address: &str,
+    version: ProtocolVersion,
+    fingerprint: Fingerprint,
+) -> DiscoveredServer {
+    DiscoveredServer {
+        instance: name.to_owned(),
+        advertisement: Advertisement {
+            name: name.to_owned(),
+            version,
+            fingerprint,
+            udp_port: None,
+        },
+        addresses: vec![address.parse().expect("an address")],
+    }
+}
+
+/// desk-pc, paired; workshop, not paired; living-room, of protocol 2.0.
+fn network() -> [DiscoveredServer; 3] {
+    [
+        server(
+            "desk-pc",
+            "192.168.1.20:9770",
+            ProtocolVersion::CURRENT,
+            DESK_PC_KEY.fingerprint(),
+        ),
+        server(
+            "workshop",
+            "192.168.1.31:9770",
+            ProtocolVersion::CURRENT,
+            Fingerprint([2; 16]),
+        ),
+        server(
+            "living-room",
+            "192.168.1.44:9770",
+            ProtocolVersion { major: 2, minor: 0 },
+            Fingerprint([3; 16]),
+        ),
+    ]
+}
+
+/// A session with desk-pc of protocol 1.`minor` that shares only H.265.
+fn session(minor: u16, mode: BitrateMode) -> SessionInfo {
+    SessionInfo {
+        server_version: ProtocolVersion { major: 1, minor },
+        server_name: Some("desk-pc".to_owned()),
+        capabilities: Capabilities {
+            codecs: CodecSet::H265,
+            fec: FecSet::REED_SOLOMON_GF16,
+            tracking: TrackingSet::all(),
+            audio: AudioSet::OUTPUT,
+        },
+        settings: Settings {
+            codec: Some(Codec::H265),
+            view_size: Some(ViewSize {
+                width: 2160,
+                height: 2160,
+            }),
+            refresh_millihertz: Some(90_000),
+            bitrate_bps: Some(50_000_000),
+            bitrate_mode: Some(mode),
+            microphone: Some(false),
+            min_bitrate_bps: (minor >= 4).then_some(10_000_000),
+            pacing: (minor >= 4).then_some(kestrel_proto::control::Thousandths(250)),
+            min_parity: (minor >= 4).then_some(kestrel_proto::control::Thousandths(100)),
+            max_parity: (minor >= 4).then_some(kestrel_proto::control::Thousandths(100)),
+        },
+    }
+}
+
+/// A lobby that knows the three PCs, with `config` as its config
+/// directory.
+fn lobby(config: &Path) -> Lobby {
+    let keys = ClientKeys::open(config).expect("a key store");
+    keys.add_server("192.168.1.20:9770", Some("desk-pc"), DESK_PC_KEY)
+        .expect("the key is stored");
+    let mut lobby = Lobby::new(keys, headset(), Settings::default(), Prefs::default());
+    lobby.pcs_found(&network());
+    lobby
+}
+
+/// Streams from desk-pc, then ends the stream, so the settings pages know
+/// it.
+fn after_session(lobby: &mut Lobby, minor: u16, mode: BitrateMode, now: Instant) {
+    lobby.connect(0);
+    lobby.client_state(&State::Streaming(session(minor, mode)), now);
+    lobby.cancel();
+    lobby.take_commands();
+}
+
+fn design(x: f32, y: f32) -> Pos2 {
+    pos2(x, y) - DESIGN_OFFSET
+}
+
+/// Every screen of the design, in the order of its files.
+#[must_use]
+#[expect(clippy::too_many_lines, reason = "one short setup per design file")]
+pub fn all(config: &Path, now: Instant) -> Vec<Scene> {
+    let mut scenes = Vec::new();
+    let mut scene = |name, lobby, pointer, scroll| {
+        scenes.push(Scene {
+            name,
+            lobby,
+            pointer,
+            scroll,
+        });
+    };
+
+    scene("1-pcs", lobby(config), Some(design(1500.0, 458.0)), 0.0);
+
+    let keys = ClientKeys::open(config).expect("a key store");
+    let empty = Lobby::new(keys, headset(), Settings::default(), Prefs::default());
+    scene("1b-pcs-empty", empty, Some(design(1528.0, 588.0)), 0.0);
+
+    let mut pairing = lobby(config);
+    pairing.connect(1);
+    let code = "483920".parse().expect("six digits");
+    pairing.client_state(
+        &State::Pairing(code),
+        // The code arrived 17.1 s ago, so 1:42 is left.
+        now.checked_sub(Duration::from_millis(17_100))
+            .expect("the clock started long ago"),
+    );
+    scene("2-pairing", pairing, Some(design(1500.0, 946.0)), 0.0);
+
+    let mut connecting = lobby(config);
+    connecting.connect(0);
+    scene(
+        "3a-connecting",
+        connecting,
+        Some(design(1012.0, 790.0)),
+        0.0,
+    );
+
+    let mut unreachable = lobby(config);
+    unreachable.connect(0);
+    unreachable.client_state(&State::Closed(kestrel_transport::CloseCause::LinkLost), now);
+    scene(
+        "3b-unreachable",
+        unreachable,
+        Some(design(1062.0, 846.0)),
+        0.0,
+    );
+
+    let mut refused = lobby(config);
+    refused.connect(1);
+    refused.client_state(
+        &State::Closed(kestrel_transport::CloseCause::Peer {
+            reason: kestrel_proto::control::CloseReason::AUTH_FAILED,
+            detail: None,
+        }),
+        now,
+    );
+    scene("3c-refused", refused, Some(design(1062.0, 812.0)), 0.0);
+
+    let mut settings = lobby(config);
+    settings.show_page(Page::Settings);
+    scene("4-settings", settings, Some(design(1538.0, 428.0)), 0.0);
+
+    let mut advanced = lobby(config);
+    after_session(&mut advanced, 4, BitrateMode::Fixed, now);
+    advanced.change(Settings {
+        bitrate_mode: Some(BitrateMode::Fixed),
+        ..Settings::default()
+    });
+    advanced.show_page(Page::Advanced);
+    scene("4b-advanced", advanced, Some(design(1482.0, 650.0)), 0.0);
+
+    let mut scrolled = lobby(config);
+    after_session(&mut scrolled, 4, BitrateMode::Adaptive, now);
+    scrolled.show_page(Page::Advanced);
+    scene(
+        "4c-advanced-scrolled",
+        scrolled,
+        Some(design(1384.0, 588.0)),
+        1000.0,
+    );
+
+    let mut older = lobby(config);
+    after_session(&mut older, 3, BitrateMode::Adaptive, now);
+    older.show_page(Page::Advanced);
+    scene(
+        "4d-advanced-older-pc",
+        older,
+        Some(design(1494.0, 840.0)),
+        1000.0,
+    );
+
+    let mut stream = lobby(config);
+    stream.connect(0);
+    stream.client_state(&State::Streaming(session(4, BitrateMode::Adaptive)), now);
+    stream.menu_button();
+    stream.stream_stats(StreamStats {
+        latency: Some(Duration::from_millis(38)),
+    });
+    scene("5-in-stream", stream, Some(design(545.0, 698.0)), 0.0);
+
+    let mut manual = lobby(config);
+    manual.show_page(Page::AddManually);
+    for key in "192.168.1.42".chars() {
+        manual.press_key(match key {
+            '.' => Key::Dot,
+            digit => Key::Digit(u8::try_from(digit.to_digit(10).expect("a digit")).expect("small")),
+        });
+    }
+    scene("6-add-manually", manual, Some(design(1066.0, 560.0)), 0.0);
+
+    let mut invalid = lobby(config);
+    invalid.show_page(Page::AddManually);
+    for key in "192.168.1.300".chars() {
+        invalid.press_key(match key {
+            '.' => Key::Dot,
+            digit => Key::Digit(u8::try_from(digit.to_digit(10).expect("a digit")).expect("small")),
+        });
+    }
+    scene(
+        "6b-add-manually-invalid",
+        invalid,
+        Some(design(1270.0, 640.0)),
+        0.0,
+    );
+
+    for scene in &mut scenes {
+        scene.lobby.take_commands();
+    }
+    scenes
+}
+
+/// The panel where the scenes put it, 1.2 m ahead at 1.5 m.
+#[must_use]
+pub fn placement() -> QuadPlacement {
+    QuadPlacement {
+        pose: kestrel_proto::Pose {
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            position: [0.0, 1.5, -1.2],
+        },
+        size_m: [1.0, PANEL.y / PANEL.x],
+        size_points: PANEL,
+    }
+}
+
+/// The controllers with the right hand's ray on `pointer`, coming from
+/// below and to the right as in the designs, and its thumbstick pulled
+/// back when `scroll` is set.
+#[must_use]
+pub fn input(pointer: Option<Pos2>, scroll: bool) -> ControllerState {
+    let quad = placement();
+    let mut state = ControllerState {
+        head: Some(kestrel_proto::Pose {
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            position: [0.0, 1.5, 0.0],
+        }),
+        ..ControllerState::default()
+    };
+    state.hands[1] = HandInput {
+        aim: pointer.map(|pointer| quad.ray_between(pos2(1460.0, 1040.0), 0.5, pointer)),
+        thumbstick: [0.0, if scroll { -1.0 } else { 0.0 }],
+        ..HandInput::default()
+    };
+    state
+}
+
+/// Runs `scene` through the lobby's UI as a headset would, with the
+/// pointer moving onto its spot and scrolling first, and returns the
+/// output of every frame that drew. The last one shows the scene; the
+/// earlier ones hold texture changes a painter applies first.
+#[must_use]
+pub fn frames(scene: &mut Scene, fonts: &Fonts, started: Instant) -> Vec<Drawn> {
+    let mut ui = LobbyUi::new(fonts, 8192, started);
+    let mut drawn = Vec::new();
+    let step = Duration::from_millis(100);
+    let mut now = started;
+    let mut run = |ui: &mut LobbyUi, lobby: &mut Lobby, input: &ControllerState, now: Instant| {
+        if let Some(frame) = ui.frame(lobby, input, now).drawn {
+            drawn.push(frame);
+        }
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a few frames of scrolling"
+    )]
+    let scrolls = (scene.scroll / 140.0).ceil() as u32;
+    for _ in 0..scrolls {
+        run(&mut ui, &mut scene.lobby, &input(None, true), now);
+        now += step;
+    }
+    // Ending 0.6 s in puts the searching rings at 30% of their cycle, as
+    // in the design.
+    let last = (started + Duration::from_millis(400)).max(now);
+    for at in [last, last + step, last + 2 * step] {
+        run(&mut ui, &mut scene.lobby, &input(scene.pointer, false), at);
+    }
+    drawn
+}

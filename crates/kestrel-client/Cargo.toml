@@ -12,20 +12,27 @@ publish.workspace = true
 # loader and Vulkan are loaded at run time, so this needs no native libraries
 # to build.
 openxr = ["dep:ash", "dep:nix", "dep:openxr"]
+# The headset lobby (docs/lobby.md): its screens, drawn with egui, and with
+# `openxr` the panel that shows them as a quad layer.
+lobby = ["dep:egui"]
 
 [dependencies]
 ash = { workspace = true, optional = true }
+egui = { workspace = true, optional = true }
 kestrel-decode.workspace = true
 kestrel-proto.workspace = true
 kestrel-transport.workspace = true
 mdns-sd.workspace = true
 nix = { workspace = true, optional = true, features = ["fs"] }
 openxr = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 kestrel-netsim.workspace = true
+png.workspace = true
 tempfile.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

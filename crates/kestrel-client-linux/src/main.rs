@@ -1,12 +1,14 @@
 //! `kestrel-client`: the KestrelVR client on Linux. It presents the stream
 //! in a headset through OpenXR, as on the Steam Frame, shows both eyes in a
-//! desktop window, or runs headless and prints statistics.
+//! desktop window, or runs headless and prints statistics. In the headset
+//! without a server it starts in the lobby, where the user picks a PC.
 
 mod audio;
 mod console;
 mod controls;
 mod discover;
 mod headless;
+mod lobby;
 mod microphone;
 mod openxr;
 mod pacer;
@@ -16,13 +18,13 @@ mod telemetry;
 mod window;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
 use clap::{ArgGroup, Parser};
-use kestrel_client::{Client, DecoderFactory, State};
+use kestrel_client::{Client, DecoderFactory, State, settings};
 #[cfg(feature = "ffmpeg")]
 use kestrel_decode::ffmpeg::FfmpegDecoder;
 #[cfg(feature = "v4l2")]
@@ -30,7 +32,7 @@ use kestrel_decode::v4l2::{V4l2Decoder, V4l2Options};
 #[cfg(any(feature = "ffmpeg", feature = "v4l2"))]
 use kestrel_decode::{Codec, DecodeError, Decoder};
 use kestrel_proto::ViewSize;
-use kestrel_proto::control::{AudioSet, Capabilities, CodecSet, FecSet, TrackingSet};
+use kestrel_proto::control::{AudioSet, Capabilities, CodecSet, FecSet, Settings, TrackingSet};
 use kestrel_transport::{ClientConfig, ClientKeys, XrClock, keys};
 use tracing_subscriber::EnvFilter;
 
@@ -48,8 +50,8 @@ use crate::telemetry::Telemetry;
 #[command(version, about, group(ArgGroup::new("console").args(["headless", "openxr"])))]
 struct Args {
     /// Server address as HOST:PORT, or the name of a PC that --discover
-    /// lists.
-    #[arg(required_unless_present = "discover")]
+    /// lists. With --openxr and no server, the headset shows the lobby.
+    #[arg(required_unless_present_any = ["discover", "openxr"])]
     server: Option<String>,
     /// List the PCs that advertise KestrelVR on the local network, then
     /// exit.
@@ -85,9 +87,10 @@ struct Args {
     #[arg(long, conflicts_with = "openxr")]
     press_buttons: bool,
     /// Eye size in pixels to ask the server for, such as 2160x2160. The
-    /// default is the Quest 2's.
-    #[arg(long, value_name = "SIZE", default_value = "1832x1920", value_parser = parse_view_size, conflicts_with = "openxr")]
-    view_size: ViewSize,
+    /// default is the size in the saved stream settings, else the Quest 2's,
+    /// 1832x1920.
+    #[arg(long, value_name = "SIZE", value_parser = parse_view_size, conflicts_with = "openxr")]
+    view_size: Option<ViewSize>,
     /// Local UDP port; any free port by default.
     #[arg(long, value_name = "PORT")]
     udp_port: Option<u16>,
@@ -151,21 +154,40 @@ impl Args {
     }
 }
 
+/// The Quest 2's eye size, which the desktop modes ask for by default.
+const QUEST_2_EYE_SIZE: ViewSize = ViewSize {
+    width: 1832,
+    height: 1920,
+};
+
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .with_writer(std::io::stderr)
         .init();
     let args = Args::parse();
-    let keys = ClientKeys::open(&keys::default_dir()?)?;
+    let config_dir = keys::default_dir()?;
+    let keys = ClientKeys::open(&config_dir)?;
+    let choices = saved_choices(&config_dir);
     let Some(server) = &args.server else {
-        return discover::list(args.mdns_interface.as_deref(), &keys);
+        if args.discover {
+            return discover::list(args.mdns_interface.as_deref(), &keys);
+        }
+        if args.frames.is_some() || args.pair {
+            bail!("--frames and --pair need a SERVER; without one, pair and connect in the lobby");
+        }
+        let (codecs, decoders) = decoders()?;
+        return lobby::run(&lobby::Setup {
+            args: &args,
+            codecs,
+            decoders,
+        });
     };
     let target = Target::resolve(server, args.mdns_interface.as_deref(), &keys)?;
     let (codecs, decoders) = decoders()?;
     let telemetry = Telemetry::new(args.stats_json.as_deref(), args.frames)?;
     if args.openxr {
-        return openxr::run(&args, &target, keys, codecs, decoders, telemetry);
+        return openxr::run(&args, &target, keys, &choices, codecs, decoders, telemetry);
     }
 
     let clock = XrClock::monotonic();
@@ -180,7 +202,8 @@ fn main() -> anyhow::Result<()> {
             tracking: TrackingSet::all(),
             audio: args.audio_set(audio.as_ref()),
         },
-        args.view_size,
+        &choices,
+        QUEST_2_EYE_SIZE,
         vec![72_000, 90_000, 120_000],
     );
     config.device_name = Some("Desktop client".into());
@@ -205,12 +228,35 @@ fn main() -> anyhow::Result<()> {
     }
 }
 
-/// The connection settings every mode shares.
+/// The stream settings saved on this headset, or none if they cannot be
+/// read.
+fn saved_choices(config_dir: &Path) -> Settings {
+    match settings::load(config_dir) {
+        Ok(choices) => {
+            if !choices.is_empty() {
+                tracing::info!(
+                    "asking the PC for the stream settings in {}",
+                    config_dir.join(settings::FILE_NAME).display()
+                );
+            }
+            choices
+        }
+        Err(error) => {
+            tracing::warn!("{error}; streaming with the PC's settings");
+            Settings::default()
+        }
+    }
+}
+
+/// The connection settings every mode shares. The saved `choices` are
+/// asked for, and `view_size` is the eye size when neither they nor
+/// `--view-size` name one.
 fn client_config(
     args: &Args,
     target: &Target,
     keys: ClientKeys,
     capabilities: Capabilities,
+    choices: &Settings,
     view_size: ViewSize,
     refresh_rates_millihertz: Vec<u32>,
 ) -> ClientConfig {
@@ -228,14 +274,23 @@ fn client_config(
     // Keep trying until the user stops the client.
     config.reconnect_window = Duration::MAX;
     if let Some(port) = args.udp_port {
-        let any: IpAddr = match server {
-            SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
-            SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
-        };
-        config.udp_bind = SocketAddr::new(any, port);
+        config.udp_bind = udp_bind(server, port);
     }
     config.advertised_udp_port = args.advertise_udp_port;
+    settings::configure(&mut config, choices);
+    if let Some(view_size) = args.view_size {
+        config.view_size = view_size;
+    }
     config
+}
+
+/// The local UDP address on `port` for a connection to `server`.
+fn udp_bind(server: SocketAddr, port: u16) -> SocketAddr {
+    let any: IpAddr = match server {
+        SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    SocketAddr::new(any, port)
 }
 
 /// Starts the client, telling the user how to pair if the server does not

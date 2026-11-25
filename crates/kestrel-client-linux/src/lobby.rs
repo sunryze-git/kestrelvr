@@ -1,0 +1,694 @@
+//! Lobby mode: `kestrel-client --openxr` without a server. The headset
+//! shows the lobby ([docs/lobby.md]), which lists the PCs on the network,
+//! pairs, connects and, during a stream, opens its menu with the left menu
+//! button.
+//!
+//! [docs/lobby.md]: ../../../docs/lobby.md
+
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::mem;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use anyhow::Context;
+use kestrel_client::discovery::{Browser, DiscoveryEvent};
+use kestrel_client::lobby::{
+    Command, ControllerState, Fonts, HeadsetInfo, Lobby, LobbyUi, Pc, Prefs, Screen, StreamStats,
+};
+use kestrel_client::xr::panel::{PanelOptions, QuadPose};
+use kestrel_client::xr::{self, Headset, HeadsetOptions, XrPoses, XrSink};
+use kestrel_client::{
+    Client, DecoderFactory, EyeView, FrameOutcome, FrameSink, FrameTiming, PoseSource, SinkError,
+    settings,
+};
+use kestrel_proto::Hand;
+use kestrel_proto::control::{AudioSet, Capabilities, CodecSet, FecSet, TrackingSet};
+use kestrel_proto::input::{Buttons, ControllerInput, Haptics, InputRecord};
+use kestrel_transport::{ClientConfig, ClientKeys, XrClock, keys};
+
+use crate::audio::{Audio, Playing};
+use crate::microphone::Microphone;
+use crate::{Args, play, saved_choices, udp_bind};
+
+/// How long a connection tries to reach the PC, from the first attempt or
+/// from losing the link, before the lobby says the PC is not answering.
+const RECONNECT_WINDOW: Duration = Duration::from_secs(15);
+
+/// Most network changes the lobby takes in one frame, so that a host that
+/// floods the network with advertisements cannot stall frames.
+const MAX_EVENTS_PER_FRAME: usize = 16;
+
+/// The window the in-stream menu's median latency covers.
+const LATENCY_WINDOW: Duration = Duration::from_secs(1);
+
+/// The tick when the pointer moves onto a control: short and light.
+const TICK: Haptics = Haptics {
+    hand: Hand::Right,
+    duration_ns: 10_000_000,
+    frequency_hz: 0.0,
+    amplitude: 0.25,
+};
+
+/// A connection and what plays its audio. Fields drop in order: the
+/// client first, then the threads that hold links to it.
+struct Session {
+    client: Client,
+    _playing: Option<Playing>,
+    _microphone: Option<Microphone>,
+    latencies: VecDeque<(Instant, Duration)>,
+}
+
+impl Session {
+    /// Notes the latency of each frame presented since the last call, and
+    /// returns the median over the last second.
+    fn stats(&mut self, now: Instant) -> StreamStats {
+        for record in self.client.take_records() {
+            if record.outcome == FrameOutcome::Presented
+                && let Some(latency) = record.latency()
+            {
+                self.latencies.push_back((now, latency));
+            }
+        }
+        while self
+            .latencies
+            .front()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) > LATENCY_WINDOW)
+        {
+            self.latencies.pop_front();
+        }
+        let mut latencies: Vec<Duration> =
+            self.latencies.iter().map(|(_, latency)| *latency).collect();
+        latencies.sort_unstable();
+        StreamStats {
+            latency: latencies.get(latencies.len() / 2).copied(),
+        }
+    }
+}
+
+/// What lobby mode needs from the command line and the build.
+pub struct Setup<'a> {
+    pub args: &'a Args,
+    pub codecs: CodecSet,
+    pub decoders: DecoderFactory,
+}
+
+/// Runs the lobby until the OpenXR runtime ends the session.
+pub fn run(setup: &Setup<'_>) -> anyhow::Result<()> {
+    let config_dir = keys::default_dir()?;
+    let keys = ClientKeys::open(&config_dir)?;
+    let fonts = Fonts::load()?;
+    let mut headset =
+        Headset::new(HeadsetOptions::default()).context("cannot start the OpenXR session")?;
+    headset
+        .add_panel(PanelOptions {
+            size_px: LobbyUi::size_px(),
+            capture: false,
+        })
+        .context("cannot create the lobby's panel")?;
+    let info = HeadsetInfo {
+        view_size: headset.view_size(),
+        refresh_rates_millihertz: headset.refresh_rates_millihertz().to_vec(),
+        codecs: setup.codecs,
+        passthrough: headset.sink.has_passthrough(),
+    };
+    let prefs = Prefs::load(&config_dir).unwrap_or_else(|error| {
+        tracing::warn!("{error}; the lobby starts with its defaults");
+        Prefs::default()
+    });
+    let mut lobby = Lobby::new(keys.clone(), info, saved_choices(&config_dir), prefs);
+    let max_texture_side = headset
+        .sink
+        .panel_mut()
+        .map_or(2048, |panel| panel.max_texture_side());
+    let mut ui = LobbyUi::new(&fonts, max_texture_side, Instant::now());
+    let connector = Connector {
+        setup,
+        config_dir: &config_dir,
+        keys: &keys,
+        device_name: headset.system_name().to_owned(),
+        vendor_id: headset.vendor_id(),
+        tracking: headset.tracking(),
+        clock: headset.clock(),
+    };
+    let browser = match &setup.args.mdns_interface {
+        Some(interface) => Browser::on_interface(interface),
+        None => Browser::start(),
+    };
+    let browser = browser
+        .inspect_err(|error| lobby.search_failed(error.to_string()))
+        .ok();
+
+    // Declared after `headset`, so its audio threads stop before the
+    // instance their clock calls into is destroyed.
+    let mut session: Option<Session> = None;
+    let records = RefCell::new(Vec::new());
+    let menu_open = Cell::new(false);
+    let poses = RefCell::new(&mut headset.poses);
+    let result = loop {
+        follow_network(browser.as_ref(), &mut lobby);
+        let now = Instant::now();
+        if let Some(session) = &mut session {
+            lobby.client_state(session.client.state(), now);
+            let stats = session.stats(now);
+            lobby.stream_stats(stats);
+        }
+        for command in lobby.take_commands() {
+            connector.execute(command, &mut session, &mut lobby);
+        }
+
+        let mut frames = LobbyFrames {
+            sink: &mut headset.sink,
+            poses: &poses,
+            records: &records,
+            menu_open: &menu_open,
+            lobby: &mut lobby,
+            ui: &mut ui,
+        };
+        let frame = match &mut session {
+            None => frames.idle(),
+            Some(session) => {
+                let mut source = LobbyPoses {
+                    poses: &poses,
+                    records: &records,
+                    menu_open: &menu_open,
+                };
+                session
+                    .client
+                    .run_frame(&mut frames, &mut source)
+                    .map_err(anyhow::Error::from)
+            }
+        };
+        match frame {
+            Ok(()) => {}
+            Err(error) if session_ended(&error) => break Ok(()),
+            Err(error) => match error.downcast::<kestrel_client::Error>() {
+                Ok(kestrel_client::Error::Closed(cause)) => {
+                    lobby.client_state(&kestrel_client::State::Closed(cause), Instant::now());
+                    session = None;
+                }
+                Ok(error) => {
+                    tracing::warn!("the stream stopped: {error}");
+                    lobby.connection_failed(&error.to_string());
+                    session = None;
+                }
+                Err(error) => break Err(error),
+            },
+        }
+    };
+    drop(session);
+    tracing::info!("OpenXR frames: {}", headset.sink.counts());
+    result
+}
+
+/// Follows the PCs found on the network.
+fn follow_network(browser: Option<&Browser>, lobby: &mut Lobby) {
+    let Some(browser) = browser else {
+        return;
+    };
+    let mut found = Vec::new();
+    for _ in 0..MAX_EVENTS_PER_FRAME {
+        let Some(event) = browser.next_event(Duration::ZERO) else {
+            break;
+        };
+        match event {
+            DiscoveryEvent::Found(server) => {
+                tracing::info!(
+                    "found {} at {}",
+                    server.instance,
+                    server
+                        .address()
+                        .map_or_else(|| "no address".to_owned(), |address| address.to_string())
+                );
+                found.push(server);
+            }
+            DiscoveryEvent::Lost { instance } => {
+                tracing::info!("{instance} withdrew its advertisement");
+                if !found.is_empty() {
+                    lobby.pcs_found(&mem::take(&mut found));
+                }
+                lobby.pc_lost(&instance);
+            }
+        }
+    }
+    if !found.is_empty() {
+        lobby.pcs_found(&found);
+    }
+}
+
+/// Carries out the lobby's commands: starts connections with what the
+/// headset reports, and saves the lobby's choices.
+struct Connector<'a> {
+    setup: &'a Setup<'a>,
+    config_dir: &'a Path,
+    keys: &'a ClientKeys,
+    device_name: String,
+    vendor_id: u32,
+    tracking: TrackingSet,
+    clock: XrClock,
+}
+
+impl Connector<'_> {
+    fn execute(&self, command: Command, session: &mut Option<Session>, lobby: &mut Lobby) {
+        match command {
+            Command::Connect { pc, pair } => {
+                // The old connection goes before the new one binds its socket.
+                *session = None;
+                match self.connect(&pc, pair, lobby) {
+                    Ok(new) => *session = Some(new),
+                    Err(error) => lobby.connection_failed(&format!("{error:#}")),
+                }
+            }
+            Command::Disconnect => *session = None,
+            Command::RequestSettings(settings) => {
+                if let Some(session) = session
+                    && let Err(error) = session.client.request_settings(settings)
+                {
+                    tracing::warn!("settings not asked for: {error}");
+                }
+            }
+            Command::SaveChoices(choices) => {
+                if let Err(error) = settings::save(self.config_dir, &choices) {
+                    tracing::warn!("{error}");
+                }
+            }
+            Command::SavePrefs(prefs) => {
+                if let Err(error) = prefs.save(self.config_dir) {
+                    tracing::warn!("{error}");
+                }
+            }
+        }
+    }
+
+    /// Starts connecting to `pc` with the lobby's choices, pairing first if
+    /// `pair` is set.
+    fn connect(&self, pc: &Pc, pair: bool, lobby: &Lobby) -> anyhow::Result<Session> {
+        let args = self.setup.args;
+        let prefs = lobby.prefs();
+        let audio = if args.no_audio {
+            None
+        } else {
+            Audio::start(
+                Duration::from_millis(u64::from(prefs.audio_buffer_ms)),
+                args.audio_output.as_deref(),
+            )
+        };
+        let offer_microphone = prefs.microphone || args.microphone;
+        let microphone = if offer_microphone {
+            AudioSet::MICROPHONE
+        } else {
+            AudioSet::empty()
+        };
+        let headset = lobby.headset();
+        let mut config = ClientConfig::new(
+            pc.address,
+            Capabilities {
+                codecs: self.setup.codecs,
+                fec: FecSet::REED_SOLOMON_GF16,
+                tracking: self.tracking,
+                audio: Audio::capabilities(audio.as_ref()) | microphone,
+            },
+            headset.view_size,
+            headset.refresh_rates_millihertz.clone(),
+            self.keys.clone(),
+        );
+        config.server_address.clone_from(&pc.key_address);
+        config.server_key = pc.key;
+        config.pair = pair;
+        config.reconnect_window = RECONNECT_WINDOW;
+        if let Some(port) = args.udp_port {
+            config.udp_bind = udp_bind(pc.address, port);
+        }
+        config.advertised_udp_port = args.advertise_udp_port;
+        config.device_name = Some(self.device_name.clone());
+        config.vendor_id = Some(self.vendor_id);
+        config.clock = self.clock.clone();
+        settings::configure(&mut config, lobby.choices());
+        tracing::info!(
+            "connecting to {} at {}{}",
+            pc.name,
+            pc.address,
+            if pair { " to pair" } else { "" }
+        );
+        let mut client = Client::connect(config, self.setup.decoders.clone())
+            .with_context(|| format!("cannot connect to {}", pc.name))?;
+        let playing = play(audio, &mut client, self.clock.clone());
+        let microphone = offer_microphone
+            .then(|| {
+                Microphone::start(
+                    client.microphone(),
+                    args.microphone_input.clone(),
+                    self.clock.clone(),
+                )
+            })
+            .flatten();
+        Ok(Session {
+            client,
+            _playing: playing,
+            _microphone: microphone,
+            latencies: VecDeque::new(),
+        })
+    }
+}
+
+/// The frame sink in lobby mode: the headset's sink, with the lobby drawn
+/// and shown on top. Each `wait_frame` samples the controllers at the
+/// predicted display time and runs the lobby with them.
+struct LobbyFrames<'a, 'p> {
+    sink: &'a mut XrSink,
+    poses: &'a RefCell<&'p mut XrPoses>,
+    records: &'a RefCell<Vec<InputRecord>>,
+    /// Whether the lobby shows over the stream after this frame's input.
+    menu_open: &'a Cell<bool>,
+    lobby: &'a mut Lobby,
+    ui: &'a mut LobbyUi,
+}
+
+impl LobbyFrames<'_, '_> {
+    /// A frame without a stream: the lobby alone.
+    fn idle(&mut self) -> anyhow::Result<()> {
+        let timing = self.wait_frame().map_err(anyhow::Error::from_boxed)?;
+        self.present(&timing, [None, None])
+            .map_err(anyhow::Error::from_boxed)?;
+        Ok(())
+    }
+
+    fn update_lobby(&mut self, time: i64) -> Result<(), xr::Error> {
+        let mut records = self.records.borrow_mut();
+        records.clear();
+        self.poses.borrow_mut().sample(time, &mut records);
+        let input = ControllerState::from_records(&records);
+        drop(records);
+        let mut frame = self.ui.frame(self.lobby, &input, Instant::now());
+        self.menu_open.set(self.lobby.screen() != Screen::Hidden);
+        if let Some(tick) = frame.tick {
+            self.poses
+                .borrow_mut()
+                .haptics(&Haptics { hand: tick, ..TICK });
+        }
+        // A stream's frames stay opaque, also those without a picture yet.
+        self.sink
+            .set_passthrough(self.lobby.prefs().passthrough && !self.lobby.is_streaming());
+        let Some(panel) = self.sink.panel_mut() else {
+            return Ok(());
+        };
+        if let Some(drawn) = &mut frame.drawn {
+            panel.draw(
+                &mut drawn.textures,
+                &drawn.primitives,
+                drawn.pixels_per_point,
+            )?;
+        }
+        panel.show(frame.panel.map(|placement| QuadPose {
+            pose: placement.pose,
+            size_m: placement.size_m,
+        }));
+        panel.show_ray(frame.ray.map(|(pose, size_m)| QuadPose { pose, size_m }));
+        Ok(())
+    }
+}
+
+impl FrameSink for LobbyFrames<'_, '_> {
+    fn set_refresh_rate(&mut self, millihertz: u32) {
+        self.sink.set_refresh_rate(millihertz);
+    }
+
+    fn wait_frame(&mut self) -> Result<FrameTiming, SinkError> {
+        let timing = self.sink.wait_frame()?;
+        self.update_lobby(timing.predicted_display_time)?;
+        Ok(timing)
+    }
+
+    fn present(
+        &mut self,
+        timing: &FrameTiming,
+        eyes: [Option<EyeView<'_>>; 2],
+    ) -> Result<i64, SinkError> {
+        self.sink.present(timing, eyes)
+    }
+}
+
+/// The pose source in lobby mode: the records [`LobbyFrames`] sampled for
+/// this frame. The left menu button belongs to the lobby, and while the
+/// menu is open the PC sees the controllers at rest.
+struct LobbyPoses<'a, 'p> {
+    poses: &'a RefCell<&'p mut XrPoses>,
+    records: &'a RefCell<Vec<InputRecord>>,
+    menu_open: &'a Cell<bool>,
+}
+
+impl PoseSource for LobbyPoses<'_, '_> {
+    fn sample(&mut self, _time: i64, records: &mut Vec<InputRecord>) {
+        records.extend(self.records.borrow().iter().map(|record| match record {
+            InputRecord::ControllerInput(input) => {
+                InputRecord::ControllerInput(for_the_pc(*input, self.menu_open.get()))
+            }
+            other => *other,
+        }));
+    }
+
+    fn haptics(&mut self, haptics: &Haptics) {
+        self.poses.borrow_mut().haptics(haptics);
+    }
+}
+
+/// The controller's input as the PC gets it.
+fn for_the_pc(input: ControllerInput, menu_open: bool) -> ControllerInput {
+    if menu_open {
+        return ControllerInput {
+            buttons: Buttons::empty(),
+            trigger: 0.0,
+            squeeze: 0.0,
+            thumbstick: [0.0; 2],
+            ..input
+        };
+    }
+    let mut buttons = input.buttons;
+    if input.hand == Hand::Left {
+        buttons.remove(Buttons::MENU_CLICK);
+    }
+    ControllerInput { buttons, ..input }
+}
+
+/// Whether the client stopped because the runtime ended the session.
+fn session_ended(error: &anyhow::Error) -> bool {
+    let sink = match error.downcast_ref::<kestrel_client::Error>() {
+        Some(kestrel_client::Error::Sink(sink)) => sink.downcast_ref::<xr::Error>(),
+        _ => error.downcast_ref::<xr::Error>(),
+    };
+    matches!(sink, Some(xr::Error::SessionEnded))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    use clap::Parser as _;
+    use kestrel_client::lobby::Connection;
+    use kestrel_client::lobby::address::Key;
+    use kestrel_proto::ViewSize;
+    use kestrel_proto::control::{BitrateMode, CloseReason, Codec, Settings};
+    use kestrel_transport::{CloseCause, Server, ServerConfig, ServerEvent, ServerKeys};
+
+    use super::*;
+
+    const TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// Paces the loop like a 90 Hz display and shows nothing.
+    struct StillSink(XrClock);
+
+    impl FrameSink for StillSink {
+        fn wait_frame(&mut self) -> Result<FrameTiming, SinkError> {
+            std::thread::sleep(Duration::from_millis(11));
+            Ok(FrameTiming {
+                predicted_display_time: self.0.now(),
+                predicted_display_period_ns: 11_111_111,
+            })
+        }
+
+        fn present(
+            &mut self,
+            _timing: &FrameTiming,
+            _eyes: [Option<EyeView<'_>>; 2],
+        ) -> Result<i64, SinkError> {
+            Ok(self.0.now())
+        }
+    }
+
+    struct NoPoses;
+
+    impl PoseSource for NoPoses {
+        fn sample(&mut self, _time: i64, _records: &mut Vec<InputRecord>) {}
+    }
+
+    fn type_address(lobby: &mut Lobby, address: SocketAddr) {
+        let mut keys = |text: String| {
+            for key in text.chars() {
+                lobby.press_key(match key {
+                    '.' => Key::Dot,
+                    digit => Key::Digit(u8::try_from(digit.to_digit(10).unwrap()).unwrap()),
+                });
+            }
+        };
+        keys(address.ip().to_string());
+        lobby.press_key(Key::NextField);
+        lobby.press_key(Key::Clear);
+        let port = address.port().to_string();
+        for key in port.chars() {
+            lobby.press_key(Key::Digit(u8::try_from(key.to_digit(10).unwrap()).unwrap()));
+        }
+    }
+
+    /// The lobby's commands carried out by lobby mode's connector against
+    /// a transport server on loopback: an address typed by hand pairs with
+    /// the code the lobby shows, streams, and the menu's Disconnect ends
+    /// the session.
+    #[test]
+    fn the_lobby_pairs_streams_and_disconnects_through_the_transport() {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let server_keys = ServerKeys::open(dirs[0].path()).unwrap();
+        let server = pc(&server_keys);
+        let requests = server.accept_pairing();
+        let address = server.local_addr();
+
+        let args = Args::parse_from(["kestrel-client", "--openxr", "--no-audio"]);
+        let (codecs, decoders) = crate::decoders().unwrap();
+        let setup = Setup {
+            args: &args,
+            codecs,
+            decoders,
+        };
+        let keys = ClientKeys::open(dirs[1].path()).unwrap();
+        let connector = Connector {
+            setup: &setup,
+            config_dir: dirs[1].path(),
+            keys: &keys,
+            device_name: "test headset".to_owned(),
+            vendor_id: 0,
+            tracking: TrackingSet::empty(),
+            clock: XrClock::monotonic(),
+        };
+        let info = HeadsetInfo {
+            view_size: EYE,
+            refresh_rates_millihertz: vec![90_000],
+            codecs,
+            passthrough: false,
+        };
+        let mut lobby = Lobby::new(keys.clone(), info, Settings::default(), Prefs::default());
+        lobby.show_page(kestrel_client::lobby::Page::AddManually);
+        type_address(&mut lobby, address);
+        lobby.connect_manually();
+
+        let mut session = None;
+        let mut stream = None;
+        let mut sink = StillSink(XrClock::monotonic());
+        let deadline = Instant::now() + TIMEOUT;
+        while !lobby.is_streaming() {
+            assert!(Instant::now() < deadline, "{:?}", lobby.connection());
+            for command in lobby.take_commands() {
+                connector.execute(command, &mut session, &mut lobby);
+            }
+            if let Some(session) = &mut session {
+                session.client.run_frame(&mut sink, &mut NoPoses).unwrap();
+                lobby.client_state(session.client.state(), Instant::now());
+            }
+            if let Connection::Pairing { digits, .. } = lobby.connection()
+                && let Ok(request) = requests.try_recv()
+            {
+                assert_eq!(request.device_name(), Some("test headset"));
+                let code: String = digits.iter().map(u8::to_string).collect();
+                request.enter_code(code.parse().unwrap()).unwrap();
+            }
+            if let Some(incoming) = server.accept_timeout(Duration::ZERO).unwrap() {
+                stream = Some(
+                    incoming
+                        .accept(Settings {
+                            codec: Some(Codec::H265),
+                            view_size: Some(EYE),
+                            refresh_millihertz: Some(90_000),
+                            bitrate_bps: Some(10_000_000),
+                            bitrate_mode: Some(BitrateMode::Fixed),
+                            ..Settings::default()
+                        })
+                        .unwrap(),
+                );
+            }
+        }
+        assert_eq!(lobby.screen(), Screen::Hidden);
+        assert_eq!(
+            keys.server_key(&address.to_string()).unwrap(),
+            Some(server_keys.public_key())
+        );
+        let (_server_session, events) = stream.expect("the server accepted the session");
+
+        lobby.menu_button();
+        assert_eq!(lobby.screen(), Screen::Menu);
+        lobby.cancel();
+        for command in lobby.take_commands() {
+            connector.execute(command, &mut session, &mut lobby);
+        }
+        assert!(session.is_none());
+        assert_eq!(lobby.screen(), Screen::Pcs);
+        // The headset ended the session, and the PC saw it.
+        let closed =
+            std::iter::from_fn(|| events.recv_timeout(TIMEOUT).ok()).find_map(
+                |event| match event {
+                    ServerEvent::Closed(cause) => Some(cause),
+                    _ => None,
+                },
+            );
+        assert!(
+            matches!(&closed, Some(CloseCause::Peer { reason, .. }) if *reason == CloseReason::NORMAL),
+            "{closed:?}"
+        );
+    }
+
+    const EYE: ViewSize = ViewSize {
+        width: 64,
+        height: 64,
+    };
+
+    /// A transport server on loopback named "test PC".
+    fn pc(keys: &ServerKeys) -> Server {
+        let mut config = ServerConfig::new(
+            SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0),
+            Capabilities {
+                codecs: CodecSet::H265,
+                fec: FecSet::REED_SOLOMON_GF16,
+                tracking: TrackingSet::empty(),
+                audio: AudioSet::empty(),
+            },
+            keys.clone(),
+        );
+        config.name = Some("test PC".into());
+        Server::bind(config).unwrap()
+    }
+
+    fn input(hand: Hand) -> ControllerInput {
+        ControllerInput {
+            time: 1,
+            hand,
+            buttons: Buttons::MENU_CLICK | Buttons::PRIMARY_CLICK,
+            trigger: 0.8,
+            squeeze: 0.5,
+            thumbstick: [0.1, -0.9],
+        }
+    }
+
+    #[test]
+    fn the_left_menu_button_stays_with_the_lobby() {
+        let left = for_the_pc(input(Hand::Left), false);
+        assert_eq!(left.buttons, Buttons::PRIMARY_CLICK);
+        assert!((left.trigger - 0.8).abs() < f32::EPSILON);
+        assert_eq!(for_the_pc(input(Hand::Right), false), input(Hand::Right));
+    }
+
+    #[test]
+    fn an_open_menu_shows_the_pc_the_controllers_at_rest() {
+        let right = for_the_pc(input(Hand::Right), true);
+        assert_eq!(right.buttons, Buttons::empty());
+        assert_eq!(right.thumbstick, [0.0; 2]);
+        assert!(right.trigger.abs() < f32::EPSILON);
+        assert_eq!(right.time, 1);
+    }
+}
