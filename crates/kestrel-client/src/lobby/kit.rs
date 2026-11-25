@@ -648,7 +648,9 @@ mod tests {
     /// A PC may advertise a 63-byte name.
     #[test]
     fn a_long_name_ends_in_an_ellipsis_within_its_width() {
-        let fonts = Fonts::load().expect("the lobby's fonts; the dev shell sets KESTREL_FONT_DIR");
+        let Some(fonts) = Fonts::for_test() else {
+            return;
+        };
         let ctx = egui::Context::default();
         ctx.set_fonts(fonts.definitions());
         let name = "W".repeat(63);

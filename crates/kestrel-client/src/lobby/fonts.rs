@@ -63,6 +63,21 @@ impl Fonts {
         Self::from_dir(&dir)
     }
 
+    /// The fonts for a test, or `None` with a note on stderr when
+    /// [`FONT_DIR_VAR`] is unset and [`DEFAULT_FONT_DIR`] lacks them, as
+    /// outside the dev shell.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Option<Self> {
+        match Self::load() {
+            Ok(fonts) => Some(fonts),
+            Err(error) if env::var_os(FONT_DIR_VAR).is_none() => {
+                eprintln!("skipped: {error}");
+                None
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+
     /// Reads the fonts from `dir`.
     ///
     /// # Errors

@@ -245,7 +245,9 @@ mod tests {
     /// Once the pairing code ran out, the screen waits for the PC.
     #[test]
     fn an_expired_pairing_code_is_not_drawn_again() {
-        let fonts = Fonts::load().expect("the lobby's fonts; the dev shell sets KESTREL_FONT_DIR");
+        let Some(fonts) = Fonts::for_test() else {
+            return;
+        };
         let config = tempfile::tempdir().unwrap();
         let started = Instant::now();
         let mut scene = scenes::all(config.path(), started)
@@ -273,7 +275,9 @@ mod tests {
     /// above it still clicks it.
     #[test]
     fn a_ray_just_off_a_short_control_still_clicks_it() {
-        let fonts = Fonts::load().expect("the lobby's fonts; the dev shell sets KESTREL_FONT_DIR");
+        let Some(fonts) = Fonts::for_test() else {
+            return;
+        };
         let config = tempfile::tempdir().unwrap();
         let started = Instant::now();
         let mut scene = scenes::all(config.path(), started)
