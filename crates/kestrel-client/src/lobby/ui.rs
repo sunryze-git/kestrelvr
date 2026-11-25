@@ -237,8 +237,37 @@ impl LobbyUi {
 mod tests {
     use egui::pos2;
 
+    use super::super::model::PAIRING_TIME;
+
     use super::super::scenes;
     use super::*;
+
+    /// Once the pairing code ran out, the screen waits for the PC.
+    #[test]
+    fn an_expired_pairing_code_is_not_drawn_again() {
+        let fonts = Fonts::load().expect("the lobby's fonts; the dev shell sets KESTREL_FONT_DIR");
+        let config = tempfile::tempdir().unwrap();
+        let started = Instant::now();
+        let mut scene = scenes::all(config.path(), started)
+            .into_iter()
+            .find(|scene| scene.name == "2-pairing")
+            .expect("the pairing scene");
+        let mut ui = LobbyUi::new(&fonts, 8192, started);
+        let input = scenes::input(None, false);
+        let expired = started + PAIRING_TIME;
+        // egui draws its first frames more than once.
+        let draws_in_second = |ui: &mut LobbyUi, lobby: &mut Lobby, second: u64| {
+            (0..100)
+                .filter(|step| {
+                    let now = expired + Duration::from_millis(second * 1000 + step * 10);
+                    let drawn = ui.frame(lobby, &input, now).drawn;
+                    drawn.map(|mut drawn| drawn.textures.clear()).is_some()
+                })
+                .count()
+        };
+        assert!(draws_in_second(&mut ui, &mut scene.lobby, 0) > 0);
+        assert_eq!(draws_in_second(&mut ui, &mut scene.lobby, 1), 0);
+    }
 
     /// The back button is 57 pixels tall, from 23 to 80. A ray 6 pixels
     /// above it still clicks it.

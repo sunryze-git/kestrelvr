@@ -100,7 +100,10 @@ pub(super) fn pairing(kit: &mut Kit<'_>, lobby: &mut Lobby, now: Instant) {
         Align2::LEFT_CENTER,
         Text::new(&format!("Code expires in {}", minutes(left)), 26.0).color(TEXT_2),
     );
-    kit.repaint_in(Duration::from_millis(u64::from(left.subsec_millis()) + 1));
+    // At 0:00 the next draw waits for the PC's new code or its close.
+    if !left.is_zero() {
+        kit.repaint_in(Duration::from_millis(u64::from(left.subsec_millis()) + 1));
+    }
     let width = kit.button_width("Cancel", ButtonKind::Normal, 36.0);
     let button = Rect::from_min_size(pos2(RIGHT - width, foot.top()), vec2(width, 72.0));
     cancel |= kit.button(
