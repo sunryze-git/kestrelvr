@@ -198,6 +198,9 @@ pub struct Hello {
     /// The headset runtime's vendor id, `XrSystemProperties::vendorId`.
     /// Added in protocol 1.1.
     pub vendor_id: Option<u32>,
+    /// The rate the headset's display refreshes at now, in millihertz.
+    /// Added in protocol 1.5.
+    pub display_refresh_millihertz: Option<u32>,
 }
 
 /// Server to client, accepting a [`Hello`] with the same major version.
@@ -493,7 +496,8 @@ impl Body for Hello {
         fields.put_opt(5, self.device_name.as_ref())?;
         fields.put(6, &self.view_size)?;
         fields.put(7, &self.refresh_rates_millihertz)?;
-        fields.put_opt(8, self.vendor_id.as_ref())
+        fields.put_opt(8, self.vendor_id.as_ref())?;
+        fields.put_opt(10, self.display_refresh_millihertz.as_ref())
     }
 
     fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError> {
@@ -504,6 +508,7 @@ impl Body for Hello {
             view_size: fields.required(6)?,
             refresh_rates_millihertz: fields.required(7)?,
             vendor_id: fields.optional(8)?,
+            display_refresh_millihertz: fields.optional(10)?,
         })
     }
 }
@@ -1050,9 +1055,18 @@ mod tests {
                 view_size(),
                 proptest::collection::vec(any::<u32>(), 0..8),
                 any::<Option<u32>>(),
+                any::<Option<u32>>(),
             )
                 .prop_map(
-                    |(version, capabilities, device_name, view_size, refresh, vendor_id)| {
+                    |(
+                        version,
+                        capabilities,
+                        device_name,
+                        view_size,
+                        refresh,
+                        vendor_id,
+                        display,
+                    )| {
                         ControlMessage::Hello(Hello {
                             version,
                             capabilities,
@@ -1060,6 +1074,7 @@ mod tests {
                             view_size,
                             refresh_rates_millihertz: refresh,
                             vendor_id,
+                            display_refresh_millihertz: display,
                         })
                     }
                 ),
@@ -1144,6 +1159,7 @@ mod tests {
             },
             refresh_rates_millihertz: vec![90_000],
             vendor_id: Some(0x28de),
+            display_refresh_millihertz: None,
         });
         #[rustfmt::skip]
         let expected = [
@@ -1235,6 +1251,55 @@ mod tests {
     }
 
     #[test]
+    fn display_refresh_rate_is_field_10_of_hello_and_optional() {
+        let older = Hello {
+            version: ProtocolVersion { major: 1, minor: 4 },
+            capabilities: Capabilities {
+                codecs: CodecSet::H265,
+                fec: FecSet::empty(),
+                tracking: TrackingSet::empty(),
+                audio: AudioSet::empty(),
+            },
+            device_name: None,
+            view_size: ViewSize {
+                width: 2,
+                height: 2,
+            },
+            refresh_rates_millihertz: vec![72_000, 90_000],
+            vendor_id: None,
+            display_refresh_millihertz: None,
+        };
+        let frame = encode(&ControlMessage::Hello(older.clone()));
+        assert!(!frame.windows(4).any(|header| header == [10, 0, 4, 0]));
+        assert_eq!(
+            decode_frame(&frame),
+            Ok(Some((
+                Received::Message(ControlMessage::Hello(older.clone())),
+                frame.len()
+            )))
+        );
+
+        let newer = Hello {
+            version: ProtocolVersion::CURRENT,
+            display_refresh_millihertz: Some(120_000),
+            ..older
+        };
+        let frame = encode(&ControlMessage::Hello(newer.clone()));
+        assert!(
+            frame
+                .windows(8)
+                .any(|record| record == [10, 0, 4, 0, 0xc0, 0xd4, 0x01, 0x00])
+        );
+        assert_eq!(
+            decode_frame(&frame),
+            Ok(Some((
+                Received::Message(ControlMessage::Hello(newer)),
+                frame.len()
+            )))
+        );
+    }
+
+    #[test]
     fn audio_set_is_field_9_of_hello_and_6_of_welcome() {
         let capabilities = Capabilities {
             codecs: CodecSet::H265,
@@ -1252,6 +1317,7 @@ mod tests {
             },
             refresh_rates_millihertz: Vec::new(),
             vendor_id: None,
+            display_refresh_millihertz: None,
         }));
         let welcome = encode(&ControlMessage::Welcome(Welcome {
             version: ProtocolVersion::CURRENT,

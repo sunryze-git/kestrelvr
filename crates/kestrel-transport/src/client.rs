@@ -5,7 +5,7 @@ use std::io::ErrorKind;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::num::NonZeroI64;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -19,7 +19,7 @@ use kestrel_proto::control::{
 };
 use kestrel_proto::datagram::{Header, StreamId};
 use kestrel_proto::feedback::{
-    AudioCapture, AudioPlayback, DisplayTiming, FeedbackRecord, FrameTimes, ReceiveSample,
+    self, AudioCapture, AudioPlayback, DisplayTiming, FeedbackRecord, FrameTimes, ReceiveSample,
 };
 use kestrel_proto::input::{self, Haptics, InputRecord};
 use kestrel_proto::{PROTOCOL_MAJOR, PROTOCOL_MINOR, ViewSize};
@@ -87,6 +87,10 @@ pub struct ClientConfig {
     /// Recommended per-eye render size.
     pub view_size: ViewSize,
     pub refresh_rates_millihertz: Vec<u32>,
+    /// The rate the display refreshes at, in millihertz, until the render
+    /// loop reports its display period with
+    /// [`Client::send_display_timing`]. `Hello` carries the latest.
+    pub display_refresh_millihertz: Option<u32>,
     /// How long after its first shard a frame may stay incomplete. Then it
     /// is dropped and the eye's next keyframe requested.
     pub frame_deadline: Duration,
@@ -140,6 +144,7 @@ impl ClientConfig {
             vendor_id: None,
             view_size,
             refresh_rates_millihertz,
+            display_refresh_millihertz: None,
             frame_deadline: Duration::from_millis(100),
             reconnect_window: Duration::from_secs(30),
             clock: XrClock::monotonic(),
@@ -255,6 +260,9 @@ impl Client {
         let (audio, audio_receiver) = mpsc::sync_channel(AUDIO_QUEUE);
         let core = Arc::new(ClientCore {
             settings_request: Mutex::new(config.settings_request),
+            display_refresh_millihertz: AtomicU32::new(
+                config.display_refresh_millihertz.unwrap_or(0),
+            ),
             config,
             udp,
             local_udp_port: local_udp.port(),
@@ -328,12 +336,18 @@ impl Client {
     }
 
     /// Reports the display timing of the frame the render loop is
-    /// composing.
+    /// composing. Its display period also gives the display refresh rate
+    /// the next `Hello` names.
     ///
     /// # Errors
     ///
     /// Fails if the client has stopped or the datagram cannot be sent.
     pub fn send_display_timing(&self, timing: DisplayTiming) -> Result<(), Error> {
+        if let Some(millihertz) = feedback::refresh_millihertz(timing.predicted_display_period_ns) {
+            self.core
+                .display_refresh_millihertz
+                .store(millihertz, Ordering::Relaxed);
+        }
         self.core.send_datagram(StreamId::FEEDBACK, |body| {
             FeedbackRecord::DisplayTiming(timing).encode(body)
         })
@@ -497,6 +511,8 @@ struct ClientCore {
     microphone: AtomicBool,
     /// What to ask for at the start of each new session.
     settings_request: Mutex<Settings>,
+    /// The display refresh rate for `Hello`, in millihertz; 0 if unknown.
+    display_refresh_millihertz: AtomicU32,
 }
 
 #[derive(Debug)]
@@ -545,6 +561,26 @@ impl ClientCore {
     /// The minor protocol version this client offers.
     fn minor(&self) -> u16 {
         self.config.protocol_minor.min(PROTOCOL_MINOR)
+    }
+
+    /// The `Hello` that opens each connection.
+    fn hello(&self) -> Hello {
+        let config = &self.config;
+        Hello {
+            version: ProtocolVersion {
+                major: PROTOCOL_MAJOR,
+                minor: self.minor(),
+            },
+            capabilities: config.capabilities,
+            device_name: config.device_name.clone(),
+            view_size: config.view_size,
+            refresh_rates_millihertz: config.refresh_rates_millihertz.clone(),
+            vendor_id: config.vendor_id,
+            display_refresh_millihertz: Some(
+                self.display_refresh_millihertz.load(Ordering::Relaxed),
+            )
+            .filter(|millihertz| *millihertz != 0),
+        }
     }
 
     fn send_event(&self, event: ClientEvent) {
@@ -662,17 +698,7 @@ impl ClientCore {
             tracing::warn!("cannot start a control connection: {error}");
             Attempt::Retry(None)
         })?;
-        let hello = ControlMessage::Hello(Hello {
-            version: ProtocolVersion {
-                major: PROTOCOL_MAJOR,
-                minor: self.minor(),
-            },
-            capabilities: config.capabilities,
-            device_name: config.device_name.clone(),
-            view_size: config.view_size,
-            refresh_rates_millihertz: config.refresh_rates_millihertz.clone(),
-            vendor_id: config.vendor_id,
-        });
+        let hello = ControlMessage::Hello(self.hello());
         let mut hello_frame = Vec::new();
         hello.encode(&mut hello_frame).map_err(|error| {
             tracing::warn!("cannot encode Hello: {error}");
