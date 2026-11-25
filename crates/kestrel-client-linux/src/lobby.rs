@@ -61,12 +61,12 @@ struct Session {
 }
 
 impl Session {
-    /// Notes the latency of each frame presented since the last call, and
-    /// returns the median over the last second.
+    /// Notes the time from first shard to display of each frame presented
+    /// since the last call, and returns the median over the last second.
     fn stats(&mut self, now: Instant) -> StreamStats {
         for record in self.client.take_records() {
             if record.outcome == FrameOutcome::Presented
-                && let Some(latency) = record.latency()
+                && let Some(latency) = record.client_time()
             {
                 self.latencies.push_back((now, latency));
             }
