@@ -877,7 +877,6 @@ impl Drop for Encoder {
     }
 }
 
-/// No reference pattern flag: those require a regular GOP, and IDRs come on request.
 /// What rate control is set up for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Rate {
@@ -907,6 +906,7 @@ fn rate_control<'a>(
         .initial_virtual_buffer_size_in_ms(buffer_ms)
 }
 
+/// No reference pattern flag: those require a regular GOP, and IDRs come on request.
 fn rate_control_h265() -> vk::VideoEncodeH265RateControlInfoKHR<'static> {
     vk::VideoEncodeH265RateControlInfoKHR::default()
         .gop_frame_count(u32::MAX)
