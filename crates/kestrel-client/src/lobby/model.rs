@@ -11,6 +11,7 @@ use kestrel_proto::control::{
     CloseReason, Codec, CodecSet, ProtocolVersion, Settings, Thousandths,
 };
 use kestrel_proto::discovery::Fingerprint;
+use kestrel_proto::feedback;
 use kestrel_proto::{PROTOCOL_MAJOR, PROTOCOL_MINOR, ViewSize};
 use kestrel_transport::keys::PairedServer;
 use kestrel_transport::{ClientKeys, CloseCause, PublicKey, SessionInfo};
@@ -118,6 +119,8 @@ pub enum Command {
     Disconnect,
     /// Ask the PC for these settings during the stream.
     RequestSettings(Settings),
+    /// Switch the headset's display to this refresh rate, in millihertz.
+    SetRefreshRate(u32),
     /// Save the stream settings for the next connection.
     SaveChoices(Settings),
     /// Save the lobby's own choices.
@@ -132,6 +135,8 @@ pub struct HeadsetInfo {
     /// Display refresh rates the runtime offers, in millihertz; empty where
     /// it does not say.
     pub refresh_rates_millihertz: Vec<u32>,
+    /// The OpenXR runtime's name, `XrInstanceProperties::runtimeName`.
+    pub runtime_name: String,
     /// Codecs this client decodes.
     pub codecs: CodecSet,
     /// Whether the runtime can show the room behind the panel.
@@ -211,6 +216,10 @@ pub enum Screen {
     Hidden,
 }
 
+/// Rates closer than this to the display rate the lobby shows, in
+/// millihertz, are the same rate.
+const SAME_RATE_MILLIHERTZ: u32 = 500;
+
 /// Measured over the last second of the stream, for the in-stream menu.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct StreamStats {
@@ -223,7 +232,6 @@ pub struct StreamStats {
 pub mod defaults {
     use kestrel_proto::control::{BitrateMode, Thousandths};
 
-    pub const REFRESH_MILLIHERTZ: u32 = 90_000;
     pub const BITRATE_BPS: u64 = 50_000_000;
     pub const BITRATE_MODE: BitrateMode = BitrateMode::Adaptive;
     pub const MIN_BITRATE_BPS: u64 = 10_000_000;
@@ -231,9 +239,6 @@ pub mod defaults {
     pub const MIN_PARITY: Thousandths = Thousandths(100);
     pub const MAX_PARITY: Thousandths = Thousandths(100);
 }
-
-/// Refresh rates offered where the runtime does not list its own.
-const FALLBACK_REFRESH_MILLIHERTZ: [u32; 3] = [72_000, 90_000, 120_000];
 
 /// Bitrate steps and bounds, per eye.
 pub const BITRATE_STEP_BPS: u64 = 10_000_000;
@@ -275,6 +280,9 @@ pub struct Lobby {
     choices: Settings,
     prefs: Prefs,
     headset: HeadsetInfo,
+    /// The display refresh rate the render loop measured last, in
+    /// millihertz.
+    display_millihertz: Option<u32>,
     keys: ClientKeys,
     /// The name, version and codecs of the PC streamed from last.
     last_session: Option<(String, ProtocolVersion, CodecSet)>,
@@ -284,8 +292,17 @@ pub struct Lobby {
 }
 
 impl Lobby {
+    /// A lobby on `headset` with the saved `choices` and `prefs`. If the
+    /// runtime offers the chosen refresh rate, the first command switches
+    /// the display to it.
     #[must_use]
     pub fn new(keys: ClientKeys, headset: HeadsetInfo, choices: Settings, prefs: Prefs) -> Self {
+        let commands = choices
+            .refresh_millihertz
+            .filter(|rate| switchable_rates(&headset).contains(rate))
+            .map(Command::SetRefreshRate)
+            .into_iter()
+            .collect();
         Self {
             connection: Connection::Idle,
             page: Page::Pcs,
@@ -298,10 +315,11 @@ impl Lobby {
             choices,
             prefs,
             headset,
+            display_millihertz: None,
             keys,
             last_session: None,
             stats: StreamStats::default(),
-            commands: Vec::new(),
+            commands,
             changed: true,
         }
     }
@@ -551,6 +569,31 @@ impl Lobby {
         self.changed = true;
     }
 
+    /// The display period of the render loop's latest frame.
+    pub fn display_period(&mut self, period_ns: i64) {
+        let Some(rate) = feedback::refresh_millihertz(period_ns) else {
+            return;
+        };
+        if self
+            .display_millihertz
+            .is_none_or(|shown| shown.abs_diff(rate) > SAME_RATE_MILLIHERTZ)
+        {
+            self.display_millihertz = Some(rate);
+            self.changed = true;
+        }
+    }
+
+    /// The rate the headset's display refreshes at, in millihertz: as the
+    /// render loop measured it, or else the only rate the runtime offers.
+    #[must_use]
+    pub fn display_refresh_millihertz(&self) -> Option<u32> {
+        self.display_millihertz
+            .or(match self.headset.refresh_rates_millihertz.as_slice() {
+                [only] => Some(*only),
+                _ => None,
+            })
+    }
+
     /// New measurements for the in-stream menu.
     pub fn stream_stats(&mut self, stats: StreamStats) {
         if self.stats != stats {
@@ -713,7 +756,6 @@ impl Lobby {
     #[must_use]
     pub fn effective(&self) -> Settings {
         let defaults = Settings {
-            refresh_millihertz: Some(defaults::REFRESH_MILLIHERTZ),
             bitrate_bps: Some(defaults::BITRATE_BPS),
             bitrate_mode: Some(defaults::BITRATE_MODE),
             min_bitrate_bps: Some(defaults::MIN_BITRATE_BPS),
@@ -739,14 +781,20 @@ impl Lobby {
         }
     }
 
-    /// Refresh rates to choose from, in millihertz.
+    /// Refresh rates the headset can switch to, in millihertz. Empty when
+    /// the runtime lists fewer than two.
     #[must_use]
     pub fn refresh_rates(&self) -> Vec<u32> {
-        if self.headset.refresh_rates_millihertz.len() >= 2 {
-            self.headset.refresh_rates_millihertz.clone()
-        } else {
-            FALLBACK_REFRESH_MILLIHERTZ.to_vec()
-        }
+        switchable_rates(&self.headset)
+    }
+
+    /// Switches the headset's display to `rate` and keeps the choice. The
+    /// PC follows the display.
+    pub fn choose_refresh_rate(&mut self, rate: u32) {
+        self.choices.refresh_millihertz = Some(rate);
+        self.commands.push(Command::SaveChoices(self.choices));
+        self.commands.push(Command::SetRefreshRate(rate));
+        self.changed = true;
     }
 
     /// Changes stream settings: saves them for the next connection and,
@@ -939,6 +987,15 @@ impl Lobby {
     }
 }
 
+/// The refresh rates the runtime offers, if it offers a choice.
+fn switchable_rates(headset: &HeadsetInfo) -> Vec<u32> {
+    if headset.refresh_rates_millihertz.len() >= 2 {
+        headset.refresh_rates_millihertz.clone()
+    } else {
+        Vec::new()
+    }
+}
+
 /// The six digits of a pairing code.
 fn digits(code: &kestrel_transport::PairingCode) -> [u8; 6] {
     let mut digits = [0; 6];
@@ -1048,6 +1105,7 @@ mod tests {
                 height: 2160,
             },
             refresh_rates_millihertz: Vec::new(),
+            runtime_name: "SteamVR/OpenXR".to_owned(),
             codecs: CodecSet::H264 | CodecSet::H265,
             passthrough: true,
         }
@@ -1094,6 +1152,8 @@ mod tests {
         script: VecDeque<State>,
         requests: Vec<Settings>,
         saved: Vec<Settings>,
+        /// Refresh rates the display was switched to.
+        switched: Vec<u32>,
     }
 
     impl FakeTransport {
@@ -1104,6 +1164,7 @@ mod tests {
                 script: VecDeque::new(),
                 requests: Vec::new(),
                 saved: Vec::new(),
+                switched: Vec::new(),
             }
         }
 
@@ -1117,6 +1178,7 @@ mod tests {
                         self.script.clear();
                     }
                     Command::RequestSettings(settings) => self.requests.push(settings),
+                    Command::SetRefreshRate(rate) => self.switched.push(rate),
                     Command::SaveChoices(choices) => self.saved.push(choices),
                     Command::SavePrefs(_) => {}
                 }
@@ -1352,7 +1414,7 @@ mod tests {
         assert_eq!(lobby.effective().bitrate_bps, Some(50_000_000));
         lobby.step(Setting::Bitrate, -1);
         lobby.change(Settings {
-            refresh_millihertz: Some(120_000),
+            codec: Some(Codec::H264),
             ..Settings::default()
         });
         transport.step(&mut lobby, now);
@@ -1365,10 +1427,80 @@ mod tests {
         );
         let saved = transport.saved.last().unwrap();
         assert_eq!(saved.bitrate_bps, Some(40_000_000));
-        assert_eq!(saved.refresh_millihertz, Some(120_000));
-        // Refresh rate waits for the next stream, so the page shows the
+        assert_eq!(saved.codec, Some(Codec::H264));
+        // The codec waits for the next stream, so the page shows the
         // choice.
-        assert_eq!(lobby.effective().refresh_millihertz, Some(120_000));
+        assert_eq!(lobby.effective().codec, Some(Codec::H264));
+    }
+
+    #[test]
+    fn a_runtime_that_offers_rates_switches_the_display_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = ClientKeys::open(dir.path()).unwrap();
+        let rates = vec![72_000, 90_000, 120_000];
+        let info = HeadsetInfo {
+            refresh_rates_millihertz: rates.clone(),
+            ..headset()
+        };
+        let saved = Settings {
+            refresh_millihertz: Some(120_000),
+            ..Settings::default()
+        };
+        let mut lobby = Lobby::new(keys.clone(), info.clone(), saved, Prefs::default());
+        assert_eq!(lobby.refresh_rates(), rates);
+        assert_eq!(lobby.take_commands(), [Command::SetRefreshRate(120_000)]);
+
+        lobby.pcs_found(&[server("desk-pc", "192.168.1.20:9770", 5, DESK_PC_KEY)]);
+        lobby.connect(0);
+        lobby.client_state(&State::Streaming(session(5)), Instant::now());
+        lobby.take_commands();
+        lobby.choose_refresh_rate(72_000);
+        assert_eq!(
+            lobby.take_commands(),
+            [
+                Command::SaveChoices(Settings {
+                    refresh_millihertz: Some(72_000),
+                    ..Settings::default()
+                }),
+                Command::SetRefreshRate(72_000),
+            ]
+        );
+
+        // A saved rate the runtime does not offer is left alone.
+        let other = Settings {
+            refresh_millihertz: Some(144_000),
+            ..Settings::default()
+        };
+        let mut lobby = Lobby::new(keys, info, other, Prefs::default());
+        assert_eq!(lobby.take_commands(), []);
+    }
+
+    #[test]
+    fn a_runtime_with_one_rate_offers_no_choice_and_shows_the_measured_rate() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = ClientKeys::open(dir.path()).unwrap();
+        let info = HeadsetInfo {
+            refresh_rates_millihertz: vec![120_000],
+            ..headset()
+        };
+        let saved = Settings {
+            refresh_millihertz: Some(90_000),
+            ..Settings::default()
+        };
+        let mut lobby = Lobby::new(keys, info, saved, Prefs::default());
+        assert_eq!(lobby.take_commands(), []);
+        assert_eq!(lobby.refresh_rates(), Vec::<u32>::new());
+        assert_eq!(lobby.display_refresh_millihertz(), Some(120_000));
+
+        lobby.display_period(8_333_333);
+        lobby.take_changed();
+        lobby.display_period(8_333_334);
+        assert!(!lobby.take_changed(), "the same rate redraws nothing");
+        lobby.display_period(11_111_111);
+        assert!(lobby.take_changed());
+        assert_eq!(lobby.display_refresh_millihertz(), Some(90_000));
+        lobby.display_period(0);
+        assert_eq!(lobby.display_refresh_millihertz(), Some(90_000));
     }
 
     #[test]

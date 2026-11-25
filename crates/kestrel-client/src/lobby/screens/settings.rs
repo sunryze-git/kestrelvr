@@ -1,14 +1,14 @@
 //! Settings and Advanced: groups of rows, each with a name, an optional
 //! "Next stream" tag, a line under it and a control on the right.
 
-use egui::{Color32, Id, Rect, pos2, vec2};
+use egui::{Align2, Color32, Id, Rect, pos2, vec2};
 use kestrel_proto::control::{BitrateMode, Codec, CodecSet, Settings, Thousandths};
 
 use super::super::kit::{
     ButtonKind, Kit, NORMAL_LINE, PANEL, SCROLLBAR, SURFACE, Segments, TEXT, TEXT_2, TEXT_3, Text,
 };
 use super::super::model::{
-    AUDIO_BUFFER_STEP_MS, BITRATES_BPS, EYE_SCALES, Lobby, MIN_BITRATES_BPS, Page, defaults,
+    AUDIO_BUFFER_STEP_MS, BITRATES_BPS, EYE_SCALES, Lobby, MIN_BITRATES_BPS, Page,
 };
 use super::super::prefs::AUDIO_BUFFER_MS;
 use super::{
@@ -43,6 +43,8 @@ enum Control {
         on: bool,
         toggle: Toggle,
     },
+    /// A value the headset cannot change here.
+    Value(String),
 }
 
 /// What choosing a segment sets.
@@ -77,10 +79,7 @@ enum Action {
 
 fn apply(lobby: &mut Lobby, action: Action) {
     match action {
-        Action::Choose(Choice::Refresh(rates), index) => lobby.change(Settings {
-            refresh_millihertz: Some(rates[index]),
-            ..Settings::default()
-        }),
+        Action::Choose(Choice::Refresh(rates), index) => lobby.choose_refresh_rate(rates[index]),
         Action::Choose(Choice::Codec, index) => {
             lobby.choose_codec(
                 [None, Some(Codec::H264), Some(Codec::H265), Some(Codec::Av1)][index],
@@ -198,6 +197,14 @@ fn draw_row(kit: &mut Kit<'_>, row: &Row, rect: Rect) -> Option<Action> {
         Control::Switch { on, toggle } => kit
             .switch(control, y, *on, !row.off, id)
             .then_some(Action::Toggle(*toggle, !*on)),
+        Control::Value(value) => {
+            kit.text(
+                pos2(control, y),
+                Align2::RIGHT_CENTER,
+                Text::new(value, 28.0).color(TEXT),
+            );
+            None
+        }
     }
 }
 
@@ -222,34 +229,59 @@ pub(super) fn settings(kit: &mut Kit<'_>, lobby: &mut Lobby) {
     }
 }
 
+/// `millihertz` in whole hertz, as the lobby shows rates.
+pub(super) fn hertz(millihertz: u32) -> String {
+    format!("{} Hz", (millihertz + 500) / 1000)
+}
+
+/// The refresh rate row: the rates the runtime can switch to, or the rate
+/// the display shows and where it is set.
+fn refresh_row(lobby: &Lobby) -> Row {
+    let rates = lobby.refresh_rates();
+    let shown = lobby
+        .display_refresh_millihertz()
+        .or(lobby.choices().refresh_millihertz);
+    if rates.is_empty() {
+        let runtime = lobby.headset().runtime_name.as_str();
+        let sub = if runtime.starts_with("SteamVR") {
+            "Set in SteamVR\u{2019}s settings for kestrel-client".to_owned()
+        } else if runtime.is_empty() {
+            "Set by the headset\u{2019}s runtime".to_owned()
+        } else {
+            format!("Set by {runtime}")
+        };
+        return Row {
+            name: "Refresh rate",
+            next_stream: false,
+            sub,
+            off: false,
+            control: Control::Value(shown.map_or_else(|| "\u{2013}".to_owned(), hertz)),
+        };
+    }
+    Row {
+        name: "Refresh rate",
+        next_stream: false,
+        sub: String::new(),
+        off: false,
+        control: Control::Segments {
+            options: rates.iter().map(|rate| (hertz(*rate), true)).collect(),
+            selected: shown
+                .and_then(|shown| rates.iter().position(|rate| rate.abs_diff(shown) < 500)),
+            small: false,
+            choice: Choice::Refresh(rates),
+        },
+    }
+}
+
 fn settings_rows(lobby: &Lobby) -> Vec<(&'static str, Vec<Row>)> {
     let prefs = lobby.prefs();
-    let rates = lobby.refresh_rates();
-    let refresh = lobby
-        .choices()
-        .refresh_millihertz
-        .unwrap_or(defaults::REFRESH_MILLIHERTZ);
     let bitrate = lobby.effective().bitrate_bps.unwrap_or(0);
     let passthrough = lobby.headset().passthrough;
     vec![
         (
             "Stream",
             vec![
-                Row {
-                    name: "Refresh rate",
-                    next_stream: true,
-                    sub: String::new(),
-                    off: false,
-                    control: Control::Segments {
-                        options: rates
-                            .iter()
-                            .map(|rate| (format!("{} Hz", (rate + 500) / 1000), true))
-                            .collect(),
-                        selected: rates.iter().position(|rate| rate.abs_diff(refresh) < 500),
-                        small: false,
-                        choice: Choice::Refresh(rates),
-                    },
-                },
+                refresh_row(lobby),
                 Row {
                     name: "Bitrate",
                     next_stream: false,
@@ -557,5 +589,71 @@ fn audio_row(lobby: &Lobby) -> Row {
             ],
             step: Step::AudioBuffer,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kestrel_proto::ViewSize;
+    use kestrel_transport::ClientKeys;
+
+    use super::super::super::model::HeadsetInfo;
+    use super::super::super::prefs::Prefs;
+    use super::*;
+
+    fn lobby(dir: &std::path::Path, rates: Vec<u32>, runtime: &str) -> Lobby {
+        let headset = HeadsetInfo {
+            view_size: ViewSize {
+                width: 2160,
+                height: 2160,
+            },
+            refresh_rates_millihertz: rates,
+            runtime_name: runtime.to_owned(),
+            codecs: CodecSet::H265,
+            passthrough: false,
+        };
+        let keys = ClientKeys::open(dir).unwrap();
+        Lobby::new(keys, headset, Settings::default(), Prefs::default())
+    }
+
+    #[test]
+    fn several_rates_are_offered_with_the_measured_one_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lobby = lobby(dir.path(), vec![72_000, 90_000, 120_000], "Monado");
+        lobby.display_period(8_333_333);
+        let row = refresh_row(&lobby);
+        assert!(!row.next_stream && !row.off);
+        let Control::Segments {
+            options, selected, ..
+        } = row.control
+        else {
+            panic!("expected a choice of rates");
+        };
+        let labels: Vec<&str> = options.iter().map(|(label, _)| label.as_str()).collect();
+        assert_eq!(labels, ["72 Hz", "90 Hz", "120 Hz"]);
+        assert_eq!(selected, Some(2));
+    }
+
+    #[test]
+    fn a_single_rate_is_shown_with_where_it_is_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut steamvr = lobby(dir.path(), vec![120_000], "SteamVR/OpenXR");
+        let row = refresh_row(&steamvr);
+        assert_eq!(
+            row.sub,
+            "Set in SteamVR\u{2019}s settings for kestrel-client"
+        );
+        assert!(matches!(&row.control, Control::Value(value) if value == "120 Hz"));
+        steamvr.display_period(11_111_111);
+        let row = refresh_row(&steamvr);
+        assert!(matches!(&row.control, Control::Value(value) if value == "90 Hz"));
+
+        let unknown = lobby(dir.path(), Vec::new(), "");
+        let row = refresh_row(&unknown);
+        assert_eq!(row.sub, "Set by the headset\u{2019}s runtime");
+        assert!(matches!(&row.control, Control::Value(value) if value == "\u{2013}"));
+
+        let other = lobby(dir.path(), Vec::new(), "Monado");
+        assert_eq!(refresh_row(&other).sub, "Set by Monado");
     }
 }

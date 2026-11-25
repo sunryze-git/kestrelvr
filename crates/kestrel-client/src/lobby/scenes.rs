@@ -36,8 +36,8 @@ pub struct Scene {
     pub scroll: f32,
 }
 
-/// The headset the designs assume: the Steam Frame at 2160 by 2160 per
-/// eye, decoding H.264 and H.265.
+/// The headset the designs assume: 2160 by 2160 per eye, decoding H.264
+/// and H.265, on a runtime that can switch between 72, 90 and 120 Hz.
 #[must_use]
 pub fn headset() -> HeadsetInfo {
     HeadsetInfo {
@@ -45,9 +45,20 @@ pub fn headset() -> HeadsetInfo {
             width: 2160,
             height: 2160,
         },
-        refresh_rates_millihertz: Vec::new(),
+        refresh_rates_millihertz: vec![72_000, 90_000, 120_000],
+        runtime_name: "Monado".to_owned(),
         codecs: CodecSet::H264 | CodecSet::H265,
         passthrough: true,
+    }
+}
+
+/// The Steam Frame: SteamVR lists only the rate the display shows, which
+/// it sets per app in its own settings.
+fn steam_frame() -> HeadsetInfo {
+    HeadsetInfo {
+        refresh_rates_millihertz: vec![120_000],
+        runtime_name: "SteamVR/OpenXR".to_owned(),
+        ..headset()
     }
 }
 
@@ -124,15 +135,19 @@ fn session(minor: u16, mode: BitrateMode) -> SessionInfo {
     }
 }
 
-/// A lobby that knows the three PCs, with `config` as its config
-/// directory.
-fn lobby(config: &Path) -> Lobby {
+/// A lobby on `headset` that knows the three PCs, with `config` as its
+/// config directory.
+fn lobby_on(config: &Path, headset: HeadsetInfo) -> Lobby {
     let keys = ClientKeys::open(config).expect("a key store");
     keys.add_server("192.168.1.20:9770", Some("desk-pc"), DESK_PC_KEY)
         .expect("the key is stored");
-    let mut lobby = Lobby::new(keys, headset(), Settings::default(), Prefs::default());
+    let mut lobby = Lobby::new(keys, headset, Settings::default(), Prefs::default());
     lobby.pcs_found(&network());
     lobby
+}
+
+fn lobby(config: &Path) -> Lobby {
+    lobby_on(config, headset())
 }
 
 /// Streams from desk-pc, then ends the stream, so the settings pages know
@@ -210,6 +225,7 @@ pub fn all(config: &Path, now: Instant) -> Vec<Scene> {
     scene("3c-refused", refused, Some(design(1062.0, 812.0)), 0.0);
 
     let mut settings = lobby(config);
+    settings.display_period(11_111_111);
     settings.show_page(Page::Settings);
     scene("4-settings", settings, Some(design(1538.0, 428.0)), 0.0);
 
@@ -242,7 +258,17 @@ pub fn all(config: &Path, now: Instant) -> Vec<Scene> {
         1000.0,
     );
 
+    let mut fixed_rate = lobby_on(config, steam_frame());
+    fixed_rate.show_page(Page::Settings);
+    scene(
+        "4e-settings-fixed-rate",
+        fixed_rate,
+        Some(design(1538.0, 428.0)),
+        0.0,
+    );
+
     let mut stream = lobby(config);
+    stream.display_period(11_111_111);
     stream.connect(0);
     stream.client_state(&State::Streaming(session(4, BitrateMode::Adaptive)), now);
     stream.menu_button();
