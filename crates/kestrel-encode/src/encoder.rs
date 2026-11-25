@@ -17,6 +17,7 @@ use crate::{
     device::{Device, Queue},
     error::{Error, VkResultExt as _},
     h265::{self, BlockSizes, FrameType, Picture, Sequence},
+    limits::Limits,
 };
 
 /// How long `encode` waits for the GPU before giving up on a frame.
@@ -250,39 +251,31 @@ impl Encoder {
             width: config.width,
             height: config.height,
         };
-        let (min, max) = (caps.video.min_coded_extent, caps.video.max_coded_extent);
-        let coded = caps
-            .coded_extent(picture, 1 << h265::MIN_CB_LOG2)
-            .filter(|coded| {
-                coded.width >= min.width
-                    && coded.height >= min.height
-                    && coded.width <= max.width
-                    && coded.height <= max.height
-            })
-            .ok_or_else(|| {
-                Error::Unsupported(format!(
-                    "the encoder supports pictures from {}x{} to {}x{}; {}x{} is outside that \
-                     range",
-                    min.width, min.height, max.width, max.height, config.width, config.height
-                ))
-            })?;
+        let limits = Limits::from_capabilities(&caps);
+        let coded = limits.coded(config.width, config.height).ok_or_else(|| {
+            let (min, max) = (limits.min_coded, limits.max_coded);
+            Error::Unsupported(format!(
+                "the encoder supports pictures from {}x{} to {}x{}; {}x{} is outside that range",
+                min.width, min.height, max.width, max.height, config.width, config.height
+            ))
+        })?;
 
         let mut config = config;
-        if config.bitrate > caps.encode.max_bitrate {
+        if config.bitrate > limits.max_bitrate {
             warn!(
                 requested = config.bitrate,
-                max = caps.encode.max_bitrate,
+                max = limits.max_bitrate,
                 "bitrate above the driver's maximum, clamping"
             );
-            config.bitrate = caps.encode.max_bitrate;
+            config.bitrate = limits.max_bitrate;
         }
-        let level = h265::level_idc(coded, config.frame_rate, config.bitrate)
-            .filter(|level| *level <= caps.h265.max_level_idc)
+        let level = limits
+            .level(coded, config.frame_rate, config.bitrate)
             .ok_or_else(|| {
                 Error::Unsupported(format!(
                     "no H.265 level up to the driver's maximum ({}) allows {}x{} at {} Hz and \
                      {} bit/s",
-                    caps.h265.max_level_idc,
+                    limits.max_level_idc,
                     coded.width,
                     coded.height,
                     config.frame_rate,

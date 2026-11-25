@@ -215,9 +215,9 @@ mod ffi {
         /// for a headset. Safe to call from any thread.
         fn cancel_session_start();
 
-        /// Creates the Vulkan instance and device that Monado's compositor
-        /// and the encoders share.
-        fn create_vulkan_device() -> Result<VulkanDevice>;
+        /// The Vulkan instance and device that Monado's compositor and the
+        /// encoders share, which `start_session` created.
+        fn vulkan_device() -> Result<VulkanDevice>;
 
         /// Creates one encoder per eye on the shared device, with the mutex
         /// Monado guards its main queue with.
@@ -308,10 +308,12 @@ fn start_session() -> Result<ffi::StreamConfig> {
         let microphone = MicrophoneSource::start()
             .inspect_err(|error| warn!("the microphone is off: {error:#}"))
             .ok();
-        let (listening, options) = stream::bind(
+        let (listening, mut options) = stream::bind(
             AudioOutput::capabilities(audio.as_ref())
                 | MicrophoneSource::capabilities(microphone.as_ref()),
         )?;
+        let vulkan = Vulkan::new()?;
+        options.encoder_limits = Some(vulkan.encode_limits()?);
         let stream = Stream::start(listening, options, &START_CANCELLED, stop_monado)?;
         let config = stream.config();
         let stream = Arc::new(stream);
@@ -319,7 +321,7 @@ fn start_session() -> Result<ffi::StreamConfig> {
         frame_pacer().set_stream_rate(config.refresh_millihertz);
         *session() = Some(Session {
             encoders: None,
-            vulkan: None,
+            vulkan: Some(vulkan),
             stream,
             _audio: audio,
             _microphone: microphone,
@@ -340,14 +342,15 @@ fn cancel_session_start() {
     START_CANCELLED.store(true, Ordering::Relaxed);
 }
 
-fn create_vulkan_device() -> Result<ffi::VulkanDevice> {
+fn vulkan_device() -> Result<ffi::VulkanDevice> {
     guarded(|| {
-        let mut session = session();
-        let session = session.as_mut().context("the session has not started")?;
-        let vulkan = Vulkan::new()?;
-        let handles = vulkan.handles();
-        session.vulkan = Some(vulkan);
-        Ok(handles)
+        let session = session();
+        let session = session.as_ref().context("the session has not started")?;
+        let vulkan = session
+            .vulkan
+            .as_ref()
+            .context("the Vulkan device has been destroyed")?;
+        Ok(vulkan.handles())
     })
 }
 

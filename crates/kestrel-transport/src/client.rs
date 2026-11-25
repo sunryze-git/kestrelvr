@@ -84,7 +84,7 @@ pub struct ClientConfig {
     pub device_name: Option<String>,
     /// The headset runtime's vendor id, `XrSystemProperties::vendorId`.
     pub vendor_id: Option<u32>,
-    /// Recommended per-eye render size.
+    /// The per-eye size to ask the server to stream.
     pub view_size: ViewSize,
     pub refresh_rates_millihertz: Vec<u32>,
     /// The rate the display refreshes at, in millihertz, until the render

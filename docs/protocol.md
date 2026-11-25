@@ -140,7 +140,7 @@ Before `AuthResponse`, only `Hello`, `Welcome`, `Close`, the pairing messages, `
 | 3 | fec | `u32`, FEC set | yes |
 | 4 | tracking | `u32`, tracking set | yes |
 | 5 | device name, for the server's device list | `string` | no |
-| 6 | recommended render size | `view_size` | yes |
+| 6 | per-eye size the client asks the server to stream | `view_size` | yes |
 | 7 | supported refresh rates, millihertz; empty if the headset runtime does not report them | `u32[]` | yes |
 | 8 | headset vendor id | `u32` | no |
 | 9 | audio | `u32`, audio set | no |
@@ -279,7 +279,7 @@ A server of version 1.4 or later answers each `SettingsRequest` with a `Settings
 2. It lowers fields 8 to 10 to at most 1000 and holds fields 4 and 7 within the bitrates it supports, such as no more than its encoder was set up for.
 3. If the least bitrate is then above the bitrate, or the least parity above the most, it sets the one of the pair the request left out to the other's value. If the request set both, it lowers the least to the most.
 4. It applies fields 4, 5 and 7 to 10 from the next frame it sends.
-5. Fields 1 to 3 decide the encoder's setup and what apps render, so the server may keep them until the session ends. Its answer then holds the values in effect. A client that wants another eye size for its next session sends that size in `Hello` field 6.
+5. Fields 1 to 3 decide the encoder's setup and what apps render, so the server may keep them until the session ends. Its answer then holds the values in effect. A client that wants another eye size for its next session sends that size in `Hello` field 6. The server may stream a smaller size than field 6 asks for, such as when its encoder takes no larger size at the display rate, and field 2 names the size it streams.
 
 From version 1.5, field 3 is the rate the headset's display refreshes at, and the server streams at that rate. The server takes it from `Hello` field 10. Without field 10, it takes the rate in `Hello` field 7 if that field holds exactly one, or else a rate of its own. During the session it follows the display period of the client's display timing records (section 7). When the period has shown another rate for several records in a row, the server sends `Settings` with that rate in field 3. A client of version 1.5 or later changes its display rate on its own runtime, and does not ask the server for it.
 

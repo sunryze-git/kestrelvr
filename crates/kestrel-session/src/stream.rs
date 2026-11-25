@@ -14,6 +14,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::builder::BoolishValueParser;
 use clap::{ArgAction, Parser, ValueEnum};
+use kestrel_encode::Limits;
 use kestrel_proto::control::{
     AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, Hello, Settings, TrackingSet,
 };
@@ -134,7 +135,8 @@ enum RateMode {
     Fixed,
 }
 
-/// Command line settings the stream uses.
+/// What the stream is set up with: the command line's settings and what
+/// the GPU's encoder takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamOptions {
     /// See `--pad-frames`.
@@ -144,6 +146,9 @@ pub struct StreamOptions {
     pub bitrate_mode: BitrateMode,
     /// See `--microphone`.
     pub microphone: bool,
+    /// The sizes the encoder takes, which hold the eye size the headset
+    /// asks for. `None` holds it to nothing.
+    pub encoder_limits: Option<Limits>,
 }
 
 impl Default for StreamOptions {
@@ -153,6 +158,7 @@ impl Default for StreamOptions {
             bitrate_bps: u64::from(BITRATE_MBPS) * 1_000_000,
             bitrate_mode: BitrateMode::Adaptive,
             microphone: false,
+            encoder_limits: None,
         }
     }
 }
@@ -189,6 +195,7 @@ pub fn bind(audio: AudioSet) -> Result<(Listening, StreamOptions)> {
                 RateMode::Fixed => BitrateMode::Fixed,
             },
             microphone: args.microphone,
+            encoder_limits: None,
         },
     ))
 }
@@ -336,7 +343,13 @@ impl Stream {
         report(link.as_deref(), &FromSession::Waiting);
         let incoming =
             accept_headset(&server, cancel)?.context("stopped while waiting for a headset")?;
-        let config = stream_config(incoming.hello());
+        let config = stream_config(incoming.hello(), |width, height, frame_rate| {
+            options
+                .encoder_limits
+                .map_or(Some((width, height)), |limits| {
+                    limits.largest(width, height, frame_rate, options.bitrate_bps)
+                })
+        });
         let identity = headset_identity(incoming.hello());
         let microphone = wants_microphone(link.as_deref(), options);
         let (session, events) =
@@ -653,18 +666,34 @@ fn hello_refresh_millihertz(hello: &Hello) -> Option<u32> {
 }
 
 /// The headset's eye size, rounded down to even sizes for the encoder, at
-/// the headset's display rate.
-fn stream_config(hello: &Hello) -> StreamConfig {
+/// the headset's display rate. `largest` gives the largest size the encoder
+/// takes within a width and height at a frame rate, which the eye size is
+/// lowered to.
+fn stream_config(
+    hello: &Hello,
+    largest: impl FnOnce(u32, u32, u32) -> Option<(u32, u32)>,
+) -> StreamConfig {
     let reported = hello.view_size;
     let size = if reported.width == 0 || reported.height == 0 {
         DEFAULT_EYE_SIZE
     } else {
         reported
     };
+    let asked = (u32::from(size.width & !1), u32::from(size.height & !1));
+    let refresh_millihertz = hello_refresh_millihertz(hello).unwrap_or(DEFAULT_REFRESH_MILLIHERTZ);
+    let rate = frame_rate(refresh_millihertz);
+    let (eye_width, eye_height) = largest(asked.0, asked.1, rate).unwrap_or(asked);
+    if (eye_width, eye_height) != asked {
+        warn!(
+            "the encoder takes at most {eye_width}x{eye_height} per eye at {rate} Hz; streaming \
+             that instead of the {}x{} the headset asked for",
+            asked.0, asked.1
+        );
+    }
     StreamConfig {
-        eye_width: u32::from(size.width & !1),
-        eye_height: u32::from(size.height & !1),
-        refresh_millihertz: hello_refresh_millihertz(hello).unwrap_or(DEFAULT_REFRESH_MILLIHERTZ),
+        eye_width,
+        eye_height,
+        refresh_millihertz,
     }
 }
 
@@ -1407,7 +1436,7 @@ mod tests {
 
     #[test]
     fn stream_follows_the_headset_eye_size_rounded_to_even() {
-        let config = stream_config(&hello(2161, 2160));
+        let config = stream_config(&hello(2161, 2160), |width, height, _| Some((width, height)));
         assert_eq!(
             config,
             StreamConfig {
@@ -1467,11 +1496,14 @@ mod tests {
     #[test]
     fn the_stream_runs_at_the_display_rate_the_headset_names() {
         let rate = |display: Option<u32>, offered: &[u32]| {
-            stream_config(&Hello {
-                display_refresh_millihertz: display,
-                refresh_rates_millihertz: offered.to_vec(),
-                ..hello(2160, 2160)
-            })
+            stream_config(
+                &Hello {
+                    display_refresh_millihertz: display,
+                    refresh_rates_millihertz: offered.to_vec(),
+                    ..hello(2160, 2160)
+                },
+                |width, height, _| Some((width, height)),
+            )
             .refresh_millihertz
         };
         assert_eq!(rate(Some(120_000), &[72_000, 90_000]), 120_000);
@@ -1563,8 +1595,23 @@ mod tests {
     }
 
     #[test]
+    fn the_eye_size_is_lowered_to_what_the_encoder_takes() {
+        let mut asked = None;
+        let config = stream_config(&hello(4320, 4320), |width, height, frame_rate| {
+            asked = Some((width, height, frame_rate));
+            Some((4206, 4206))
+        });
+        assert_eq!(asked, Some((4320, 4320, 90)));
+        assert_eq!((config.eye_width, config.eye_height), (4206, 4206));
+        // A size the encoder cannot take at all is left for the encoder to
+        // refuse with its reason.
+        let config = stream_config(&hello(4320, 4320), |_, _, _| None);
+        assert_eq!((config.eye_width, config.eye_height), (4320, 4320));
+    }
+
+    #[test]
     fn missing_eye_size_falls_back_to_quest_2() {
-        let config = stream_config(&hello(0, 1920));
+        let config = stream_config(&hello(0, 1920), |width, height, _| Some((width, height)));
         assert_eq!((config.eye_width, config.eye_height), (1832, 1920));
     }
 }

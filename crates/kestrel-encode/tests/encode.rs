@@ -20,7 +20,7 @@ use std::{
 
 use ash::vk;
 use kestrel_encode::{
-    Config, Device, EncodedFrame, Encoder, Error, FrameType, InputImage, Queue, QueueLock,
+    Config, Device, EncodedFrame, Encoder, Error, FrameType, InputImage, Limits, Queue, QueueLock,
     RawDevice,
 };
 
@@ -423,6 +423,46 @@ fn rejects_what_the_device_cannot_use() {
         ),
         Err(Error::InvalidInput(_))
     ));
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
+fn the_limits_say_which_sizes_an_encoder_takes() {
+    let device = Device::new().expect("a Vulkan device with H.265 encode");
+    // SAFETY: loads the system Vulkan loader.
+    let entry = unsafe { ash::Entry::load() }.expect("the Vulkan loader loads");
+    // SAFETY: the instance and physical device are the live device's.
+    let limits = unsafe { Limits::probe(&entry, device.instance(), device.physical_device()) }
+        .expect("the device encodes H.265");
+    let bitrate = u64::from(STREAMING_BITRATE);
+    let largest = |rate| {
+        limits
+            .largest(4320, 4320, rate, bitrate)
+            .expect("a size fits")
+    };
+    let encoder = |(width, height), frame_rate| {
+        Encoder::new(
+            Arc::clone(&device),
+            0,
+            Config {
+                width,
+                height,
+                frame_rate,
+                bitrate,
+            },
+        )
+    };
+    for frame_rate in [90, 120, 144] {
+        let (width, height) = largest(frame_rate);
+        println!("largest at {frame_rate} Hz: {width}x{height}");
+        encoder((width, height), frame_rate).expect("the largest size encodes");
+        if (width, height) != (4320, 4320) {
+            assert!(matches!(
+                encoder((width + 64, height + 64), frame_rate),
+                Err(Error::Unsupported(_))
+            ));
+        }
+    }
 }
 
 /// Counts queue submissions.

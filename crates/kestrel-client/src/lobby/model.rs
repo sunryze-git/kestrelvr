@@ -1705,11 +1705,11 @@ mod tests {
         lobby.pcs_found(&[server("desk-pc", "192.168.1.20:9770", 5, DESK_PC_KEY)]);
         lobby.connect(0);
         let mut limited = session(5);
-        limited.settings.view_size = Some(size(4216));
+        limited.settings.view_size = Some(size(4206));
         lobby.client_state(&State::Streaming(limited), Instant::now());
-        assert_eq!(lobby.eye_size_limit(), Some(("desk-pc", size(4216))));
+        assert_eq!(lobby.eye_size_limit(), Some(("desk-pc", size(4206))));
         lobby.cancel();
-        assert_eq!(lobby.eye_size_limit(), Some(("desk-pc", size(4216))));
+        assert_eq!(lobby.eye_size_limit(), Some(("desk-pc", size(4206))));
         // A size the PC took says nothing.
         lobby.choose_eye_percent(150);
         assert_eq!(lobby.eye_size_limit(), None);

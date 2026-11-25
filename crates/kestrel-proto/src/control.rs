@@ -191,7 +191,7 @@ pub struct Hello {
     pub capabilities: Capabilities,
     /// Shown in the server's device list.
     pub device_name: Option<String>,
-    /// Recommended per-eye render size.
+    /// The per-eye size to ask the server to stream.
     pub view_size: ViewSize,
     /// Supported display refresh rates in millihertz.
     pub refresh_rates_millihertz: Vec<u32>,

@@ -462,7 +462,7 @@ xrt_result_t compositor_get_view_config(xrt_compositor_native *xcn, xrt_view_typ
 
 bool init_vulkan(Compositor &c) {
     vk_bundle *vk = &c.base.vk;
-    const VulkanDevice device = create_vulkan_device();
+    const VulkanDevice device = vulkan_device();
     VkResult ret = vk_init_from_given(
         vk, reinterpret_cast<PFN_vkGetInstanceProcAddr>(device.get_instance_proc_addr),
         reinterpret_cast<VkInstance>(device.instance),

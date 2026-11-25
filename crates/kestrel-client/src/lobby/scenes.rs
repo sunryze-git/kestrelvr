@@ -277,8 +277,8 @@ pub fn all(config: &Path, now: Instant) -> Vec<Scene> {
     limited.connect(0);
     let mut limited_session = session(5, BitrateMode::Adaptive);
     limited_session.settings.view_size = Some(ViewSize {
-        width: 4216,
-        height: 4216,
+        width: 4206,
+        height: 4206,
     });
     limited.client_state(&State::Streaming(limited_session), now);
     limited.cancel();
