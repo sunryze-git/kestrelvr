@@ -21,7 +21,8 @@ mod support;
 
 use ash::vk;
 use kestrel_encode::{
-    Config, Device, EncodedFrame, Encoder, Error, FrameType, Limits, Queue, QueueLock, RawDevice,
+    Config, Device, EncodedFrame, Encoder, Error, FrameType, Limits, Queue, QueueLock, RateControl,
+    RateControlMode, RawDevice,
 };
 use support::{Upload, to_u8, yuv420};
 
@@ -107,6 +108,8 @@ fn recovers_from_an_older_frame() {
             frame_rate: FRAME_RATE,
             max_frame_rate: FRAME_RATE,
             bitrate: case.bitrate.into(),
+            rate_control: RateControl::default(),
+            quality_level: 0,
         },
     )
     .expect("the encoder supports this configuration");
@@ -202,6 +205,8 @@ fn follows_a_bitrate_change_without_a_keyframe() {
             frame_rate: FRAME_RATE,
             max_frame_rate: FRAME_RATE,
             bitrate: high.into(),
+            rate_control: RateControl::default(),
+            quality_level: 0,
         },
     )
     .expect("the encoder supports this configuration");
@@ -271,6 +276,111 @@ fn follows_a_bitrate_change_without_a_keyframe() {
 
 #[test]
 #[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
+fn keeps_the_quality_level_and_vbr_through_a_bitrate_change() {
+    let case = Case {
+        width: 1832,
+        height: 1920,
+        format: vk::Format::R8G8B8A8_UNORM,
+        frames: 3 * FRAME_RATE as usize,
+        ..Case::STREAMING
+    };
+    let (high, low): (u32, u32) = (case.bitrate, 10_000_000);
+    let (lower_at, raise_at) = (FRAME_RATE as usize, 2 * FRAME_RATE as usize);
+    let device = Device::new().expect("a Vulkan device with H.265 encode");
+    let vbr = RateControl {
+        mode: RateControlMode::Vbr { peak_percent: 200 },
+        buffer_frames: 2,
+    };
+    let encode = |rate_control, quality_level| {
+        encode_noise(
+            &device,
+            case,
+            Config {
+                width: case.width,
+                height: case.height,
+                frame_rate: FRAME_RATE,
+                max_frame_rate: FRAME_RATE,
+                bitrate: high.into(),
+                rate_control,
+                quality_level,
+            },
+            |index| {
+                if index == lower_at {
+                    Some(low.into())
+                } else if index == raise_at {
+                    Some(high.into())
+                } else {
+                    None
+                }
+            },
+        )
+    };
+    let default = encode(RateControl::default(), 0);
+    let high_quality = encode(RateControl::default(), 3);
+    let variable = encode(vbr, 0);
+
+    let lowered = lower_at + 10..raise_at;
+    let mean_gpu_ms = |frames: &[EncodedFrame]| {
+        let total: f64 = frames[lowered.clone()]
+            .iter()
+            .map(|frame| {
+                frame
+                    .timing
+                    .gpu_encode
+                    .expect("the encode queue writes timestamps")
+                    .as_secs_f64()
+            })
+            .sum();
+        total * 1000.0 / as_f64(lowered.len())
+    };
+    let largest = |frames: &[EncodedFrame]| {
+        frames[lowered.clone()]
+            .iter()
+            .map(|frame| frame.data.len())
+            .max()
+            .unwrap_or(0)
+    };
+    let (default_ms, high_quality_ms) = (mean_gpu_ms(&default), mean_gpu_ms(&high_quality));
+    let (default_largest, variable_largest) = (largest(&default), largest(&variable));
+    println!(
+        "at {} Mbit/s after lowering it: GPU encode {high_quality_ms:.2} ms at quality level \
+         3, {default_ms:.2} ms at 0; largest frame {variable_largest} B with VBR, \
+         {default_largest} B with CBR",
+        low / 1_000_000
+    );
+    // RADV's high quality preset takes several times as long as its speed preset, and VBR lets
+    // single frames exceed the per-frame share that CBR holds them near.
+    assert!(
+        high_quality_ms > 2.0 * default_ms,
+        "quality level 3 took {high_quality_ms:.2} ms per frame, level 0 {default_ms:.2} ms"
+    );
+    assert!(
+        as_f64(variable_largest) > 1.5 * as_f64(default_largest),
+        "the largest VBR frame is {variable_largest} B, the largest CBR frame {default_largest} B"
+    );
+
+    for (name, frames) in [("quality-level", &high_quality), ("vbr", &variable)] {
+        assert!(
+            frames[1..]
+                .iter()
+                .all(|frame| frame.frame_type == FrameType::P)
+        );
+        let path = std::env::temp_dir().join(format!(
+            "kestrel-encode-{name}-bitrate-change-{}.h265",
+            std::process::id()
+        ));
+        let stream: Vec<u8> = frames
+            .iter()
+            .flat_map(|frame| frame.data.iter().copied())
+            .collect();
+        std::fs::write(&path, &stream).expect("the stream can be written to a temporary file");
+        check_decode(&path, case, case.frames);
+        std::fs::remove_file(&path).expect("the temporary stream can be removed");
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
 fn follows_a_frame_rate_change_without_a_keyframe() {
     let case = Case {
         width: 1832,
@@ -293,6 +403,8 @@ fn follows_a_frame_rate_change_without_a_keyframe() {
             frame_rate: FRAME_RATE,
             max_frame_rate: faster,
             bitrate: bitrate.into(),
+            rate_control: RateControl::default(),
+            quality_level: 0,
         },
     )
     .expect("the encoder supports this configuration");
@@ -408,6 +520,8 @@ fn rejects_what_the_device_cannot_use() {
         frame_rate: FRAME_RATE,
         max_frame_rate: FRAME_RATE,
         bitrate: STREAMING_BITRATE.into(),
+        rate_control: RateControl::default(),
+        quality_level: 0,
     };
     assert!(matches!(
         Encoder::new(Arc::clone(&owner), 0, config),
@@ -452,6 +566,8 @@ fn the_limits_say_which_sizes_an_encoder_takes() {
                 frame_rate,
                 max_frame_rate: frame_rate,
                 bitrate,
+                rate_control: RateControl::default(),
+                quality_level: 0,
             },
         )
     };
@@ -579,6 +695,8 @@ fn encode_stream(
             frame_rate: FRAME_RATE,
             max_frame_rate: FRAME_RATE,
             bitrate: case.bitrate.into(),
+            rate_control: RateControl::default(),
+            quality_level: 0,
         },
     )
     .expect("the encoder supports this configuration");
@@ -929,6 +1047,48 @@ impl Canvas {
             }
         }
         yuv
+    }
+}
+
+/// Encodes `case.frames` frames of [`fill_with_noise`], setting the bitrate `bitrate_at` names
+/// before a frame.
+fn encode_noise(
+    device: &Arc<Device>,
+    case: Case,
+    config: Config,
+    bitrate_at: impl Fn(usize) -> Option<u64>,
+) -> Vec<EncodedFrame> {
+    let mut encoder = Encoder::new(Arc::clone(device), 0, config)
+        .expect("the encoder supports this configuration");
+    let mut upload = Upload::new(device, case.width, case.height, case.format);
+    let mut frames = Vec::with_capacity(case.frames);
+    for index in 0..case.frames {
+        fill_with_noise(upload.pixels(), case.width as usize, index);
+        upload.copy();
+        if let Some(bitrate) = bitrate_at(index) {
+            encoder.set_bitrate(bitrate);
+        }
+        // SAFETY: as in `encode_stream`.
+        let frame = unsafe { encoder.encode(&upload.input()) }.expect("encoding a frame succeeds");
+        frames.push(frame);
+    }
+    frames
+}
+
+/// Fills RGBA rows `width` pixels wide with hashed noise over moving bars, which changes every
+/// frame and needs more than any streaming bitrate, so rate control alone sets frame sizes.
+fn fill_with_noise(pixels: &mut [u8], width: usize, index: usize) {
+    for (offset, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = (offset % width, offset / width);
+        let hash = (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503) ^ (index * 977))
+            .wrapping_mul(2_246_822_519);
+        let noise = hash.to_le_bytes()[2];
+        let bar = if ((x + 3 * index) / 9 + y / 11).is_multiple_of(2) {
+            200
+        } else {
+            0
+        };
+        *pixel = [noise, bar, noise / 2 + bar / 3, 255];
     }
 }
 

@@ -14,7 +14,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::builder::BoolishValueParser;
 use clap::{ArgAction, Parser, ValueEnum};
-use kestrel_encode::Limits;
+use kestrel_encode::{Limits, RateControl};
 use kestrel_proto::control::{
     AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, Hello, Settings, TrackingSet,
 };
@@ -402,6 +402,8 @@ impl Stream {
             frame_rate,
             max_frame_rate: frame_rate.max(LEVEL_FRAME_RATE),
             bitrate: self.state.options.bitrate_bps,
+            rate_control: RateControl::default(),
+            quality_level: 0,
         }
     }
 
