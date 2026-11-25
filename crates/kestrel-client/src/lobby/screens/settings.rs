@@ -298,11 +298,12 @@ fn refresh_row(lobby: &Lobby) -> Row {
             control: Control::Value(shown.map_or_else(|| "\u{2013}".to_owned(), hertz)),
         };
     }
+    let reason = lobby.refresh_rate_reason();
     Row {
         name: "Refresh rate",
         next_stream: false,
-        sub: String::new(),
-        off: false,
+        off: reason.is_some(),
+        sub: reason.unwrap_or_default(),
         control: Control::Segments {
             options: rates.iter().map(|rate| (hertz(*rate), true)).collect(),
             selected: shown

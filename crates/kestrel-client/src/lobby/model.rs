@@ -222,6 +222,10 @@ pub enum Screen {
 /// millihertz, are the same rate.
 const SAME_RATE_MILLIHERTZ: u32 = 500;
 
+/// The protocol minor version from which the PC follows the headset's
+/// display rate (protocol.md section 4.9).
+const DISPLAY_RATE_MINOR: u16 = 5;
+
 /// Measured over the last second of the stream, for the in-stream menu.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct StreamStats {
@@ -798,6 +802,15 @@ impl Lobby {
     pub fn unsupported_reason(&self, setting: Setting) -> Option<String> {
         let (name, version, _) = self.settings_pc()?;
         (!setting.is_offered_by(version)).then(|| format!("Needs a newer KestrelVR on {name}"))
+    }
+
+    /// Why the refresh rate cannot be chosen: a PC before protocol 1.5
+    /// sets the display to the rate it streams at.
+    #[must_use]
+    pub fn refresh_rate_reason(&self) -> Option<String> {
+        let (name, version, _) = self.settings_pc()?;
+        (version.major != PROTOCOL_MAJOR || version.minor < DISPLAY_RATE_MINOR)
+            .then(|| format!("Needs a newer KestrelVR on {name}"))
     }
 
     /// The settings in effect: the PC's during a stream, else the saved
@@ -1533,6 +1546,13 @@ mod tests {
                 }),
                 Command::SetRefreshRate(72_000),
             ]
+        );
+
+        assert_eq!(lobby.refresh_rate_reason(), None);
+        lobby.client_state(&State::Streaming(session(4)), Instant::now());
+        assert_eq!(
+            lobby.refresh_rate_reason().as_deref(),
+            Some("Needs a newer KestrelVR on desk-pc")
         );
 
         // A saved rate the runtime does not offer is left alone.
