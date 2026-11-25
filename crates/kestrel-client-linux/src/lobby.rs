@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use kestrel_client::discovery::{Browser, DiscoveryEvent};
+use kestrel_client::display::{DrmPanels, PanelSource as _};
 use kestrel_client::lobby::{
     Command, ControllerState, Fonts, HeadsetInfo, Lobby, LobbyUi, Pc, Prefs, Screen, StreamStats,
 };
@@ -98,8 +99,11 @@ pub fn run(setup: &Setup<'_>) -> anyhow::Result<()> {
     let config_dir = keys::default_dir()?;
     let keys = ClientKeys::open(&config_dir)?;
     let fonts = Fonts::load()?;
-    let mut headset =
-        Headset::new(HeadsetOptions::default()).context("cannot start the OpenXR session")?;
+    let mut headset = Headset::new(&HeadsetOptions {
+        capture: false,
+        panels: DrmPanels::system().eye_sizes(),
+    })
+    .context("cannot start the OpenXR session")?;
     headset
         .add_panel(PanelOptions {
             size_px: LobbyUi::size_px(),
@@ -200,7 +204,7 @@ pub fn run(setup: &Setup<'_>) -> anyhow::Result<()> {
 /// `codecs`.
 fn headset_info(headset: &Headset, codecs: CodecSet) -> HeadsetInfo {
     HeadsetInfo {
-        view_size: headset.view_size(),
+        view_size: headset.eye_base().size,
         refresh_rates_millihertz: headset.refresh_rates_millihertz().to_vec(),
         runtime_name: headset.runtime_name().to_owned(),
         codecs,

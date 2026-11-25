@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use anyhow::Context;
+use kestrel_client::display::{DrmPanels, PanelSource as _};
 use kestrel_client::xr::{self, Headset, HeadsetOptions, XrSink};
 use kestrel_client::{DecoderFactory, EyeView, FrameSink, FrameTiming, SinkError};
 use kestrel_proto::control::{Capabilities, CodecSet, FecSet, Settings};
@@ -69,8 +70,9 @@ pub fn run(
     decoders: DecoderFactory,
     telemetry: Telemetry,
 ) -> anyhow::Result<()> {
-    let mut headset = Headset::new(HeadsetOptions {
+    let mut headset = Headset::new(&HeadsetOptions {
         capture: args.snapshot.is_some(),
+        panels: DrmPanels::system().eye_sizes(),
     })
     .context("cannot start the OpenXR session")?;
     let audio = args.audio();
@@ -85,7 +87,7 @@ pub fn run(
             audio: args.audio_set(audio.as_ref()),
         },
         choices,
-        headset.view_size(),
+        headset.eye_base().size,
         headset.refresh_rates_millihertz().to_vec(),
     );
     if let Some(chosen) = choices
