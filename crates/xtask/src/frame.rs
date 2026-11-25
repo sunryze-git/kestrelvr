@@ -60,9 +60,10 @@ pub fn build() -> Result<()> {
     Ok(())
 }
 
-/// Builds the unit tests of `kestrel-client` with its OpenXR renderer, whose
-/// ignored tests include one that needs the Frame's decoder. Cargo prints the
-/// path of the test binary.
+/// Builds the unit tests of `kestrel-client` with its OpenXR renderer and
+/// lobby, whose ignored tests include one that needs the Frame's decoder and
+/// one that shows the lobby's screens on the headset. Cargo prints the path
+/// of the test binary.
 pub fn build_tests() -> Result<()> {
     let mut cargo = cargo(&target_dir())?;
     cargo.args([
@@ -72,7 +73,7 @@ pub fn build_tests() -> Result<()> {
         "--package",
         "kestrel-client",
         "--features",
-        "openxr",
+        "openxr,lobby",
         "--lib",
         "--target",
         TARGET,
