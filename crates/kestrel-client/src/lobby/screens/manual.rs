@@ -5,7 +5,7 @@ use egui::{Align2, Id, Pos2, Rect, pos2, vec2};
 use super::super::address::{DEFAULT_PORT, Field, Key};
 use super::super::kit::{
     ACCENT_TEXT, BUTTON, BUTTON_HOVER, ButtonKind, ERROR, ERROR_TEXT, Icon, Kit, LINE, NORMAL_LINE,
-    TEXT, TEXT_2, TEXT_3, Text, WELL,
+    TEXT, TEXT_2, Text, WELL,
 };
 use super::super::model::Lobby;
 use super::{HEADER, RIGHT, SIDE, back_header};
@@ -62,7 +62,7 @@ pub(super) fn add_manually(kit: &mut Kit<'_>, lobby: &mut Lobby) {
     let default_port = format!("Default port: {DEFAULT_PORT}.");
     let note = match error {
         Some(error) => Text::new(error.message(), 24.0).color(ERROR_TEXT),
-        None => Text::new(&default_port, 24.0).color(TEXT_3),
+        None => Text::new(&default_port, 24.0).color(TEXT_2),
     };
     kit.text(pos2(SIDE + 8.0, note_top), Align2::LEFT_TOP, note);
     let width = kit.button_width("Connect", ButtonKind::Primary, 36.0);

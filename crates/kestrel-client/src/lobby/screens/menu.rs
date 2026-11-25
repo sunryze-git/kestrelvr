@@ -3,9 +3,7 @@
 use egui::{Align2, Id, Rect, pos2, vec2};
 use kestrel_proto::control::{BitrateMode, Settings};
 
-use super::super::kit::{
-    ACCENT_TEXT, ButtonKind, Kit, LINE, PANEL, ROW, SURFACE, TEXT_2, TEXT_3, Text,
-};
+use super::super::kit::{ACCENT_TEXT, ButtonKind, Kit, LINE, PANEL, ROW, SURFACE, TEXT_2, Text};
 use super::super::model::{Connection, Lobby, Page};
 
 pub(super) fn menu(kit: &mut Kit<'_>, lobby: &mut Lobby) {
@@ -63,7 +61,7 @@ pub(super) fn menu(kit: &mut Kit<'_>, lobby: &mut Lobby) {
     kit.text(
         pos2(rect.center().x, rect.bottom() - 40.0),
         Align2::CENTER_BOTTOM,
-        Text::new("The left menu button opens and closes this menu.", 24.0).color(TEXT_3),
+        Text::new("The left menu button opens and closes this menu.", 24.0).color(TEXT_2),
     );
     if disconnect {
         lobby.cancel();

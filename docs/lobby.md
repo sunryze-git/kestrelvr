@@ -108,6 +108,7 @@ In lobby mode on the Frame, the client listed `[OPAQUE, ALPHA_BLEND]` as blend m
 - The in-stream menu's third box is the PC's bitrate setting, labelled "Bitrate limit" in adaptive mode. The client does not measure the bitrate it receives.
 - The in-stream menu is centred on the panel.
 - Segments, stepper buttons, switches and the number pad's keys show the hover outline too.
+- The "Default port" hint and the menu's last line use the secondary text colour, #aab1b6. In the design's #80878d they reach only 2.6:1 when a white room or game frame shows through the panel.
 
 ## Not done
 
