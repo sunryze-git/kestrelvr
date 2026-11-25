@@ -7,6 +7,7 @@ use std::fmt;
 use std::thread;
 use std::time::Duration;
 
+use kestrel_proto::feedback;
 use kestrel_proto::frame::FrameMetadata;
 use openxr as xr;
 
@@ -438,7 +439,7 @@ impl FrameSink for XrSink {
         };
         if self
             .display_refresh_millihertz()
-            .is_some_and(|current| current.abs_diff(millihertz) < 500)
+            .is_some_and(|current| feedback::same_refresh_rate(current, millihertz))
         {
             return;
         }

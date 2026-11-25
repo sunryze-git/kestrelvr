@@ -3,6 +3,7 @@
 
 use egui::{Align2, Color32, Id, Rect, pos2, vec2};
 use kestrel_proto::control::{BitrateMode, Codec, CodecSet, Settings, Thousandths};
+use kestrel_proto::feedback;
 
 use super::super::kit::{
     ButtonKind, Kit, NORMAL_LINE, PANEL, SCROLLBAR, SURFACE, Segments, TEXT, TEXT_2, TEXT_3, Text,
@@ -306,8 +307,11 @@ fn refresh_row(lobby: &Lobby) -> Row {
         sub: reason.unwrap_or_default(),
         control: Control::Segments {
             options: rates.iter().map(|rate| (hertz(*rate), true)).collect(),
-            selected: shown
-                .and_then(|shown| rates.iter().position(|rate| rate.abs_diff(shown) < 500)),
+            selected: shown.and_then(|shown| {
+                rates
+                    .iter()
+                    .position(|rate| feedback::same_refresh_rate(*rate, shown))
+            }),
             small: false,
             choice: Choice::Refresh(rates),
         },

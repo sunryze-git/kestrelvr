@@ -50,10 +50,6 @@ const PERIOD_RANGE_NS: RangeInclusive<i64> = feedback::DISPLAY_PERIOD_RANGE_NS;
 /// change what apps are told.
 const RATE_CHANGE_RECORDS: u32 = 10;
 
-/// Rates closer than this to the display rate, in millihertz, are the same
-/// rate: no headset offers two display modes this close.
-const SAME_RATE_MILLIHERTZ: u32 = 500;
-
 /// How far a reported display time or latch may be from the server's clock.
 /// A larger gap means a bad clock sync or a corrupt record.
 const MAX_TIMING_SKEW_NS: i64 = 1_000_000_000;
@@ -321,7 +317,7 @@ impl DisplayRate {
     /// changes.
     fn observe(&mut self, period_ns: i64) -> Option<u32> {
         let rate = feedback::refresh_millihertz(period_ns)?;
-        let same = |a: u32, b: u32| a.abs_diff(b) <= SAME_RATE_MILLIHERTZ;
+        let same = feedback::same_refresh_rate;
         if same(rate, self.millihertz) {
             self.other = None;
             return None;

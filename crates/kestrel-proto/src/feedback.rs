@@ -101,6 +101,13 @@ pub fn refresh_millihertz(period_ns: i64) -> Option<u32> {
     u32::try_from(millihertz).ok()
 }
 
+/// Whether two refresh rates in millihertz are the same display rate:
+/// within half a hertz. No headset offers two display modes this close.
+#[must_use]
+pub fn same_refresh_rate(a: u32, b: u32) -> bool {
+    a.abs_diff(b) < 500
+}
+
 /// When the headset plays one sample of
 /// [`StreamId::AUDIO_OUTPUT`], from protocol minor version 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -271,6 +278,15 @@ mod tests {
         assert_eq!(refresh_millihertz(999_999), None);
         assert_eq!(refresh_millihertz(100_000_001), None);
         assert_eq!(refresh_millihertz(0), None);
+    }
+
+    #[test]
+    fn rates_within_half_a_hertz_are_the_same() {
+        assert!(same_refresh_rate(120_000, 120_000));
+        assert!(same_refresh_rate(120_000, 119_501));
+        assert!(same_refresh_rate(119_997, 120_001));
+        assert!(!same_refresh_rate(90_000, 90_500));
+        assert!(!same_refresh_rate(72_000, 90_000));
     }
 
     fn record() -> impl Strategy<Value = FeedbackRecord> {

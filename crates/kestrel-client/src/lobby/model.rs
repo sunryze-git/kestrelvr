@@ -218,10 +218,6 @@ pub enum Screen {
     Hidden,
 }
 
-/// Rates closer than this to the display rate the lobby shows, in
-/// millihertz, are the same rate.
-const SAME_RATE_MILLIHERTZ: u32 = 500;
-
 /// The protocol minor version from which the PC follows the headset's
 /// display rate (protocol.md section 4.9).
 const DISPLAY_RATE_MINOR: u16 = 5;
@@ -624,7 +620,7 @@ impl Lobby {
         };
         if self
             .display_millihertz
-            .is_none_or(|shown| shown.abs_diff(rate) > SAME_RATE_MILLIHERTZ)
+            .is_none_or(|shown| !feedback::same_refresh_rate(shown, rate))
         {
             self.display_millihertz = Some(rate);
             self.changed = true;
