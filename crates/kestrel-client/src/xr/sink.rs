@@ -154,8 +154,8 @@ impl XrSink {
     }
 
     /// Shows the room behind frames without a projection layer, such as
-    /// the lobby's, where the runtime can. Frames with the stream stay
-    /// opaque.
+    /// the lobby's, where the runtime can. Frames with a projection layer
+    /// are always opaque.
     pub fn set_passthrough(&mut self, on: bool) {
         self.passthrough = on;
     }

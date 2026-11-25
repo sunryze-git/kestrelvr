@@ -381,7 +381,9 @@ impl LobbyFrames<'_, '_> {
                 .borrow_mut()
                 .haptics(&Haptics { hand: tick, ..TICK });
         }
-        self.sink.set_passthrough(self.lobby.prefs().passthrough);
+        // A stream's frames stay opaque, also those without a picture yet.
+        self.sink
+            .set_passthrough(self.lobby.prefs().passthrough && !self.lobby.is_streaming());
         let Some(panel) = self.sink.panel_mut() else {
             return Ok(());
         };
