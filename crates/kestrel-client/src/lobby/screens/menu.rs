@@ -24,10 +24,13 @@ pub(super) fn menu(kit: &mut Kit<'_>, lobby: &mut Lobby) {
     let header_y = rect.top() + 46.0;
     kit.painter()
         .circle_filled(pos2(rect.left() + 40.0 + 9.0, header_y), 9.0, ACCENT_TEXT);
+    let header_left = rect.left() + 40.0 + 18.0 + 14.0;
     kit.text(
-        pos2(rect.left() + 40.0 + 18.0 + 14.0, header_y),
+        pos2(header_left, header_y),
         Align2::LEFT_CENTER,
-        Text::new(&format!("Streaming from {}", pc.name), 30.0).bold(),
+        Text::new(&format!("Streaming from {}", pc.name), 30.0)
+            .bold()
+            .max_width(rect.right() - 40.0 - header_left),
     );
 
     stats(kit, lobby, &info.settings, rect);

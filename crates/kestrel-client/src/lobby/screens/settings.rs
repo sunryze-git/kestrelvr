@@ -5,7 +5,7 @@ use egui::{Color32, Id, Rect, pos2, vec2};
 use kestrel_proto::control::{BitrateMode, Codec, CodecSet, Settings, Thousandths};
 
 use super::super::kit::{
-    ButtonKind, Kit, NORMAL_LINE, PANEL, SCROLLBAR, SURFACE, Segments, TEXT, TEXT_2, TEXT_3,
+    ButtonKind, Kit, NORMAL_LINE, PANEL, SCROLLBAR, SURFACE, Segments, TEXT, TEXT_2, TEXT_3, Text,
 };
 use super::super::model::{
     AUDIO_BUFFER_STEP_MS, BITRATES_BPS, EYE_SCALES, Lobby, MIN_BITRATES_BPS, Page, defaults,
@@ -162,8 +162,7 @@ fn draw_row(kit: &mut Kit<'_>, row: &Row, rect: Rect) -> Option<Action> {
         kit,
         rect,
         rect.left() + 28.0,
-        row.name,
-        name_color,
+        Text::new(row.name, 30.0).color(name_color),
         tag,
         sub,
     );

@@ -107,57 +107,58 @@ fn pc_row(kit: &mut Kit<'_>, row: Rect, pc: &Pc, index: usize) -> bool {
         Icon::Monitor,
         icon_color,
     );
-    let sub = if compatible {
-        pc.address.to_string()
-    } else {
-        incompatible_note(pc)
-    };
-    row_text(
-        kit,
-        row,
-        row.left() + 104.0,
-        &pc.name,
-        if compatible { TEXT } else { TEXT_3 },
-        None,
-        Some((&sub, TEXT_2)),
-    );
     let y = row.center().y;
     let mut right = row.right() - 28.0;
-    if !compatible {
+    let mut clicked = false;
+    if compatible {
+        let (label, kind) = if pc.is_paired() {
+            ("Connect", ButtonKind::Primary)
+        } else {
+            ("Pair", ButtonKind::Normal)
+        };
+        let width = kit.button_width(label, kind, 36.0);
+        let button = Rect::from_min_size(pos2(right - width, y - 36.0), vec2(width, 72.0));
+        clicked = kit.button(button, label, kind, true, Id::unique(("pc", index)));
+        right = button.left() - 28.0;
+    }
+    let status = if !compatible {
         kit.text(
             pos2(right, y),
             Align2::RIGHT_CENTER,
             Text::new("Incompatible", 26.0).color(TEXT_2),
-        );
-        return false;
-    }
-    let (label, kind) = if pc.is_paired() {
-        ("Connect", ButtonKind::Primary)
-    } else {
-        ("Pair", ButtonKind::Normal)
-    };
-    let width = kit.button_width(label, kind, 36.0);
-    let button = Rect::from_min_size(pos2(right - width, y - 36.0), vec2(width, 72.0));
-    let clicked = kit.button(button, label, kind, true, Id::unique(("pc", index)));
-    right = button.left() - 28.0;
-    if pc.is_paired() {
+        )
+    } else if pc.is_paired() {
         let text = kit.text(
             pos2(right, y),
             Align2::RIGHT_CENTER,
             Text::new("Paired", 26.0).color(ACCENT_TEXT),
         );
-        kit.icon(
-            Rect::from_min_size(pos2(text.left() - 10.0 - 30.0, y - 15.0), vec2(30.0, 30.0)),
-            Icon::Check,
-            ACCENT_TEXT,
-        );
+        let icon = Rect::from_min_size(pos2(text.left() - 10.0 - 30.0, y - 15.0), vec2(30.0, 30.0));
+        kit.icon(icon, Icon::Check, ACCENT_TEXT);
+        text.union(icon)
     } else {
         kit.text(
             pos2(right, y),
             Align2::RIGHT_CENTER,
             Text::new("Not paired", 26.0).color(TEXT_2),
-        );
-    }
+        )
+    };
+    let sub = if compatible {
+        pc.address.to_string()
+    } else {
+        incompatible_note(pc)
+    };
+    let left = row.left() + 104.0;
+    row_text(
+        kit,
+        row,
+        left,
+        Text::new(&pc.name, 30.0)
+            .color(if compatible { TEXT } else { TEXT_3 })
+            .max_width(status.left() - 28.0 - left),
+        None,
+        Some((&sub, TEXT_2)),
+    );
     clicked
 }
 
@@ -193,8 +194,7 @@ fn searching_row(kit: &mut Kit<'_>, row: Rect, failed: bool, sub: Option<&str>) 
         kit,
         row,
         row.left() + 104.0,
-        name,
-        TEXT_2,
+        Text::new(name, 30.0).color(TEXT_2),
         None,
         sub.map(|sub| (sub, TEXT_2)),
     );

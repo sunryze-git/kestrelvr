@@ -184,7 +184,9 @@ fn back_header(kit: &mut Kit<'_>, back: &str, title: &str) -> bool {
     kit.text(
         pos2(PANEL.x / 2.0, 51.0),
         Align2::CENTER_CENTER,
-        Text::new(title, 30.0).bold(),
+        Text::new(title, 30.0)
+            .bold()
+            .max_width(PANEL.x - 2.0 * (rect.right() + 24.0)),
     );
     clicked
 }
@@ -245,8 +247,7 @@ fn row_text(
     kit: &Kit<'_>,
     row: Rect,
     left: f32,
-    name: &str,
-    name_color: Color32,
+    name: Text<'_>,
     tag: Option<&str>,
     sub: Option<(&str, Color32)>,
 ) -> Rect {
@@ -254,12 +255,12 @@ fn row_text(
     let sub_line = 24.0 * 1.3;
     let height = name_line + sub.map_or(0.0, |_| 4.0 + sub_line);
     let top = row.center().y - height / 2.0;
-    let galley = kit.galley(Text::new(name, 30.0).color(name_color));
+    let galley = kit.galley(name);
     let name_rect = Rect::from_min_size(pos2(left, top), vec2(galley.size().x, name_line));
     kit.painter().galley(
         pos2(left, name_rect.center().y - galley.size().y / 2.0),
         galley,
-        name_color,
+        name.color,
     );
     if let Some(tag) = tag {
         kit.tag(name_rect.right() + 16.0, name_rect.center().y - 2.0, tag);
@@ -268,7 +269,7 @@ fn row_text(
         kit.text(
             pos2(left, name_rect.bottom() + 4.0 + sub_line / 2.0),
             Align2::LEFT_CENTER,
-            Text::new(sub, 24.0).color(color),
+            Text::new(sub, 24.0).color(color).max_width(name.max_width),
         );
     }
     name_rect

@@ -142,7 +142,7 @@ pub(super) fn connecting(kit: &mut Kit<'_>, lobby: &mut Lobby) {
     let title_rect = kit.text(
         pos2(PANEL.x / 2.0, top + 88.0 + 36.0),
         Align2::CENTER_TOP,
-        Text::new(&title, 40.0).bold(),
+        Text::new(&title, 40.0).bold().max_width(TITLE_WIDTH),
     );
     kit.text(
         pos2(
@@ -171,6 +171,9 @@ pub(super) fn connecting(kit: &mut Kit<'_>, lobby: &mut Lobby) {
         lobby.cancel();
     }
 }
+
+/// The widest a centred title may be.
+const TITLE_WIDTH: f32 = PANEL.x - 2.0 * 80.0;
 
 /// The top of a centred block `height` tall in the content area.
 fn state_top(height: f32) -> f32 {
@@ -280,7 +283,7 @@ fn failure_message(kit: &mut Kit<'_>, copy: &FailureCopy) -> bool {
     let title = kit.text(
         pos2(center, top + 88.0 + 28.0),
         Align2::CENTER_TOP,
-        Text::new(&copy.title, 40.0).bold(),
+        Text::new(&copy.title, 40.0).bold().max_width(TITLE_WIDTH),
     );
     let body_top = title.bottom() + 18.0;
     let mut y = body_top + body.size().y;

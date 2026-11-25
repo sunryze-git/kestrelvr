@@ -6,7 +6,7 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 use std::sync::Arc;
 
 use egui::epaint::{CornerRadius, Mesh, Vertex, WHITE_UV};
-use egui::text::TextFormat;
+use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{
     Align2, Color32, FontFamily, FontId, Galley, Id, Painter, Pos2, Rect, Response, Sense, Shape,
     Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
@@ -75,14 +75,15 @@ pub enum ButtonKind {
     Primary,
 }
 
-/// A line of text in the panel: what it says, how big and in which
-/// weight and colour.
+/// A line of text in the panel: what it says, how big, in which weight
+/// and colour, and how wide it may be before it ends in an ellipsis.
 #[derive(Debug, Clone, Copy)]
 pub struct Text<'a> {
     pub string: &'a str,
     pub size: f32,
     pub weight: Weight,
     pub color: Color32,
+    pub max_width: f32,
 }
 
 impl<'a> Text<'a> {
@@ -93,6 +94,7 @@ impl<'a> Text<'a> {
             size,
             weight: Weight::Regular,
             color: TEXT,
+            max_width: f32::INFINITY,
         }
     }
 
@@ -107,6 +109,13 @@ impl<'a> Text<'a> {
     #[must_use]
     pub fn color(self, color: Color32) -> Self {
         Self { color, ..self }
+    }
+
+    /// Cuts the text with an ellipsis where it would grow wider than
+    /// `max_width`, as for names a PC advertises.
+    #[must_use]
+    pub fn max_width(self, max_width: f32) -> Self {
+        Self { max_width, ..self }
     }
 }
 
@@ -194,11 +203,13 @@ impl<'a> Kit<'a> {
 
     #[must_use]
     pub fn galley(&self, text: Text<'_>) -> Arc<Galley> {
-        self.painter.layout_no_wrap(
+        let mut job = LayoutJob::simple_singleline(
             text.string.to_owned(),
             font(text.size, text.weight),
             text.color,
-        )
+        );
+        job.wrap = TextWrapping::truncate_at_width(text.max_width);
+        self.painter.layout_job(job)
     }
 
     #[must_use]
@@ -624,5 +635,37 @@ pub fn format(size: f32, weight: Weight, color: Color32, line_height: f32) -> Te
         color,
         line_height: Some(size * line_height),
         ..TextFormat::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::RawInput;
+
+    use super::super::fonts::Fonts;
+    use super::*;
+
+    /// A PC may advertise a 63-byte name.
+    #[test]
+    fn a_long_name_ends_in_an_ellipsis_within_its_width() {
+        let fonts = Fonts::load().expect("the lobby's fonts; the dev shell sets KESTREL_FONT_DIR");
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts.definitions());
+        let name = "W".repeat(63);
+        let mut galleys = None;
+        let mut output = ctx.run_ui(RawInput::default(), |ui| {
+            let kit = Kit::new(ui, 0.0);
+            galleys = Some((
+                kit.galley(Text::new(&name, 30.0).bold()),
+                kit.galley(Text::new(&name, 30.0).bold().max_width(400.0)),
+            ));
+        });
+        output.textures_delta.clear();
+        let (whole, cut) = galleys.expect("the frame ran");
+        assert!(whole.size().x > 1000.0, "{}", whole.size().x);
+        assert!(cut.size().x <= 400.0, "{}", cut.size().x);
+        assert_eq!(cut.rows.len(), 1);
+        let last = cut.rows[0].glyphs.last().expect("a glyph");
+        assert_eq!(last.chr, '\u{2026}');
     }
 }
