@@ -232,3 +232,35 @@ impl LobbyUi {
         frame
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use egui::pos2;
+
+    use super::super::scenes;
+    use super::*;
+
+    /// The back button is 57 pixels tall, from 23 to 80. A ray 6 pixels
+    /// above it still clicks it.
+    #[test]
+    fn a_ray_just_off_a_short_control_still_clicks_it() {
+        let fonts = Fonts::load().expect("the lobby's fonts; the dev shell sets KESTREL_FONT_DIR");
+        let config = tempfile::tempdir().unwrap();
+        let started = Instant::now();
+        let mut scene = scenes::all(config.path(), started)
+            .into_iter()
+            .find(|scene| scene.name == "3a-connecting")
+            .expect("the connecting scene");
+        let mut ui = LobbyUi::new(&fonts, 8192, started);
+        let mut input = scenes::input(Some(pos2(80.0, 17.0)), false);
+        let mut now = started;
+        for trigger in [0.0, 1.0, 0.0] {
+            input.hands[1].trigger = trigger;
+            if let Some(mut drawn) = ui.frame(&mut scene.lobby, &input, now).drawn {
+                drawn.textures.clear();
+            }
+            now += Duration::from_millis(100);
+        }
+        assert_eq!(scene.lobby.screen(), Screen::Pcs);
+    }
+}

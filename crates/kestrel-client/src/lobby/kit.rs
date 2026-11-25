@@ -47,7 +47,8 @@ const HOVER_OUTLINE: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 2
 /// its em.
 pub const NORMAL_LINE: f32 = 1.164;
 
-/// Controls a ray can hit: at least this tall.
+/// Controls a ray can hit are at least this tall: 56 mm, 2.7 degrees, on
+/// the panel 1 m wide at 1.2 m.
 pub const CONTROL_HEIGHT: f32 = 72.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,9 +172,14 @@ impl<'a> Kit<'a> {
             .is_some_and(|pointer| rect.intersect(self.clip).contains(pointer))
     }
 
-    /// Senses clicks on `rect`, where it is not clipped.
+    /// Senses clicks on `rect`, made at least [`CONTROL_HEIGHT`] tall,
+    /// where it is not clipped.
     pub fn interact(&mut self, rect: Rect, id: Id, enabled: bool) -> Option<Response> {
-        let visible = rect.intersect(self.clip);
+        let target = Rect::from_center_size(
+            rect.center(),
+            vec2(rect.width(), rect.height().max(CONTROL_HEIGHT)),
+        );
+        let visible = target.intersect(self.clip);
         if !enabled || !visible.is_positive() {
             return None;
         }
@@ -487,9 +493,7 @@ impl<'a> Kit<'a> {
     /// whether it was clicked.
     pub fn switch(&mut self, right: f32, y: f32, on: bool, enabled: bool, id: Id) -> bool {
         let rect = Rect::from_min_size(pos2(right - 96.0, y - 26.0), vec2(96.0, 52.0));
-        // The ray hits a target as tall as the other controls.
-        let target = Rect::from_center_size(rect.center(), vec2(96.0, CONTROL_HEIGHT));
-        let response = self.interact(target, id, enabled);
+        let response = self.interact(rect, id, enabled);
         let hovered = response.as_ref().is_some_and(Response::hovered);
         let dim = |color: Color32| if enabled { color } else { dimmed(color) };
         let (track, knob, knob_x) = if on {
