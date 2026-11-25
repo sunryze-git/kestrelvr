@@ -436,6 +436,8 @@ impl FrameSink for LobbyFrames<'_, '_> {
         let timing = self.sink.wait_frame()?;
         self.lobby
             .display_period(timing.predicted_display_period_ns);
+        self.lobby
+            .set_runtime_has_controllers(self.sink.runtime_has_controllers());
         self.update_lobby(timing.predicted_display_time)?;
         Ok(timing)
     }

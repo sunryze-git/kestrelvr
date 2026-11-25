@@ -28,6 +28,8 @@ The refresh rate is the headset's: choosing one switches the display at once, an
 
 The aim ray of the hand that last pulled its trigger is the pointer; the right hand has it at first. Where the ray meets the panel, a white dot shows it, and the ray is drawn from the controller to the panel, or 0.6 m when it misses. The trigger clicks above 0.7 and lets go below 0.3. A press may move 24 pixels and still click. Pulling the thumbstick back scrolls down, up to 1400 pixels a second. Moving onto another control gives a 10 ms tick on that hand.
 
+While the OpenXR session is `VISIBLE` without input focus, as when SteamVR's own menu is open, the runtime keeps the controllers and the panel gets no input. Every screen but the stream then shows a line at the panel's foot: "SteamVR has the controllers. Close the SteamVR menu to use KestrelVR.", or "*runtime* has the controllers. Close its menu to use KestrelVR." on another runtime (scene `7-steamvr-menu` of the test renders).
+
 The left menu button opens and closes the in-stream menu. The PC never gets it, and while the menu is open the PC sees both controllers at rest: no buttons, triggers or thumbsticks. Head and controller poses still go to the PC.
 
 ## Panel

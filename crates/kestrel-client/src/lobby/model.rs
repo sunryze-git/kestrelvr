@@ -314,6 +314,8 @@ pub struct Lobby {
     /// The display refresh rate the render loop measured last, in
     /// millihertz.
     display_millihertz: Option<u32>,
+    /// The runtime's own menu has the controllers.
+    runtime_has_controllers: bool,
     keys: ClientKeys,
     last_session: Option<LastSession>,
     stats: StreamStats,
@@ -346,6 +348,7 @@ impl Lobby {
             prefs,
             headset,
             display_millihertz: None,
+            runtime_has_controllers: false,
             keys,
             last_session: None,
             stats: StreamStats::default(),
@@ -624,6 +627,20 @@ impl Lobby {
                 [only] => Some(*only),
                 _ => None,
             })
+    }
+
+    /// Whether the runtime's own menu has the controllers, so that the
+    /// panel takes no input: the session is visible without input focus.
+    pub fn set_runtime_has_controllers(&mut self, held: bool) {
+        if self.runtime_has_controllers != held {
+            self.runtime_has_controllers = held;
+            self.changed = true;
+        }
+    }
+
+    #[must_use]
+    pub fn runtime_has_controllers(&self) -> bool {
+        self.runtime_has_controllers
     }
 
     /// New measurements for the in-stream menu.
@@ -1720,5 +1737,20 @@ mod tests {
         lobby.client_state(&State::Streaming(full), Instant::now());
         lobby.choose_eye_percent(200);
         assert_eq!(lobby.eye_size_limit(), None);
+    }
+
+    #[test]
+    fn the_runtime_taking_the_controllers_redraws_the_panel() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut lobby, _) = lobby(dir.path());
+        lobby.take_changed();
+        assert!(!lobby.runtime_has_controllers());
+        lobby.set_runtime_has_controllers(false);
+        assert!(!lobby.take_changed());
+        lobby.set_runtime_has_controllers(true);
+        assert!(lobby.take_changed());
+        assert!(lobby.runtime_has_controllers());
+        lobby.set_runtime_has_controllers(false);
+        assert!(lobby.take_changed());
     }
 }

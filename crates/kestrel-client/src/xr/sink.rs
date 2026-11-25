@@ -75,6 +75,7 @@ pub struct XrSink {
     panel: Option<Panel>,
     events: xr::EventDataBuffer,
     running: bool,
+    session_state: xr::SessionState,
     should_render: bool,
     capture: Capture,
     counts: FrameCounts,
@@ -126,6 +127,7 @@ impl XrSink {
             panel: None,
             events: xr::EventDataBuffer::new(),
             running: false,
+            session_state: xr::SessionState::UNKNOWN,
             should_render: false,
             capture: if parts.capture {
                 Capture::Idle
@@ -154,6 +156,13 @@ impl XrSink {
     /// are always opaque.
     pub fn set_passthrough(&mut self, on: bool) {
         self.passthrough = on;
+    }
+
+    /// Whether the session is visible without input focus: the runtime
+    /// shows its own menu over it, which has the controllers.
+    #[must_use]
+    pub fn runtime_has_controllers(&self) -> bool {
+        self.session_state == xr::SessionState::VISIBLE
     }
 
     /// Whether the runtime asked for the frame [`wait_frame`](FrameSink::wait_frame)
@@ -195,6 +204,7 @@ impl XrSink {
                 xr::Event::SessionStateChanged(change) => {
                     let state = change.state();
                     tracing::info!("OpenXR session state {state:?}");
+                    self.session_state = state;
                     match state {
                         xr::SessionState::READY => {
                             self.session

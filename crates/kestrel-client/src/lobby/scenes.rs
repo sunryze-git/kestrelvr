@@ -347,6 +347,10 @@ pub fn all(config: &Path, now: Instant) -> Vec<Scene> {
         0.0,
     );
 
+    let mut steamvr_menu = lobby_on(config, steam_frame());
+    steamvr_menu.set_runtime_has_controllers(true);
+    scene("7-steamvr-menu", steamvr_menu, None, 0.0);
+
     for scene in &mut scenes {
         scene.lobby.take_commands();
     }
