@@ -5,7 +5,7 @@
 //!
 //! [docs/lobby.md]: ../../../docs/lobby.md
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::mem;
 use std::path::Path;
@@ -143,6 +143,7 @@ pub fn run(setup: &Setup<'_>) -> anyhow::Result<()> {
     // instance their clock calls into is destroyed.
     let mut session: Option<Session> = None;
     let records = RefCell::new(Vec::new());
+    let menu_open = Cell::new(false);
     let poses = RefCell::new(&mut headset.poses);
     let result = loop {
         follow_network(browser.as_ref(), &mut lobby);
@@ -160,6 +161,7 @@ pub fn run(setup: &Setup<'_>) -> anyhow::Result<()> {
             sink: &mut headset.sink,
             poses: &poses,
             records: &records,
+            menu_open: &menu_open,
             lobby: &mut lobby,
             ui: &mut ui,
         };
@@ -169,7 +171,7 @@ pub fn run(setup: &Setup<'_>) -> anyhow::Result<()> {
                 let mut source = LobbyPoses {
                     poses: &poses,
                     records: &records,
-                    menu_open: frames.lobby.screen() != Screen::Hidden,
+                    menu_open: &menu_open,
                 };
                 session
                     .client
@@ -356,6 +358,8 @@ struct LobbyFrames<'a, 'p> {
     sink: &'a mut XrSink,
     poses: &'a RefCell<&'p mut XrPoses>,
     records: &'a RefCell<Vec<InputRecord>>,
+    /// Whether the lobby shows over the stream after this frame's input.
+    menu_open: &'a Cell<bool>,
     lobby: &'a mut Lobby,
     ui: &'a mut LobbyUi,
 }
@@ -376,6 +380,7 @@ impl LobbyFrames<'_, '_> {
         let input = ControllerState::from_records(&records);
         drop(records);
         let mut frame = self.ui.frame(self.lobby, &input, Instant::now());
+        self.menu_open.set(self.lobby.screen() != Screen::Hidden);
         if let Some(tick) = frame.tick {
             self.poses
                 .borrow_mut()
@@ -429,14 +434,14 @@ impl FrameSink for LobbyFrames<'_, '_> {
 struct LobbyPoses<'a, 'p> {
     poses: &'a RefCell<&'p mut XrPoses>,
     records: &'a RefCell<Vec<InputRecord>>,
-    menu_open: bool,
+    menu_open: &'a Cell<bool>,
 }
 
 impl PoseSource for LobbyPoses<'_, '_> {
     fn sample(&mut self, _time: i64, records: &mut Vec<InputRecord>) {
         records.extend(self.records.borrow().iter().map(|record| match record {
             InputRecord::ControllerInput(input) => {
-                InputRecord::ControllerInput(for_the_pc(*input, self.menu_open))
+                InputRecord::ControllerInput(for_the_pc(*input, self.menu_open.get()))
             }
             other => *other,
         }));
