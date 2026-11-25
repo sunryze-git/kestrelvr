@@ -3,10 +3,10 @@
 use std::time::{Duration, Instant};
 
 use egui::text::LayoutJob;
-use egui::{Align2, Id, Rect, pos2, vec2};
+use egui::{Align2, FontId, Galley, Id, Pos2, Rect, pos2, vec2};
 
 use super::super::kit::{
-    ButtonKind, Icon, Kit, LINE, NORMAL_LINE, PANEL, TEXT, TEXT_2, Text, WELL, Weight, format,
+    ButtonKind, Icon, Kit, LINE, NORMAL_LINE, PANEL, TEXT, TEXT_2, Text, WELL, Weight, font, format,
 };
 use super::super::model::{Connection, Failure, Lobby, Pc, Retry};
 use super::{HEADER, RIGHT, SIDE, back_header};
@@ -26,7 +26,6 @@ pub(super) fn pairing(kit: &mut Kit<'_>, lobby: &mut Lobby, now: Instant) {
     let steps_width = 980.0;
     let mut job = LayoutJob::default();
     let body = format(30.0, Weight::Regular, TEXT, 1.45);
-    let code = code_format();
     job.append(
         &format!(
             "On {}, choose Pair\u{a0}a\u{a0}Headset in the KestrelVR dashboard, or run ",
@@ -35,8 +34,8 @@ pub(super) fn pairing(kit: &mut Kit<'_>, lobby: &mut Lobby, now: Instant) {
         0.0,
         body.clone(),
     );
-    job.append("\u{a0}kestrel pair\u{a0}", 0.0, code);
-    job.append(".", 0.0, body.clone());
+    job.append("kestrel\u{a0}pair", CODE_PADDING, code_format(30.0 * 1.45));
+    job.append(".", CODE_PADDING, body.clone());
     let text_left = PANEL.x / 2.0 - steps_width / 2.0 + 44.0 + 10.0;
     let text_width = steps_width - 44.0 - 10.0;
     let first = kit.painter().layout_job({
@@ -87,6 +86,7 @@ pub(super) fn pairing(kit: &mut Kit<'_>, lobby: &mut Lobby, now: Instant) {
             Text::new(&format!("{number}."), 30.0).color(TEXT_2),
         );
     }
+    code_chips(kit, pos2(text_left, steps_top), &first);
     kit.painter()
         .galley(pos2(text_left, steps_top), first, TEXT);
     kit.painter()
@@ -298,6 +298,7 @@ fn failure_message(kit: &mut Kit<'_>, copy: &FailureCopy) -> bool {
             let line = galley.size().y;
             kit.painter()
                 .circle_filled(pos2(left - 22.0, y + line / 2.0), 4.0, TEXT);
+            code_chips(kit, pos2(left, y), &galley);
             kit.painter().galley(pos2(left, y), galley, TEXT);
             y += line;
         }
@@ -317,23 +318,73 @@ fn failure_message(kit: &mut Kit<'_>, copy: &FailureCopy) -> bool {
 
 /// A line of the checks list: plain parts and `code` parts.
 fn checked(parts: &[(&str, bool)]) -> LayoutJob {
+    let line_height = 30.0 * 1.6;
     let mut job = LayoutJob::default();
+    let mut after_code = false;
     for (text, code) in parts {
-        if *code {
-            job.append(&format!("\u{a0}{text}\u{a0}"), 0.0, code_format());
+        let leading_space = if *code || after_code {
+            CODE_PADDING
         } else {
-            job.append(text, 0.0, format(30.0, Weight::Regular, TEXT, 1.6));
-        }
+            0.0
+        };
+        let format = if *code {
+            code_format(line_height)
+        } else {
+            format(30.0, Weight::Regular, TEXT, 1.6)
+        };
+        job.append(text, leading_space, format);
+        after_code = *code;
     }
     job
 }
 
-/// Inline code: `DejaVu` Sans Mono at 92% of the text around it, on a dark
-/// chip.
-fn code_format() -> egui::text::TextFormat {
+/// The space between inline code and its chip's edges.
+const CODE_PADDING: f32 = 10.0;
+
+/// Inline code: `DejaVu` Sans Mono at 92% of the text around it.
+fn code_font() -> FontId {
+    font(27.6, Weight::Mono)
+}
+
+/// Inline code in text whose lines are `line_height` pixels tall, centred
+/// on the same line.
+fn code_format(line_height: f32) -> egui::text::TextFormat {
     egui::text::TextFormat {
-        background: WELL,
-        expand_bg: 2.0,
-        ..format(27.6, Weight::Mono, TEXT, NORMAL_LINE)
+        font_id: code_font(),
+        color: TEXT,
+        line_height: Some(line_height),
+        ..egui::text::TextFormat::default()
     }
+}
+
+/// Paints the rounded chips behind the inline code of `galley`, which is
+/// drawn at `pos`.
+fn code_chips(kit: &Kit<'_>, pos: Pos2, galley: &Galley) {
+    // Glyphs do not say which section they came from; only the code's
+    // font is this tall.
+    let code_height = kit
+        .painter()
+        .fonts_mut(|fonts| fonts.row_height(&code_font()));
+    for row in &galley.rows {
+        let offset = pos.to_vec2() + row.pos.to_vec2();
+        let mut chip: Option<Rect> = None;
+        for glyph in &row.glyphs {
+            if (glyph.font_height - code_height).abs() < f32::EPSILON {
+                let rect = Rect::from_min_size(
+                    glyph.pos - vec2(0.0, glyph.font_ascent),
+                    vec2(glyph.advance_width, glyph.font_height),
+                );
+                chip = Some(chip.map_or(rect, |chip| chip.union(rect)));
+            } else if let Some(rect) = chip.take() {
+                code_chip(kit, rect.translate(offset));
+            }
+        }
+        if let Some(rect) = chip {
+            code_chip(kit, rect.translate(offset));
+        }
+    }
+}
+
+fn code_chip(kit: &Kit<'_>, glyphs: Rect) {
+    kit.fill(glyphs.expand2(vec2(CODE_PADDING, 2.0)), 8, WELL);
 }
