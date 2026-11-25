@@ -318,16 +318,15 @@ mod tests {
             canvas.save_png(&dir.join(format!("{}.png", scene.name)));
 
             // The panel's fill shows where nothing else is drawn, and the
-            // rounded corners are clear.
-            let (x, y) = if scene.name == "5-in-stream" {
-                (200, 450)
+            // rounded corners are clear. The menu's shadow shows through
+            // its fill.
+            let (x, y, fill) = if scene.name == "5-in-stream" {
+                (200, 450, [36, 38, 42, 248])
             } else {
-                (20, 700)
+                (20, 700, [36, 39, 43, 245])
             };
-            assert_eq!(canvas.srgba(x, y), [36, 39, 43, 245], "{}", scene.name);
-            if scene.name != "5-in-stream" {
-                assert_eq!(canvas.srgba(2, 2)[3], 0, "{}", scene.name);
-            }
+            assert_eq!(canvas.srgba(x, y), fill, "{}", scene.name);
+            assert_eq!(canvas.srgba(2, 2)[3], 0, "{}", scene.name);
             names.push(scene.name);
         }
         assert_eq!(names.len(), 13);

@@ -1,6 +1,6 @@
 //! The menu the left menu button opens during a stream.
 
-use egui::{Align2, Id, Rect, pos2, vec2};
+use egui::{Align2, Color32, Id, Rect, Shadow, pos2, vec2};
 use kestrel_proto::control::{BitrateMode, Settings};
 
 use super::super::kit::{ACCENT_TEXT, ButtonKind, Kit, LINE, PANEL, ROW, SURFACE, TEXT_2, Text};
@@ -12,6 +12,13 @@ pub(super) fn menu(kit: &mut Kit<'_>, lobby: &mut Lobby) {
     };
     let size = vec2(960.0, 470.0);
     let rect = Rect::from_center_size(PANEL.to_pos2() / 2.0, size);
+    let shadow = Shadow {
+        offset: [0, 14],
+        blur: 40,
+        spread: 0,
+        color: Color32::from_black_alpha(71),
+    };
+    kit.painter().add(shadow.as_shape(rect, 36));
     kit.fill(rect, 36, SURFACE);
     kit.hline(rect.left()..=rect.right(), rect.top() + 90.0, LINE);
     let header_y = rect.top() + 46.0;
