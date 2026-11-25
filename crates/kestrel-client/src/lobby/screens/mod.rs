@@ -87,35 +87,46 @@ pub fn draw(
         }
     }
     if screen != Screen::Hidden && lobby.runtime_has_controllers() {
-        focus_hint(kit, lobby);
+        focus_hint(kit, lobby, screen);
     }
 }
 
-/// While the runtime's own menu has the controllers, a line at the
-/// panel's foot says how to get them back.
-fn focus_hint(kit: &Kit<'_>, lobby: &Lobby) {
+/// While the runtime's own menu has the controllers, a line says how to
+/// get them back. It takes the header's place, whose controls get no
+/// input then, and sits below the in-stream menu's card.
+fn focus_hint(kit: &Kit<'_>, lobby: &Lobby, screen: Screen) {
     let text = focus_hint_text(&lobby.headset().runtime_name);
     let text = Text::new(&text, 26.0).max_width(PANEL.x - 2.0 * SIDE - 2.0 * 64.0);
     let icon = 30.0;
-    let width = 28.0 + icon + 14.0 + kit.width(text) + 32.0;
-    let rect = Rect::from_center_size(
-        pos2(PANEL.x / 2.0, PANEL.y - 28.0 - 36.0),
-        vec2(width, 72.0),
-    );
-    kit.fill(rect, 36, WELL);
+    let content = icon + 14.0 + kit.width(text);
+    let (center, left) = if screen == Screen::Menu {
+        let width = 28.0 + content + 32.0;
+        let rect = Rect::from_center_size(
+            pos2(PANEL.x / 2.0, PANEL.y - 28.0 - 36.0),
+            vec2(width, 72.0),
+        );
+        kit.fill(rect, 36, WELL);
+        (rect.center().y, rect.left() + 28.0)
+    } else {
+        let band = Rect::from_min_size(Pos2::ZERO, vec2(PANEL.x, HEADER - 2.0));
+        kit.fill(
+            band,
+            egui::CornerRadius {
+                nw: 36,
+                ne: 36,
+                sw: 0,
+                se: 0,
+            },
+            WELL,
+        );
+        (band.center().y, (PANEL.x - content) / 2.0)
+    };
     kit.icon(
-        Rect::from_min_size(
-            pos2(rect.left() + 28.0, rect.center().y - icon / 2.0),
-            vec2(icon, icon),
-        ),
+        Rect::from_min_size(pos2(left, center - icon / 2.0), vec2(icon, icon)),
         Icon::Alert,
         TEXT,
     );
-    kit.text(
-        pos2(rect.left() + 28.0 + icon + 14.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        text,
-    );
+    kit.text(pos2(left + icon + 14.0, center), Align2::LEFT_CENTER, text);
 }
 
 /// What the focus hint says on the runtime named `runtime`.
