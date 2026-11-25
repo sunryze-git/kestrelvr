@@ -75,7 +75,7 @@ The headset can ask the PC for stream settings ([protocol.md](protocol.md) secti
 - `Setting::is_offered_by` and `offered_by` say which settings the PC takes, from the protocol version in `SessionInfo::server_version`. A PC of protocol 1.3 takes the codec, eye size, refresh rate, bitrate and bitrate mode. From 1.4 it also takes the least bitrate, pacing and parity bounds. `Setting::applies_during_stream` is false for the codec, eye size and refresh rate, which the PC may keep until its session ends.
 - `load` and `save` read and write the choices for the next connection in `stream-settings.json` in the client's config directory, next to its key store. `configure` puts them into a `ClientConfig`: the eye size into `Hello`, and the rest into the request the transport sends at the start of each new session.
 
-The file is a JSON object whose keys all may be left out: `codec` (`h264`, `h265`, `h265-10bit`, `av1` or `av1-10bit`), `eye-size` (`{"width": 2160, "height": 2160}`), `refresh-millihertz`, `bitrate-bps`, `bitrate-mode` (`fixed` or `adaptive`), `min-bitrate-bps`, `pacing-thousandths`, `min-parity-thousandths` and `max-parity-thousandths`. Unknown keys are ignored. The microphone is not kept there, since the PC turns it on. The file is not `settings.json`, because `kestrel-server` keeps its own `settings.json` in the same directory on a PC that runs both.
+The file is a JSON object whose keys all may be left out: `codec` (`h264`, `h265`, `h265-10bit`, `av1` or `av1-10bit`), `eye-size` (`{"width": 2160, "height": 2160}`), `refresh-millihertz`, `bitrate-bps`, `bitrate-mode` (`fixed` or `adaptive`), `min-bitrate-bps`, `pacing-thousandths`, `min-parity-thousandths` and `max-parity-thousandths`. Unknown keys are ignored. The microphone is not kept there, since the PC turns it on. The name keeps it apart from `kestrel-server`'s `settings.json`, which sits in the same directory on a PC that runs both.
 
 `kestrel-client` asks for the saved choices on every connection and logs the file's path when it has any. A file it cannot read is logged and left out.
 
@@ -85,7 +85,7 @@ The file is a JSON object whose keys all may be left out: `codec` (`h264`, `h265
 
 The lobby keeps the stream settings in `stream-settings.json` and its own choices, such as Passthrough, the microphone and the audio buffer, in `lobby.json`. A connection from the lobby offers the microphone when the lobby's Microphone setting or `--microphone` is on, and plays audio `audio-buffer-ms` behind the stream; `--no-audio`, `--audio-output`, `--microphone-input`, `--udp-port`, `--advertise-udp-port` and `--mdns-interface` apply as with a server. It gives up on a PC that does not answer for 15 s.
 
-The panel needs DejaVu Sans, read from `/usr/share/fonts/truetype/dejavu`, where Steam Linux Runtime 4 ships it, or from the directory in `KESTREL_FONT_DIR`.
+The panel needs DejaVu Sans, DejaVu Sans Bold and DejaVu Sans Mono (`DejaVuSans.ttf`, `DejaVuSans-Bold.ttf` and `DejaVuSansMono.ttf`), read from `/usr/share/fonts/truetype/dejavu`, where Steam Linux Runtime 4 ships them, or from the directory in `KESTREL_FONT_DIR`.
 
 ## Core loop
 

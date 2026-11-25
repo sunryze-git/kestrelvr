@@ -6,8 +6,9 @@
 //! The panel draws only when the lobby hands it new output. In frames
 //! between, [`XrSink`](super::XrSink) submits the quad with the image
 //! released last, so the GPU and the swapchain sit idle while nothing
-//! changes. A draw is submitted without waiting for it; the next draw waits
-//! for its fence, which by then has long signalled.
+//! changes. A draw is submitted without waiting for the GPU. The next draw
+//! first waits for the previous draw's fence, which by then has long
+//! signalled.
 //!
 //! [docs/lobby.md]: ../../../../../docs/lobby.md
 
@@ -804,8 +805,8 @@ mod tests {
                  at most by {most}",
                 scene.name
             );
-            // Rasterisation and filtering differ at some edges; the screen
-            // itself must not.
+            // The GPU's rasterisation and filtering differ from the CPU
+            // render's at some edges, so up to 1% of the pixels may differ.
             assert!(differ < 10_240, "{}: {differ} pixels differ", scene.name);
             if let Some(dir) = &shots {
                 save_png(

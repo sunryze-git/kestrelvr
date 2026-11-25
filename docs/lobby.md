@@ -1,6 +1,6 @@
 # Headset lobby
 
-The lobby is what the headset shows before and around a stream: the PCs on the network, pairing, connecting, the stream settings and, during a stream, a menu. `kestrel-client --openxr` without a server starts in it ([client.md](client.md#lobby)). The screens follow the approved design, direction A2, whose renders are in [images/lobby](images/lobby). The PC audio setting of that design was dropped: the client plays the PC's audio whenever the PC sends it.
+The lobby is what the headset shows before and around a stream: the PCs on the network, pairing, connecting, the stream settings and, during a stream, a menu. `kestrel-client --openxr` without a server starts in it ([client.md](client.md#lobby)). The screens follow design direction A2, whose renders are in [images/lobby](images/lobby).
 
 ## Screens
 
@@ -30,7 +30,7 @@ The left menu button opens and closes the in-stream menu. The PC never gets it, 
 
 The panel is 1280 by 800 pixels at one egui point per pixel, shown as an `XrCompositionLayerQuad` 1 m wide, 1.2 m in front of the head at its height, turned to face it. It is placed when the head is first tracked and each time the panel appears again, such as when the menu opens. The ray is a second quad, 4 mm wide, turned about the ray to face the eye.
 
-The panel draws only when something changed: the connection, the list, a setting, pointer input, or an animation that is due. The searching rings and the spinner draw every 33 ms, and the pairing countdown once a second. In frames between, the quad keeps showing the image released last. A draw is submitted without waiting for the GPU; the next draw waits for its fence first.
+The panel draws only when something changed: the connection, the list, a setting, pointer input, or an animation that is due. The searching rings and the spinner draw every 33 ms, and the pairing countdown once a second. In frames between, the quad keeps showing the image released last. A draw is submitted without waiting for the GPU. The next draw first waits for the previous draw's fence.
 
 With Passthrough on and `XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND` in the runtime's list for the view configuration, frames without the stream use that mode, and the room shows through the panel's 4% transparency and around it. SteamVR on the Frame lists it. Otherwise, and in every frame with the stream, the mode is `OPAQUE`, which composites the panel over black. The quads have `XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT`. Their colours are premultiplied by alpha, so `XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT` is off.
 
@@ -100,9 +100,9 @@ All 300 frames of the searching list drew, so the unworn session's frames came m
 
 In lobby mode on the Frame, the client listed `[OPAQUE, ALPHA_BLEND]` as blend modes, ran 25 s with Passthrough on, so with `ALPHA_BLEND` in each `xrEndFrame`, and logged no error. It found a PC advertising on the LAN 0.15 s after the OpenXR session was synchronized.
 
-## Differences from the approved design
+## Differences from the design renders
 
-- No PC audio setting.
+- There is no PC audio setting. The client plays the PC's audio whenever the PC sends it.
 - The Audio buffer row has the "Next stream" tag, because the audio buffer is set up when a connection starts.
 - 10-bit color is always dimmed with "This headset has no 10-bit decoder": the client decodes H.264 and H.265 only.
 - The in-stream menu's third box is the PC's bitrate setting, labelled "Bitrate limit" in adaptive mode. The client does not measure the bitrate it receives.
