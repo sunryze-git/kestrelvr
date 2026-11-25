@@ -331,6 +331,6 @@ mod tests {
             assert_eq!(canvas.srgba(2, 2)[3], 0, "{}", scene.name);
             names.push(scene.name);
         }
-        assert_eq!(names.len(), 17);
+        assert_eq!(names.len(), 18);
     }
 }

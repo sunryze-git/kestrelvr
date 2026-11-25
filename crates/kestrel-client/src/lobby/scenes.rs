@@ -286,7 +286,7 @@ pub fn all(config: &Path, now: Instant) -> Vec<Scene> {
     scene(
         "4f-advanced-eye-size-limit",
         limited,
-        Some(design(1066.0, 560.0)),
+        Some(design(1070.0, 645.0)),
         0.0,
     );
 
@@ -308,7 +308,17 @@ pub fn all(config: &Path, now: Instant) -> Vec<Scene> {
     scene(
         "4g-advanced-recommended-size",
         recommended,
-        Some(design(1066.0, 560.0)),
+        Some(design(1464.0, 624.0)),
+        0.0,
+    );
+
+    let mut below_native = lobby(config);
+    below_native.choose_eye_percent(85);
+    below_native.show_page(Page::Advanced);
+    scene(
+        "4h-advanced-below-native",
+        below_native,
+        Some(design(1165.0, 645.0)),
         0.0,
     );
 
