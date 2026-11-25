@@ -17,7 +17,10 @@ pub trait PanelSource {
     fn eye_sizes(&self) -> Vec<ViewSize>;
 }
 
-/// The displays the kernel's DRM drivers list in sysfs.
+/// The MIPI DSI panels the kernel's DRM drivers list in sysfs, as a
+/// standalone headset's panels connect. Monitors on DP, HDMI or eDP are left
+/// out, because half of a 16:9 monitor has the aspect ratio of many
+/// headsets' views.
 #[derive(Debug, Clone)]
 pub struct DrmPanels {
     root: PathBuf,
@@ -38,7 +41,7 @@ impl DrmPanels {
 }
 
 impl PanelSource for DrmPanels {
-    /// For each connected connector, the preferred mode of its EDID, or
+    /// For each connected DSI connector, the preferred mode of its EDID, or
     /// else the first mode the driver lists, which is the preferred one.
     fn eye_sizes(&self) -> Vec<ViewSize> {
         let Ok(entries) = fs::read_dir(&self.root) else {
@@ -48,11 +51,9 @@ impl PanelSource for DrmPanels {
             .filter_map(Result::ok)
             .map(|entry| entry.path())
             .filter(|path| {
-                // Connectors are named like card0-DSI-1; cards and render
-                // nodes have no dash.
                 path.file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("card") && name.contains('-'))
+                    .is_some_and(|name| name.starts_with("card") && name.contains("-DSI-"))
             })
             .collect();
         connectors.sort();
@@ -147,8 +148,8 @@ const ASPECT_TOLERANCE: f64 = 0.1;
 impl EyeBase {
     /// The panel among `panels` that is the headset's, or else
     /// `recommended`. A panel whose aspect ratio is not the runtime's
-    /// views', such as a desktop monitor, is not the headset's. If panels of
-    /// more than one size remain, which one is the headset's is not known.
+    /// views' is not the headset's. If panels of more than one size remain,
+    /// which one is the headset's is not known.
     #[must_use]
     pub fn choose(panels: &[ViewSize], recommended: ViewSize) -> Self {
         let aspect = |size: ViewSize| f64::from(size.width) / f64::from(size.height);
@@ -264,7 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn drm_lists_connected_connectors_only() {
+    fn drm_lists_connected_dsi_connectors_only() {
         let root = tempfile::tempdir().unwrap();
         connector(
             root.path(),
@@ -274,12 +275,22 @@ mod tests {
             &[],
         );
         connector(root.path(), "card0-Writeback-1", "unknown", "", &[]);
+        connector(root.path(), "card0-DSI-2", "disconnected", "", &[]);
         connector(root.path(), "card1-DP-1", "disconnected", "", &[]);
+        // Half of it, 1920x2160, is within 2% of a 1440x1600 view.
         connector(
             root.path(),
             "card1-DP-2",
             "connected",
-            "2560x1440\n",
+            "3840x2160\n",
+            &edid(3840, 2160),
+        );
+        connector(root.path(), "card1-eDP-1", "connected", "2560x1440\n", &[]);
+        connector(
+            root.path(),
+            "card2-DSI-1",
+            "connected",
+            "1440x1600\n",
             &edid(2880, 1600),
         );
         fs::create_dir(root.path().join("card0")).unwrap();
