@@ -452,7 +452,7 @@ impl<'a> Kit<'a> {
         );
         let minus =
             Rect::from_center_size(pos2(value_rect.left() - 8.0 - 36.0, y), vec2(72.0, 72.0));
-        let dim = if enabled { 1.0 } else { 0.35 };
+        let dim = |color: Color32| if enabled { color } else { dimmed(color) };
         let mut stepped = None;
         for (rect, icon, step, can) in [
             (minus, Icon::Minus, -1, can_step[0]),
@@ -462,11 +462,11 @@ impl<'a> Kit<'a> {
             let hovered = response.as_ref().is_some_and(Response::hovered);
             let fill = if hovered { BUTTON_HOVER } else { BUTTON };
             let color = if can { TEXT } else { DISABLED_TEXT };
-            self.fill(rect, 16, fill.gamma_multiply(dim));
+            self.fill(rect, 16, dim(fill));
             self.icon(
                 Rect::from_center_size(rect.center(), vec2(32.0, 32.0)),
                 icon,
-                color.gamma_multiply(dim),
+                dim(color),
             );
             if hovered {
                 self.hover_outline(rect, 16.0);
@@ -478,7 +478,7 @@ impl<'a> Kit<'a> {
         self.text(
             value_rect.center(),
             Align2::CENTER_CENTER,
-            Text::new(value, 28.0).color(TEXT.gamma_multiply(dim)),
+            Text::new(value, 28.0).color(dim(TEXT)),
         );
         stepped
     }
@@ -491,18 +491,15 @@ impl<'a> Kit<'a> {
         let target = Rect::from_center_size(rect.center(), vec2(96.0, CONTROL_HEIGHT));
         let response = self.interact(target, id, enabled);
         let hovered = response.as_ref().is_some_and(Response::hovered);
-        let dim = if enabled { 1.0 } else { 0.35 };
+        let dim = |color: Color32| if enabled { color } else { dimmed(color) };
         let (track, knob, knob_x) = if on {
             (ACCENT, Color32::WHITE, rect.left() + 50.0)
         } else {
             (SWITCH_OFF, KNOB_OFF, rect.left() + 6.0)
         };
-        self.fill(rect, 26, track.gamma_multiply(dim));
-        self.painter.circle_filled(
-            pos2(knob_x + 20.0, rect.center().y),
-            20.0,
-            knob.gamma_multiply(dim),
-        );
+        self.fill(rect, 26, dim(track));
+        self.painter
+            .circle_filled(pos2(knob_x + 20.0, rect.center().y), 20.0, dim(knob));
         if hovered {
             self.hover_outline(rect, 26.0);
         }
@@ -584,6 +581,12 @@ impl<'a> Kit<'a> {
         mesh.add_triangle(0, 2, 3);
         self.painter.add(Shape::mesh(mesh));
     }
+}
+
+/// `color` at 35% opacity over a row, mixed in sRGB as the design's CSS
+/// does. An opaque colour keeps an icon's overlapping strokes even.
+fn dimmed(color: Color32) -> Color32 {
+    ROW.lerp_to_gamma(color, 0.35)
 }
 
 /// A segmented control's options: their labels and whether each can be
