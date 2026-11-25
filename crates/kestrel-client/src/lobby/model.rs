@@ -330,9 +330,18 @@ pub struct Lobby {
 impl Lobby {
     /// A lobby on `headset` with the saved `choices` and `prefs`. If the
     /// runtime offers the chosen refresh rate, the first command switches
-    /// the display to it.
+    /// the display to it. A chosen eye size equal to the base is cleared, so
+    /// the eye size follows the base.
     #[must_use]
-    pub fn new(keys: ClientKeys, headset: HeadsetInfo, choices: Settings, prefs: Prefs) -> Self {
+    pub fn new(
+        keys: ClientKeys,
+        headset: HeadsetInfo,
+        mut choices: Settings,
+        prefs: Prefs,
+    ) -> Self {
+        if choices.view_size == Some(headset.eye_base.size) {
+            choices.view_size = None;
+        }
         let commands = choices
             .refresh_millihertz
             .filter(|rate| switchable_rates(&headset).contains(rate))
@@ -1727,6 +1736,14 @@ mod tests {
         assert_eq!(lobby.eye_size(), frame);
         lobby.step(Setting::EyeSize, -1);
         lobby.step(Setting::EyeSize, 1);
+        assert_eq!(lobby.choices().view_size, None);
+
+        let saved = Settings {
+            view_size: Some(frame),
+            ..Settings::default()
+        };
+        let keys = ClientKeys::open(dir.path()).unwrap();
+        let lobby = Lobby::new(keys, headset(), saved, Prefs::default());
         assert_eq!(lobby.choices().view_size, None);
     }
 
