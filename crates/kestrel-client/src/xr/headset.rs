@@ -28,6 +28,7 @@ pub struct Headset {
     pub sink: XrSink,
     pub poses: XrPoses,
     instance: xr::Instance,
+    runtime_name: String,
     system_name: String,
     vendor_id: u32,
     view_size: ViewSize,
@@ -50,6 +51,10 @@ impl Headset {
     /// stereo headset, or the GPU lacks what the renderer needs.
     pub fn new(options: HeadsetOptions) -> Result<Self, Error> {
         let instance = create_instance()?;
+        let runtime_name = instance
+            .properties()
+            .call("xrGetInstanceProperties")?
+            .runtime_name;
         let system = instance
             .system(xr::FormFactor::HEAD_MOUNTED_DISPLAY)
             .call("xrGetSystem")?;
@@ -88,6 +93,7 @@ impl Headset {
         } else {
             Vec::new()
         };
+        tracing::info!("OpenXR display refresh rates {refresh_rates:?} Hz");
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
@@ -115,7 +121,6 @@ impl Headset {
             blend_modes,
             swapchains,
             renderer,
-            refresh_rates,
             capture: options.capture,
         });
         let (width, height) = view_sizes[0];
@@ -123,6 +128,7 @@ impl Headset {
             sink,
             poses,
             instance,
+            runtime_name,
             system_name: properties.system_name,
             vendor_id: properties.vendor_id,
             view_size: ViewSize {
@@ -139,6 +145,12 @@ impl Headset {
     pub fn clock(&self) -> XrClock {
         let instance = self.instance.clone();
         XrClock::new(move || super::now(&instance))
+    }
+
+    /// The OpenXR runtime's name.
+    #[must_use]
+    pub fn runtime_name(&self) -> &str {
+        &self.runtime_name
     }
 
     /// The headset's name as the runtime reports it.

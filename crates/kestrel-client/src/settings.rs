@@ -93,13 +93,14 @@ pub fn offered_by(server: ProtocolVersion) -> Vec<Setting> {
 /// Makes a connection ask for `choices`: the eye size goes into `Hello`, so
 /// the PC can start its session at that size, and the rest is asked for at
 /// the start of each new session. The microphone is the PC's to turn on,
-/// so `choices.microphone` is left out.
+/// and the refresh rate is the headset's own, so both are left out.
 pub fn configure(config: &mut ClientConfig, choices: &Settings) {
     if let Some(view_size) = choices.view_size {
         config.view_size = view_size;
     }
     config.settings_request = Settings {
         microphone: None,
+        refresh_millihertz: None,
         ..*choices
     };
 }
@@ -401,6 +402,12 @@ mod tests {
             },
         );
         assert_eq!(config.view_size, choices().view_size.unwrap());
-        assert_eq!(config.settings_request, choices());
+        assert_eq!(
+            config.settings_request,
+            Settings {
+                refresh_millihertz: None,
+                ..choices()
+            }
+        );
     }
 }

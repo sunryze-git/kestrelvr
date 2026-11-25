@@ -73,7 +73,9 @@ The headset can ask the PC for stream settings ([protocol.md](protocol.md) secti
 
 - `Client::request_settings` asks for a change during a stream. The PC's answer replaces the settings in `State::Streaming` once `run_frame` handles it, and may differ from the request. The transport asks again at the start of each new session after a lost link.
 - `Setting::is_offered_by` and `offered_by` say which settings the PC takes, from the protocol version in `SessionInfo::server_version`. A PC of protocol 1.3 takes the codec, eye size, refresh rate, bitrate and bitrate mode. From 1.4 it also takes the least bitrate, pacing and parity bounds. `Setting::applies_during_stream` is false for the codec, eye size and refresh rate, which the PC may keep until its session ends.
-- `load` and `save` read and write the choices for the next connection in `stream-settings.json` in the client's config directory, next to its key store. `configure` puts them into a `ClientConfig`: the eye size into `Hello`, and the rest into the request the transport sends at the start of each new session.
+- `load` and `save` read and write the choices for the next connection in `stream-settings.json` in the client's config directory, next to its key store. `configure` puts them into a `ClientConfig`: the eye size into `Hello`, and the rest but the refresh rate into the request the transport sends at the start of each new session.
+
+The refresh rate is the headset's own. A PC of protocol 1.5 streams at the rate the display refreshes at, which `Hello` names, and follows it when it changes ([Display rate](#display-rate)).
 
 The file is a JSON object whose keys all may be left out: `codec` (`h264`, `h265`, `h265-10bit`, `av1` or `av1-10bit`), `eye-size` (`{"width": 2160, "height": 2160}`), `refresh-millihertz`, `bitrate-bps`, `bitrate-mode` (`fixed` or `adaptive`), `min-bitrate-bps`, `pacing-thousandths`, `min-parity-thousandths` and `max-parity-thousandths`. Unknown keys are ignored. The microphone is not kept there, since the PC turns it on. The name keeps it apart from `kestrel-server`'s `settings.json`, which sits in the same directory on a PC that runs both.
 
@@ -81,17 +83,27 @@ The file is a JSON object whose keys all may be left out: `codec` (`h264`, `h265
 
 ## Lobby
 
-`kestrel-client --openxr` without a server shows the lobby ([lobby.md](lobby.md)): a panel in front of the head that lists the PCs advertising over mDNS, pairs with the code it shows, connects, and holds the stream settings. The aim ray of the hand that last pulled its trigger points at it, the trigger clicks and the thumbstick scrolls. The client streams from the PC the user picks and returns to the lobby when the stream ends or the menu's Disconnect is chosen. During a stream the left menu button opens a menu with the stream's latency, refresh rate and bitrate, Disconnect, Settings and Resume; apps never get that button.
+`kestrel-client --openxr` without a server shows the lobby ([lobby.md](lobby.md)): a panel in front of the head that lists the PCs advertising over mDNS, pairs with the code it shows, connects, and holds the stream settings. The aim ray of the hand that last pulled its trigger points at it, the trigger clicks and the thumbstick scrolls. The client streams from the PC the user picks and returns to the lobby when the stream ends or the menu's Disconnect is chosen. During a stream the left menu button opens a menu with the stream's latency, the display's refresh rate and the bitrate, Disconnect, Settings and Resume; apps never get that button.
 
 The lobby keeps the stream settings in `stream-settings.json` and its own choices, such as Passthrough, the microphone and the audio buffer, in `lobby.json`. A connection from the lobby offers the microphone when the lobby's Microphone setting or `--microphone` is on, and plays audio `audio-buffer-ms` behind the stream; `--no-audio`, `--audio-output`, `--microphone-input`, `--udp-port`, `--advertise-udp-port` and `--mdns-interface` apply as with a server. It gives up on a PC that does not answer for 15 s.
 
 The panel needs DejaVu Sans, DejaVu Sans Bold and DejaVu Sans Mono (`DejaVuSans.ttf`, `DejaVuSans-Bold.ttf` and `DejaVuSansMono.ttf`), read from `/usr/share/fonts/truetype/dejavu`, where Steam Linux Runtime 4 ships them, or from the directory in `KESTREL_FONT_DIR`.
 
+## Display rate
+
+The client names the rate its display refreshes at in `Hello` field 10 ([protocol.md](protocol.md) section 4.5). The transport takes it from the display period of the latest display timing record it sent, so a reconnect names the current rate. Before the first record it uses `ClientConfig::display_refresh_millihertz`:
+
+- In the lobby, the rate of the render loop's latest display period.
+- With `--openxr` and a server, the rate `xrGetDisplayRefreshRateFB` reports after the client switched to the saved `refresh-millihertz`, if the runtime offers that rate.
+- In the desktop modes, the saved `refresh-millihertz` if it is 72, 90 or 120 Hz, else 90 Hz.
+
+`XrSink::set_refresh_rate` calls `xrRequestDisplayRefreshRateFB` when the runtime lists the rate now and does not display it already. Where the runtime lists one rate or none, the rate is set outside the client. SteamVR sets it per app in its own settings, under the entry for the executable's name ([frame.md](frame.md)), and switches the display when that setting changes, also during a session. On the Frame with SteamVR 2.19.4, the client's session listed 90 Hz when it was created, while the display still ran at SteamVR's rate without an app. Once the session ran, it listed 120 Hz, the rate SteamVR's settings held for `kestrel-client`, with a display period of 8.33 ms, and `xrRequestDisplayRefreshRateFB` failed with `XR_ERROR_DISPLAY_REFRESH_RATE_UNSUPPORTED_FB` for 90 Hz. With `--openxr` and a server, a PC can therefore start at SteamVR's own rate and follow the display once the client sends its timing. The client logs `XrEventDataDisplayRefreshRateChangedFB` events.
+
 ## Core loop
 
 `kestrel_client::Client` owns a `kestrel_transport::Client` and one decoder thread per eye. The platform supplies two traits:
 
-- `FrameSink`: `wait_frame` blocks until the next frame and returns its predicted display time and display period, like `xrWaitFrame`. `present` composes and submits both eyes and returns when composition finished. `set_refresh_rate` passes on the session's refresh rate.
+- `FrameSink`: `wait_frame` blocks until the next frame and returns its predicted display time and display period, like `xrWaitFrame`. `present` composes and submits both eyes and returns when composition finished. `set_refresh_rate` passes on the refresh rate the PC streams at, and the lobby's choice of rate.
 - `PoseSource`: `sample(time)` appends head pose, and controller records where the source has them, located at `time`. `haptics` receives each haptics record from the server.
 
 `Client::run_frame` is one iteration of the render loop, in the order an OpenXR loop needs:
@@ -182,7 +194,7 @@ NV12 to RGB conversion runs on the CPU (BT.709 full range, the colour space `kes
 
 Both eyes at full size take about 3 ms of the 11.1 ms frame at 90 Hz, so a GPU path is not needed for a development tool. In an 8 s run of the window against the test server at 1832x1920 and 90 Hz, it presented 90 frames per second per eye. Converting, drawing and presenting took 0.97 ms median and 2.4 ms at most.
 
-The desktop sinks have no display. A timer ticking at the session's refresh rate stands in for its refresh: the predicted display time is the tick time and the display period is the tick interval. A render loop that falls behind skips the ticks it missed, and later ticks keep their phase.
+The desktop sinks have no display. A timer ticking at the refresh rate the PC streams at stands in for its refresh: the predicted display time is the tick time and the display period is the tick interval. A render loop that falls behind skips the ticks it missed, and later ticks keep their phase.
 
 A frame is superseded when its decode ends just after a tick and the next frame's decode ends before the following one. On RADV both eyes share one encode queue, so in each frame the eye encoded second arrives 1.4 to 1.8 ms after the other. `kestrel-session` paces frames to the client's display timing so that both eyes are decoded before the tick they are meant for ([session.md](session.md#pacing)). In ten 30 s runs through the netsim relay, 0.04 to 0.52% of each eye's frames were superseded ([results/phase1-pacing.md](results/phase1-pacing.md)). `kestrel-test-server` does not pace.
 

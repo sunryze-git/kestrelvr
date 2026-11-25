@@ -76,8 +76,6 @@ pub struct XrSink {
     events: xr::EventDataBuffer,
     running: bool,
     should_render: bool,
-    /// Rates `XR_FB_display_refresh_rate` offers, in Hz; empty without it.
-    refresh_rates: Vec<f32>,
     capture: Capture,
     counts: FrameCounts,
 }
@@ -109,7 +107,6 @@ pub(crate) struct SinkParts {
     pub blend_modes: Vec<xr::EnvironmentBlendMode>,
     pub swapchains: [EyeSwapchain; 2],
     pub renderer: Renderer,
-    pub refresh_rates: Vec<f32>,
     pub capture: bool,
 }
 
@@ -130,7 +127,6 @@ impl XrSink {
             events: xr::EventDataBuffer::new(),
             running: false,
             should_render: false,
-            refresh_rates: parts.refresh_rates,
             capture: if parts.capture {
                 Capture::Idle
             } else {
@@ -217,6 +213,11 @@ impl XrSink {
                     }
                 }
                 xr::Event::InstanceLossPending(_) => return Err(Error::SessionEnded),
+                xr::Event::DisplayRefreshRateChangedFB(change) => tracing::info!(
+                    "the display refresh rate changed from {} to {} Hz",
+                    change.from_display_refresh_rate(),
+                    change.to_display_refresh_rate()
+                ),
                 _ => {}
             }
         }
@@ -375,6 +376,40 @@ fn view_is_valid(metadata: &FrameMetadata) -> bool {
     }
 }
 
+impl XrSink {
+    /// The rates `XR_FB_display_refresh_rate` offers now, in Hz; empty
+    /// without it. SteamVR lists only the rate it displays at, which
+    /// changes when it switches the display to the client's own rate.
+    fn refresh_rates(&self) -> Vec<f32> {
+        if self.instance.exts().fb_display_refresh_rate.is_none() {
+            return Vec::new();
+        }
+        self.session
+            .enumerate_display_refresh_rates()
+            .inspect_err(|error| tracing::warn!("xrEnumerateDisplayRefreshRatesFB failed: {error}"))
+            .unwrap_or_default()
+    }
+
+    /// The rate the runtime says the display refreshes at, in millihertz,
+    /// through `XR_FB_display_refresh_rate`.
+    #[must_use]
+    pub fn display_refresh_millihertz(&self) -> Option<u32> {
+        self.instance.exts().fb_display_refresh_rate?;
+        let hz = self
+            .session
+            .get_display_refresh_rate()
+            .inspect_err(|error| tracing::warn!("xrGetDisplayRefreshRateFB failed: {error}"))
+            .ok()?;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "display refresh rates are small positive numbers"
+        )]
+        let millihertz = (hz * 1000.0).round() as u32;
+        (millihertz > 0).then_some(millihertz)
+    }
+}
+
 impl FrameSink for XrSink {
     fn set_refresh_rate(&mut self, millihertz: u32) {
         #[expect(
@@ -382,20 +417,21 @@ impl FrameSink for XrSink {
             reason = "refresh rates in millihertz are far below f32's integer precision"
         )]
         let wanted = millihertz as f32 / 1000.0;
-        let Some(&rate) = self
-            .refresh_rates
-            .iter()
-            .find(|rate| (*rate - wanted).abs() < 0.5)
-        else {
-            if !self.refresh_rates.is_empty() {
+        let offered = self.refresh_rates();
+        let Some(&rate) = offered.iter().find(|rate| (*rate - wanted).abs() < 0.5) else {
+            if !offered.is_empty() {
                 tracing::warn!(
-                    "the server streams at {wanted} Hz, which the headset does not offer; it \
-                     offers {:?} Hz",
-                    self.refresh_rates
+                    "cannot switch the display to {wanted} Hz; the runtime offers {offered:?} Hz"
                 );
             }
             return;
         };
+        if self
+            .display_refresh_millihertz()
+            .is_some_and(|current| current.abs_diff(millihertz) < 500)
+        {
+            return;
+        }
         match self.session.request_display_refresh_rate(rate) {
             Ok(()) => tracing::info!("display refresh rate set to {rate} Hz"),
             Err(error) => {

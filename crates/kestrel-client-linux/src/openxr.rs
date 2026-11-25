@@ -88,6 +88,13 @@ pub fn run(
         headset.view_size(),
         headset.refresh_rates_millihertz().to_vec(),
     );
+    if let Some(chosen) = choices
+        .refresh_millihertz
+        .filter(|rate| headset.refresh_rates_millihertz().contains(rate))
+    {
+        headset.sink.set_refresh_rate(chosen);
+    }
+    config.display_refresh_millihertz = headset.sink.display_refresh_millihertz();
     config.device_name = Some(headset.system_name().to_owned());
     config.vendor_id = Some(headset.vendor_id());
     config.clock = headset.clock();
