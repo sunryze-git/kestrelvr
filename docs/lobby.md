@@ -1,0 +1,118 @@
+# Headset lobby
+
+The lobby is what the headset shows before and around a stream: the PCs on the network, pairing, connecting, the stream settings and, during a stream, a menu. `kestrel-client --openxr` without a server starts in it ([client.md](client.md#lobby)). The screens follow the approved design, direction A2, whose renders are in [images/lobby](images/lobby). The PC audio setting of that design was dropped: the client plays the PC's audio whenever the PC sends it.
+
+## Screens
+
+| Screen | Design | Shows |
+|---|---|---|
+| PCs | [1-pcs](images/lobby/1-pcs.png) | The PCs that advertise over mDNS. Paired ones first with Paired and Connect, then Not paired with Pair, then Incompatible ones dimmed, with the protocol version and which side to update. A "Searching for PCs" row with growing rings ends the list. Add Manually is at the top right. |
+| PCs, none found | [1b-pcs-empty](images/lobby/1b-pcs-empty.png) | Only the searching row, which says "Turn on Advertise on the Network in the PC's KestrelVR settings.", and Add Manually as the primary button. If browsing cannot start, the row says "Cannot search for PCs" and why. |
+| Pairing | [2-pairing](images/lobby/2-pairing.png) | "Pair with *PC*", the six digits of the code in wells, two steps ("On *PC*, choose Pair a Headset in the KestrelVR dashboard, or run `kestrel pair`." and "Enter this code."), "Code expires in 1:42" counting down from 2 minutes, and Cancel. |
+| Connecting | [3a-connecting](images/lobby/3a-connecting.png) | "Connecting to *PC*" with the address and Cancel. After a lost link during a stream it says "Reconnecting to *PC*". |
+| PC not answering | [3b-unreachable](images/lobby/3b-unreachable.png) | "*PC* is not answering" after 15 s without an answer: "No reply from *address*. On the PC, check that:" `kestrel status` shows the server running, and the firewall lets in the TCP port. Try Again. |
+| PC refused this headset | [3c-refused](images/lobby/3c-refused.png) | "*PC* refused this headset" when the PC has no key for it. Pair Again. |
+| Other errors | | The same layout with the cause: pairing failed, the PC is busy with another headset, another headset took over, the PC runs another major version, the PC did not prove its key, the key could not be saved, or the stream stopped. Try Again or Pair Again where either helps. |
+| Settings | [4-settings](images/lobby/4-settings.png) | Stream: refresh rate, bitrate per eye in steps of 10 Mbit/s, microphone. Lobby: passthrough. Advanced at the top right. |
+| Advanced | [4b](images/lobby/4b-advanced.png), [4c](images/lobby/4c-advanced-scrolled.png), [4d](images/lobby/4d-advanced-older-pc.png) | Video: codec, 10-bit color, eye resolution as 70%, 85%, 115% or the runtime's recommended size. Bitrate: mode, minimum bitrate. Network: pacing, minimum and maximum error correction, in steps of 5%. Audio: audio buffer, in steps of 10 ms. Reset Advanced Settings. The page scrolls with the thumbstick. |
+| Add Manually | [6](images/lobby/6-add-manually.png), [6b](images/lobby/6b-add-manually-invalid.png) | IP address and port fields, a number pad with a dot, backspace, Clear and Next Field, and Connect. The fields start with the address entered last. A part over 255, a fifth part or a port outside 1 to 65535 turns the field red, names the rule and disables Connect. An empty port is 9770. |
+| In-stream menu | [5-in-stream](images/lobby/5-in-stream.png) | "Streaming from *PC*", the median latency of the last second, the refresh rate and the bitrate, then Disconnect, Settings and Resume. During a stream, Settings has a back button to the menu instead of the PCs and Settings switcher. |
+
+Settings marked "Next stream" apply when the next stream starts: refresh rate, codec, 10-bit color, eye resolution, microphone and audio buffer. The others are asked for at once during a stream ([protocol.md](protocol.md) section 4.9), and the page then shows the PC's answer. A row the PC cannot take stays, dimmed, with the reason: "Needs a newer KestrelVR on *PC*" for a PC of protocol 1.3, "*PC* supports only H.265" under the codec, "Adaptive mode only" for the minimum bitrate in fixed mode. The PC the settings pages describe is the one streaming, or else the one streamed from last. Before the first stream, no row is dimmed for a PC. Raising the minimum error correction above the maximum raises the maximum with it, and the other way round.
+
+## Input
+
+The aim ray of the hand that last pulled its trigger is the pointer; the right hand has it at first. Where the ray meets the panel, a white dot shows it, and the ray is drawn from the controller to the panel, or 0.6 m when it misses. The trigger clicks above 0.7 and lets go below 0.3. A press may move 24 pixels and still click. Pulling the thumbstick back scrolls down, up to 1400 pixels a second. Moving onto another control gives a 10 ms tick on that hand.
+
+The left menu button opens and closes the in-stream menu. The PC never gets it, and while the menu is open the PC sees both controllers at rest: no buttons, triggers or thumbsticks. Head and controller poses still go to the PC.
+
+## Panel
+
+The panel is 1280 by 800 pixels at one egui point per pixel, shown as an `XrCompositionLayerQuad` 1 m wide, 1.2 m in front of the head at its height, turned to face it. It is placed when the head is first tracked and each time the panel appears again, such as when the menu opens. The ray is a second quad, 4 mm wide, turned about the ray to face the eye.
+
+The panel draws only when something changed: the connection, the list, a setting, pointer input, or an animation that is due. The searching rings and the spinner draw every 33 ms, and the pairing countdown once a second. In frames between, the quad keeps showing the image released last. A draw is submitted without waiting for the GPU; the next draw waits for its fence first.
+
+With Passthrough on and `XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND` in the runtime's list for the view configuration, frames without the stream use that mode, and the room shows through the panel's 4% transparency and around it. SteamVR on the Frame lists it. Otherwise, and in every frame with the stream, the mode is `OPAQUE`, which composites the panel over black. The quads have `XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT`. Their colours are premultiplied by alpha, so `XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT` is off.
+
+Text is DejaVu Sans, DejaVu Sans Bold and DejaVu Sans Mono, read at start from `/usr/share/fonts/truetype/dejavu`, where Steam Linux Runtime 4 ships them (checked in platform 4.0.20261021.265997), or from the directory in `KESTREL_FONT_DIR`. The Nix dev shell sets that variable to its `dejavu_fonts`. egui's own fonts are left out of the build. Without the fonts, lobby mode exits with an error that names the variable.
+
+## Choices kept
+
+The lobby saves the stream settings in `stream-settings.json` ([client.md](client.md#stream-settings)) and its own choices in `lobby.json`, both in the client's config directory:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `passthrough` | `true` | Show the room behind the panel |
+| `microphone` | `false` | Offer the microphone to the PC |
+| `audio-buffer-ms` | `30` | How far audio plays behind the newest packet, 10 to 500 |
+| `manual-address` | none | The address last entered in Add Manually |
+
+Unknown keys are ignored and missing ones take the default.
+
+## Code
+
+| Part | Where |
+|---|---|
+| State: the connection, the list, the choices and the commands for the application | `crates/kestrel-client/src/lobby/model.rs` |
+| Screens, laid out at the design's pixel positions | `lobby/screens/`, with colours and controls in `lobby/kit.rs` |
+| Rays to panel points, the pointer's owner, scrolling, the ray's quad | `lobby/input.rs` |
+| egui frames: when to draw, the pointer dot, the hover tick | `lobby/ui.rs` |
+| Address entry, `lobby.json`, fonts | `lobby/address.rs`, `lobby/prefs.rs`, `lobby/fonts.rs` |
+| Painter and quad layers | `crates/kestrel-client/src/xr/panel/` |
+| Lobby mode of the binary: discovery, connections, the menu button | `crates/kestrel-client-linux/src/lobby.rs` |
+
+The lobby is the `lobby` feature of `kestrel-client`, not a crate of its own. The painter uses the renderer's Vulkan device, buffers and read backs, which are private to `kestrel-client`. The state drives `kestrel_client::Client`, `discovery` and `settings`, so a separate crate would depend on `kestrel-client` while `kestrel-client`'s headset test needs the screens. Builds without the feature have no egui. `kestrel-client-linux` turns it on.
+
+The painter is the spike's ([spikes/headset-lobby.md](spikes/headset-lobby.md)). It shares `xr/memory.rs` with the eye renderer: mapped buffers, read backs and the conversion of swapchain pixels to sRGB.
+
+## Tests
+
+```sh
+nix develop --command cargo nextest run -p kestrel-client --features lobby lobby
+nix develop --command cargo nextest run -p kestrel-client-linux lobby
+```
+
+- The state machine runs against a stand-in transport that carries out the lobby's commands and reports scripted connection states: pairing to streaming to Disconnect, a PC that does not answer, one that refuses the headset, a lost link that resumes, settings changed during a stream, and an older PC.
+- `every_screen_renders_to_a_png` runs each screen of the design through the egui frames with a scripted controller ray, draws the output with a CPU rasterizer that blends as the painter does, and checks the panel's fill and its clear corners. With `KESTREL_LOBBY_SHOTS=DIR` it keeps the PNGs.
+- The ray tests cover hits, misses, turned panels, the panel facing the head, trigger hysteresis, the owner hand, scrolling and the ray's quad. Address, `lobby.json` and binary tests cover the rest.
+- In `kestrel-client-linux`, the lobby's commands go through lobby mode's connector to a transport server on loopback: an address typed on the pad pairs with the code the lobby shows, the session starts, and Disconnect ends it on the PC.
+
+`lobby_screens_on_the_headset` is ignored by default: it needs an OpenXR runtime. It draws every screen with the Vulkan painter into the panel's swapchain, submits the quad, reads the image back, compares it with the CPU render and, with `KESTREL_LOBBY_SHOTS`, saves it. Then it times 300 frames each of a still settings page, the searching list and a pointer sweeping the panel. On the desktop, run it with `monado-service` as `crates/kestrel-client-linux/tests/openxr.rs` does, and on the Frame from `cargo xtask frame-tests` ([frame.md](frame.md#test-the-renderer-on-the-frame)):
+
+```sh
+~/.local/share/Steam/steamapps/common/SteamLinuxRuntime_4-arm64/run -- \
+  ./kestrel-client --ignored --exact xr::panel::tests::lobby_screens_on_the_headset --nocapture
+```
+
+## Measurements
+
+Steam Frame, SteamVR/OpenXR 2.19.4, Turnip, inside SLR4, headset not worn so the session stayed `SYNCHRONIZED`, release build of `lobby_screens_on_the_headset`. CPU time is egui's run and tessellation, copying meshes and textures, recording and submitting, for the frames that drew. Times in ms, median / p95 / max; the maxima include the first frame, which builds the font atlas:
+
+| 300 frames of | Drawn | CPU | GPU | Fence wait |
+|---|---|---|---|---|
+| Settings, pointer still | 3 | 0.278 / 9.205 / 9.205 | 0.396, one sample | 0.012 / 0.109 / 0.109 |
+| PCs, searching | 300 | 0.412 / 0.674 / 6.997 | 0.367 / 0.369 / 1.243 | 0.014 / 0.027 / 0.253 |
+| PCs, pointer sweeping | 300 | 0.475 / 0.678 / 6.551 | 0.342 / 0.366 / 0.436 | 0.014 / 0.022 / 0.127 |
+
+All 300 frames of the searching list drew, so the unworn session's frames came more than 33 ms apart. At 90 Hz the rings would draw in about every third frame; that was not measured. On every screen, 3,605 to 5,329 of the 1,024,000 pixels read back differed from the CPU render by more than 2 of 255, at most by 50, all at edges. The Frame's read backs and those from Monado on an RX 9070 XT differed in less than one pixel per screen, as ImageMagick counts them at 1% fuzz.
+
+`kestrel-client` for the Frame, stripped with `llvm-strip`: 6,756,616 bytes before the lobby and 9,769,800 with it (+3,013,184).
+
+In lobby mode on the Frame, the client listed `[OPAQUE, ALPHA_BLEND]` as blend modes, ran 25 s with Passthrough on, so with `ALPHA_BLEND` in each `xrEndFrame`, and logged no error. It found a PC advertising on the LAN 0.15 s after the OpenXR session was synchronized.
+
+## Differences from the approved design
+
+- No PC audio setting.
+- The Audio buffer row has the "Next stream" tag, because the audio buffer is set up when a connection starts.
+- 10-bit color is always dimmed with "This headset has no 10-bit decoder": the client decodes H.264 and H.265 only.
+- The in-stream menu's third box is the PC's bitrate setting, labelled "Bitrate limit" in adaptive mode. The client does not measure the bitrate it receives.
+- The in-stream menu is centred on the panel.
+- Segments, stepper buttons, switches and the number pad's keys show the hover outline too.
+
+## Not done
+
+- Nobody wore the headset, so the panel's size and distance, text legibility, the ray, the pointer and passthrough were not seen in the display, and no click came from a real controller. The scripted rays in the tests go through the same code.
+- Connecting, pairing and streaming from the lobby on the Frame were not tried, since they need a click. The loopback test covers them on the desktop.
+- The haptic tick was not felt; SteamVR ignores vibrations while the session is not focused.
+- PCs paired before but not advertising do not appear in the list; enter them with Add Manually.
+- No screen reader or other accessibility API reaches the panel.
