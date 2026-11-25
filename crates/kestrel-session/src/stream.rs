@@ -14,7 +14,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::builder::BoolishValueParser;
 use clap::{ArgAction, Parser, ValueEnum};
-use kestrel_encode::{Limits, RateControl};
+use kestrel_encode::{Limits, RateControl, RateControlMode};
 use kestrel_proto::control::{
     AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, Hello, Settings, TrackingSet,
 };
@@ -126,6 +126,59 @@ struct Args {
         value_parser = BoolishValueParser::new()
     )]
     microphone: bool,
+    /// The encoder's quality level, from 0 to the driver's most less one.
+    /// Higher levels may take more GPU time per frame.
+    #[arg(long, env = "KESTREL_QUALITY_LEVEL", default_value_t = 0)]
+    quality_level: u32,
+    /// Constant or variable bitrate. With vbr, --bitrate is each eye's
+    /// average and --vbr-peak times it the most.
+    #[arg(long, env = "KESTREL_RATE_CONTROL", value_enum, default_value_t = RateControlArg::Cbr)]
+    rate_control: RateControlArg,
+    /// The most bitrate as a multiple of the average with
+    /// --rate-control vbr, from 1 to 10.
+    #[arg(long, env = "KESTREL_VBR_PEAK", default_value_t = 2.0, value_parser = parse_vbr_peak)]
+    vbr_peak: f32,
+    /// Size of the encoder's rate control buffer in frame intervals.
+    #[arg(long, env = "KESTREL_RATE_BUFFER", default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+    rate_buffer: u32,
+}
+
+/// `--rate-control`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum RateControlArg {
+    Cbr,
+    Vbr,
+}
+
+fn parse_vbr_peak(value: &str) -> Result<f32, String> {
+    let peak: f32 = value
+        .parse()
+        .map_err(|_| format!("`{value}` is not a number"))?;
+    if (1.0..=10.0).contains(&peak) {
+        Ok(peak)
+    } else {
+        Err(format!("{peak} is outside 1 to 10"))
+    }
+}
+
+impl Args {
+    fn rate_control(&self) -> RateControl {
+        let mode = match self.rate_control {
+            RateControlArg::Cbr => RateControlMode::Cbr,
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "the peak is between 1 and 10"
+            )]
+            RateControlArg::Vbr => RateControlMode::Vbr {
+                peak_percent: (self.vbr_peak * 100.0).round() as u32,
+            },
+        };
+        RateControl {
+            mode,
+            buffer_frames: self.rate_buffer,
+        }
+    }
 }
 
 /// `--bitrate-mode`.
@@ -146,6 +199,10 @@ pub struct StreamOptions {
     pub bitrate_mode: BitrateMode,
     /// See `--microphone`.
     pub microphone: bool,
+    /// See `--rate-control`, `--vbr-peak` and `--rate-buffer`.
+    pub rate_control: RateControl,
+    /// See `--quality-level`.
+    pub quality_level: u32,
     /// The sizes the encoder takes, which hold the eye size the headset
     /// asks for. `None` holds it to nothing.
     pub encoder_limits: Option<Limits>,
@@ -158,6 +215,8 @@ impl Default for StreamOptions {
             bitrate_bps: u64::from(BITRATE_MBPS) * 1_000_000,
             bitrate_mode: BitrateMode::Adaptive,
             microphone: false,
+            rate_control: RateControl::default(),
+            quality_level: 0,
             encoder_limits: None,
         }
     }
@@ -195,6 +254,8 @@ pub fn bind(audio: AudioSet) -> Result<(Listening, StreamOptions)> {
                 RateMode::Fixed => BitrateMode::Fixed,
             },
             microphone: args.microphone,
+            rate_control: args.rate_control(),
+            quality_level: args.quality_level,
             encoder_limits: None,
         },
     ))
@@ -347,7 +408,8 @@ impl Stream {
             options
                 .encoder_limits
                 .map_or(Some((width, height)), |limits| {
-                    limits.largest(width, height, frame_rate, options.bitrate_bps)
+                    let peak = options.rate_control.mode.peak(options.bitrate_bps);
+                    limits.largest(width, height, frame_rate, peak)
                 })
         });
         let identity = headset_identity(incoming.hello());
@@ -402,8 +464,8 @@ impl Stream {
             frame_rate,
             max_frame_rate: frame_rate.max(LEVEL_FRAME_RATE),
             bitrate: self.state.options.bitrate_bps,
-            rate_control: RateControl::default(),
-            quality_level: 0,
+            rate_control: self.state.options.rate_control,
+            quality_level: self.state.options.quality_level,
         }
     }
 
@@ -1091,6 +1153,51 @@ mod tests {
             .expect("frame arrives");
         assert_eq!(frame.frame_index, 0);
         assert!(!REPLACED_STOPPED.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn the_encoder_keeps_its_rate_control_without_flags() {
+        let args = Args::try_parse_from(["kestrel-session"]).expect("arguments parse");
+        assert_eq!(args.rate_control(), RateControl::default());
+        assert_eq!(args.quality_level, 0);
+        assert_eq!(
+            StreamOptions::default().rate_control,
+            RateControl::default()
+        );
+    }
+
+    #[test]
+    fn rate_control_flags_set_vbr_and_its_buffer() {
+        let args = Args::try_parse_from([
+            "kestrel-session",
+            "--rate-control",
+            "vbr",
+            "--vbr-peak",
+            "1.5",
+            "--rate-buffer",
+            "2",
+            "--quality-level",
+            "3",
+        ])
+        .expect("arguments parse");
+        assert_eq!(
+            args.rate_control(),
+            RateControl {
+                mode: RateControlMode::Vbr { peak_percent: 150 },
+                buffer_frames: 2,
+            }
+        );
+        assert_eq!(args.quality_level, 3);
+        for wrong in [
+            ["--vbr-peak", "0.9"],
+            ["--vbr-peak", "11"],
+            ["--rate-buffer", "0"],
+        ] {
+            assert!(
+                Args::try_parse_from(["kestrel-session", wrong[0], wrong[1]]).is_err(),
+                "{wrong:?}"
+            );
+        }
     }
 
     #[test]
