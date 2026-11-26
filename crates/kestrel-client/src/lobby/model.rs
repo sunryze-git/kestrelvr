@@ -717,7 +717,6 @@ impl Lobby {
         self.runtime_has_controllers
     }
 
-    /// New measurements for the in-stream menu.
     /// 10-bit video failed on this headset: it offers 8-bit only for the
     /// rest of the run.
     pub fn ten_bit_failed(&mut self) {
@@ -730,6 +729,7 @@ impl Lobby {
         }
     }
 
+    /// New measurements for the in-stream menu.
     pub fn stream_stats(&mut self, stats: StreamStats) {
         if self.stats != stats {
             self.stats = stats;

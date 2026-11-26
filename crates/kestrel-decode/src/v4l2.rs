@@ -790,6 +790,8 @@ fn fourcc_name(fourcc: u32) -> String {
     String::from_utf8_lossy(&fourcc.to_le_bytes()).into_owned()
 }
 
+/// `kestrel-client` tells dmabufs apart by inode, which a kernel that gives
+/// them all one inode would make every frame look like the first.
 fn ensure_distinct_inodes(buffers: &[ExportedBuffer]) -> Result<(), DecodeError> {
     let mut seen = HashSet::new();
     for buffer in buffers {
