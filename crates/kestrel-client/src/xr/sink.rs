@@ -469,25 +469,6 @@ impl XrSink {
         self.request_refresh_rate(rate);
     }
 
-    /// The rate for `Hello`, in millihertz: what `xrGetDisplayRefreshRateFB`
-    /// reports while the session is focused and the display runs at the
-    /// rate the client requested, or at any rate if it requested none.
-    /// `None` otherwise, since a rate read earlier can be one the runtime is
-    /// about to leave.
-    #[must_use]
-    pub fn settled_refresh_millihertz(&self) -> Option<u32> {
-        if self.session_state != xr::SessionState::FOCUSED {
-            return None;
-        }
-        let current = self.display_refresh_millihertz()?;
-        match self.requested_refresh_hz {
-            Some(requested) if !feedback::same_refresh_rate(current, to_millihertz(requested)) => {
-                None
-            }
-            _ => Some(current),
-        }
-    }
-
     /// The rates `XR_FB_display_refresh_rate` offers now, in Hz; empty
     /// without it. SteamVR lists only the rate it displays at, which
     /// changes when it switches the display to the client's own rate.
@@ -587,6 +568,23 @@ impl FrameSink for XrSink {
             fovs: [fov(left), fov(right)],
             ipd_micrometers,
         })
+    }
+
+    /// What `xrGetDisplayRefreshRateFB` reports while the session is
+    /// focused and the display runs at the rate the client requested, or at
+    /// any rate if it requested none. `None` otherwise, since a rate read
+    /// earlier can be one the runtime is about to leave.
+    fn settled_refresh_millihertz(&self) -> Option<u32> {
+        if self.session_state != xr::SessionState::FOCUSED {
+            return None;
+        }
+        let current = self.display_refresh_millihertz()?;
+        match self.requested_refresh_hz {
+            Some(requested) if !feedback::same_refresh_rate(current, to_millihertz(requested)) => {
+                None
+            }
+            _ => Some(current),
+        }
     }
 
     fn wait_frame(&mut self) -> Result<FrameTiming, SinkError> {

@@ -469,7 +469,7 @@ impl<A: StreamAudio> Connector<A> {
         config.advertised_udp_port = self.advertised_udp_port;
         config.device_name = Some(self.device_name.clone());
         config.vendor_id = Some(self.vendor_id);
-        config.display_refresh_millihertz = lobby.display_refresh_millihertz();
+        config.display_refresh_millihertz = hello_refresh_millihertz(sink, lobby);
         if let Some(views) = sink.eye_views() {
             config.eye_fovs = Some(views.fovs);
             config.ipd_micrometers = views.ipd_micrometers;
@@ -500,6 +500,13 @@ impl<A: StreamAudio> Connector<A> {
             latencies: VecDeque::new(),
         })
     }
+}
+
+/// The display rate `Hello` names: the rate `sink` reports as settled, else
+/// the rate the lobby measured.
+fn hello_refresh_millihertz(sink: &dyn FrameSink, lobby: &Lobby) -> Option<u32> {
+    sink.settled_refresh_millihertz()
+        .or_else(|| lobby.display_refresh_millihertz())
 }
 
 /// `error` and the errors that caused it, on one line.
@@ -675,14 +682,22 @@ mod tests {
 
     const TIMEOUT: Duration = Duration::from_secs(30);
 
-    /// Paces the loop like a 90 Hz display and shows nothing.
-    struct StillSink(XrClock);
+    /// Paces the loop like a 90 Hz display and shows nothing. It reports
+    /// `settled` as the display's settled rate.
+    struct StillSink {
+        clock: XrClock,
+        settled: Option<u32>,
+    }
 
     impl FrameSink for StillSink {
+        fn settled_refresh_millihertz(&self) -> Option<u32> {
+            self.settled
+        }
+
         fn wait_frame(&mut self) -> Result<FrameTiming, SinkError> {
             std::thread::sleep(Duration::from_millis(11));
             Ok(FrameTiming {
-                predicted_display_time: self.0.now(),
+                predicted_display_time: self.clock.now(),
                 predicted_display_period_ns: 11_111_111,
             })
         }
@@ -692,7 +707,7 @@ mod tests {
             _timing: &FrameTiming,
             _eyes: [Option<EyeView<'_>>; 2],
         ) -> Result<i64, SinkError> {
-            Ok(self.0.now())
+            Ok(self.clock.now())
         }
     }
 
@@ -790,7 +805,7 @@ mod tests {
                 size: EYE,
                 source: EyeBaseSource::Runtime,
             },
-            refresh_rates_millihertz: vec![90_000],
+            refresh_rates_millihertz: vec![72_000, 90_000],
             runtime_name: String::new(),
             codecs: CodecSet::H265,
             passthrough: false,
@@ -802,7 +817,10 @@ mod tests {
 
         let mut session = None;
         let mut stream = None;
-        let mut sink = StillSink(XrClock::monotonic());
+        let mut sink = StillSink {
+            clock: XrClock::monotonic(),
+            settled: Some(72_000),
+        };
         let deadline = Instant::now() + TIMEOUT;
         while !lobby.is_streaming() {
             assert!(Instant::now() < deadline, "{:?}", lobby.connection());
@@ -821,6 +839,7 @@ mod tests {
                 request.enter_code(code.parse().unwrap()).unwrap();
             }
             if let Some(incoming) = server.accept_timeout(Duration::ZERO).unwrap() {
+                assert_eq!(incoming.hello().display_refresh_millihertz, Some(72_000));
                 stream = Some(
                     incoming
                         .accept(Settings {
@@ -883,6 +902,35 @@ mod tests {
         );
         config.name = Some("test PC".into());
         Server::bind(config).unwrap()
+    }
+
+    /// Without a settled rate from the sink, `Hello` names the rate the
+    /// lobby measured from the display period.
+    #[test]
+    fn hello_names_the_measured_rate_until_the_display_settles() {
+        let dir = tempfile::tempdir().unwrap();
+        let info = HeadsetInfo {
+            eye_base: EyeBase {
+                size: EYE,
+                source: EyeBaseSource::Runtime,
+            },
+            refresh_rates_millihertz: vec![72_000, 90_000],
+            runtime_name: String::new(),
+            codecs: CodecSet::H265,
+            passthrough: false,
+        };
+        let keys = ClientKeys::open(dir.path()).unwrap();
+        let mut lobby = Lobby::new(keys, info, Settings::default(), Prefs::default());
+        lobby.display_period(13_888_889);
+        let mut sink = StillSink {
+            clock: XrClock::monotonic(),
+            settled: None,
+        };
+        let measured = lobby.display_refresh_millihertz();
+        assert!(measured.is_some_and(|rate| rate.abs_diff(72_000) < 10));
+        assert_eq!(hello_refresh_millihertz(&sink, &lobby), measured);
+        sink.settled = Some(90_000);
+        assert_eq!(hello_refresh_millihertz(&sink, &lobby), Some(90_000));
     }
 
     fn input(hand: Hand) -> ControllerInput {
