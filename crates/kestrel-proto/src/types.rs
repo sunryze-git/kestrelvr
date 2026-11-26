@@ -69,10 +69,9 @@ pub struct Fov {
     pub angle_down: f32,
 }
 
-impl FieldValue for Fov {
-    fn decode(value: &[u8]) -> Result<Self, DecodeError> {
-        let [angle_left, angle_right, angle_up, angle_down] =
-            Reader::new(&exact::<16>(value)?).f32s()?;
+impl Fov {
+    fn read(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let [angle_left, angle_right, angle_up, angle_down] = reader.f32s()?;
         Ok(Self {
             angle_left,
             angle_right,
@@ -81,13 +80,38 @@ impl FieldValue for Fov {
         })
     }
 
-    fn encode(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut Vec<u8>) {
         out.put_f32s(&[
             self.angle_left,
             self.angle_right,
             self.angle_up,
             self.angle_down,
         ]);
+    }
+}
+
+impl FieldValue for Fov {
+    fn decode(value: &[u8]) -> Result<Self, DecodeError> {
+        Self::read(&mut Reader::new(&exact::<16>(value)?))
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.write(out);
+    }
+}
+
+/// The left eye's field of view, then the right eye's.
+impl FieldValue for [Fov; 2] {
+    fn decode(value: &[u8]) -> Result<Self, DecodeError> {
+        let bytes = exact::<32>(value)?;
+        let mut reader = Reader::new(&bytes);
+        Ok([Fov::read(&mut reader)?, Fov::read(&mut reader)?])
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        for fov in self {
+            fov.write(out);
+        }
     }
 }
 
