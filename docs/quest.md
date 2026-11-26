@@ -1,6 +1,6 @@
 # Quest client
 
-The Quest 3 and Quest 3S join as Android headsets in phase 4 ([architecture.md](architecture.md) section 14). The Android client, `kestrel-client-android`, is meant to start the OpenXR session and show the lobby. It has not been run on a Quest 3 yet, and it does not stream. This document holds the plan for it: what the client shares with the Steam Frame client, what is Android-only, how it builds on NixOS, and the order of work. What the Quest 3 offers comes from [results/quest3-probe.md](results/quest3-probe.md). The design it follows is in [architecture.md](architecture.md) section 7.
+The Quest 3 and Quest 3S join as Android headsets in phase 4 ([architecture.md](architecture.md) section 14). The Android client, `kestrel-client-android`, starts the OpenXR session, shows the lobby and streams from a PC with MediaCodec decoders and AAudio. It has not been run on a Quest 3 yet. This document holds the plan for it: what the client shares with the Steam Frame client, what is Android-only, how it builds on NixOS, and the order of work. What the Quest 3 offers comes from [results/quest3-probe.md](results/quest3-probe.md). The design it follows is in [architecture.md](architecture.md) section 7.
 
 ## Shared and Android-only parts
 
@@ -14,7 +14,7 @@ All of it builds for `aarch64-linux-android` today with the `openxr` and `lobby`
 
 Android-only parts:
 
-- **`kestrel-client-android`.** A cdylib with a NativeActivity through `android-activity`. It wires the shared pieces together, as `kestrel-client-linux` does for Linux.
+- **`kestrel-client-android`.** A cdylib with a NativeActivity through `android-activity`. It runs `kestrel_client::lobby::driver` with the Android pieces, as `kestrel-client-linux` does with the Linux ones.
 - **OpenXR start-up.** On Android, `HeadsetOptions::activity` holds an `xr::AndroidActivity` built from the activity's `JavaVM` and `Activity`. `Headset::new` passes it as the `openxr` crate's `AndroidPlatformInfo` to `Entry::load` and `create_instance`, and requires `XR_KHR_android_create_instance` ([client.md](client.md#openxr)).
 - **The `mediacodec` backend in `kestrel-decode`.** It decodes into an `AImageReader` with format `PRIVATE` and usage `GPU_SAMPLED_IMAGE`, and hands out `FrameStorage::HardwareBuffer` frames ([decode.md](decode.md#mediacodec-backend)).
 - **A hardware buffer import in the renderer.** The renderer imports each buffer through `VK_ANDROID_external_memory_android_hardware_buffer` with an external format, and samples it through a YCbCr conversion built from that format, with a pipeline per format ([client.md](client.md#openxr)). The import lives in `crates/kestrel-client/src/xr/hardware_buffer.rs`, behind `cfg(target_os = "android")`. Its choices of conversion, rebuild and crop are plain functions in `external_format.rs` beside it, tested on the host.
@@ -77,16 +77,21 @@ These entries come from WiVRn's manifest and Meta's documentation. The probe APK
 - **Display rate.**
   - The runtime offers 72, 80, 90 and 120 Hz and picks the starting rate itself. In both probe runs it switched from 90 Hz to 72 Hz 25 to 27 ms after the session became focused, without a request.
   - The lobby requests the saved rate when it starts. `XrSink` requests it again once the session is focused, and again when `XrEventDataDisplayRefreshRateChangedFB` reports a rate it did not ask for ([client.md](client.md#display-rate)).
-  - Only after the switch does it read `xrGetDisplayRefreshRateFB` for Hello. `XrSink::settled_refresh_millihertz` returns the rate only while the session is focused and the display runs at the requested rate. A stale rate in Hello comes back in the PC's settings, and `Client` would request it again.
+  - Hello names the rate that `FrameSink::settled_refresh_millihertz` returns when the lobby connects. `XrSink` reads it with `xrGetDisplayRefreshRateFB` and returns it only while the session is focused and the display runs at the requested rate. Without a settled rate, Hello names the rate the lobby measured from the predicted display period. A stale rate in Hello comes back in the PC's settings, and `Client` would request it again.
+- **Hello.** The client offers `CodecSet::H265`, since the session streams H.265 only. The device name and vendor id are the runtime's system name and vendor id from `xrGetSystemProperties`. The eye size is the base above, scaled by the lobby's eye resolution, and the refresh rates are the runtime's.
 - **Decoder settings.**
+  - Each stream opens a `MediaCodecDecoder` per eye, configured for the eye size base. It follows the size in the stream when the PC sends another. Its `FrameStorage::HardwareBuffer` frames go to `XrSink` through `Client`, as dmabuf and CPU frames do on Linux, and the renderer imports them.
   - The decoder is `c2.qti.<codec>.decoder.low_latency`, or the platform's choice, with `vendor.qti-ext-dec-low-latency.enable` set to 1.
   - Neither the low-latency component nor the key changed decode latency, which stays about 4 ms at 1680x1760.
   - The client leaves out `operating-rate` and `priority`, which added about 1.4 ms.
 - **YCbCr range.** For the decoded buffers, `vkGetAndroidHardwareBufferPropertiesANDROID` suggests BT.709 narrow range, which matched the limited-range test clips. The KestrelVR encoder writes full range ([encode.md](encode.md)), so the client sets BT.709 full range itself.
 - **Fonts.** The APK ships the DejaVu fonts as assets in `assets/fonts/`, and the client passes their bytes to `lobby::Fonts::from_bytes`.
-- **Config directory.** Keys and `stream-settings.json` live in `config/` in the app's internal data directory. Android creates that directory with mode 0771, and the key store accepts only a directory no other user can write, so `ClientKeys::open` creates `config/` with mode 0700.
+- **Audio.** Each stream opens an `aaudio::Playback` on the default output for the PC's audio, with the lobby's audio buffer. The microphone thread opens an `aaudio::Capture` while the PC turns the microphone on. When `Capture::start` fails with `Error::MicrophonePermission`, the client logs it once per process and streams without the microphone until the next connection.
+- **Discovery.** The lobby browses for PCs with `mdns-sd` on every interface through `kestrel_client::discovery`, without a Wi-Fi multicast lock. Add Manually connects by address with the number pad.
+- **Config directory.** Keys, `servers.json`, `stream-settings.json` and the lobby's `lobby.json` live in `config/` in the app's internal data directory. Android creates that directory with mode 0771, and the key store accepts only a directory no other user can write, so `ClientKeys::open` creates `config/` with mode 0700.
 - **`android-activity`.** The workspace uses 0.6.1, which `winit` already brings in. ALVR pins `=0.6.0` because 0.6.1 froze with one of its dependencies ([research.md](research.md#rust-tooling)). If the Quest client freezes, pinning `=0.6.0` is compatible with `winit`'s requirement of 0.6.0.
 - **Event polling.** The NativeActivity glue in `android-activity` holds the activity's lifecycle callbacks until `android_main` polls for events (`set_activity_state` in `native_activity/glue.rs`), so the frame loop polls them each frame. While the session is not running, the client polls them through `XrSink::wait_frame_with` in place of the sink's 50 ms sleep.
+- **Lifecycle.** Pausing the activity changes nothing in the client. The runtime moves the OpenXR session out of focus, and a stream stays connected. When the runtime ends the session or the activity is destroyed, the driver drops the connection, which sends the PC a normal close, stops the audio threads and returns from `android_main`.
 
 ## Order of work
 
@@ -102,16 +107,17 @@ Each step is its own pull request. Each keeps the default build, clippy and test
 3. **Android platform info through `Headset::new`.** This changes nothing on Linux.
 4. **`kestrel-client-android` and `cargo xtask android-build`.**
    - The APK reaches a focused session and shows the lobby's empty state.
-   - The lobby does not search for PCs. A connection started from Add manually fails with "This version of the Quest app cannot stream yet."
+   - The lobby runs without discovery or streaming, which steps 6 and 11 add.
    - The eye size base and display rate behave as above.
    - On the host, the crate's contents are behind `cfg(target_os = "android")`, so `cargo clippy --workspace` still passes.
 5. **The `mediacodec` backend.**
    - It follows the `Decoder` contract of [decode.md](decode.md).
    - Its state machine is tested against a fake codec with plain `cargo test`, as the `v4l2` backend's is.
 6. **First streamed picture.**
-   - First against `kestrel-test-server --size 1680x1760 --refresh 90 --pair`, which pairs the headset on its first connection.
+   - First against `kestrel-test-server --size 1680x1760 --refresh 90 --pair`, which pairs the headset on its first connection ([First stream](#first-stream)).
    - Then against `kestrel-session` with `hello_xr`, connecting by address and pairing with `kestrel pair`.
-   - Hello carries the eye base size, the runtime's rates, the current display rate and `CodecSet::H265`.
+   - Hello carries the fields that [Client behaviour on the Quest](#client-behaviour-on-the-quest) lists.
+   - `kestrel-client-android` runs `lobby::driver` with a `MediaCodecDecoder` factory. Its hardware buffer frames reach the renderer's import through `Client` and `XrSink`.
 7. **Hardware buffer import.**
    - The renderer builds its YCbCr conversion, sampler and pipeline from the buffer's external format, and builds new ones if it changes. The old ones go after the GPU has finished with them.
    - Imports are cached per buffer, as dmabufs are.
@@ -120,15 +126,34 @@ Each step is its own pull request. Each keeps the default build, clippy and test
    - `XrSink` sends each eye's field of view from `xrLocateViews` in Hello field 11 and the IPD in micrometers in field 12 ([client.md](client.md#eye-views)). The Steam Frame client sends them too.
    - The session's HMD uses them, and without them falls back to a 100° field of view and 63 mm ([session.md](session.md#views)).
    - An IPD change during a session, such as from the Quest 3's IPD wheel, takes effect only in the next session ([session.md](session.md#not-done)).
-9. **Controllers and haptics.** These already work through `/interaction_profiles/oculus/touch_controller`. The step checks them in a stream.
+9. **Controllers and haptics.** The controllers use `/interaction_profiles/oculus/touch_controller`. During a stream, the driver samples `XrPoses` once per frame and passes the records to `Client` as its `PoseSource`, as on Linux. The PC's haptics go to `XrPoses::haptics`.
 10. **Audio and microphone through AAudio.**
     - The `aaudio` feature of `kestrel-audio` holds `Playback` and `Capture` on AAudio ([audio.md](audio.md#aaudio)).
     - Their delay arithmetic and stereo conversion are tested on the host with plain `cargo test`.
-    - `kestrel-client-android` asks for `RECORD_AUDIO` at run time and plays and records through them. The streams are not tested on a headset.
+    - `kestrel-client-android` plays the PC's audio through `Playback` and records the microphone through `Capture` while the PC turns it on ([Client behaviour on the Quest](#client-behaviour-on-the-quest)).
+    - Still to do: asking for `RECORD_AUDIO` at run time. Until then the client streams without the microphone unless the permission was granted in the headset's settings.
 11. **The lobby on the Quest.**
-    - The lobby driver is in `kestrel-client` as `lobby::driver`. The headset with its panel source, the audio backend, fonts, config directory and a function that polls the platform's events are parameters. `kestrel-client-android` does not use it yet.
+    - The lobby driver is in `kestrel-client` as `lobby::driver`. The headset with its panel source, the audio backend, fonts, config directory and a function that polls the platform's events are parameters. `kestrel-client-android` runs it.
     - Text entry goes through an in-headset keyboard, since NativeActivity has no input method.
     - Discovery uses `mdns-sd`, which found a PC on the Quest 3 without a Wi-Fi multicast lock.
+
+## First stream
+
+The first test streams from `kestrel-test-server` on the PC, which needs a GPU with Vulkan Video H.265 encode:
+
+```sh
+nix develop --command cargo run --release -p kestrel-test-server -- \
+  --size 1680x1760 --refresh 90 --pair
+```
+
+It listens on TCP port 9870 on every interface and binds a free UDP port. With a firewall on the PC, add `--udp-port 9870` and open TCP and UDP port 9870. The test server does not advertise over mDNS, so the PC does not appear in the lobby's list.
+
+1. Install the APK and start KestrelVR in the headset, with `adb logcat -s kestrelvr` running.
+2. On the PCs page, choose Add Manually. Enter the PC's IPv4 address and port 9870, since an empty port is 9770, and choose Connect.
+3. The headset is not paired yet, so the lobby shows a six-digit code. Type it into the test server's terminal and press Enter.
+4. The headset shows the stream: content that scrolls and moves with the head, tinted warm in the left eye and cool in the right. The test server logs the frames, keyframes and poses of each session when it ends.
+
+Later connections need no code, since the headset keeps the PC's key in `servers.json`. The test server does not answer settings requests, so settings changed during its stream stay as they were.
 
 ## PC-side gaps
 
@@ -143,6 +168,9 @@ Each step is its own pull request. Each keeps the default build, clippy and test
 
 ## Not tested
 
+- Streaming from the APK: a picture from `kestrel-test-server` or `kestrel-session`, the controllers and haptics, audio playback and its delay reports, and the microphone.
+- The lobby's discovery in the APK. The probe's `mdns-sd` browser found a PC, and the client uses the same crate.
+- A stream while the activity is paused, and the close the PC receives when the activity is destroyed.
 - How MediaCodec decodes the server's reference-recovery frames.
 - Discovery while the app is in the background.
 - Whether the runtime honours a refresh rate request made before the session runs.

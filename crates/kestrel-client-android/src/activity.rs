@@ -3,22 +3,10 @@
 //! `android_main` polls for events (`set_activity_state` in
 //! `native_activity/glue.rs`), so the frame loop polls them every frame.
 
-use std::fmt;
+use std::ops::ControlFlow;
 use std::time::Duration;
 
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
-
-/// The activity was destroyed, and `android_main` should return.
-#[derive(Debug)]
-pub struct Destroyed;
-
-impl fmt::Display for Destroyed {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the activity was destroyed")
-    }
-}
-
-impl std::error::Error for Destroyed {}
 
 /// The app's activity, as `android_main` was given it.
 #[derive(Debug)]
@@ -36,12 +24,9 @@ impl<'a> Activity<'a> {
     }
 
     /// Handles the events that arrive within `timeout`, and returns once
-    /// one arrives or `timeout` passes.
-    ///
-    /// # Errors
-    ///
-    /// Fails once the activity is destroyed.
-    pub fn poll(&self, timeout: Duration) -> Result<(), Destroyed> {
+    /// one arrives or `timeout` passes. Breaks once the activity is
+    /// destroyed.
+    pub fn poll(&self, timeout: Duration) -> ControlFlow<()> {
         let mut destroyed = false;
         let mut input = false;
         self.app.poll_events(Some(timeout), |event| {
@@ -63,9 +48,9 @@ impl<'a> Activity<'a> {
         }
         if destroyed {
             tracing::info!("activity destroyed");
-            return Err(Destroyed);
+            return ControlFlow::Break(());
         }
-        Ok(())
+        ControlFlow::Continue(())
     }
 
     /// Reads and returns the pending key and touch events unhandled, so the
