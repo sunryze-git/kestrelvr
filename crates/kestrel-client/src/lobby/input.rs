@@ -1,28 +1,45 @@
 //! Controller input for the lobby: where the aim rays meet the panel,
-//! which hand owns the pointer, and the egui events, scrolling and menu
-//! presses that follow.
+//! which hand owns the pointer, and the egui events, scrolling, menu
+//! presses and moves of the panel that follow.
 
+use std::f32::consts::FRAC_PI_4;
+use std::ops::RangeInclusive;
 use std::time::Duration;
 
 use egui::{Event, Modifiers, PointerButton, Pos2, Vec2};
 use kestrel_proto::input::{Buttons, InputRecord};
 use kestrel_proto::{Hand, Pose, PoseFlags};
 
-/// A trigger presses the pointer above this value and releases it below
-/// [`TRIGGER_RELEASE`], so a trigger resting near one value does not click
-/// repeatedly.
-const TRIGGER_PRESS: f32 = 0.7;
-const TRIGGER_RELEASE: f32 = 0.3;
+/// A trigger or grip presses above this value and releases below
+/// [`RELEASE`], so one resting near a value does not press repeatedly.
+const PRESS: f32 = 0.7;
+const RELEASE: f32 = 0.3;
 /// Trigger value below which the pointer counts as aimed. The controller
 /// starts to tilt as the trigger travels, so a press lands where the pointer
 /// was when the pull began.
 const TRIGGER_AIMED: f32 = 0.1;
 
-/// Thumbstick deflection below this does not scroll.
+/// Thumbstick deflection below this does not scroll or move the panel.
 const SCROLL_DEAD_ZONE: f32 = 0.25;
 
 /// Points the content moves per second with the thumbstick pushed fully.
 const SCROLL_SPEED: f32 = 1400.0;
+
+/// Metres per second a held panel moves along the ray with the thumbstick
+/// pushed fully.
+const PUSH_SPEED: f32 = 1.0;
+
+/// How near and far along the ray the thumbstick moves a held panel, in
+/// metres.
+const HOLD_DISTANCE_M: RangeInclusive<f32> = 0.5..=4.0;
+
+/// The most a moved panel tilts up or down to face the head.
+const MAX_PITCH: f32 = FRAC_PI_4;
+
+/// Rounds of turning a held panel to the head and moving its centre to
+/// keep the held point on the ray. Each round shrinks the error by about
+/// the held point's distance from the centre over the head's.
+const FACING_ROUNDS: usize = 8;
 
 /// Rays closer to parallel with the quad than this miss it.
 const MIN_APPROACH: f32 = 1e-4;
@@ -46,30 +63,6 @@ pub struct QuadPlacement {
 }
 
 impl QuadPlacement {
-    /// A quad `distance` metres ahead of `head` at its height, upright and
-    /// turned to face it. Only the head's heading counts, so a tilted head
-    /// does not tilt the quad.
-    #[must_use]
-    pub fn facing(head: &Pose, distance: f32, size_m: [f32; 2], size_points: Vec2) -> Self {
-        let ahead = rotate(head.orientation, [0.0, 0.0, -1.0]);
-        let length = ahead[0].hypot(ahead[2]);
-        let (x, z) = if length > MIN_APPROACH {
-            (ahead[0] / length, ahead[2] / length)
-        } else {
-            (0.0, -1.0)
-        };
-        // The turn about Y that takes the quad's +Z to the way back to the head.
-        let half_yaw = (-x).atan2(-z) / 2.0;
-        Self {
-            pose: Pose {
-                orientation: [0.0, half_yaw.sin(), 0.0, half_yaw.cos()],
-                position: add(head.position, [x * distance, 0.0, z * distance]),
-            },
-            size_m,
-            size_points,
-        }
-    }
-
     /// Where a ray along -Z of `aim`, the direction of an OpenXR aim pose,
     /// meets the plane of the quad's front face, in points, and how far
     /// along the ray that is in metres. `None` if it starts behind the quad
@@ -86,14 +79,27 @@ impl QuadPlacement {
         let distance = -origin[2] / direction[2];
         let x = origin[0] + distance * direction[0];
         let y = origin[1] + distance * direction[1];
+        Some((self.point(x, y), distance))
+    }
+
+    /// The point in points at `x` metres right and `y` metres up of the
+    /// quad's centre.
+    fn point(&self, x: f32, y: f32) -> Pos2 {
         let [width, height] = self.size_m;
-        Some((
-            Pos2::new(
-                (x / width + 0.5) * self.size_points.x,
-                (0.5 - y / height) * self.size_points.y,
-            ),
-            distance,
-        ))
+        Pos2::new(
+            (x / width + 0.5) * self.size_points.x,
+            (0.5 - y / height) * self.size_points.y,
+        )
+    }
+
+    /// How far `point`, in points, is right of and above the quad's centre,
+    /// in metres.
+    fn metres(&self, point: Pos2) -> [f32; 2] {
+        let [width, height] = self.size_m;
+        [
+            (point.x / self.size_points.x - 0.5) * width,
+            (0.5 - point.y / self.size_points.y) * height,
+        ]
     }
 
     /// The aim pose of a ray that starts `distance` metres in front of the
@@ -102,13 +108,8 @@ impl QuadPlacement {
     #[must_use]
     pub fn ray_between(&self, from: Pos2, distance: f32, to: Pos2) -> Pose {
         let on_quad = |point: Pos2, z: f32| {
-            let [width, height] = self.size_m;
-            let local = [
-                (point.x / self.size_points.x - 0.5) * width,
-                (0.5 - point.y / self.size_points.y) * height,
-                z,
-            ];
-            add(rotate(self.pose.orientation, local), self.pose.position)
+            let [x, y] = self.metres(point);
+            add(rotate(self.pose.orientation, [x, y, z]), self.pose.position)
         };
         let start = on_quad(from, distance);
         let end = on_quad(to, 0.0);
@@ -131,6 +132,8 @@ pub struct HandInput {
     pub aim: Option<Pose>,
     /// 0 to 1.
     pub trigger: f32,
+    /// The grip, 0 to 1.
+    pub squeeze: f32,
     /// x and y, each -1 to 1, with +y pushed away.
     pub thumbstick: [f32; 2],
     pub menu: bool,
@@ -161,6 +164,7 @@ impl ControllerState {
                 InputRecord::ControllerInput(input) => {
                     let hand = &mut state.hands[input.hand as usize];
                     hand.trigger = input.trigger;
+                    hand.squeeze = input.squeeze;
                     hand.thumbstick = input.thumbstick;
                     hand.menu = input.buttons.contains(Buttons::MENU_CLICK);
                 }
@@ -185,21 +189,40 @@ pub struct Routed {
     /// The aim ray of the hand that owns the pointer: where it starts and
     /// how far it reaches.
     pub ray: Option<(Pose, f32)>,
+    /// The owner's grip holds the quad.
+    pub grabbed: bool,
+}
+
+/// A quad held with the grip.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Grab {
+    /// Where the ray met the quad, in metres right of and above its centre.
+    offset: [f32; 2],
+    /// How far along the ray that point stays, in metres.
+    distance: f32,
 }
 
 /// Turns controller input into pointer events on the quad. The hand that
-/// last pulled its trigger owns the pointer; the right hand does at first.
+/// last pulled its trigger or grip owns the pointer; the right hand does
+/// at first. The owner's grip, pulled while its ray is on the quad and its
+/// trigger is up, holds the quad, which then follows the ray.
 #[derive(Debug)]
 pub struct PointerRouter {
     owner: Hand,
     /// Per hand, whether its trigger is held past the press threshold.
     held: [bool; 2],
+    /// Per hand, whether its grip is held past the press threshold.
+    gripped: [bool; 2],
     /// Whether egui holds the primary button down.
     pressed: bool,
     position: Option<Pos2>,
     /// Where the pointer was the last time the owner's trigger was at rest.
     aimed: Option<Pos2>,
     menu_held: bool,
+    grab: Option<Grab>,
+    /// The owner's trigger was held when a grab ended, and presses again
+    /// only after it is let go.
+    trigger_waits: bool,
 }
 
 impl Default for PointerRouter {
@@ -207,10 +230,13 @@ impl Default for PointerRouter {
         Self {
             owner: Hand::Right,
             held: [false; 2],
+            gripped: [false; 2],
             pressed: false,
             position: None,
             aimed: None,
             menu_held: false,
+            grab: None,
+            trigger_waits: false,
         }
     }
 }
@@ -222,11 +248,18 @@ impl PointerRouter {
         self.owner
     }
 
+    /// Lets go of a held quad, as when it is hidden.
+    pub fn drop_grab(&mut self) {
+        if self.grab.take().is_some() {
+            self.trigger_waits = self.held[self.owner as usize];
+        }
+    }
+
     /// Routes one frame of `input`, `elapsed` after the previous one, to
-    /// the quad at `quad`.
+    /// the quad at `quad`, and moves the quad while it is held.
     pub fn update(
         &mut self,
-        quad: &QuadPlacement,
+        quad: &mut QuadPlacement,
         input: &ControllerState,
         elapsed: Duration,
     ) -> Routed {
@@ -235,43 +268,53 @@ impl PointerRouter {
         routed.menu_pressed = menu && !self.menu_held;
         self.menu_held = menu;
 
-        for hand in [Hand::Left, Hand::Right] {
-            let trigger = input.hands[hand as usize].trigger;
-            let held = &mut self.held[hand as usize];
-            let was_held = *held;
-            *held = if was_held {
-                trigger > TRIGGER_RELEASE
-            } else {
-                trigger >= TRIGGER_PRESS
-            };
-            if *held && !was_held && hand != self.owner {
-                if self.pressed
-                    && let Some(position) = self.position
-                {
-                    routed.events.push(button(position, false));
-                    self.pressed = false;
-                }
-                self.owner = hand;
-                self.aimed = None;
-            }
+        let grip_pulled = self.follow_pulls(input, &mut routed);
+        let index = self.owner as usize;
+        if !self.gripped[index] {
+            self.drop_grab();
+        }
+        if !self.held[index] {
+            self.trigger_waits = false;
         }
 
-        let owner = &input.hands[self.owner as usize];
-        let hit = owner.aim.and_then(|aim| {
-            quad.hit(&aim)
-                .map(|(point, distance)| (aim, point, distance))
-        });
+        let owner = &input.hands[index];
+        let on_quad = owner
+            .aim
+            .and_then(|aim| quad.hit(&aim).filter(|(point, _)| quad.contains(*point)));
+        if grip_pulled[index]
+            && self.grab.is_none()
+            && !self.held[index]
+            && !self.pressed
+            && let Some((point, distance)) = on_quad
+        {
+            self.grab = Some(Grab {
+                offset: quad.metres(point),
+                distance,
+            });
+            if self.position.take().is_some() {
+                routed.events.push(Event::PointerGone);
+            }
+            self.aimed = None;
+        }
+        if let Some(grab) = &mut self.grab {
+            routed.grabbed = true;
+            if let Some(aim) = owner.aim {
+                grab.distance = (grab.distance + push(owner.thumbstick[1], elapsed))
+                    .clamp(*HOLD_DISTANCE_M.start(), *HOLD_DISTANCE_M.end());
+                let head = input.head.map(|head| head.position);
+                quad.pose = carry(grab, &aim, head, quad.pose.orientation);
+                routed.ray = Some((aim, grab.distance));
+                routed.pointer = Some(quad.point(grab.offset[0], grab.offset[1]));
+            }
+            return routed;
+        }
+
         routed.ray = owner.aim.map(|aim| {
-            let reach = hit
-                .filter(|(_, point, _)| quad.contains(*point))
-                .map_or(RAY_REACH_M, |(_, _, distance)| distance);
+            let reach = on_quad.map_or(RAY_REACH_M, |(_, distance)| distance);
             (aim, reach)
         });
         routed.scroll = scroll(owner.thumbstick[1], elapsed);
-        let position = hit
-            .map(|(_, point, _)| point)
-            .filter(|point| quad.contains(*point));
-        let Some(position) = position else {
+        let Some((position, _)) = on_quad else {
             if let Some(last) = self.position.take() {
                 if self.pressed {
                     routed.events.push(button(last, false));
@@ -283,7 +326,7 @@ impl PointerRouter {
             return routed;
         };
         routed.pointer = Some(position);
-        let pressed = self.held[self.owner as usize];
+        let pressed = self.held[index] && !self.trigger_waits;
         // Pulling a trigger tilts the controller by a degree or two, which
         // moves the pointer further than egui lets a click move. While the
         // trigger is held, egui keeps the pointer where the press began, so
@@ -315,16 +358,143 @@ impl PointerRouter {
         }
         routed
     }
+
+    /// Updates which triggers and grips are held and hands the pointer to
+    /// a hand that pulled either, unless the quad is held. Returns, per
+    /// hand, whether its grip went down.
+    fn follow_pulls(&mut self, input: &ControllerState, routed: &mut Routed) -> [bool; 2] {
+        let mut grip_pulled = [false; 2];
+        for hand in [Hand::Left, Hand::Right] {
+            let index = hand as usize;
+            let trigger_pulled = press(&mut self.held[index], input.hands[index].trigger);
+            grip_pulled[index] = press(&mut self.gripped[index], input.hands[index].squeeze);
+            if (trigger_pulled || grip_pulled[index]) && hand != self.owner && self.grab.is_none() {
+                if self.pressed
+                    && let Some(position) = self.position
+                {
+                    routed.events.push(button(position, false));
+                    self.pressed = false;
+                }
+                self.owner = hand;
+                self.aimed = None;
+                self.trigger_waits = false;
+            }
+        }
+        grip_pulled
+    }
+}
+
+/// Updates `held` for a trigger or grip at `value` and returns whether it
+/// went down.
+fn press(held: &mut bool, value: f32) -> bool {
+    let was_held = *held;
+    *held = if was_held {
+        value > RELEASE
+    } else {
+        value >= PRESS
+    };
+    *held && !was_held
+}
+
+/// Where a quad held at `grab` goes for the ray `aim`: the held point
+/// stays `grab.distance` along the ray, and the quad turns to face `head`.
+/// Without a head it keeps `orientation`.
+fn carry(grab: &Grab, aim: &Pose, head: Option<Vec3>, orientation: Quat) -> Pose {
+    let along = rotate(aim.orientation, [0.0, 0.0, -1.0]);
+    let target = add(aim.position, along.map(|c| c * grab.distance));
+    let offset = [grab.offset[0], grab.offset[1], 0.0];
+    let mut pose = Pose {
+        orientation,
+        position: sub(target, rotate(orientation, offset)),
+    };
+    if let Some(head) = head {
+        let mut from = target;
+        for _ in 0..FACING_ROUNDS {
+            pose.orientation = facing(sub(head, from), pose.orientation);
+            pose.position = sub(target, rotate(pose.orientation, offset));
+            from = pose.position;
+        }
+    }
+    pose
+}
+
+/// The rotation that turns a quad's +Z towards `direction`, about Y and
+/// then up or down by at most [`MAX_PITCH`], or `fallback` if `direction`
+/// has no length.
+fn facing(direction: Vec3, fallback: Quat) -> Quat {
+    let level = direction[0].hypot(direction[2]);
+    if level.hypot(direction[1]) < MIN_APPROACH {
+        return fallback;
+    }
+    let yaw = direction[0].atan2(direction[2]);
+    let pitch = direction[1].atan2(level).clamp(-MAX_PITCH, MAX_PITCH);
+    let (yaw_sin, yaw_cos) = (yaw / 2.0).sin_cos();
+    let (pitch_sin, pitch_cos) = (-pitch / 2.0).sin_cos();
+    multiply(
+        [0.0, yaw_sin, 0.0, yaw_cos],
+        [pitch_sin, 0.0, 0.0, pitch_cos],
+    )
+}
+
+/// The head's position, turned only by its heading: the turn about Y that
+/// points -Z where the head looks.
+fn heading(head: &Pose) -> Pose {
+    let ahead = rotate(head.orientation, [0.0, 0.0, -1.0]);
+    let yaw = if ahead[0].hypot(ahead[2]) > MIN_APPROACH {
+        (-ahead[0]).atan2(-ahead[2])
+    } else {
+        0.0
+    };
+    let (sin, cos) = (yaw / 2.0).sin_cos();
+    Pose {
+        orientation: [0.0, sin, 0.0, cos],
+        position: head.position,
+    }
+}
+
+/// The pose `relative` gives in the frame of `head`'s heading.
+#[must_use]
+pub fn place_by_heading(head: &Pose, relative: &Pose) -> Pose {
+    let heading = heading(head);
+    Pose {
+        orientation: multiply(heading.orientation, relative.orientation),
+        position: add(
+            heading.position,
+            rotate(heading.orientation, relative.position),
+        ),
+    }
+}
+
+/// `pose` in the frame of `head`'s heading, as [`place_by_heading`] takes
+/// it.
+#[must_use]
+pub fn relative_to_heading(head: &Pose, pose: &Pose) -> Pose {
+    let heading = heading(head);
+    let inverse = conjugate(heading.orientation);
+    Pose {
+        orientation: multiply(inverse, pose.orientation),
+        position: rotate(inverse, sub(pose.position, heading.position)),
+    }
+}
+
+/// How far a thumbstick at `y` is pushed past the dead zone, -1 to 1.
+fn deflection(y: f32) -> f32 {
+    if y.abs() < SCROLL_DEAD_ZONE {
+        return 0.0;
+    }
+    y.signum() * (y.abs() - SCROLL_DEAD_ZONE) / (1.0 - SCROLL_DEAD_ZONE)
 }
 
 /// Points to scroll for a thumbstick at `y` held for `elapsed`. Pulling the
 /// stick back moves down the page.
 fn scroll(y: f32, elapsed: Duration) -> f32 {
-    if y.abs() < SCROLL_DEAD_ZONE {
-        return 0.0;
-    }
-    let strength = (y.abs() - SCROLL_DEAD_ZONE) / (1.0 - SCROLL_DEAD_ZONE);
-    -y.signum() * strength * SCROLL_SPEED * elapsed.as_secs_f32().min(0.1)
+    -deflection(y) * SCROLL_SPEED * elapsed.as_secs_f32().min(0.1)
+}
+
+/// Metres a held quad moves away along the ray for a thumbstick at `y`
+/// held for `elapsed`. Pushing the stick away moves it away.
+fn push(y: f32, elapsed: Duration) -> f32 {
+    deflection(y) * PUSH_SPEED * elapsed.as_secs_f32().min(0.1)
 }
 
 fn button(pos: Pos2, pressed: bool) -> Event {
@@ -394,6 +564,18 @@ fn normalize(v: Vec3) -> Vec3 {
 
 fn conjugate([x, y, z, w]: Quat) -> Quat {
     [-x, -y, -z, w]
+}
+
+/// The rotation `b` then `a`.
+fn multiply(a: Quat, b: Quat) -> Quat {
+    let [ax, ay, az, aw] = a;
+    let [bx, by, bz, bw] = b;
+    [
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ]
 }
 
 /// Rotates `v` by the unit quaternion `q`.
@@ -552,31 +734,29 @@ mod tests {
         }
     }
 
-    fn multiply(a: Quat, b: Quat) -> Quat {
-        let [ax, ay, az, aw] = a;
-        let [bx, by, bz, bw] = b;
-        [
-            aw * bx + ax * bw + ay * bz - az * by,
-            aw * by - ax * bz + ay * bw + az * bx,
-            aw * bz + ax * by - ay * bx + az * bw,
-            aw * bw - ax * bx - ay * by - az * bz,
-        ]
+    /// A head turned by `yaw` and pitched down a little, at 1.6 m.
+    fn head_turned(yaw: f32) -> Pose {
+        let (sin, cos) = (yaw / 2.0).sin_cos();
+        let pitch = [-0.2_f32.sin(), 0.0, 0.0, 0.2_f32.cos()];
+        Pose {
+            orientation: multiply([0.0, sin, 0.0, cos], pitch),
+            position: [0.3, 1.6, -0.2],
+        }
     }
 
     #[test]
-    fn faces_the_head_whichever_way_it_turns() {
-        let size_points = Vec2::new(640.0, 320.0);
+    fn placed_ahead_by_heading_it_faces_the_head_whichever_way_it_turns() {
+        let ahead = Pose {
+            orientation: IDENTITY,
+            position: [0.0, 0.0, -1.2],
+        };
         for yaw in [0.0_f32, 1.0, -2.5, 3.1] {
-            let (sin, cos) = (yaw / 2.0).sin_cos();
-            // Turned by `yaw` and pitched down a little.
-            let pitch = [-0.2_f32.sin(), 0.0, 0.0, 0.2_f32.cos()];
-            let head = Pose {
-                orientation: multiply([0.0, sin, 0.0, cos], pitch),
-                position: [0.3, 1.6, -0.2],
-            };
-            let quad = QuadPlacement::facing(&head, 1.2, [1.0, 0.5], size_points);
+            let head = head_turned(yaw);
+            let mut quad = quad();
+            quad.pose = place_by_heading(&head, &ahead);
             assert!((quad.pose.position[1] - 1.6).abs() < 1e-5);
             // A level ray from the head along its heading hits the centre.
+            let (sin, cos) = (yaw / 2.0).sin_cos();
             let level = Pose {
                 orientation: [0.0, sin, 0.0, cos],
                 position: head.position,
@@ -586,6 +766,28 @@ mod tests {
                 Pos2::new(320.0, 160.0),
             );
         }
+    }
+
+    #[test]
+    fn a_pose_relative_to_the_heading_turns_with_it() {
+        let pose = Pose {
+            orientation: facing([0.3, 0.4, 1.0], IDENTITY),
+            position: [0.5, 1.2, -1.0],
+        };
+        let relative = relative_to_heading(&head_turned(0.4), &pose);
+        // The same head gives the pose back.
+        let back = place_by_heading(&head_turned(0.4), &relative);
+        assert!(length_of(sub(back.position, pose.position)) < 1e-5);
+        // Turned by another 1.2 radians, the pose turns with the head about
+        // its position.
+        let turned = place_by_heading(&head_turned(1.6), &relative);
+        let spin = [0.0, 0.6_f32.sin(), 0.0, 0.6_f32.cos()];
+        let head = head_turned(0.0).position;
+        let expected = add(head, rotate(spin, sub(pose.position, head)));
+        assert!(length_of(sub(turned.position, expected)) < 1e-5);
+        let normal = rotate(turned.orientation, [0.0, 0.0, 1.0]);
+        let expected = rotate(spin, rotate(pose.orientation, [0.0, 0.0, 1.0]));
+        assert!(dot(normal, expected) > 0.99999);
     }
 
     fn hands(right: HandInput, left: HandInput) -> ControllerState {
@@ -615,12 +817,12 @@ mod tests {
 
     #[test]
     fn the_trigger_clicks_once_with_hysteresis() {
-        let quad = quad();
+        let mut quad = quad();
         let mut pointer = PointerRouter::default();
         let mut events = Vec::new();
         for trigger in [0.0, 0.69, 0.75, 0.5, 0.31, 0.29, 0.5] {
             let routed = pointer.update(
-                &quad,
+                &mut quad,
                 &hands(pointing(trigger), HandInput::default()),
                 FRAME,
             );
@@ -633,29 +835,33 @@ mod tests {
 
     #[test]
     fn leaving_the_quad_releases_and_clears_the_pointer() {
-        let quad = quad();
+        let mut quad = quad();
         let mut pointer = PointerRouter::default();
         let off = HandInput {
             aim: Some(aim([2.0, 1.5, 0.0], IDENTITY)),
             trigger: 1.0,
             ..HandInput::default()
         };
-        pointer.update(&quad, &hands(pointing(1.0), HandInput::default()), FRAME);
-        let routed = pointer.update(&quad, &hands(off, HandInput::default()), FRAME);
+        pointer.update(
+            &mut quad,
+            &hands(pointing(1.0), HandInput::default()),
+            FRAME,
+        );
+        let routed = pointer.update(&mut quad, &hands(off, HandInput::default()), FRAME);
         assert_eq!(routed.pointer, None);
         assert!(matches!(
             routed.events[0],
             Event::PointerButton { pressed: false, .. }
         ));
         assert!(matches!(routed.events[1], Event::PointerGone));
-        let routed = pointer.update(&quad, &ControllerState::default(), FRAME);
+        let routed = pointer.update(&mut quad, &ControllerState::default(), FRAME);
         assert_eq!(routed.events, []);
         assert_eq!(routed.ray, None);
     }
 
     #[test]
     fn the_hand_that_last_pulled_its_trigger_owns_the_pointer() {
-        let quad = quad();
+        let mut quad = quad();
         let mut pointer = PointerRouter::default();
         // The left hand points at the top left quarter, the right at the
         // centre.
@@ -664,21 +870,21 @@ mod tests {
             trigger,
             ..HandInput::default()
         };
-        let routed = pointer.update(&quad, &hands(pointing(0.0), left(0.0)), FRAME);
+        let routed = pointer.update(&mut quad, &hands(pointing(0.0), left(0.0)), FRAME);
         assert_near(
             routed.pointer.expect("on the quad"),
             Pos2::new(320.0, 160.0),
         );
         assert_eq!(pointer.owner(), Hand::Right);
 
-        let routed = pointer.update(&quad, &hands(pointing(0.0), left(1.0)), FRAME);
+        let routed = pointer.update(&mut quad, &hands(pointing(0.0), left(1.0)), FRAME);
         assert_eq!(pointer.owner(), Hand::Left);
         assert_near(routed.pointer.expect("on the quad"), Pos2::new(160.0, 80.0));
         assert_eq!(buttons(&routed.events), [true]);
 
         // The right trigger takes the pointer back. The left hand's press
         // is released first, where it was.
-        let routed = pointer.update(&quad, &hands(pointing(1.0), left(1.0)), FRAME);
+        let routed = pointer.update(&mut quad, &hands(pointing(1.0), left(1.0)), FRAME);
         assert_eq!(pointer.owner(), Hand::Right);
         assert_eq!(buttons(&routed.events), [false, true]);
         match routed.events[0] {
@@ -689,7 +895,7 @@ mod tests {
 
     #[test]
     fn the_owners_thumbstick_scrolls_and_the_left_menu_button_presses_once() {
-        let quad = quad();
+        let mut quad = quad();
         let mut pointer = PointerRouter::default();
         let mut right = pointing(0.0);
         right.thumbstick = [0.0, -1.0];
@@ -698,29 +904,33 @@ mod tests {
             menu: true,
             ..HandInput::default()
         };
-        let routed = pointer.update(&quad, &hands(right, left), Duration::from_millis(10));
+        let routed = pointer.update(&mut quad, &hands(right, left), Duration::from_millis(10));
         assert!((routed.scroll - 14.0).abs() < 1e-3, "{}", routed.scroll);
         assert!(routed.menu_pressed);
-        let routed = pointer.update(&quad, &hands(right, left), FRAME);
+        let routed = pointer.update(&mut quad, &hands(right, left), FRAME);
         assert!(!routed.menu_pressed);
         right.thumbstick = [0.0, 0.2];
         left.menu = false;
-        let routed = pointer.update(&quad, &hands(right, left), FRAME);
+        let routed = pointer.update(&mut quad, &hands(right, left), FRAME);
         assert!(routed.scroll.abs() < f32::EPSILON);
     }
 
     #[test]
     fn the_ray_ends_on_the_panel_or_reaches_a_little_way() {
-        let quad = quad();
+        let mut quad = quad();
         let mut pointer = PointerRouter::default();
-        let routed = pointer.update(&quad, &hands(pointing(0.0), HandInput::default()), FRAME);
+        let routed = pointer.update(
+            &mut quad,
+            &hands(pointing(0.0), HandInput::default()),
+            FRAME,
+        );
         let (_, reach) = routed.ray.expect("a ray");
         assert!((reach - 1.0).abs() < 1e-5);
         let away = HandInput {
             aim: Some(aim([0.0, 1.5, 0.0], [0.0, 1.0, 0.0, 0.0])),
             ..HandInput::default()
         };
-        let routed = pointer.update(&quad, &hands(away, HandInput::default()), FRAME);
+        let routed = pointer.update(&mut quad, &hands(away, HandInput::default()), FRAME);
         assert_eq!(routed.ray.map(|(_, reach)| reach), Some(RAY_REACH_M));
     }
 
@@ -775,7 +985,7 @@ mod tests {
                 hand: Hand::Left,
                 buttons: Buttons::MENU_CLICK,
                 trigger: 0.4,
-                squeeze: 0.0,
+                squeeze: 0.6,
                 thumbstick: [0.0, 0.5],
             }),
         ];
@@ -784,6 +994,170 @@ mod tests {
         assert_eq!(state.hands[0].aim, None);
         assert!(state.hands[0].menu);
         assert!((state.hands[0].trigger - 0.4).abs() < f32::EPSILON);
+        assert!((state.hands[0].squeeze - 0.6).abs() < f32::EPSILON);
         assert_eq!(state.hands[1].aim, Some(pose));
+    }
+
+    /// The right hand pointing from `position` along `direction`, with its
+    /// trigger and grip at the given values.
+    fn holding(position: Vec3, direction: Vec3, trigger: f32, squeeze: f32) -> HandInput {
+        HandInput {
+            aim: Some(aim(position, looking_along(direction))),
+            trigger,
+            squeeze,
+            ..HandInput::default()
+        }
+    }
+
+    const HEAD: Vec3 = [0.0, 1.6, 0.0];
+
+    fn with_head(right: HandInput) -> ControllerState {
+        ControllerState {
+            head: Some(aim(HEAD, IDENTITY)),
+            hands: [HandInput::default(), right],
+        }
+    }
+
+    /// The angle between the quad's face and the way to the head, in
+    /// radians.
+    fn off_facing(quad: &QuadPlacement) -> f32 {
+        let normal = rotate(quad.pose.orientation, [0.0, 0.0, 1.0]);
+        dot(normal, normalize(sub(HEAD, quad.pose.position)))
+            .min(1.0)
+            .acos()
+    }
+
+    #[test]
+    fn a_held_quad_keeps_the_held_point_on_the_ray_and_faces_the_head() {
+        let mut quad = quad();
+        let mut pointer = PointerRouter::default();
+        // Three quarters across and a quarter down, 1 m along the ray.
+        let grab = Pos2::new(480.0, 80.0);
+        let routed = pointer.update(
+            &mut quad,
+            &with_head(holding([0.25, 1.625, 0.0], [0.0, 0.0, -1.0], 0.0, 1.0)),
+            FRAME,
+        );
+        assert!(routed.grabbed);
+        assert_near(routed.pointer.expect("the held point"), grab);
+        for (position, direction) in [
+            ([0.3, 1.2, -0.1], [-1.0, 0.2, -0.4]),
+            ([0.1, 1.0, 0.2], [0.8, 0.9, -0.5]),
+            ([-0.2, 1.4, 0.0], [0.0, -0.3, 1.0]),
+        ] {
+            let hand = holding(position, direction, 0.0, 1.0);
+            let routed = pointer.update(&mut quad, &with_head(hand), FRAME);
+            assert!(routed.grabbed);
+            assert_eq!(routed.events, []);
+            let (point, distance) = quad.hit(&hand.aim.unwrap()).expect("hits");
+            assert_near(point, grab);
+            assert!((distance - 1.0).abs() < 1e-4, "{distance}");
+            assert_near(routed.pointer.expect("the held point"), grab);
+            assert!(off_facing(&quad) < 0.01, "{}", off_facing(&quad));
+        }
+        // Let go: the quad stays and the pointer is back.
+        let hand = holding([-0.2, 1.4, 0.0], [0.0, -0.3, 1.0], 0.0, 0.0);
+        let still = quad;
+        let routed = pointer.update(&mut quad, &with_head(hand), FRAME);
+        assert!(!routed.grabbed);
+        assert_eq!(quad, still);
+        assert!(matches!(routed.events[..], [Event::PointerMoved(_)]));
+    }
+
+    #[test]
+    fn a_held_quad_tilts_to_the_head_only_so_far() {
+        let mut quad = quad();
+        let mut pointer = PointerRouter::default();
+        pointer.update(
+            &mut quad,
+            &with_head(holding([0.0, 1.5, 0.0], [0.0, 0.0, -1.0], 0.0, 1.0)),
+            FRAME,
+        );
+        // Down at the floor in front of the feet.
+        let down = holding([0.0, 1.5, -0.1], [0.0, -1.0, -0.05], 0.0, 1.0);
+        pointer.update(&mut quad, &with_head(down), FRAME);
+        let normal = rotate(quad.pose.orientation, [0.0, 0.0, 1.0]);
+        assert!((normal[1] - MAX_PITCH.sin()).abs() < 1e-4, "{normal:?}");
+        let right = rotate(quad.pose.orientation, [1.0, 0.0, 0.0]);
+        assert!(right[1].abs() < 1e-5, "the quad rolled: {right:?}");
+    }
+
+    #[test]
+    fn the_thumbstick_moves_a_held_quad_along_the_ray() {
+        let mut quad = quad();
+        let mut pointer = PointerRouter::default();
+        let mut hand = holding([0.0, 1.5, 0.0], [0.0, 0.0, -1.0], 0.0, 1.0);
+        pointer.update(&mut quad, &with_head(hand), FRAME);
+        hand.thumbstick = [0.0, 1.0];
+        let routed = pointer.update(&mut quad, &with_head(hand), Duration::from_millis(100));
+        assert!(routed.scroll.abs() < f32::EPSILON);
+        let (_, reach) = routed.ray.expect("a ray");
+        assert!((reach - 1.1).abs() < 1e-5, "{reach}");
+        hand.thumbstick = [0.0, -1.0];
+        for _ in 0..20 {
+            pointer.update(&mut quad, &with_head(hand), Duration::from_millis(100));
+        }
+        let (_, distance) = quad.hit(&hand.aim.unwrap()).expect("hits");
+        assert!((distance - HOLD_DISTANCE_M.start()).abs() < 1e-5);
+    }
+
+    #[test]
+    fn the_grip_never_clicks() {
+        let mut quad = quad();
+        let mut pointer = PointerRouter::default();
+        let mut events = Vec::new();
+        let mut grabbed = Vec::new();
+        // Grip, pull the trigger while holding, let go of the grip and then
+        // of the trigger.
+        for (trigger, squeeze) in [(0.0, 0.0), (0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)] {
+            let routed = pointer.update(
+                &mut quad,
+                &with_head(holding([0.0, 1.5, 0.0], [0.0, 0.0, -1.0], trigger, squeeze)),
+                FRAME,
+            );
+            grabbed.push(routed.grabbed);
+            events.extend(routed.events);
+        }
+        assert_eq!(grabbed, [false, true, true, false, false]);
+        assert_eq!(buttons(&events), Vec::<bool>::new());
+        // The next pull clicks.
+        let routed = pointer.update(
+            &mut quad,
+            &with_head(holding([0.0, 1.5, 0.0], [0.0, 0.0, -1.0], 1.0, 0.0)),
+            FRAME,
+        );
+        assert_eq!(buttons(&routed.events), [true]);
+    }
+
+    #[test]
+    fn the_grip_does_not_hold_while_the_trigger_presses() {
+        let mut quad = quad();
+        let mut pointer = PointerRouter::default();
+        let mut events = Vec::new();
+        for (trigger, squeeze) in [(1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+            let routed = pointer.update(
+                &mut quad,
+                &with_head(holding([0.0, 1.5, 0.0], [0.0, 0.0, -1.0], trigger, squeeze)),
+                FRAME,
+            );
+            assert!(!routed.grabbed);
+            events.extend(routed.events);
+        }
+        assert_eq!(buttons(&events), [true, false]);
+        assert_eq!(quad, self::quad());
+    }
+
+    #[test]
+    fn the_grip_off_the_quad_holds_nothing() {
+        let mut quad = quad();
+        let mut pointer = PointerRouter::default();
+        for direction in [[1.0, 0.0, -0.1], [0.0, 0.0, -1.0]] {
+            let routed = pointer.update(
+                &mut quad,
+                &with_head(holding([0.0, 1.5, 0.0], direction, 0.0, 1.0)),
+                FRAME,
+            );
+            assert!(!routed.grabbed);
+        }
     }
 }

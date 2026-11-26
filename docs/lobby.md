@@ -28,7 +28,9 @@ The refresh rate is the headset's: choosing one switches the display at once, an
 
 ## Input
 
-The aim ray of the hand that last pulled its trigger is the pointer; the right hand has it at first. Where the ray meets the panel, a white dot shows it, and the ray is drawn from the controller to the panel, or 0.6 m when it misses. The trigger clicks above 0.7 and lets go below 0.3. A press may move 24 pixels and still click. Pulling the thumbstick back scrolls down, up to 1400 pixels a second. Moving onto another control gives a 10 ms tick on that hand.
+The aim ray of the hand that last pulled its trigger or grip is the pointer; the right hand has it at first. Where the ray meets the panel, a white dot shows it, and the ray is drawn from the controller to the panel, or 0.6 m when it misses. The trigger clicks above 0.7 and lets go below 0.3. A press may move 24 pixels and still click. Pulling the thumbstick back scrolls down, up to 1400 pixels a second. Moving onto another control gives a 10 ms tick on that hand.
+
+Pulling the grip past 0.7 while the ray is on the panel and the trigger is up picks the panel up, with a tick and a white outline round it. The point that was under the ray stays under it at the same distance, and the panel turns to face the head, tilting up or down by at most 45°. Pushing the thumbstick away moves the panel away along the ray, and pulling it back brings it closer, up to 1 m a second, between 0.5 and 4 m. The grip lets go below 0.3. The grip never clicks, and controls get no pointer while the panel is held. A trigger still held when the grip lets go clicks nothing until it is released. The grip is the Touch controller profile's `squeeze/value`. The simple controller profile has no grip.
 
 While the OpenXR session is `VISIBLE` without input focus, as when SteamVR's own menu is open, the runtime keeps the controllers and the panel gets no input. A line then says "SteamVR has the controllers. Close the SteamVR menu to use KestrelVR.", or "*runtime* has the controllers. Close its menu to use KestrelVR." on another runtime. It takes the place of the header, whose controls get no input then, and on the in-stream menu it sits below the card (test render `7-steamvr-menu`).
 
@@ -36,7 +38,7 @@ The left menu button opens and closes the in-stream menu. The PC never gets it, 
 
 ## Panel
 
-The panel is 1280 by 800 pixels at one egui point per pixel, shown as an `XrCompositionLayerQuad` 1 m wide, 1.2 m in front of the head at its height, turned to face it. It is placed when the head is first tracked and each time the panel appears again, such as when the menu opens. The ray is a second quad, 4 mm wide, turned about the ray to face the eye.
+The panel is 1280 by 800 pixels at one egui point per pixel, shown as an `XrCompositionLayerQuad` 1 m wide, 1.2 m in front of the head at its height, turned to face it. It is placed when the head is first tracked and each time the panel appears again, such as when the menu opens. A panel moved with the grip stays where it was put. When it appears again, it takes the same place relative to the head's position and heading, the head's turn about the vertical, so the menu opens where it was left even after the player turned. The place lasts until the client exits. The ray is a second quad, 4 mm wide, turned about the ray to face the eye.
 
 The panel draws only when something changed: the connection, the list, a setting, pointer input, or an animation that is due. The searching rings and the spinner draw every 33 ms, and the pairing countdown once a second. In frames between, the quad keeps showing the image released last. A draw is submitted without waiting for the GPU. The next draw first waits for the previous draw's fence.
 
@@ -63,7 +65,7 @@ Unknown keys are ignored and missing ones take the default.
 |---|---|
 | State: the connection, the list, the choices and the commands for the application | `crates/kestrel-client/src/lobby/model.rs` |
 | Screens, laid out at the design's pixel positions | `lobby/screens/`, with colours and controls in `lobby/kit.rs` |
-| Rays to panel points, the pointer's owner, scrolling, the ray's quad | `lobby/input.rs` |
+| Rays to panel points, the pointer's owner, scrolling, moving the panel, the ray's quad | `lobby/input.rs` |
 | egui frames: when to draw, the pointer dot, the hover tick | `lobby/ui.rs` |
 | Address entry, `lobby.json`, fonts | `lobby/address.rs`, `lobby/prefs.rs`, `lobby/fonts.rs` |
 | Painter and quad layers | `crates/kestrel-client/src/xr/panel/` |
@@ -83,6 +85,7 @@ nix develop --command cargo nextest run -p kestrel-client-linux lobby
 - The state machine runs against a stand-in transport that carries out the lobby's commands and reports scripted connection states: pairing to streaming to Disconnect, a PC that does not answer, one that refuses the headset, a lost link that resumes, settings changed during a stream, and an older PC.
 - `every_screen_renders_to_a_png` runs each screen of the design through the egui frames with a scripted controller ray, draws the output with a CPU rasterizer that blends as the painter does, and checks the panel's fill and its clear corners. With `KESTREL_LOBBY_SHOTS=DIR` it keeps the PNGs.
 - The ray tests cover hits, misses, turned panels, the panel facing the head, trigger hysteresis, the owner hand, scrolling and the ray's quad. Address, `lobby.json` and binary tests cover the rest.
+- The grip tests move a held panel with scripted rays and check that the held point stays on the ray at its distance, that the panel faces the head and tilts at most 45°, that the thumbstick moves it along the ray, and that neither the grip nor a trigger pulled while holding clicks. A moved in-stream menu, closed and opened again after a quarter turn of the head, comes back turned with it.
 - In `kestrel-client-linux`, the lobby's commands go through lobby mode's connector to a transport server on loopback: an address typed on the pad pairs with the code the lobby shows, the session starts, and Disconnect ends it on the PC.
 
 `lobby_screens_on_the_headset` is ignored by default: it needs an OpenXR runtime. It draws every screen with the Vulkan painter into the panel's swapchain, submits the quad, reads the image back, compares it with the CPU render and, with `KESTREL_LOBBY_SHOTS`, saves it. Then it times 300 frames each of a still settings page, the searching list and a pointer sweeping the panel. On the desktop, run it with `monado-service` as `crates/kestrel-client-linux/tests/openxr.rs` does, and on the Frame from `cargo xtask frame-tests` ([frame.md](frame.md#test-the-renderer-on-the-frame)):
@@ -123,7 +126,7 @@ In lobby mode on the Frame, the client listed `[OPAQUE, ALPHA_BLEND]` as blend m
 
 ## Not done
 
-- Nobody wore the headset, so the panel's size and distance, text legibility, the ray, the pointer and passthrough were not seen in the display, and no click came from a real controller. The scripted rays in the tests go through the same code.
+- Nobody wore the headset, so the panel's size and distance, text legibility, the ray, the pointer and passthrough were not seen in the display, and no click or grip came from a real controller. The scripted rays in the tests go through the same code.
 - Connecting, pairing and streaming from the lobby on the Frame were not tried, since they need a click. The loopback test covers them on the desktop.
 - The haptic tick was not felt; SteamVR ignores vibrations while the session is not focused.
 - PCs paired before but not advertising do not appear in the list; enter them with Add Manually.

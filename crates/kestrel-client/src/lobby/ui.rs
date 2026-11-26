@@ -1,6 +1,7 @@
 //! Runs the lobby's egui frames: routes controller input to the panel,
 //! draws the screen when something changed and places the panel and the
-//! aim ray.
+//! aim ray. The grip moves the panel, which then appears in the same place
+//! relative to the head's heading.
 
 use std::time::{Duration, Instant};
 
@@ -10,7 +11,9 @@ use egui::{
 use kestrel_proto::{Hand, Pose};
 
 use super::fonts::Fonts;
-use super::input::{ControllerState, PointerRouter, QuadPlacement, ray_quad};
+use super::input::{
+    ControllerState, PointerRouter, QuadPlacement, place_by_heading, ray_quad, relative_to_heading,
+};
 use super::kit::{Kit, PANEL, WELL};
 use super::model::{Lobby, Screen};
 use super::screens::{self, ScreenState};
@@ -26,6 +29,13 @@ pub const PANEL_DISTANCE_M: f32 = 1.2;
 const DEFAULT_PANEL: Pose = Pose {
     orientation: [0.0, 0.0, 0.0, 1.0],
     position: [0.0, 1.5, -PANEL_DISTANCE_M],
+};
+
+/// Where the panel appears relative to the head's heading until the grip
+/// moves it: [`PANEL_DISTANCE_M`] ahead at the head's height, facing it.
+const AHEAD: Pose = Pose {
+    orientation: [0.0, 0.0, 0.0, 1.0],
+    position: [0.0, 0.0, -PANEL_DISTANCE_M],
 };
 
 /// How often animations such as the searching rings are drawn.
@@ -72,6 +82,11 @@ pub struct LobbyUi {
     /// Whether the panel was placed in front of a tracked head since it
     /// last appeared.
     placed: bool,
+    /// Where the panel appears, relative to the head's heading. Letting go
+    /// of the grip sets it.
+    appears_at: Pose,
+    /// Whether the grip held the panel in the last frame.
+    held: bool,
     screens: ScreenState,
     started: Instant,
     last_frame: Option<Instant>,
@@ -109,6 +124,8 @@ impl LobbyUi {
                 size_points: PANEL,
             },
             placed: false,
+            appears_at: AHEAD,
+            held: false,
             screens: ScreenState::default(),
             started: now,
             last_frame: None,
@@ -140,27 +157,28 @@ impl LobbyUi {
         self.last_frame = Some(now);
         let mut frame = UiFrame::default();
 
-        let routed = self.router.update(&self.placement, input, elapsed);
+        let routed = self.router.update(&mut self.placement, input, elapsed);
         if routed.menu_pressed {
             lobby.menu_button();
         }
         let visible = lobby.screen() != Screen::Hidden;
         let appeared = visible && !self.visible;
         self.visible = visible;
+        let held = routed.grabbed && visible;
+        let held_changed = self.follow_hold(held, input.head);
         if !visible {
+            self.router.drop_grab();
             self.placed = false;
             return frame;
         }
         if !self.placed
             && let Some(head) = input.head
         {
-            self.placement = QuadPlacement::facing(
-                &head,
-                PANEL_DISTANCE_M,
-                self.placement.size_m,
-                self.placement.size_points,
-            );
+            self.placement.pose = place_by_heading(&head, &self.appears_at);
             self.placed = true;
+        }
+        if held_changed && held {
+            frame.tick = Some(self.router.owner());
         }
         frame.panel = Some(self.placement);
         frame.ray = routed.ray.map(|(aim, reach)| {
@@ -170,7 +188,13 @@ impl LobbyUi {
 
         let due = self.next_draw.is_some_and(|at| at <= now);
         let changed = lobby.take_changed();
-        if !(appeared || changed || due || !routed.events.is_empty() || routed.scroll != 0.0) {
+        if !(appeared
+            || changed
+            || due
+            || held_changed
+            || !routed.events.is_empty()
+            || routed.scroll != 0.0)
+        {
             return frame;
         }
         let mut raw = RawInput {
@@ -192,7 +216,7 @@ impl LobbyUi {
         let started = Instant::now();
         let output = self.ctx.run_ui(raw, |ui| {
             let mut kit = Kit::new(ui, time);
-            screens::draw(&mut kit, lobby, &mut self.screens, routed.scroll, now);
+            screens::draw(&mut kit, lobby, &mut self.screens, routed.scroll, held, now);
             hovered = kit.hovered;
             next_draw = match (kit.animating, kit.repaint_after) {
                 (true, after) => {
@@ -231,10 +255,26 @@ impl LobbyUi {
         });
         frame
     }
+
+    /// Notes whether the grip holds the panel, and where it then appears
+    /// once let go. Returns whether that changed.
+    fn follow_hold(&mut self, grabbed: bool, head: Option<Pose>) -> bool {
+        if self.held
+            && !grabbed
+            && let Some(head) = head
+        {
+            self.appears_at = relative_to_heading(&head, &self.placement.pose);
+        }
+        let changed = grabbed != self.held;
+        self.held = grabbed;
+        changed
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
+
     use egui::pos2;
 
     use super::super::model::PAIRING_TIME;
@@ -357,5 +397,110 @@ mod tests {
             now += Duration::from_millis(100);
         }
         assert_eq!(scene.lobby.screen(), Screen::Pcs);
+    }
+
+    /// Runs one frame 100 ms after the last and drops its drawing.
+    fn step(
+        ui: &mut LobbyUi,
+        lobby: &mut Lobby,
+        input: &ControllerState,
+        now: &mut Instant,
+    ) -> UiFrame {
+        let mut frame = ui.frame(lobby, input, *now);
+        if let Some(drawn) = &mut frame.drawn {
+            drawn.textures.clear();
+        }
+        *now += Duration::from_millis(100);
+        frame
+    }
+
+    /// Holding the panel by the back button and letting go stays on the
+    /// screen.
+    #[test]
+    fn the_grip_on_a_button_does_not_click_it() {
+        let Some(fonts) = Fonts::for_test() else {
+            return;
+        };
+        let config = tempfile::tempdir().unwrap();
+        let mut now = Instant::now();
+        let mut scene = scenes::all(config.path(), now)
+            .into_iter()
+            .find(|scene| scene.name == "3a-connecting")
+            .expect("the connecting scene");
+        let mut ui = LobbyUi::new(&fonts, 8192, now);
+        let mut input = scenes::input(Some(pos2(80.0, 25.0)), false);
+        for squeeze in [0.0, 1.0, 1.0, 0.0, 0.0] {
+            input.hands[1].squeeze = squeeze;
+            step(&mut ui, &mut scene.lobby, &input, &mut now);
+        }
+        assert_eq!(scene.lobby.screen(), Screen::Connecting);
+    }
+
+    /// A head at 1.5 m turned by `yaw` about Y.
+    fn head(yaw: f32) -> Pose {
+        let (sin, cos) = (yaw / 2.0).sin_cos();
+        Pose {
+            orientation: [0.0, sin, 0.0, cos],
+            position: [0.0, 1.5, 0.0],
+        }
+    }
+
+    #[test]
+    fn a_moved_menu_comes_back_where_it_was_left_relative_to_the_heading() {
+        let Some(fonts) = Fonts::for_test() else {
+            return;
+        };
+        let config = tempfile::tempdir().unwrap();
+        let mut now = Instant::now();
+        let mut scene = scenes::all(config.path(), now)
+            .into_iter()
+            .find(|scene| scene.name == "5-in-stream")
+            .expect("the in-stream scene");
+        let lobby = &mut scene.lobby;
+        let mut ui = LobbyUi::new(&fonts, 8192, now);
+        let mut input = ControllerState {
+            head: Some(head(0.0)),
+            ..ControllerState::default()
+        };
+        let placed = step(&mut ui, lobby, &input, &mut now).panel.expect("shown");
+
+        // Hold the centre and swing the ray to the top left.
+        let from = pos2(900.0, 700.0);
+        input.hands[1].squeeze = 1.0;
+        for to in [pos2(640.0, 400.0), pos2(200.0, 300.0)] {
+            input.hands[1].aim = Some(placed.ray_between(from, 0.5, to));
+            step(&mut ui, lobby, &input, &mut now);
+        }
+        input.hands[1].squeeze = 0.0;
+        let moved = step(&mut ui, lobby, &input, &mut now).panel.expect("shown");
+        assert!(moved.pose.position[0] < placed.pose.position[0] - 0.1);
+
+        // Close the menu, turn a quarter left and open it again.
+        input.hands[1].aim = None;
+        for (yaw, menu) in [(0.0, true), (0.0, false), (FRAC_PI_2, true)] {
+            input.head = Some(head(yaw));
+            input.hands[0].menu = menu;
+            step(&mut ui, lobby, &input, &mut now);
+        }
+        input.hands[0].menu = false;
+        let back = step(&mut ui, lobby, &input, &mut now).panel.expect("shown");
+        let [x, y, z] = moved.pose.position;
+        let [back_x, back_y, back_z] = back.pose.position;
+        let error = (back_x - z).hypot(back_y - y).hypot(back_z + x);
+        assert!(error < 1e-4, "{back:?} is not {moved:?} turned");
+        // A quarter turn about Y, then the moved orientation.
+        let [qx, qy, qz, qw] = moved.pose.orientation.map(|c| c * FRAC_1_SQRT_2);
+        let turned = [qx + qz, qy + qw, qz - qx, qw - qy];
+        let alignment: f32 = back
+            .pose
+            .orientation
+            .iter()
+            .zip(turned)
+            .map(|(a, b)| a * b)
+            .sum();
+        assert!(
+            alignment.abs() > 0.99999,
+            "{back:?} is not {moved:?} turned"
+        );
     }
 }

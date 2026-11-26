@@ -15,7 +15,7 @@ use egui::{Align2, Color32, Id, Pos2, Rect, pos2, vec2};
 
 use self::connection::{connecting, failed, pairing};
 use self::manual::add_manually;
-use self::menu::menu;
+use self::menu::{card, menu};
 use self::pcs::pcs;
 use self::settings::{advanced, settings};
 use super::kit::{
@@ -40,12 +40,14 @@ pub struct ScreenState {
 }
 
 /// Draws `lobby`'s screen and applies what the user did. `scroll` moves
-/// the scrolled page by that many pixels.
+/// the scrolled page by that many pixels. `held` outlines the panel, or
+/// the menu's card, while the grip holds it.
 pub fn draw(
     kit: &mut Kit<'_>,
     lobby: &mut Lobby,
     state: &mut ScreenState,
     scroll: f32,
+    held: bool,
     now: Instant,
 ) {
     let screen = lobby.screen();
@@ -88,6 +90,14 @@ pub fn draw(
     }
     if screen != Screen::Hidden && lobby.runtime_has_controllers() {
         focus_hint(kit, lobby, screen);
+    }
+    if held {
+        let surface = if screen == Screen::Menu {
+            card()
+        } else {
+            Rect::from_min_size(Pos2::ZERO, PANEL)
+        };
+        kit.held_outline(surface, 36.0);
     }
 }
 

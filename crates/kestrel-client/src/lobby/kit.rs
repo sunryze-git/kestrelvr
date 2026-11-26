@@ -253,6 +253,17 @@ impl<'a> Kit<'a> {
         );
     }
 
+    /// The outline of a panel held with the grip: 3 pixels wide, inside
+    /// its edge.
+    pub fn held_outline(&self, rect: Rect, radius: f32) {
+        self.painter.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(3.0, HOVER_OUTLINE),
+            StrokeKind::Inside,
+        );
+    }
+
     /// Strokes `points`, given in a 24-unit icon box at `rect`, with round
     /// ends and joins as SVG's `stroke-linecap: round` draws them.
     pub fn icon_path(&self, rect: Rect, points: &[[f32; 2]], width: f32, color: Color32) {
