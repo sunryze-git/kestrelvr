@@ -35,7 +35,7 @@ The `android` CI job checks the shared crates for the headset:
 
 ```sh
 nix develop .#android --command cargo ndk -t arm64-v8a -P 32 check \
-  -p kestrel-client --features openxr,lobby \
+  -p kestrel-client --features openxr,lobby,kestrel-decode/mediacodec \
   -p kestrel-proto -p kestrel-transport -p kestrel-fec -p kestrel-decode -p kestrel-audio
 ```
 

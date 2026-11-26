@@ -23,7 +23,7 @@ nix develop --command cargo test --workspace         # Rust crates
 nix develop --command cargo xtask frame-build        # Steam Frame binaries
 nix develop --command cmake -S server/monado -B build/session -G Ninja
 nix develop --command cmake --build build/session    # kestrel-session with Monado
-nix develop .#android --command cargo ndk -t arm64-v8a -P 32 check -p kestrel-client --features openxr,lobby -p kestrel-proto -p kestrel-transport -p kestrel-fec -p kestrel-decode -p kestrel-audio
+nix develop .#android --command cargo ndk -t arm64-v8a -P 32 check -p kestrel-client --features openxr,lobby,kestrel-decode/mediacodec -p kestrel-proto -p kestrel-transport -p kestrel-fec -p kestrel-decode -p kestrel-audio
 ```
 
 ## License
