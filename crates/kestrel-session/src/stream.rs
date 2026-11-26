@@ -57,7 +57,8 @@ const REFRESH_RANGE_MILLIHERTZ: RangeInclusive<u32> = 10_000..=1_000_000;
 /// leaving room for the terminating NUL.
 const MAX_HEADSET_NAME_BYTES: usize = 255;
 
-/// The encoder's quality level when the command line names none. On an RX
+/// The encoder's quality level when the command line names none, or the
+/// driver's highest if that is lower. On an RX
 /// 9070 XT level 1 adds about 0.4 ms of GPU time per eye to level 0, and
 /// levels 2 and 3 take too long for 90 Hz (results/encoder-quality.md).
 const QUALITY_LEVEL: u32 = 1;
@@ -135,9 +136,10 @@ struct Args {
     )]
     microphone: bool,
     /// The encoder's quality level, from 0 to the driver's most less one.
-    /// Higher levels may take more GPU time per frame.
-    #[arg(long, env = "KESTREL_QUALITY_LEVEL", default_value_t = QUALITY_LEVEL)]
-    quality_level: u32,
+    /// Higher levels may take more GPU time per frame. Without it, level 1
+    /// or the driver's highest, whichever is lower.
+    #[arg(long, env = "KESTREL_QUALITY_LEVEL")]
+    quality_level: Option<u32>,
     /// Constant or variable bitrate. With vbr, --bitrate is each eye's
     /// average and --vbr-peak times it the most.
     #[arg(long, env = "KESTREL_RATE_CONTROL", value_enum, default_value_t = RateControlArg::Cbr)]
@@ -210,8 +212,9 @@ pub struct StreamOptions {
     pub microphone: bool,
     /// See `--rate-control`, `--vbr-peak` and `--rate-buffer`.
     pub rate_control: RateControl,
-    /// See `--quality-level`.
-    pub quality_level: u32,
+    /// See `--quality-level`. `None` takes [`QUALITY_LEVEL`] or the
+    /// highest level in `encoder_limits`, whichever is lower.
+    pub quality_level: Option<u32>,
     /// The sizes the encoder takes, which hold the eye size the headset
     /// asks for. `None` holds it to nothing.
     pub encoder_limits: Option<Limits>,
@@ -222,6 +225,14 @@ impl StreamOptions {
     fn bitrate_at(&self, frame_rate: u32) -> u64 {
         self.bitrate_bps
             .unwrap_or_else(|| default_bitrate_bps(frame_rate))
+    }
+
+    fn quality_level(&self) -> u32 {
+        self.quality_level.unwrap_or_else(|| {
+            self.encoder_limits.map_or(QUALITY_LEVEL, |limits| {
+                QUALITY_LEVEL.min(limits.highest_quality_level())
+            })
+        })
     }
 }
 
@@ -245,7 +256,7 @@ impl Default for StreamOptions {
                 mode: RateControlMode::Cbr,
                 buffer_frames: RATE_BUFFER_FRAMES,
             },
-            quality_level: QUALITY_LEVEL,
+            quality_level: None,
             encoder_limits: None,
         }
     }
@@ -501,7 +512,7 @@ impl Stream {
             max_frame_rate: frame_rate.max(LEVEL_FRAME_RATE),
             bitrate: self.state.options.bitrate_at(frame_rate),
             rate_control: self.state.options.rate_control,
-            quality_level: self.state.options.quality_level,
+            quality_level: self.state.options.quality_level(),
         }
     }
 
@@ -1199,10 +1210,10 @@ mod tests {
             buffer_frames: 2,
         };
         assert_eq!(args.rate_control(), rate_control);
-        assert_eq!(args.quality_level, 1);
+        assert_eq!(args.quality_level, None);
         let options = StreamOptions::default();
         assert_eq!(options.rate_control, rate_control);
-        assert_eq!(options.quality_level, 1);
+        assert_eq!(options.quality_level(), 1);
     }
 
     #[test]
@@ -1226,7 +1237,7 @@ mod tests {
                 buffer_frames: 2,
             }
         );
-        assert_eq!(args.quality_level, 3);
+        assert_eq!(args.quality_level, Some(3));
         for wrong in [
             ["--vbr-peak", "0.9"],
             ["--vbr-peak", "11"],

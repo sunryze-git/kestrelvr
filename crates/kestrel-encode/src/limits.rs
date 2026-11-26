@@ -8,7 +8,7 @@ use crate::error::Error;
 use crate::h265;
 
 /// What the device's H.265 encoder takes: the coded sizes, the alignment a picture is rounded up
-/// to, the highest level and the most bitrate.
+/// to, the highest level, the most bitrate and the number of quality levels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub(crate) min_coded: vk::Extent2D,
@@ -16,6 +16,7 @@ pub struct Limits {
     pub(crate) alignment: vk::Extent2D,
     pub(crate) max_level_idc: native::StdVideoH265LevelIdc,
     pub(crate) max_bitrate: u64,
+    pub(crate) max_quality_levels: u32,
 }
 
 impl Limits {
@@ -64,7 +65,14 @@ impl Limits {
             },
             max_level_idc: h265.max_level_idc,
             max_bitrate: encode.max_bitrate,
+            max_quality_levels: encode.max_quality_levels,
         }
+    }
+
+    /// The highest encode quality level the driver offers.
+    #[must_use]
+    pub fn highest_quality_level(&self) -> u32 {
+        self.max_quality_levels.saturating_sub(1)
     }
 
     /// The coded size of a `width` by `height` picture, rounded up to the alignment, if the
@@ -164,6 +172,7 @@ mod tests {
         },
         max_level_idc: native::StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_6_1,
         max_bitrate: 1_000_000_000,
+        max_quality_levels: 4,
     };
 
     const BITRATE: u64 = 50_000_000;
