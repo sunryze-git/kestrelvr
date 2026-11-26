@@ -264,6 +264,7 @@ impl Worker {
             reference: frame
                 .reference
                 .and_then(|number| self.recovery.frame_index(number)),
+            foveation: None,
         };
         let padded;
         let kestrel_encode::Config {

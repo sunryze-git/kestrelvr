@@ -201,6 +201,10 @@ pub struct Hello {
     /// The rate the headset's display refreshes at now, in millihertz.
     /// Added in protocol 1.5.
     pub display_refresh_millihertz: Option<u32>,
+    /// The foveation to ask the server for: the share of the eye's width
+    /// and height to encode, where one thousand turns it off. Without it
+    /// the server chooses. Added in protocol 1.6.
+    pub foveation: Option<Thousandths>,
 }
 
 /// Server to client, accepting a [`Hello`] with the same major version.
@@ -422,6 +426,10 @@ pub struct Settings {
     pub min_parity: Option<Thousandths>,
     /// Most parity shards per data shard, from protocol minor version 4.
     pub max_parity: Option<Thousandths>,
+    /// The share of each eye's width and height encoded through the
+    /// foveation warp, where one thousand means no foveation, from protocol
+    /// minor version 6.
+    pub foveation: Option<Thousandths>,
 }
 
 impl Settings {
@@ -439,6 +447,7 @@ impl Settings {
             pacing: update.pacing.or(self.pacing),
             min_parity: update.min_parity.or(self.min_parity),
             max_parity: update.max_parity.or(self.max_parity),
+            foveation: update.foveation.or(self.foveation),
         }
     }
 
@@ -455,6 +464,9 @@ impl Settings {
             settings.pacing = None;
             settings.min_parity = None;
             settings.max_parity = None;
+        }
+        if minor < 6 {
+            settings.foveation = None;
         }
         settings
     }
@@ -497,7 +509,8 @@ impl Body for Hello {
         fields.put(6, &self.view_size)?;
         fields.put(7, &self.refresh_rates_millihertz)?;
         fields.put_opt(8, self.vendor_id.as_ref())?;
-        fields.put_opt(10, self.display_refresh_millihertz.as_ref())
+        fields.put_opt(10, self.display_refresh_millihertz.as_ref())?;
+        fields.put_opt(11, self.foveation.as_ref())
     }
 
     fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError> {
@@ -509,6 +522,7 @@ impl Body for Hello {
             refresh_rates_millihertz: fields.required(7)?,
             vendor_id: fields.optional(8)?,
             display_refresh_millihertz: fields.optional(10)?,
+            foveation: fields.optional(11)?,
         })
     }
 }
@@ -668,7 +682,8 @@ impl Body for Settings {
         fields.put_opt(7, self.min_bitrate_bps.as_ref())?;
         fields.put_opt(8, self.pacing.as_ref())?;
         fields.put_opt(9, self.min_parity.as_ref())?;
-        fields.put_opt(10, self.max_parity.as_ref())
+        fields.put_opt(10, self.max_parity.as_ref())?;
+        fields.put_opt(11, self.foveation.as_ref())
     }
 
     fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError> {
@@ -683,6 +698,7 @@ impl Body for Settings {
             pacing: fields.optional(8)?,
             min_parity: fields.optional(9)?,
             max_parity: fields.optional(10)?,
+            foveation: fields.optional(11)?,
         })
     }
 }
@@ -1021,12 +1037,13 @@ mod tests {
                 thousandths(),
                 thousandths(),
                 thousandths(),
+                thousandths(),
             ),
         )
             .prop_map(
                 |(
                     (codec, view_size, refresh_millihertz, bitrate_bps, bitrate_mode, microphone),
-                    (min_bitrate_bps, pacing, min_parity, max_parity),
+                    (min_bitrate_bps, pacing, min_parity, max_parity, foveation),
                 )| Settings {
                     codec,
                     view_size,
@@ -1038,6 +1055,7 @@ mod tests {
                     pacing,
                     min_parity,
                     max_parity,
+                    foveation,
                 },
             )
     }
@@ -1056,6 +1074,7 @@ mod tests {
                 proptest::collection::vec(any::<u32>(), 0..8),
                 any::<Option<u32>>(),
                 any::<Option<u32>>(),
+                thousandths(),
             )
                 .prop_map(
                     |(
@@ -1066,6 +1085,7 @@ mod tests {
                         refresh,
                         vendor_id,
                         display,
+                        foveation,
                     )| {
                         ControlMessage::Hello(Hello {
                             version,
@@ -1075,6 +1095,7 @@ mod tests {
                             refresh_rates_millihertz: refresh,
                             vendor_id,
                             display_refresh_millihertz: display,
+                            foveation,
                         })
                     }
                 ),
@@ -1160,6 +1181,7 @@ mod tests {
             refresh_rates_millihertz: vec![90_000],
             vendor_id: Some(0x28de),
             display_refresh_millihertz: None,
+            foveation: None,
         });
         #[rustfmt::skip]
         let expected = [
@@ -1242,6 +1264,25 @@ mod tests {
     }
 
     #[test]
+    fn foveation_is_field_11_and_a_minor_5_peer_gets_none() {
+        let settings = Settings {
+            bitrate_bps: Some(60_000_000),
+            foveation: Some(Thousandths(650)),
+            ..Settings::default()
+        };
+        let frame = encode(&ControlMessage::Settings(settings));
+        assert_eq!(frame[frame.len() - 6..], [11, 0, 2, 0, 0x8a, 0x02]);
+        assert_eq!(
+            settings.for_minor(5),
+            Settings {
+                foveation: None,
+                ..settings
+            }
+        );
+        assert_eq!(settings.for_minor(6), settings);
+    }
+
+    #[test]
     fn thousandths_convert_to_ratios() {
         assert_eq!(Thousandths::from_ratio(0.25), Thousandths(250));
         assert_eq!(Thousandths::from_ratio(0.1234), Thousandths(123));
@@ -1268,6 +1309,7 @@ mod tests {
             refresh_rates_millihertz: vec![72_000, 90_000],
             vendor_id: None,
             display_refresh_millihertz: None,
+            foveation: None,
         };
         let frame = encode(&ControlMessage::Hello(older.clone()));
         assert!(!frame.windows(4).any(|header| header == [10, 0, 4, 0]));
@@ -1318,6 +1360,7 @@ mod tests {
             refresh_rates_millihertz: Vec::new(),
             vendor_id: None,
             display_refresh_millihertz: None,
+            foveation: None,
         }));
         let welcome = encode(&ControlMessage::Welcome(Welcome {
             version: ProtocolVersion::CURRENT,
@@ -1515,6 +1558,7 @@ mod tests {
                 pacing: settings.pacing,
                 min_parity: settings.min_parity,
                 max_parity: settings.max_parity,
+                foveation: settings.foveation,
                 ..Settings::default()
             }), settings);
             prop_assert_eq!(older.for_minor(3), older);

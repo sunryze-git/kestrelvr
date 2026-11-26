@@ -444,6 +444,7 @@ impl Stream<'_> {
                     FrameFlags::empty()
                 },
                 reference: None,
+                foveation: None,
             };
             let index = self.session.send_frame(eye, &metadata, &bitstream)?;
             if keyframe {

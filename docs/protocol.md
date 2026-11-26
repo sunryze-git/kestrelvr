@@ -2,7 +2,7 @@
 
 This is the wire format between `kestrel-session` on the PC (server) and the headset client (client). The design behind it is in [architecture.md](architecture.md) section 6, and the threat model in [security.md](security.md).
 
-This document is version 1.5, which `kestrel-proto` and `kestrel-transport` implement. The TCP-only wired mode is not part of it.
+This document is version 1.6, which `kestrel-proto` and `kestrel-transport` implement. The TCP-only wired mode is not part of it.
 
 ## 1. Conventions
 
@@ -29,6 +29,7 @@ The protocol version is a major and a minor number, both `u16`.
 | 3 | the microphone: its bit in the audio set (section 4.5), the microphone setting (section 4.9), the microphone stream (section 5.4), the audio capture feedback record (section 7) |
 | 4 | settings from the headset: the least bitrate, pacing and parity fields of `Settings` and `SettingsRequest`, and the server's answer to `SettingsRequest` (section 4.9) |
 | 5 | the headset's display rate: the display refresh rate in `Hello` (section 4.5), and the server streaming at the headset's display rate (section 4.9) |
+| 6 | foveation: the share the client asks for in `Hello` (section 4.5), the share in `Settings` (section 4.9) and the warp in frame metadata (section 5.3) |
 
 These parts are frozen across all major versions, so any two builds can recognize a mismatch: the control framing (section 4.1), message types `0x0001` to `0x0003`, field 1 of `Hello` and `Welcome`, and fields 1 to 3 of `Close`.
 
@@ -145,6 +146,7 @@ Before `AuthResponse`, only `Hello`, `Welcome`, `Close`, the pairing messages, `
 | 8 | headset vendor id | `u32` | no |
 | 9 | audio | `u32`, audio set | no |
 | 10 | display refresh rate the headset shows now, millihertz | `u32` | no |
+| 11 | foveation share the client asks for (section 4.9) | `thousandths` | no |
 
 `Welcome`:
 
@@ -160,6 +162,8 @@ Before `AuthResponse`, only `Hello`, `Welcome`, `Close`, the pairing messages, `
 A client on an OpenXR runtime sends the runtime's `XrSystemProperties` `systemName` as the device name and `vendorId` as the vendor id. The server presents the headset to apps under that name and vendor id where its runtime lets it.
 
 Field 10 is from version 1.5. The client sets it to the rate of the display period its runtime predicted for its latest frame (`XrFrameState` `predictedDisplayPeriod`), or before its first frame to the rate its runtime reports (`xrGetDisplayRefreshRateFB`). It leaves the field out if it knows neither. Field 7 lists the rates the client can switch its display to.
+
+Field 11 is from version 1.6. The client leaves it out to let the server choose. A server of version 1.6 or later encodes the session at the share field 11 names, held to its own least share, or at a share of its own without it.
 
 Fields 2 to 4 and 6 of `Welcome` hold the bitwise AND of both sides' sets; an absent audio field is an empty set. Unknown bits are kept, so a newer peer's bits pass through an older one unchanged.
 
@@ -268,8 +272,9 @@ After `SessionAccept`, the server sends `Settings` with every field of the lower
 | 8 | pacing: share of the frame interval over which the server sends a frame of the bitrate's per-frame size. A smaller frame takes proportionally less time, a larger one the same time, and 0 sends each frame at once. | `thousandths` |
 | 9 | least parity shards per data shard | `thousandths` |
 | 10 | most parity shards per data shard | `thousandths` |
+| 11 | foveation: the share of each eye's width and height encoded through the warp of section 5.3. 1000 encodes the whole eye without a warp. | `thousandths` |
 
-Fields 7 to 10 are from version 1.4. A side sends them only to a peer of version 1.4 or later, so a client learns from `Welcome`'s version which settings it can ask for.
+Fields 7 to 10 are from version 1.4, and field 11 from version 1.6. A side sends them only to a peer of a version that has them, so a client learns from `Welcome`'s version which settings it can ask for.
 
 The server is authoritative. `Settings` states what is in effect; the codec is always one from the `Welcome` codec set. In adaptive mode the server sets each stream's bitrate between the least bitrate and the bound from the client's feedback (section 7) and sends no `Settings` for those changes. Each FEC block gets the parity that the loss the client reports calls for ([architecture.md](architecture.md) section 5), within the least and most parity; equal values fix it. The client sends `SettingsRequest` when the user changes a setting on the headset, and the server answers with `Settings` showing what it applied, which may differ from the request.
 
@@ -279,7 +284,7 @@ A server of version 1.4 or later answers each `SettingsRequest` with a `Settings
 2. It lowers fields 8 to 10 to at most 1000 and holds fields 4 and 7 within the bitrates it supports, such as no more than its encoder was set up for.
 3. If the least bitrate is then above the bitrate, or the least parity above the most, it sets the one of the pair the request left out to the other's value. If the request set both, it lowers the least to the most.
 4. It applies fields 4, 5 and 7 to 10 from the next frame it sends.
-5. Fields 1 to 3 decide the encoder's setup and what apps render, so the server may keep them until the session ends. Its answer then holds the values in effect. A client that wants another eye size for its next session sends that size in `Hello` field 6. The server may stream a smaller size than field 6 asks for, such as when its encoder takes no larger size at the display rate, and field 2 names the size it streams.
+5. Fields 1 to 3 and 11 decide the encoder's setup and what apps render, so the server may keep them until the session ends. Its answer then holds the values in effect. A client that wants another eye size or foveation for its next session sends it in `Hello` field 6 or 11. The server may stream a smaller size than field 6 asks for, such as when its encoder takes no larger size at the display rate, and field 2 names the size it streams.
 
 From version 1.5, field 3 is the rate the headset's display refreshes at, and the server streams at that rate. The server takes it from `Hello` field 10. Without field 10, it takes the rate in `Hello` field 7 if that field holds exactly one, or else a rate of its own. During the session it follows the display period of the client's display timing records (section 7). When the period has shown another rate for several records in a row, the server sends `Settings` with that rate in field 3. A client of version 1.5 or later changes its display rate on its own runtime, and does not ask the server for it.
 
@@ -394,6 +399,7 @@ Metadata:
 | 3 | field of view | fov | yes |
 | 4 | flags: bit 0 set for a keyframe | `u8` | yes |
 | 5 | reference: index of the frame this frame is predicted from | `u32` | no |
+| 6 | foveation: the warp from the eye image to the encoded picture | foveation | no |
 
 A frame that is not a keyframe references one earlier frame of its stream. From version 1.2, the server sets field 5 on every such frame for a client of version 1.2 or later, and a frame without it references the frame before it. A client passes a frame that is not a keyframe to its decoder only if the frame it references is the last frame of the stream it passed there. The frames in between never reach the decoder, so it sees a stream in which every frame references the frame decoded before it and needs no more picture buffers than an unbroken stream.
 
@@ -407,6 +413,30 @@ Pose, 28 bytes, after `XrPosef`:
 | 16 | 12 | position `x, y, z` in meters, `f32` each |
 
 Fov, 16 bytes, after `XrFovf`: `angle_left`, `angle_right`, `angle_up`, `angle_down` in radians, `f32` each.
+
+From version 1.6, a server whose `Settings` field 11 is below 1000 sets field 6 on every frame to a client of version 1.6 or later. A frame without it is the eye image itself, or the eye image scaled uniformly if the picture is smaller. The client draws a frame with field 6 by mapping each position of the eye image to the picture through the warp, so that the picture is shown at the eye's size.
+
+Foveation, 24 bytes or more, `f32` each:
+
+| Offset | Field |
+|---|---|
+| 0 | x center |
+| 4 | y center |
+| 8 | x scale |
+| 12 | y scale |
+| 16 | x band |
+| 20 | y band |
+
+A receiver ignores bytes after the first 24, which a later version may append, and rejects a record whose values are not finite or out of range. Positions are fractions of the image's width or height from its left or top edge, the same in the eye image and the picture. On each axis, the center lies above 0 and below 1. The scale is the picture's length over the eye image's, above 0 and at most 1. The band, 0 to 0.5, is how far the full-resolution band reaches to each side of the center in the eye image.
+
+The warp is separable. On each axis and each side of the center, with `L` the side's length (the center, or 1 minus it) and `s` the scale, the band is `r = min(band, s * L / 2)`, and `k = L * (1 - s) / ((s * L - r) * (L - r))`, or 0 when `s` is 1. A distance `d` from the center in the eye image lands at distance `e` from the center in the picture, on the same side:
+
+```text
+e = d / s                                for d <= r
+e = r / s + t / (s * (1 + k * t))        for d > r, t = d - r
+```
+
+Each side's edge lands on the picture's edge. The inverse is `d = s * e` for `e <= r / s`, and `d = r + s * u / (1 - s * k * u)` with `u = e - r / s` past it. `kestrel-foveation` implements both ([encode.md](encode.md#foveation)).
 
 ### 5.4 Audio
 

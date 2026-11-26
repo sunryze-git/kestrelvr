@@ -267,6 +267,7 @@ impl From<SettingsFile> for Settings {
             pacing: file.pacing_thousandths.map(Thousandths),
             min_parity: file.min_parity_thousandths.map(Thousandths),
             max_parity: file.max_parity_thousandths.map(Thousandths),
+            foveation: None,
         }
     }
 }
@@ -295,6 +296,7 @@ mod tests {
             pacing: Some(Thousandths(300)),
             min_parity: Some(Thousandths(50)),
             max_parity: Some(Thousandths(250)),
+            foveation: None,
         }
     }
 

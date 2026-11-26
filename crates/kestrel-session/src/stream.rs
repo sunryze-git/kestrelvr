@@ -1188,6 +1188,7 @@ mod tests {
             fov: Fov::default(),
             flags: FrameFlags::KEYFRAME,
             reference: None,
+            foveation: None,
         };
         let index = stream
             .session()
@@ -1628,6 +1629,7 @@ mod tests {
             refresh_rates_millihertz: vec![72_000, 90_000],
             vendor_id: None,
             display_refresh_millihertz: None,
+            foveation: None,
         }
     }
 
@@ -1720,6 +1722,7 @@ mod tests {
             stream_config(
                 &Hello {
                     display_refresh_millihertz: display,
+                    foveation: None,
                     refresh_rates_millihertz: offered.to_vec(),
                     ..hello(2160, 2160)
                 },

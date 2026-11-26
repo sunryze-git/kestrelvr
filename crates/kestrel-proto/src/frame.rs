@@ -1,6 +1,7 @@
 //! The byte layout of one video frame before it is split into shards.
 
 use bitflags::bitflags;
+pub use kestrel_foveation::{Axis, Foveation};
 
 use crate::codec::{FieldReader, FieldValue, FieldWriter, Put, Reader};
 use crate::error::{DecodeError, EncodeError};
@@ -24,6 +25,45 @@ impl FieldValue for FrameFlags {
     }
 }
 
+/// The foveation record: the center, the scale and the band of the x and y axes, `f32` each.
+/// A longer value carries fields of a later minor version, which are ignored.
+impl FieldValue for Foveation {
+    fn decode(value: &[u8]) -> Result<Self, DecodeError> {
+        let [center_x, center_y, scale_x, scale_y, fovea_x, fovea_y] = Reader::new(value).f32s()?;
+        let foveation = Self {
+            x: Axis {
+                center: center_x,
+                scale: scale_x,
+                fovea: fovea_x,
+            },
+            y: Axis {
+                center: center_y,
+                scale: scale_y,
+                fovea: fovea_y,
+            },
+        };
+        if foveation.is_valid() {
+            Ok(foveation)
+        } else {
+            Err(DecodeError::InvalidValue {
+                what: "foveation",
+                value: u64::from(scale_x.to_bits()),
+            })
+        }
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.put_f32s(&[
+            self.x.center,
+            self.y.center,
+            self.x.scale,
+            self.y.scale,
+            self.x.fovea,
+            self.y.fovea,
+        ]);
+    }
+}
+
 /// What the client needs to present one eye's frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameMetadata {
@@ -36,6 +76,10 @@ pub struct FrameMetadata {
     /// The frame this one is predicted from, from minor version 2. Without
     /// it, a frame that is not a keyframe references the frame before it.
     pub reference: Option<u32>,
+    /// The warp from the eye image to the encoded picture, from minor
+    /// version 6. Without it, the picture is the eye image, scaled
+    /// uniformly if it is smaller.
+    pub foveation: Option<Foveation>,
 }
 
 impl FrameMetadata {
@@ -44,13 +88,18 @@ impl FrameMetadata {
     const FOV: u16 = 3;
     const FLAGS: u16 = 4;
     const REFERENCE: u16 = 5;
+    const FOVEATION: u16 = 6;
     /// Four records with 4-byte headers and 8, 28, 16 and 1 value bytes.
     const REQUIRED_LEN: usize = 4 * 4 + 8 + Pose::LEN + 16 + 1;
     /// The reference record, 4 header and 4 value bytes.
     const REFERENCE_LEN: usize = 4 + 4;
+    /// The foveation record, 4 header and 24 value bytes.
+    const FOVEATION_LEN: usize = 4 + 24;
 
     fn encoded_len(&self) -> usize {
-        Self::REQUIRED_LEN + self.reference.map_or(0, |_| Self::REFERENCE_LEN)
+        Self::REQUIRED_LEN
+            + self.reference.map_or(0, |_| Self::REFERENCE_LEN)
+            + self.foveation.map_or(0, |_| Self::FOVEATION_LEN)
     }
 
     /// The frame this one references, or `None` for a keyframe.
@@ -72,7 +121,8 @@ impl FrameMetadata {
         fields.put(Self::VIEW_POSE, &self.view_pose)?;
         fields.put(Self::FOV, &self.fov)?;
         fields.put(Self::FLAGS, &self.flags)?;
-        fields.put_opt(Self::REFERENCE, self.reference.as_ref())
+        fields.put_opt(Self::REFERENCE, self.reference.as_ref())?;
+        fields.put_opt(Self::FOVEATION, self.foveation.as_ref())
     }
 
     fn decode(body: &[u8]) -> Result<Self, DecodeError> {
@@ -83,6 +133,7 @@ impl FrameMetadata {
             fov: fields.required(Self::FOV)?,
             flags: fields.required(Self::FLAGS)?,
             reference: fields.optional(Self::REFERENCE)?,
+            foveation: fields.optional(Self::FOVEATION)?,
         })
     }
 }
@@ -197,6 +248,14 @@ mod tests {
     use crate::codec::put_record;
     use crate::types::strategy;
 
+    fn axis() -> impl Strategy<Value = Axis> {
+        (0.01f32..0.99, 0.01f32..=1.0, 0.0f32..=0.5).prop_map(|(center, scale, fovea)| Axis {
+            center,
+            scale,
+            fovea,
+        })
+    }
+
     fn metadata() -> impl Strategy<Value = FrameMetadata> {
         (
             any::<i64>(),
@@ -204,14 +263,16 @@ mod tests {
             strategy::fov(),
             any::<u8>().prop_map(FrameFlags::from_bits_retain),
             any::<Option<u32>>(),
+            proptest::option::of((axis(), axis()).prop_map(|(x, y)| Foveation { x, y })),
         )
             .prop_map(
-                |(display_time, view_pose, fov, flags, reference)| FrameMetadata {
+                |(display_time, view_pose, fov, flags, reference, foveation)| FrameMetadata {
                     display_time,
                     view_pose,
                     fov,
                     flags,
                     reference,
+                    foveation,
                 },
             )
     }
@@ -224,6 +285,7 @@ mod tests {
             fov: Fov::default(),
             flags: FrameFlags::KEYFRAME,
             reference: None,
+            foveation: None,
         };
         let mut out = Vec::new();
         FramePayload {
@@ -253,6 +315,7 @@ mod tests {
             fov: Fov::default(),
             flags: FrameFlags::empty(),
             reference: None,
+            foveation: None,
         };
         assert_eq!(metadata.reference_of(0), Some(u32::MAX));
         metadata.reference = Some(3);
@@ -262,6 +325,60 @@ mod tests {
         assert_eq!(out[out.len() - 8..], [5, 0, 4, 0, 3, 0, 0, 0]);
         metadata.flags = FrameFlags::KEYFRAME;
         assert_eq!(metadata.reference_of(7), None);
+    }
+
+    #[test]
+    fn foveation_is_field_6_and_an_older_peer_skips_it() {
+        let axis = Axis {
+            center: 0.5,
+            scale: 0.75,
+            fovea: 0.125,
+        };
+        let metadata = FrameMetadata {
+            display_time: 0,
+            view_pose: Pose::default(),
+            fov: Fov::default(),
+            flags: FrameFlags::empty(),
+            reference: Some(3),
+            foveation: Some(Foveation { x: axis, y: axis }),
+        };
+        let mut out = Vec::new();
+        metadata.encode(&mut out).unwrap();
+        let record = &out[out.len() - 28..];
+        assert_eq!(record[..4], [6, 0, 24, 0]);
+        assert_eq!(record[4..8], 0.5f32.to_le_bytes());
+        assert_eq!(record[12..16], 0.75f32.to_le_bytes());
+        assert_eq!(record[20..24], 0.125f32.to_le_bytes());
+        // The record follows what minor version 5 sends, and decoders skip unknown fields.
+        let older = FrameMetadata {
+            foveation: None,
+            ..metadata
+        };
+        let mut without = Vec::new();
+        older.encode(&mut without).unwrap();
+        assert_eq!(out[..without.len()], without);
+        assert_eq!(FrameMetadata::decode(&without), Ok(older));
+        assert_eq!(FrameMetadata::decode(&out), Ok(metadata));
+    }
+
+    #[test]
+    fn a_longer_foveation_record_is_read_and_a_wrong_one_rejected() {
+        let mut value = Vec::new();
+        value.put_f32s(&[0.5, 0.5, 0.6, 0.6, 0.1, 0.1, 42.0]);
+        let foveation = Foveation::decode(&value).unwrap();
+        assert!((foveation.y.scale - 0.6).abs() < f32::EPSILON);
+        for wrong in [
+            [0.5, 0.5, 0.0, 0.6, 0.1, 0.1],
+            [0.5, 0.5, 1.5, 0.6, 0.1, 0.1],
+            [1.0, 0.5, 0.6, 0.6, 0.1, 0.1],
+            [0.5, f32::NAN, 0.6, 0.6, 0.1, 0.1],
+            [0.5, 0.5, 0.6, 0.6, 0.6, 0.1],
+        ] {
+            let mut value = Vec::new();
+            value.put_f32s(&wrong);
+            assert!(Foveation::decode(&value).is_err(), "{wrong:?}");
+        }
+        assert_eq!(Foveation::decode(&value[..20]), Err(DecodeError::Truncated));
     }
 
     #[test]
@@ -291,7 +408,7 @@ mod tests {
         #[test]
         fn unknown_metadata_fields_are_skipped(
             metadata in metadata(),
-            tag in 6u16..,
+            tag in 7u16..,
             value in proptest::collection::vec(any::<u8>(), 0..16),
         ) {
             let mut fields = Vec::new();
@@ -301,7 +418,7 @@ mod tests {
         }
 
         #[test]
-        fn truncated_payload_is_rejected(metadata in metadata(), cut in 0usize..96) {
+        fn truncated_payload_is_rejected(metadata in metadata(), cut in 0usize..128) {
             let mut out = Vec::new();
             FramePayload { block_count: 1, metadata, bitstream: &[1, 2, 3] }
                 .encode(&mut out)

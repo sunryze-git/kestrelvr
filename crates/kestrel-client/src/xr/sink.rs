@@ -545,6 +545,7 @@ mod tests {
             },
             flags: FrameFlags::empty(),
             reference: None,
+            foveation: None,
         }
     }
 
