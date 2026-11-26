@@ -32,6 +32,17 @@ impl PictureFormat {
         }
     }
 
+    /// The tiling of the images that pictures in system memory are copied
+    /// into. Turnip in Mesa 27.0.0-devel copies a buffer into a
+    /// UBWC-compressed P010 image with wrong colours in parts of the picture.
+    /// Linear images are never compressed.
+    pub(crate) fn upload_tiling(self) -> vk::ImageTiling {
+        match self {
+            Self::Nv12 => vk::ImageTiling::OPTIMAL,
+            Self::P010 => vk::ImageTiling::LINEAR,
+        }
+    }
+
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Nv12 => "NV12",

@@ -850,7 +850,7 @@ impl Texture {
                 .mip_levels(1)
                 .array_layers(1)
                 .samples(vk::SampleCountFlags::TYPE_1)
-                .tiling(vk::ImageTiling::OPTIMAL)
+                .tiling(format.upload_tiling())
                 .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
                 .sharing_mode(vk::SharingMode::EXCLUSIVE)
                 .initial_layout(vk::ImageLayout::UNDEFINED);
@@ -1037,24 +1037,27 @@ struct Sampling {
 }
 
 /// The chroma sample position and filter the GPU supports for `format`, in
-/// optimal tiling and, where it imports dmabufs, in the linear layout the
+/// its upload tiling and, where it imports dmabufs, in the linear layout the
 /// `v4l2` decoder outputs. The encoder averages each 2x2 block, so its
 /// chroma sits at the midpoint; cosited samples shift chroma by a quarter
 /// pixel.
 fn picture_sampling(gpu: &Gpu, format: PictureFormat) -> Result<Sampling, Error> {
     // SAFETY: `physical_device` belongs to `instance`.
-    let optimal = unsafe {
+    let properties = unsafe {
         gpu.instance
             .get_physical_device_format_properties(gpu.physical_device, format.vk_format())
-    }
-    .optimal_tiling_features;
+    };
+    let uploaded = match format.upload_tiling() {
+        vk::ImageTiling::LINEAR => properties.linear_tiling_features,
+        _ => properties.optimal_tiling_features,
+    };
     let required = vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::TRANSFER_DST;
     let linear = gpu
         .imports_dmabufs
         .then(|| linear_modifier_features(gpu, format))
         .flatten();
     let name = format.name();
-    let features = optimal & linear.unwrap_or(optimal);
+    let features = uploaded & linear.unwrap_or(uploaded);
     let chroma_offset = if features.contains(vk::FormatFeatureFlags::MIDPOINT_CHROMA_SAMPLES) {
         vk::ChromaLocation::MIDPOINT
     } else if features.contains(vk::FormatFeatureFlags::COSITED_CHROMA_SAMPLES) {
@@ -1062,13 +1065,13 @@ fn picture_sampling(gpu: &Gpu, format: PictureFormat) -> Result<Sampling, Error>
     } else {
         return Err(Error::Unsupported(format!(
             "the headset GPU cannot sample {name} images through a Y'CbCr conversion (format \
-             features {optimal:?}, linear {linear:?})"
+             features {uploaded:?}, linear {linear:?})"
         )));
     };
-    if !optimal.contains(required) {
+    if !uploaded.contains(required) {
         return Err(Error::Unsupported(format!(
             "the headset GPU cannot copy into and sample {name} images (format features \
-             {optimal:?})"
+             {uploaded:?})"
         )));
     }
     let filter = if features
@@ -1106,17 +1109,17 @@ fn linear_modifier_features(gpu: &Gpu, format: PictureFormat) -> Option<vk::Form
 /// How many descriptors the implementation uses for one combined image
 /// sampler of `format`; descriptor pools must count them all.
 fn combined_image_sampler_descriptor_count(gpu: &Gpu, format: PictureFormat) -> Result<u32, Error> {
-    let optimal = image_sampler_descriptor_count(gpu, format, None)?;
+    let uploaded = image_sampler_descriptor_count(gpu, format, None)?;
     if !gpu.imports_dmabufs {
-        return Ok(optimal);
+        return Ok(uploaded);
     }
     // The linear layout may be missing, which the first import reports.
     let linear =
         image_sampler_descriptor_count(gpu, format, Some(DRM_FORMAT_MOD_LINEAR)).unwrap_or(1);
-    Ok(optimal.max(linear))
+    Ok(uploaded.max(linear))
 }
 
-/// The descriptor count of `format` for optimal tiling, or for `modifier`.
+/// The descriptor count of `format` for its upload tiling, or for `modifier`.
 fn image_sampler_descriptor_count(
     gpu: &Gpu,
     format: PictureFormat,
@@ -1128,7 +1131,7 @@ fn image_sampler_descriptor_count(
     let mut format_info = vk::PhysicalDeviceImageFormatInfo2::default()
         .format(format.vk_format())
         .ty(vk::ImageType::TYPE_2D)
-        .tiling(vk::ImageTiling::OPTIMAL)
+        .tiling(format.upload_tiling())
         .usage(vk::ImageUsageFlags::SAMPLED);
     if modifier.is_some() {
         format_info = format_info
