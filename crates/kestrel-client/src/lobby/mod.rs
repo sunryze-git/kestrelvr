@@ -28,7 +28,7 @@ pub use fonts::{DEFAULT_FONT_DIR, FONT_DIR_VAR, FontError, Fonts};
 pub use input::{ControllerState, HandInput, PointerRouter, QuadPlacement, Routed, ray_quad};
 pub use model::{
     Command, Connection, Failure, HeadsetInfo, Lobby, PAIRING_TIME, Page, Pc, Retry, Screen,
-    StreamStats,
+    StreamStats, TenBit,
 };
 pub use prefs::Prefs;
 pub use ui::{Drawn, LobbyUi, UiFrame};

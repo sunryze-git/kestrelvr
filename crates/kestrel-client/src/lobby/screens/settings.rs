@@ -14,7 +14,7 @@ use super::super::kit::{
 };
 use super::super::model::{
     AUDIO_BUFFER_STEP_MS, BITRATES_BPS, EYE_PERCENTS, EyeTracking, GazeAxis, Lobby,
-    MIN_BITRATES_BPS, Page,
+    MIN_BITRATES_BPS, Page, TenBit,
 };
 use super::super::prefs::AUDIO_BUFFER_MS;
 use super::{
@@ -73,6 +73,7 @@ enum Control {
 enum Choice {
     Refresh(Vec<u32>),
     Codec,
+    TenBit,
     Foveation,
     Mode,
 }
@@ -88,8 +89,14 @@ enum Step {
 enum Toggle {
     Microphone,
     Passthrough,
-    TenBit,
 }
+
+/// The 10-bit color row's options.
+const TEN_BIT: [(&str, TenBit); 3] = [
+    ("Automatic", TenBit::Automatic),
+    ("On", TenBit::On),
+    ("Off", TenBit::Off),
+];
 
 /// What the user did on a settings page.
 enum Action {
@@ -110,6 +117,7 @@ fn apply(lobby: &mut Lobby, action: Action) {
                 [None, Some(Codec::H264), Some(Codec::H265), Some(Codec::Av1)][index],
             );
         }
+        Action::Choose(Choice::TenBit, index) => lobby.choose_ten_bit(TEN_BIT[index].1),
         Action::Choose(Choice::Foveation, index) => lobby.choose_foveation(FOVEATION[index].1),
         Action::Choose(Choice::Mode, index) => lobby.change(Settings {
             bitrate_mode: Some(if index == 0 {
@@ -124,7 +132,7 @@ fn apply(lobby: &mut Lobby, action: Action) {
         Action::Step(Step::FixedGaze(axis), steps) => lobby.step_fixed_gaze(axis, steps),
         Action::Toggle(Toggle::Microphone, on) => lobby.set_microphone(on),
         Action::Toggle(Toggle::Passthrough, on) => lobby.set_passthrough(on),
-        Action::Toggle(Toggle::TenBit, on) => lobby.choose_ten_bit(on),
+
         Action::UseDefault(Setting::Bitrate) => lobby.use_pc_bitrate(),
         Action::UseDefault(Setting::EyeSize) => lobby.choose_eye_percent(100),
         Action::UseDefault(_) => {}
@@ -540,13 +548,6 @@ fn video_rows(lobby: &Lobby) -> Vec<Row> {
         (None, list) => format!("This headset decodes {}", list.join(" and ")),
     };
     let codec = lobby.choices().codec;
-    let ten_bit = CodecSet::H265_10BIT | CodecSet::AV1_10BIT;
-    let ten_bit_reason = if headset.codecs.intersects(ten_bit) {
-        pc.filter(|(_, _, codecs)| !codecs.intersects(ten_bit))
-            .map(|(name, _, _)| format!("{name} has no 10-bit codec"))
-    } else {
-        Some("This headset has no 10-bit decoder".to_owned())
-    };
     vec![
         Row {
             name: "Codec",
@@ -570,20 +571,53 @@ fn video_rows(lobby: &Lobby) -> Vec<Row> {
                 choice: Choice::Codec,
             },
         },
-        Row {
-            name: "10-bit color",
-            next_stream: true,
-            off: ten_bit_reason.is_some(),
-            sub: ten_bit_reason.unwrap_or_default(),
-            control: Control::Switch {
-                on: matches!(codec, Some(Codec::H265TenBit | Codec::Av1TenBit)),
-                toggle: Toggle::TenBit,
-            },
-        },
+        ten_bit_row(lobby),
         eye_size_row(lobby),
         foveation_row(lobby),
         region_row(lobby),
     ]
+}
+
+/// The bit depth: Automatic leaves it to the PC and says what the PC
+/// streams with. The row is dimmed where this headset or the PC has no
+/// 10-bit codec.
+fn ten_bit_row(lobby: &Lobby) -> Row {
+    let ten_bit = CodecSet::H265_10BIT | CodecSet::AV1_10BIT;
+    let pc = lobby.settings_pc();
+    let reason = if lobby.headset().codecs.intersects(ten_bit) {
+        pc.filter(|(_, _, codecs)| !codecs.intersects(ten_bit))
+            .map(|(name, _, _)| format!("{name} streams 8-bit only"))
+    } else {
+        Some("This headset cannot play 10-bit video".to_owned())
+    };
+    let chosen = lobby.ten_bit();
+    let streamed = pc.zip(lobby.streamed_codec()).map(|((name, _, _), codec)| {
+        let depth = if matches!(codec, Codec::H265TenBit | Codec::Av1TenBit) {
+            "10-bit"
+        } else {
+            "8-bit"
+        };
+        format!("{name} streams {depth} color")
+    });
+    let sub = reason.clone().unwrap_or_else(|| match (chosen, streamed) {
+        (TenBit::Automatic, Some(streamed)) => streamed,
+        _ => "Smooth gradients without banding".to_owned(),
+    });
+    Row {
+        name: "10-bit color",
+        next_stream: true,
+        off: reason.is_some(),
+        sub,
+        control: Control::Segments {
+            options: TEN_BIT
+                .iter()
+                .map(|(label, _)| ((*label).to_owned(), true))
+                .collect(),
+            selected: TEN_BIT.iter().position(|(_, ten_bit)| *ten_bit == chosen),
+            small: true,
+            choice: Choice::TenBit,
+        },
+    }
 }
 
 /// The foveation region: its size and whether it follows the eyes, and
@@ -993,6 +1027,15 @@ mod tests {
     use crate::display::EyeBase;
 
     fn lobby(dir: &std::path::Path, rates: Vec<u32>, runtime: &str) -> Lobby {
+        lobby_decoding(dir, rates, runtime, CodecSet::H265)
+    }
+
+    fn lobby_decoding(
+        dir: &std::path::Path,
+        rates: Vec<u32>,
+        runtime: &str,
+        codecs: CodecSet,
+    ) -> Lobby {
         let headset = HeadsetInfo {
             eye_base: EyeBase {
                 size: ViewSize {
@@ -1003,12 +1046,49 @@ mod tests {
             },
             refresh_rates_millihertz: rates,
             runtime_name: runtime.to_owned(),
-            codecs: CodecSet::H265,
+            codecs,
             passthrough: false,
             eye_tracking: false,
         };
         let keys = ClientKeys::open(dir).unwrap();
         Lobby::new(keys, headset, Settings::default(), Prefs::default())
+    }
+
+    #[test]
+    fn ten_bit_is_automatic_on_or_off_where_the_headset_plays_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let selected = |lobby: &Lobby| {
+            let row = ten_bit_row(lobby);
+            let Control::Segments { selected, .. } = row.control else {
+                panic!("expected a choice");
+            };
+            (row.off, selected)
+        };
+        let eight = lobby(dir.path(), Vec::new(), "");
+        assert_eq!(selected(&eight), (true, Some(0)));
+        assert_eq!(
+            ten_bit_row(&eight).sub,
+            "This headset cannot play 10-bit video"
+        );
+
+        let mut ten = lobby_decoding(
+            dir.path(),
+            Vec::new(),
+            "",
+            CodecSet::H265 | CodecSet::H265_10BIT,
+        );
+        assert_eq!(selected(&ten), (false, Some(0)));
+        apply(&mut ten, Action::Choose(Choice::TenBit, 1));
+        assert_eq!(ten.choices().codec, Some(Codec::H265TenBit));
+        assert_eq!(selected(&ten), (false, Some(1)));
+        // Choosing H.265 keeps 10-bit, and Off asks for 8-bit.
+        apply(&mut ten, Action::Choose(Choice::Codec, 2));
+        assert_eq!(ten.choices().codec, Some(Codec::H265TenBit));
+        apply(&mut ten, Action::Choose(Choice::TenBit, 2));
+        assert_eq!(ten.choices().codec, Some(Codec::H265));
+        assert_eq!(selected(&ten), (false, Some(2)));
+        apply(&mut ten, Action::Choose(Choice::TenBit, 0));
+        assert_eq!(ten.choices().codec, None);
     }
 
     #[test]
