@@ -299,8 +299,12 @@ impl PointerRouter {
         if let Some(grab) = &mut self.grab {
             routed.grabbed = true;
             if let Some(aim) = owner.aim {
-                grab.distance = (grab.distance + push(owner.thumbstick[1], elapsed))
-                    .clamp(*HOLD_DISTANCE_M.start(), *HOLD_DISTANCE_M.end());
+                // A panel picked up outside the range stays where it is
+                // until the thumbstick moves it into the range.
+                grab.distance = (grab.distance + push(owner.thumbstick[1], elapsed)).clamp(
+                    HOLD_DISTANCE_M.start().min(grab.distance),
+                    HOLD_DISTANCE_M.end().max(grab.distance),
+                );
                 let head = input.head.map(|head| head.position);
                 quad.pose = carry(grab, &aim, head, quad.pose.orientation);
                 routed.ray = Some((aim, grab.distance));
@@ -1099,6 +1103,27 @@ mod tests {
         }
         let (_, distance) = quad.hit(&hand.aim.unwrap()).expect("hits");
         assert!((distance - HOLD_DISTANCE_M.start()).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_quad_held_nearer_than_the_range_stays_until_pushed_away() {
+        let mut quad = quad();
+        let mut pointer = PointerRouter::default();
+        let mut hand = holding([0.0, 1.5, -0.7], [0.0, 0.0, -1.0], 0.0, 1.0);
+        let mut reaches = Vec::new();
+        for y in [0.0, 0.0, -1.0, 1.0] {
+            hand.thumbstick = [0.0, y];
+            let routed = pointer.update(&mut quad, &with_head(hand), Duration::from_millis(100));
+            reaches.push(routed.ray.expect("a ray").1);
+        }
+        let expected = [0.3, 0.3, 0.3, 0.4];
+        assert!(
+            reaches
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| (a - b).abs() < 1e-5),
+            "{reaches:?}"
+        );
     }
 
     #[test]
