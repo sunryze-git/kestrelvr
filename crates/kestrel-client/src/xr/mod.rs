@@ -24,14 +24,22 @@ pub use headset::{Headset, HeadsetOptions};
 pub use input::XrPoses;
 pub use sink::{EyeImage, FrameCounts, XrSink};
 
+/// The library `openxr`'s `Entry::load` opens.
+#[cfg(target_os = "android")]
+const LOADER_LIBRARY: &str = "libopenxr_loader.so";
+#[cfg(not(target_os = "android"))]
+const LOADER_LIBRARY: &str = "libopenxr_loader.so.1";
+
+#[cfg(target_os = "android")]
+const LOADER_ADVICE: &str = "reinstall the app, which ships the loader";
+#[cfg(not(target_os = "android"))]
+const LOADER_ADVICE: &str = "on the Steam Frame, start the client inside Steam Linux Runtime 4";
+
 /// Why the OpenXR session could not start or continue.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    #[error(
-        "cannot load the OpenXR loader (libopenxr_loader.so.1): {0}; on the Steam Frame, start \
-         the client inside Steam Linux Runtime 4"
-    )]
+    #[error("cannot load the OpenXR loader ({LOADER_LIBRARY}): {0}; {LOADER_ADVICE}")]
     Loader(String),
     #[error(
         "the OpenXR loader found no runtime; start the headset's runtime, or name its manifest \

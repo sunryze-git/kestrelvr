@@ -37,7 +37,7 @@ Crates are checked with:
 cargo ndk -t arm64-v8a -P 32 check -p kestrel-client --features openxr,lobby
 ```
 
-**OpenXR loader.** The APK ships the Khronos OpenXR loader for Android. It is `libopenxr_loader.so` from `org.khronos.openxr:openxr_loader_for_android` 1.1.65 on Maven Central, fetched by hash. It links only Android system libraries, so the APK needs no `libc++_shared.so`. The client keeps the `openxr` crate's `loaded` feature.
+**OpenXR loader.** The APK ships the Khronos OpenXR loader for Android. It is `libopenxr_loader.so` from `org.khronos.openxr:openxr_loader_for_android` 1.1.65 on Maven Central, fetched by hash. It links only Android system libraries, so the APK needs no `libc++_shared.so`. The client keeps the `openxr` crate's `loaded` feature. If the loader fails to load, the error names `libopenxr_loader.so` and says to reinstall the app.
 
 **adb.** The `adb` in the shell's SDK talks to the headset over USB. The Quest 3's ADB interface is class ff/42/01, which systemd's `uaccess` rule covers, so NixOS needs no udev rule. Developer mode is turned on in the Meta Horizon phone app, which needs an account in a verified developer organization ([Meta](https://developers.meta.com/horizon/documentation/android-apps/enable-developer-mode)).
 

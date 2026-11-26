@@ -249,8 +249,8 @@ impl std::fmt::Debug for Headset {
 /// Loads the loader and creates an instance with the required extensions and
 /// the optional ones the runtime has.
 fn create_instance() -> Result<xr::Instance, Error> {
-    // SAFETY: the library found as libopenxr_loader.so.1 is the Khronos loader or a conformant
-    // replacement for it.
+    // SAFETY: the library found as libopenxr_loader.so.1, or libopenxr_loader.so on Android, is
+    // the Khronos loader or a conformant replacement for it.
     let entry =
         unsafe { xr::Entry::load(&()) }.map_err(|error| Error::Loader(error.to_string()))?;
     let available = entry.enumerate_extensions().map_err(|result| {
