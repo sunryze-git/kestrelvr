@@ -252,6 +252,7 @@ fn spawn(
         Some(mbps) => process.env("KESTREL_BITRATE", mbps.to_string()),
         None => process.env_remove("KESTREL_BITRATE"),
     };
+    process.env("KESTREL_FOVEATION", settings.foveation().name());
     process
         .fd_mappings(vec![
             FdMapping {

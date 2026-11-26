@@ -2140,6 +2140,7 @@ dependencies = [
  "command-fds",
  "futures-util",
  "kestrel-dbus",
+ "kestrel-foveation",
  "kestrel-proto",
  "kestrel-runtime",
  "kestrel-session-link",

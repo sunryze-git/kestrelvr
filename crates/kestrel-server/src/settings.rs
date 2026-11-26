@@ -19,9 +19,10 @@ pub const NAME: &str = "name";
 pub const ADVERTISE: &str = "advertise";
 pub const MICROPHONE: &str = "microphone";
 pub const BITRATE: &str = "bitrate";
+pub const FOVEATION: &str = "foveation";
 
 /// Every setting, in the order `kestrel config get` lists them.
-pub const KEYS: [&str; 7] = [
+pub const KEYS: [&str; 8] = [
     LISTEN,
     UDP_PORT,
     ADVERTISED_UDP_PORT,
@@ -29,6 +30,7 @@ pub const KEYS: [&str; 7] = [
     ADVERTISE,
     MICROPHONE,
     BITRATE,
+    FOVEATION,
 ];
 
 /// Longest server name, in bytes.
@@ -59,6 +61,32 @@ pub struct Settings {
     microphone: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bitrate: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    foveation: Option<Foveation>,
+}
+
+/// The foveation setting's values: off, or a strength the session and the
+/// headset's lobby know by name (`kestrel_foveation::Level`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Foveation {
+    Off,
+    Light,
+    Strong,
+}
+
+impl Foveation {
+    const ALL: [Self; 3] = [Self::Off, Self::Light, Self::Strong];
+
+    /// The value as `kestrel config` and kestrel-session's `--foveation`
+    /// take it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Light => "light",
+            Self::Strong => "strong",
+        }
+    }
 }
 
 impl Settings {
@@ -111,6 +139,14 @@ impl Settings {
         self.bitrate
     }
 
+    /// The foveation a session uses for a headset that does not ask for
+    /// its own. Off unless set: on an RX 9070 XT it sharpened the center
+    /// of text at 60 Mbit/s but blurred the edges of every clip
+    /// (results/foveation.md).
+    pub fn foveation(&self) -> Foveation {
+        self.foveation.unwrap_or(Foveation::Off)
+    }
+
     /// Every setting with its current value as text.
     pub fn values(&self) -> HashMap<String, String> {
         KEYS.iter()
@@ -131,6 +167,7 @@ impl Settings {
             BITRATE => self
                 .bitrate
                 .map_or_else(|| AUTO.to_owned(), |mbps| mbps.to_string()),
+            FOVEATION => self.foveation().name().to_owned(),
             _ => return None,
         })
     }
@@ -193,6 +230,16 @@ impl Settings {
                     )
                 };
             }
+            FOVEATION => {
+                self.foveation = Some(
+                    Foveation::ALL
+                        .into_iter()
+                        .find(|level| level.name() == value)
+                        .ok_or_else(|| {
+                            format!("The {FOVEATION} setting takes off, light or strong.")
+                        })?,
+                );
+            }
             _ => return Err(unknown(key)),
         }
         Ok(())
@@ -208,6 +255,7 @@ impl Settings {
             ADVERTISE => self.advertise = None,
             MICROPHONE => self.microphone = None,
             BITRATE => self.bitrate = None,
+            FOVEATION => self.foveation = None,
             _ => return Err(unknown(key)),
         }
         Ok(())
@@ -289,6 +337,7 @@ mod tests {
         assert_eq!(values[ADVERTISE], "off");
         assert_eq!(values[MICROPHONE], "off");
         assert_eq!(values[BITRATE], "auto");
+        assert_eq!(values[FOVEATION], "off");
         assert_eq!(values.len(), KEYS.len());
         assert_eq!(settings.fixed_udp_port(), None);
     }
@@ -345,6 +394,23 @@ mod tests {
         settings.reset(LISTEN).unwrap();
         assert_eq!(settings.listen().port(), 9770);
         assert!(settings.reset("volume").is_err());
+    }
+
+    #[test]
+    fn foveation_is_off_or_a_level_the_session_knows() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.foveation(), Foveation::Off);
+        for level in kestrel_foveation::Level::ALL {
+            settings.set(FOVEATION, level.name()).unwrap();
+            assert_eq!(settings.values()[FOVEATION], level.name());
+        }
+        assert_eq!(settings.foveation(), Foveation::Strong);
+        let error = settings.set(FOVEATION, "70").unwrap_err();
+        assert!(error.contains("off, light or strong"), "{error}");
+        settings.set(FOVEATION, " light ").unwrap();
+        assert_eq!(settings.foveation(), Foveation::Light);
+        settings.reset(FOVEATION).unwrap();
+        assert_eq!(settings, Settings::default());
     }
 
     #[test]

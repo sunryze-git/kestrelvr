@@ -239,7 +239,7 @@ async fn settings_are_checked_stored_and_reset() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn the_bitrate_setting_reaches_the_next_session() {
+async fn the_bitrate_and_foveation_settings_reach_the_next_session() {
     let bus = PrivateBus::start();
     let dir = tempfile::tempdir().expect("temporary directory");
     let seen = dir.path().join("bitrate");
@@ -248,7 +248,7 @@ async fn the_bitrate_setting_reaches_the_next_session() {
         &script,
         format!(
             "#!/bin/sh\n\
-             printf '%s' \"${{KESTREL_BITRATE-unset}}\" > '{seen}.tmp'\n\
+             printf '%s %s' \"${{KESTREL_BITRATE-unset}}\" \"$KESTREL_FOVEATION\" > '{seen}.tmp'\n\
              mv '{seen}.tmp' '{seen}'\n\
              exec sleep 60\n",
             seen = seen.display(),
@@ -272,13 +272,26 @@ async fn the_bitrate_setting_reaches_the_next_session() {
         .await
         .expect("setting changes");
     assert_eq!(proxy.settings().await.expect("settings")["bitrate"], "70");
+    assert_eq!(
+        proxy.settings().await.expect("settings")["foveation"],
+        "off"
+    );
+    assert_eq!(
+        proxy.set_setting("foveation", "medium").await.unwrap_err(),
+        Error::InvalidSetting("The foveation setting takes off, light or strong.".into())
+    );
+    proxy
+        .set_setting("foveation", "strong")
+        .await
+        .expect("setting changes");
     let stored = fs::read_to_string(server.config.path().join("settings.json")).expect("file");
     assert!(stored.contains("\"bitrate\": 70"), "{stored}");
+    assert!(stored.contains("\"foveation\": \"strong\""), "{stored}");
 
     let address = proxy.address().await.expect("address");
     let _headset = TcpStream::connect(&address).expect("the daemon listens");
     wait_until("the session", || async { seen.exists() }).await;
-    assert_eq!(fs::read_to_string(&seen).expect("file"), "70");
+    assert_eq!(fs::read_to_string(&seen).expect("file"), "70 strong");
 
     fs::remove_file(&seen).expect("file removed");
     proxy
@@ -289,7 +302,7 @@ async fn the_bitrate_setting_reaches_the_next_session() {
     proxy.stop_session().await.expect("session stops");
     let _headset = TcpStream::connect(&address).expect("the daemon listens");
     wait_until("the next session", || async { seen.exists() }).await;
-    assert_eq!(fs::read_to_string(&seen).expect("file"), "unset");
+    assert_eq!(fs::read_to_string(&seen).expect("file"), "unset strong");
     server.stop();
 }
 

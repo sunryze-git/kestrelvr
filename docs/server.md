@@ -63,6 +63,7 @@ The daemon binds the `listen` setting and waits until a connection is pending on
 | `KESTREL_ADVERTISE_UDP_PORT` | The `advertised-udp-port` setting, unset if empty |
 | `KESTREL_MICROPHONE` | The `microphone` setting, `on` or `off` |
 | `KESTREL_BITRATE` | The `bitrate` setting, unset if `auto` |
+| `KESTREL_FOVEATION` | The `foveation` setting |
 
 The session accepts headsets on the listener with `Server::from_listener`, so the pending connection reaches it, and so do reconnects during its grace period. The daemon does not watch the listener while a session runs, and starts the next session when one is pending after the last one exited. A session runs as [session.md](session.md) describes: it waits for a headset, streams to it, and exits when the stream ends. A headset that fails to pair leaves the session waiting for the next one.
 
@@ -226,6 +227,7 @@ The daemon keeps the settings that were set in `settings.json` in the key direct
 | `advertise` | `off` | `on` advertises the PC over mDNS on every network it listens on, so headsets can find it by name ([Discovery](#discovery)); without it they connect by address |
 | `microphone` | `off` | `on` streams the headset's microphone to the "KestrelVR headset microphone" source while a headset that offers it streams ([audio.md](audio.md#microphone)). Off by default, since it records the room around the headset. Takes effect at once, also in a running session. |
 | `bitrate` | `auto` | Each eye's bitrate in Mbit/s, 10 to 200: fixed, or the most in adaptive mode. `auto` leaves the session's default of two thirds of a megabit per frame at the display rate the stream starts at, 60 Mbit/s at 90 Hz and 80 at 120 Hz, which holds when the display rate changes during the stream ([session.md](session.md#running)). A headset can ask for a lower bitrate during the stream, and the session holds what it asks for to at most this one ([session.md](session.md#settings-from-the-headset)). |
+| `foveation` | `off` | `light` or `strong` encodes each eye at 0.8 or 0.7 of its width and height, with the edges at lower resolution and the center at full resolution ([session.md](session.md#foveation)). A headset of protocol 1.6 or later can choose its own. Off by default, since at the default bitrate it blurred the edges more than it sharpened the center ([results/foveation.md](results/foveation.md)). Applies to the next session. |
 
 ## kestrel
 
