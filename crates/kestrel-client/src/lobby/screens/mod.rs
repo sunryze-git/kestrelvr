@@ -92,12 +92,16 @@ pub fn draw(
         focus_hint(kit, lobby, screen);
     }
     if held {
-        let surface = if screen == Screen::Menu {
-            card()
-        } else {
-            Rect::from_min_size(Pos2::ZERO, PANEL)
-        };
-        kit.held_outline(surface, 36.0);
+        kit.held_outline(surface(screen), 36.0);
+    }
+}
+
+/// The part of the panel that `screen` draws on, in points.
+pub fn surface(screen: Screen) -> Rect {
+    if screen == Screen::Menu {
+        card()
+    } else {
+        Rect::from_min_size(Pos2::ZERO, PANEL)
     }
 }
 

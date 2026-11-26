@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use egui::{Pos2, pos2};
+use egui::{Pos2, Rect, pos2};
 use kestrel_proto::ViewSize;
 use kestrel_proto::control::{
     AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, ProtocolVersion, Settings,
@@ -417,6 +417,7 @@ pub fn placement() -> QuadPlacement {
         },
         size_m: [PANEL_WIDTH_M, PANEL_WIDTH_M * PANEL.y / PANEL.x],
         size_points: PANEL,
+        drawn: Rect::from_min_size(Pos2::ZERO, PANEL),
     }
 }
 

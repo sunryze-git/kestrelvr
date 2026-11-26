@@ -6,7 +6,7 @@ use std::f32::consts::FRAC_PI_4;
 use std::ops::RangeInclusive;
 use std::time::Duration;
 
-use egui::{Event, Modifiers, PointerButton, Pos2, Vec2};
+use egui::{Event, Modifiers, PointerButton, Pos2, Rect, Vec2};
 use kestrel_proto::input::{Buttons, InputRecord};
 use kestrel_proto::{Hand, Pose, PoseFlags};
 
@@ -60,6 +60,9 @@ pub struct QuadPlacement {
     pub size_m: [f32; 2],
     /// Width and height in points.
     pub size_points: Vec2,
+    /// The part of the quad that has something drawn on it, in points. The
+    /// grip holds the quad only there.
+    pub drawn: Rect,
 }
 
 impl QuadPlacement {
@@ -285,7 +288,8 @@ impl PointerRouter {
             && self.grab.is_none()
             && !self.held[index]
             && !self.pressed
-            && let Some((point, distance)) = on_quad
+            && let Some((point, distance)) =
+                on_quad.filter(|(point, _)| quad.drawn.contains(*point))
         {
             self.grab = Some(Grab {
                 offset: quad.metres(point),
@@ -666,6 +670,7 @@ mod tests {
             },
             size_m: [1.0, 0.5],
             size_points: Vec2::new(640.0, 320.0),
+            drawn: Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 320.0)),
         }
     }
 
@@ -1170,6 +1175,28 @@ mod tests {
         }
         assert_eq!(buttons(&events), [true, false]);
         assert_eq!(quad, self::quad());
+    }
+
+    #[test]
+    fn the_grip_on_the_undrawn_part_of_the_quad_holds_nothing() {
+        let mut quad = quad();
+        quad.drawn = Rect::from_center_size(Pos2::new(320.0, 160.0), Vec2::new(200.0, 100.0));
+        let mut pointer = PointerRouter::default();
+        // Right of the drawn part, at (480, 160).
+        let routed = pointer.update(
+            &mut quad,
+            &with_head(holding([0.25, 1.5, 0.0], [0.0, 0.0, -1.0], 0.0, 1.0)),
+            FRAME,
+        );
+        assert!(!routed.grabbed);
+        assert_eq!(quad.pose.position, [0.0, 1.5, -1.0]);
+        let mut pointer = PointerRouter::default();
+        let routed = pointer.update(
+            &mut quad,
+            &with_head(holding([0.0, 1.5, 0.0], [0.0, 0.0, -1.0], 0.0, 1.0)),
+            FRAME,
+        );
+        assert!(routed.grabbed);
     }
 
     #[test]

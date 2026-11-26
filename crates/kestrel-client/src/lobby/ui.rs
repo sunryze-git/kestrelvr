@@ -128,6 +128,7 @@ impl LobbyUi {
                 pose: DEFAULT_PANEL,
                 size_m,
                 size_points: PANEL,
+                drawn: screens::surface(Screen::Hidden),
             },
             placed: false,
             appears_at: AHEAD,
@@ -163,6 +164,7 @@ impl LobbyUi {
         self.last_frame = Some(now);
         let mut frame = UiFrame::default();
 
+        self.placement.drawn = screens::surface(lobby.screen());
         let routed = self.router.update(&mut self.placement, input, elapsed);
         if routed.menu_pressed {
             lobby.menu_button();
