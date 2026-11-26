@@ -542,10 +542,14 @@ fn refresh_rates_millihertz(
 
 /// Where `renderer` reads 10-bit pictures from.
 fn ten_bit_memory(renderer: &Renderer) -> Vec<PictureMemory> {
-    let memory: Vec<_> = [PictureMemory::System, PictureMemory::Dmabuf]
-        .into_iter()
-        .filter(|memory| renderer.samples(PictureFormat::P010, *memory))
-        .collect();
+    let memory: Vec<_> = [
+        PictureMemory::System,
+        PictureMemory::Dmabuf,
+        PictureMemory::HardwareBuffer,
+    ]
+    .into_iter()
+    .filter(|memory| renderer.samples(PictureFormat::P010, *memory))
+    .collect();
     tracing::info!("the renderer draws 10-bit pictures from {memory:?}");
     memory
 }

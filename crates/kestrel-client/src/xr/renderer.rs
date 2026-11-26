@@ -286,20 +286,27 @@ impl Renderer {
     /// Whether the renderer draws `format` pictures that a decoder leaves in
     /// `memory`.
     pub fn samples(&self, format: PictureFormat, memory: PictureMemory) -> bool {
-        if self.pipelines[format.index()].is_none() {
-            return false;
-        }
+        let has_pipeline = self.pipelines[format.index()].is_some();
         match memory {
-            PictureMemory::System => true,
+            PictureMemory::System => has_pipeline,
             #[cfg(target_os = "linux")]
-            PictureMemory::Dmabuf => self.imports.as_ref().is_some_and(|imports| {
-                imports
-                    .supports(format)
-                    .inspect_err(|error| tracing::info!("{error}"))
-                    .is_ok()
-            }),
+            PictureMemory::Dmabuf => {
+                has_pipeline
+                    && self.imports.as_ref().is_some_and(|imports| {
+                        imports
+                            .supports(format)
+                            .inspect_err(|error| tracing::info!("{error}"))
+                            .is_ok()
+                    })
+            }
+            // The decoder's external format is known only from its first
+            // buffer, which then gets a pipeline of its own.
+            #[cfg(target_os = "android")]
+            PictureMemory::HardwareBuffer => self.hardware_buffers.is_some(),
             #[cfg(not(target_os = "linux"))]
             PictureMemory::Dmabuf => false,
+            #[cfg(not(target_os = "android"))]
+            PictureMemory::HardwareBuffer => false,
         }
     }
 

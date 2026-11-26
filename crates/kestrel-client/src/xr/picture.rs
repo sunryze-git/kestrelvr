@@ -78,6 +78,9 @@ pub enum PictureMemory {
     System,
     /// Linear dmabufs, which the renderer imports and samples in place.
     Dmabuf,
+    /// Android hardware buffers, which the renderer imports and samples in
+    /// place.
+    HardwareBuffer,
 }
 
 /// A `Y'CbCr` conversion and the format features it needs of every image
