@@ -87,7 +87,7 @@ nix develop --command cargo nextest run -p kestrel-client-linux lobby
 
 ```sh
 ~/.local/share/Steam/steamapps/common/SteamLinuxRuntime_4-arm64/run -- \
-  ./kestrel-client --ignored --exact xr::panel::tests::lobby_screens_on_the_headset --nocapture
+  ./kestrel-client --ignored --exact xr::panel::tests::headset::lobby_screens_on_the_headset --nocapture
 ```
 
 ## Measurements

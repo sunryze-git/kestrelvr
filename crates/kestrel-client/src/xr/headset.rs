@@ -16,7 +16,8 @@ use super::{Call as _, Error};
 use crate::display::EyeBase;
 
 /// How the headset is set up.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
+#[cfg_attr(not(target_os = "android"), derive(Default))]
 pub struct HeadsetOptions {
     /// Create swapchains the GPU can copy from, so that
     /// [`XrSink::capture_next_frame`] works.
@@ -24,6 +25,42 @@ pub struct HeadsetOptions {
     /// The native size per eye of the displays the platform can read, from
     /// a [`PanelSource`](crate::display::PanelSource).
     pub panels: Vec<ViewSize>,
+    /// The activity the OpenXR loader and instance are created for.
+    #[cfg(target_os = "android")]
+    pub activity: AndroidActivity,
+}
+
+/// The Java VM and the activity of an Android app. The OpenXR loader needs
+/// them through `XR_KHR_loader_init_android`, and the instance through
+/// `XR_KHR_android_create_instance`.
+#[cfg(target_os = "android")]
+#[derive(Debug, Clone, Copy)]
+pub struct AndroidActivity {
+    vm: *mut std::ffi::c_void,
+    activity: *mut std::ffi::c_void,
+}
+
+#[cfg(target_os = "android")]
+impl AndroidActivity {
+    /// Wraps the pointers that `android-activity`'s `AndroidApp::vm_as_ptr`
+    /// and `AndroidApp::activity_as_ptr` return.
+    ///
+    /// # Safety
+    ///
+    /// `vm` must point to the process's JNI `JavaVM`. `activity` must be a
+    /// JNI global reference to the `android.app.Activity` that drives the
+    /// session's lifecycle. Both must stay valid for as long as this value,
+    /// any copy of it, or any [`Headset`] created from it exists.
+    #[must_use]
+    pub unsafe fn new(vm: *mut std::ffi::c_void, activity: *mut std::ffi::c_void) -> Self {
+        Self { vm, activity }
+    }
+
+    fn platform_info(self) -> xr::AndroidPlatformInfo {
+        // SAFETY: the contract of `AndroidActivity::new` is the one `AndroidPlatformInfo::new`
+        // states.
+        unsafe { xr::AndroidPlatformInfo::new(self.vm, self.activity) }
+    }
 }
 
 /// An OpenXR session on the headset, split into the frame sink and the pose
@@ -51,10 +88,15 @@ impl Headset {
     /// # Errors
     ///
     /// Fails if the loader cannot be loaded, the runtime lacks
-    /// `XR_KHR_vulkan_enable2` or `XR_KHR_convert_timespec_time`, there is no
-    /// stereo headset, or the GPU lacks what the renderer needs.
+    /// `XR_KHR_vulkan_enable2`, `XR_KHR_convert_timespec_time` or, on
+    /// Android, `XR_KHR_android_create_instance`, there is no stereo
+    /// headset, or the GPU lacks what the renderer needs.
     pub fn new(options: &HeadsetOptions) -> Result<Self, Error> {
-        let instance = create_instance()?;
+        #[cfg(not(target_os = "android"))]
+        let platform = ();
+        #[cfg(target_os = "android")]
+        let platform = options.activity.platform_info();
+        let instance = create_instance(&platform)?;
         let runtime_name = instance
             .properties()
             .call("xrGetInstanceProperties")?
@@ -248,11 +290,12 @@ impl std::fmt::Debug for Headset {
 
 /// Loads the loader and creates an instance with the required extensions and
 /// the optional ones the runtime has.
-fn create_instance() -> Result<xr::Instance, Error> {
-    // SAFETY: the library found as libopenxr_loader.so.1 is the Khronos loader or a conformant
+fn create_instance(platform: &impl xr::PlatformInfo) -> Result<xr::Instance, Error> {
+    // SAFETY: the library the dynamic linker finds as libopenxr_loader.so.1 on Linux, or as
+    // libopenxr_loader.so from the APK on Android, is the Khronos loader or a conformant
     // replacement for it.
     let entry =
-        unsafe { xr::Entry::load(&()) }.map_err(|error| Error::Loader(error.to_string()))?;
+        unsafe { xr::Entry::load(platform) }.map_err(|error| Error::Loader(error.to_string()))?;
     let available = entry.enumerate_extensions().map_err(|result| {
         if result == xr::sys::Result::ERROR_RUNTIME_UNAVAILABLE {
             Error::NoRuntime
@@ -281,6 +324,13 @@ fn create_instance() -> Result<xr::Instance, Error> {
         }
         *wanted = true;
     }
+    #[cfg(target_os = "android")]
+    {
+        if !available.khr_android_create_instance {
+            return Err(Error::MissingExtension("XR_KHR_android_create_instance"));
+        }
+        enabled.khr_android_create_instance = true;
+    }
     enabled.fb_display_refresh_rate = available.fb_display_refresh_rate;
     let app_info = xr::ApplicationInfo {
         application_name: "KestrelVR",
@@ -289,7 +339,7 @@ fn create_instance() -> Result<xr::Instance, Error> {
         ..Default::default()
     };
     let instance = entry
-        .create_instance(&app_info, &enabled, &[], &())
+        .create_instance(&app_info, &enabled, &[], platform)
         .call("xrCreateInstance")?;
     let properties = instance.properties().call("xrGetInstanceProperties")?;
     tracing::info!(
