@@ -11,14 +11,33 @@ use super::{Call as _, Error};
 /// and uses `vkCmdPipelineBarrier2` (both 1.3).
 const API_VERSION: u32 = vk::API_VERSION_1_3;
 
-/// Device extensions for sampling decoded dmabufs in place. They are enabled
-/// when the GPU has all of them.
-const DMABUF_EXTENSIONS: [&CStr; 4] = [
+/// Device extensions for sampling decoded buffers in place: dmabufs on
+/// Linux. They are enabled when the GPU has all of them.
+#[cfg(target_os = "linux")]
+const IMPORT_EXTENSIONS: &[&CStr] = &[
     ash::khr::external_memory_fd::NAME,
     ash::ext::external_memory_dma_buf::NAME,
     ash::ext::image_drm_format_modifier::NAME,
     ash::ext::queue_family_foreign::NAME,
 ];
+/// Device extensions for sampling decoded buffers in place: hardware
+/// buffers on Android. They are enabled when the GPU has all of them. The
+/// hardware buffer extension's other dependencies, such as
+/// `VK_KHR_sampler_ycbcr_conversion` and `VK_KHR_dedicated_allocation`, are
+/// core in Vulkan 1.1.
+#[cfg(target_os = "android")]
+const IMPORT_EXTENSIONS: &[&CStr] = &[
+    ash::android::external_memory_android_hardware_buffer::NAME,
+    ash::ext::queue_family_foreign::NAME,
+];
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const IMPORT_EXTENSIONS: &[&CStr] = &[];
+
+/// What the import extensions let the renderer sample, for the log.
+#[cfg(target_os = "android")]
+const IMPORTED_BUFFERS: &str = "hardware buffers";
+#[cfg(not(target_os = "android"))]
+const IMPORTED_BUFFERS: &str = "dmabufs";
 
 /// Vulkan instance and device with one graphics queue, destroyed on drop.
 pub(crate) struct Gpu {
@@ -27,8 +46,8 @@ pub(crate) struct Gpu {
     pub device: ash::Device,
     pub queue_family: u32,
     pub queue: vk::Queue,
-    /// Whether the device has [`DMABUF_EXTENSIONS`] enabled.
-    pub imports_dmabufs: bool,
+    /// Whether the device has [`IMPORT_EXTENSIONS`] enabled.
+    pub imports_buffers: bool,
     /// Keeps `libvulkan.so.1` loaded; declared last so it is dropped last.
     _entry: ash::Entry,
 }
@@ -78,8 +97,8 @@ impl Gpu {
             .call("xrGetVulkanGraphicsDevice2KHR")?;
             let physical_device = vk::PhysicalDevice::from_raw(raw_physical_device as u64);
             let queue_family = check_physical_device(instance, physical_device)?;
-            let imports_dmabufs = has_dmabuf_extensions(instance, physical_device)?;
-            let device = create_device(instance, queue_family, imports_dmabufs, |info| {
+            let imports_buffers = has_import_extensions(instance, physical_device)?;
+            let device = create_device(instance, queue_family, imports_buffers, |info| {
                 // SAFETY: `info` and what it points to live until the call returns.
                 let raw = unsafe {
                     xr_instance.create_vulkan_device(
@@ -98,7 +117,7 @@ impl Gpu {
                 physical_device,
                 queue_family,
                 device,
-                imports_dmabufs,
+                imports_buffers,
             })
         })
     }
@@ -125,8 +144,8 @@ impl Gpu {
                     Some((physical_device, family))
                 })
                 .ok_or_else(|| Error::Unsupported("no GPU supports Vulkan 1.3".to_owned()))?;
-            let imports_dmabufs = has_dmabuf_extensions(instance, physical_device)?;
-            let device = create_device(instance, queue_family, imports_dmabufs, |info| {
+            let imports_buffers = has_import_extensions(instance, physical_device)?;
+            let device = create_device(instance, queue_family, imports_buffers, |info| {
                 // SAFETY: `info` and what it points to live until the call returns.
                 unsafe { instance.create_device(physical_device, info, None) }
                     .map(|device| device.handle())
@@ -136,7 +155,7 @@ impl Gpu {
                 physical_device,
                 queue_family,
                 device,
-                imports_dmabufs,
+                imports_buffers,
             })
         })
     }
@@ -164,7 +183,7 @@ impl Gpu {
             device: created.device,
             queue_family: created.queue_family,
             queue,
-            imports_dmabufs: created.imports_dmabufs,
+            imports_buffers: created.imports_buffers,
             _entry: entry,
         })
     }
@@ -186,7 +205,7 @@ struct Created {
     physical_device: vk::PhysicalDevice,
     queue_family: u32,
     device: ash::Device,
-    imports_dmabufs: bool,
+    imports_buffers: bool,
 }
 
 impl Drop for Gpu {
@@ -268,16 +287,17 @@ fn check_physical_device(
     Ok(u32::try_from(family).expect("queue family counts fit in u32"))
 }
 
-/// Whether `physical_device` has every one of [`DMABUF_EXTENSIONS`].
-fn has_dmabuf_extensions(
+/// Whether `physical_device` has every one of [`IMPORT_EXTENSIONS`].
+fn has_import_extensions(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
 ) -> Result<bool, Error> {
     // SAFETY: `physical_device` belongs to `instance`.
     let available = unsafe { instance.enumerate_device_extension_properties(physical_device) }
         .call("vkEnumerateDeviceExtensionProperties")?;
-    let missing: Vec<&CStr> = DMABUF_EXTENSIONS
-        .into_iter()
+    let missing: Vec<&CStr> = IMPORT_EXTENSIONS
+        .iter()
+        .copied()
         .filter(|wanted| {
             !available
                 .iter()
@@ -285,7 +305,7 @@ fn has_dmabuf_extensions(
         })
         .collect();
     if !missing.is_empty() {
-        tracing::info!("the headset GPU cannot sample dmabufs; it lacks {missing:?}");
+        tracing::info!("the headset GPU cannot sample {IMPORTED_BUFFERS}; it lacks {missing:?}");
     }
     Ok(missing.is_empty())
 }
@@ -293,7 +313,7 @@ fn has_dmabuf_extensions(
 fn create_device(
     instance: &ash::Instance,
     queue_family: u32,
-    imports_dmabufs: bool,
+    imports_buffers: bool,
     create: impl FnOnce(&vk::DeviceCreateInfo) -> Result<vk::Device, Error>,
 ) -> Result<ash::Device, Error> {
     let priorities = [1.0];
@@ -305,8 +325,8 @@ fn create_device(
     let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
         .dynamic_rendering(true)
         .synchronization2(true);
-    let extensions = if imports_dmabufs {
-        DMABUF_EXTENSIONS.map(CStr::as_ptr).to_vec()
+    let extensions = if imports_buffers {
+        IMPORT_EXTENSIONS.iter().map(|name| name.as_ptr()).collect()
     } else {
         Vec::new()
     };

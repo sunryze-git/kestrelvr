@@ -17,7 +17,7 @@ Android-only parts:
 - **`kestrel-client-android`.** A cdylib with a NativeActivity through `android-activity`. It wires the shared pieces together, as `kestrel-client-linux` does for Linux.
 - **OpenXR start-up.** On Android, `HeadsetOptions::activity` holds an `xr::AndroidActivity` built from the activity's `JavaVM` and `Activity`. `Headset::new` passes it as the `openxr` crate's `AndroidPlatformInfo` to `Entry::load` and `create_instance`, and requires `XR_KHR_android_create_instance` ([client.md](client.md#openxr)).
 - **The `mediacodec` backend in `kestrel-decode`.** It decodes into an `AImageReader` with format `PRIVATE` and usage `GPU_SAMPLED_IMAGE`, and hands out `FrameStorage::HardwareBuffer` frames ([decode.md](decode.md#mediacodec-backend)).
-- **A hardware buffer import in the renderer.** The renderer imports each buffer through `VK_ANDROID_external_memory_android_hardware_buffer` with an external format, and samples it through a YCbCr conversion built from that format.
+- **A hardware buffer import in the renderer.** The renderer imports each buffer through `VK_ANDROID_external_memory_android_hardware_buffer` with an external format, and samples it through a YCbCr conversion built from that format, with a pipeline per format ([client.md](client.md#openxr)). The import lives in `crates/kestrel-client/src/xr/hardware_buffer.rs`, behind `cfg(target_os = "android")`. Its choices of conversion, rebuild and crop are plain functions in `external_format.rs` beside it, tested on the host.
 - **An AAudio backend in `kestrel-audio`.** It covers playback and the microphone.
 - **An APK build in `cargo xtask android-build`.** `cargo-ndk` compiles the Rust library, and the xtask packages, aligns and signs the APK with `aapt2`, `zipalign` and `apksigner` from the SDK's build tools, without Gradle.
 
@@ -113,7 +113,8 @@ Each step is its own pull request. Each keeps the default build, clippy and test
    - Then against `kestrel-session` with `hello_xr`, connecting by address and pairing with `kestrel pair`.
    - Hello carries the eye base size, the runtime's rates, the current display rate and `CodecSet::H265`.
 7. **Hardware buffer import.**
-   - The renderer builds its YCbCr conversion, sampler and pipeline from the buffer's external format, and rebuilds them if it changes.
+   - The renderer builds its YCbCr conversion, sampler and pipeline from the buffer's external format, and builds new ones if it changes. The old ones go after the GPU has finished with them.
+   - Imports are cached per buffer, as dmabufs are.
    - The dmabuf import and its extensions are gated on Linux.
 8. **Per-eye field of view and IPD (protocol 1.6).**
    - `XrSink` sends each eye's field of view from `xrLocateViews` in Hello field 11 and the IPD in micrometers in field 12 ([client.md](client.md#eye-views)). The Steam Frame client sends them too.
@@ -145,3 +146,4 @@ Each step is its own pull request. Each keeps the default build, clippy and test
 - AV1 on the Quest 3S.
 - The Qualcomm decoder's picture-order and software-fence keys. The codec service logs that "early notify" needs them.
 - Decoder threads not attached to the JVM log "Failed to get JNIEnv". Decoding works anyway.
+- The hardware buffer import on a headset: drawing a picture, full-range colours, and the rebuild on an 8-bit to 10-bit switch.

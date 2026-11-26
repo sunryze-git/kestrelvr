@@ -154,13 +154,26 @@ The eye size the client asks for is a share of a base, 100%. The base is the nat
 
 On the Steam Frame, `card0-DSI-1` lists `2*2160x2160` at 120, 144, 108, 96, 90, 80 and 72 Hz and has no EDID, and Steam Linux Runtime 4 shows `/sys/class/drm` to the client. In lobby mode there on 2026-11-25, the client took 2160x2160 from the panel as its base. SteamVR recommended 2160x2160 too, from its setting for kestrel-client.
 
-The renderer samples each picture as a `G8_B8R8_2PLANE_420_UNORM` image through a `VkSamplerYcbcrConversion` with BT.709 full range ([encode.md](encode.md#colour)), and draws both eyes in one submission that it waits for. Pictures in system memory, from the `ffmpeg` decoder, are copied into an image of its own through a staging buffer. Pictures in dmabufs, from the `v4l2` decoder, are sampled where the decoder wrote them:
+The renderer samples each picture through a `VkSamplerYcbcrConversion` with BT.709 full range ([encode.md](encode.md#colour)), and draws both eyes in one submission that it waits for. Pictures in system memory, from the `ffmpeg` decoder, are copied into a `G8_B8R8_2PLANE_420_UNORM` image of its own through a staging buffer. Pictures in dmabufs, from the `v4l2` decoder on Linux, and in hardware buffers, from the `mediacodec` decoder on Android, are sampled where the decoder wrote them. For both:
 
-- The device enables `VK_KHR_external_memory_fd`, `VK_EXT_external_memory_dma_buf`, `VK_EXT_image_drm_format_modifier` and `VK_EXT_queue_family_foreign` when the GPU has all four. Without them, a dmabuf frame fails the draw with an error that names them.
-- The first frame in a buffer imports it: an image with `VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT`, the frame's modifier and the offset and stride of both planes, bound to memory imported from a duplicate of the dmabuf's fd. Later frames in the same buffer reuse the image, so steady state allocates nothing. A buffer is known by the device and inode of its dmabuf, which every frame's fd shares. This needs a kernel that gives each dmabuf its own inode; `kestrel-decode` checks the CAPTURE buffers of the `v4l2` decoder and fails setup if two share one. Images no frame has used for 120 draws are destroyed.
+- The first frame in a buffer imports it, and later frames in the same buffer reuse the image, so steady state allocates nothing. Images no frame has used for 120 draws are destroyed.
 - Each draw acquires the image from `VK_QUEUE_FAMILY_FOREIGN_EXT` into `SHADER_READ_ONLY_OPTIMAL` and releases it back in `GENERAL` after sampling, in the same command buffer.
 - The core loop keeps a frame until a newer frame of that eye has been presented, and every draw has finished on the GPU when `present` returns, so a buffer goes back to the decoder only after the GPU has finished sampling it.
+
+On Linux, dmabufs are imported this way:
+
+- The device enables `VK_KHR_external_memory_fd`, `VK_EXT_external_memory_dma_buf`, `VK_EXT_image_drm_format_modifier` and `VK_EXT_queue_family_foreign` when the GPU has all four. Without them, a dmabuf frame fails the draw with an error that names them.
+- The import is an image with `VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT`, the frame's modifier and the offset and stride of both planes, bound to memory imported from a duplicate of the dmabuf's fd. A buffer is known by the device and inode of its dmabuf, which every frame's fd shares. This needs a kernel that gives each dmabuf its own inode; `kestrel-decode` checks the CAPTURE buffers of the `v4l2` decoder and fails setup if two share one.
 - The chroma position and filter of the conversion must be supported both in optimal tiling and with `DRM_FORMAT_MOD_LINEAR`, which the `v4l2` decoder outputs. The midpoint is used where both support it.
+
+On Android, hardware buffers are imported through `VK_ANDROID_external_memory_android_hardware_buffer`:
+
+- The device enables that extension and `VK_EXT_queue_family_foreign` when the GPU has both. Its other dependencies are core in Vulkan 1.1. Without them, a hardware buffer frame fails the draw with an error that names them.
+- `vkGetAndroidHardwareBufferPropertiesANDROID` reports the buffer's format. On the Quest 3 it is `VK_FORMAT_UNDEFINED` with external format 0x1fa for 8-bit pictures and 0x28e for 10-bit ([results/quest3-probe.md](results/quest3-probe.md#hardware-buffers-in-vulkan)).
+- The import is an image with that format, `VkExternalFormatANDROID` and the buffer's size from `AHardwareBuffer_describe`, bound to a dedicated allocation that imports the buffer. A buffer is known by its address. The imported memory holds a reference to the buffer, so no other buffer takes the address while the import lives.
+- The conversion takes its components from the properties' suggestions. It takes the suggested chroma offsets where the format features allow them, else the midpoint or cosited offset. Its filter is linear where the features allow it. The model and range stay BT.709 full range, whatever the properties suggest ([quest.md](quest.md#client-behaviour-on-the-quest)).
+- A conversion must be the immutable sampler of its descriptor set layout, so each format gets its own conversion, sampler, layout and pipeline. Once a draw samples only buffers of a new format, as after a change from 8-bit to 10-bit, the old format's images and pipeline are destroyed after that draw has finished on the GPU.
+- A buffer can be larger than its picture. The vertex shader scales the picture coordinates to the decoder's crop rectangle. The `mediacodec` backend fails a picture whose crop rectangle does not start at the buffer's top left ([decode.md](decode.md#mediacodec-backend)).
 
 `kestrel-client-linux` has two decoder features. `ffmpeg`, on by default, is the libavcodec software decoder. `v4l2` is the hardware decoder of a V4L2 memory-to-memory device, as on the Steam Frame; it opens the first decoder node that takes the stream's codec. With both, the client uses V4L2 and falls back to libavcodec where no V4L2 decoder opens. Without either, the binary exits with an error at start. `cargo xtask frame-build` builds `kestrel-client` with `v4l2` only for the Steam Frame ([frame.md](frame.md)).
 
@@ -170,7 +183,7 @@ The renderer samples each picture as a `G8_B8R8_2PLANE_420_UNORM` image through 
 nix develop --command cargo nextest run -p kestrel-client-linux --run-ignored only -E 'binary(openxr)'
 ```
 
-The renderer's GPU tests in `crates/kestrel-client/src/xr/renderer.rs` are ignored by default. `draws_nv12_pictures_as_bt709_colour` draws a CPU picture of four flat colours into each swapchain format and checks the colours. `samples_nv12_dmabufs_in_place` draws the same picture from host memory exported as a dmabuf, laid out with padded rows and chroma after padding as Iris writes it, checks that two frames in one buffer share one import, and that the import is destroyed after 120 draws without it. On the desktop:
+The renderer's GPU tests in `crates/kestrel-client/src/xr/renderer.rs` are ignored by default. `draws_nv12_pictures_as_bt709_colour` draws a CPU picture of four flat colours into each swapchain format and checks the colours. `samples_nv12_dmabufs_in_place` draws the same picture from host memory exported as a dmabuf, laid out with padded rows and chroma after padding as Iris writes it, checks that two frames in one buffer share one import, and that the import is destroyed after 120 draws without it. The hardware buffer import has no GPU test. The tests in `crates/kestrel-client/src/xr/external_format.rs` check its choice of conversion, when it replaces a format, and the crop scale with plain `cargo test`. On the desktop:
 
 ```sh
 nix develop --command cargo nextest run -p kestrel-client --features openxr --run-ignored only -E 'not test(v4l2)'
@@ -231,5 +244,6 @@ Headless against the test server on loopback, release build: 90 presented frames
 - The Android binary, which waits for the headsets phase ([architecture.md](architecture.md) section 14).
 - Checking the picture on a Frame's display. SteamVR asked for frames in the 30-minute run, but the images shown were not inspected ([results/phase1-frame.md](results/phase1-frame.md)).
 - The desktop shows no vibration; it only logs it.
-- `AHardwareBuffer` frames in the renderer, and P010 dmabufs. The desktop window shows only CPU frames.
+- P010 dmabufs. The desktop window shows only CPU frames.
+- Running the hardware buffer import on a headset. It passes `cargo ndk clippy` and has not drawn a picture on a Quest.
 - libavcodec does not flag every corrupt frame. Slice data overwritten with garbage decoded without an error in RADV streams, so the test server cuts the frame short instead. A corrupt frame that decodes is shown as is.

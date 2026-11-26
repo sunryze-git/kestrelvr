@@ -1974,6 +1974,7 @@ dependencies = [
  "kestrel-proto",
  "kestrel-transport",
  "mdns-sd",
+ "ndk",
  "nix 0.32.0",
  "openxr",
  "png",
