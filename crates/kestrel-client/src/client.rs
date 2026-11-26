@@ -288,16 +288,15 @@ impl Client {
     ///
     /// If 10-bit video fails to decode or draw, the client logs why, keeps
     /// it as [`ten_bit_failure`](Self::ten_bit_failure), and starts a new
-    /// session that offers and asks for 8-bit H.265. The state is
-    /// [`State::Reconnecting`] until that session starts.
+    /// session that offers 8-bit only and asks for 8-bit AV1 or H.265. The
+    /// state is [`State::Reconnecting`] until that session starts.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Closed`] once the session has ended for good, on
     /// this call and every later one. Also fails if a decoder fails in a way
     /// a keyframe does not fix, on this call and every later one until the
-    /// decoders restart, the session uses a codec no decoder handles,
-    /// or the sink fails.
+    /// decoders restart, or the sink fails.
     pub fn run_frame(
         &mut self,
         sink: &mut dyn FrameSink,
@@ -535,7 +534,11 @@ impl Client {
                 kestrel_decode::Codec::H265Main10,
                 Some(TEN_BIT_FIRST_PICTURE_WITHIN),
             ),
-            Some(other) => return Err(Error::UnsupportedCodec(other)),
+            Some(Codec::Av1) => (kestrel_decode::Codec::Av1, None),
+            Some(Codec::Av1TenBit) => (
+                kestrel_decode::Codec::Av1TenBit,
+                Some(TEN_BIT_FIRST_PICTURE_WITHIN),
+            ),
             // A complete Settings always names the codec.
             None => return Ok(()),
         };
@@ -606,12 +609,23 @@ impl Client {
     }
 
     fn decodes_ten_bit(&self) -> bool {
-        self.decoder_codec == Some(Codec::H265TenBit)
+        matches!(
+            self.decoder_codec,
+            Some(Codec::H265TenBit | Codec::Av1TenBit)
+        )
     }
 
     /// Stops using 10-bit video for `reason`: drops its pictures and starts
-    /// a new session that offers and asks for 8-bit H.265.
+    /// a new session that offers 8-bit only and asks for 8-bit AV1 after
+    /// AV1 10-bit where this headset decodes it, or else 8-bit H.265.
     fn give_up_ten_bit(&mut self, reason: String) -> Result<(), Error> {
+        let eight_bit = if self.decoder_codec == Some(Codec::Av1TenBit)
+            && self.codecs.contains(CodecSet::AV1)
+        {
+            Codec::Av1
+        } else {
+            Codec::H265
+        };
         tracing::warn!("10-bit video failed on this headset ({reason}); reconnecting for 8-bit");
         self.stop_decoders();
         for eye in &mut self.eyes {
@@ -628,7 +642,7 @@ impl Client {
         self.transport.start_new_session(
             self.codecs,
             Settings {
-                codec: Some(Codec::H265),
+                codec: Some(eight_bit),
                 ..Settings::default()
             },
         )?;

@@ -364,21 +364,20 @@ fn connect(
 struct Decoders {
     /// The 8-bit codecs.
     codecs: CodecSet,
-    /// Where the decoder of H.265 Main 10 leaves its pictures, if there is
-    /// one.
-    main_10: Option<PictureMemory>,
+    /// Each 10-bit codec, with where its decoder leaves its pictures.
+    ten_bit: Vec<(CodecSet, PictureMemory)>,
     factory: DecoderFactory,
 }
 
 impl Decoders {
     /// The codecs to offer for a sink that `draws` pictures from a kind of
-    /// memory: H.265 10-bit too where the sink draws the Main 10 decoder's
+    /// memory: a 10-bit codec only where the sink draws its decoder's
     /// pictures.
     fn codecs(&self, draws: impl Fn(PictureMemory) -> bool) -> CodecSet {
-        match self.main_10 {
-            Some(memory) if draws(memory) => self.codecs | CodecSet::H265_10BIT,
-            _ => self.codecs,
-        }
+        self.ten_bit
+            .iter()
+            .filter(|(_, memory)| draws(*memory))
+            .fold(self.codecs, |codecs, (codec, _)| codecs | *codec)
     }
 }
 
@@ -389,10 +388,20 @@ impl Decoders {
 )]
 fn decoders() -> anyhow::Result<Decoders> {
     let main_10 = main_10_memory();
-    tracing::info!("H.265 Main 10 decoding: {main_10:?}");
+    let (av1, av1_ten_bit) = av1();
+    tracing::info!(
+        "H.265 Main 10 decoding: {main_10:?}; AV1: {}; AV1 10-bit decoding: {av1_ten_bit:?}",
+        !av1.is_empty()
+    );
     Ok(Decoders {
-        codecs: CodecSet::H264 | CodecSet::H265,
-        main_10,
+        codecs: CodecSet::H264 | CodecSet::H265 | av1,
+        ten_bit: [
+            (CodecSet::H265_10BIT, main_10),
+            (CodecSet::AV1_10BIT, av1_ten_bit),
+        ]
+        .into_iter()
+        .filter_map(|(codec, memory)| Some((codec, memory?)))
+        .collect(),
         factory: Arc::new(open_decoder),
     })
 }
@@ -406,9 +415,34 @@ fn decoders() -> anyhow::Result<Decoders> {
 }
 
 #[cfg(feature = "v4l2")]
+fn v4l2_decodes(codec: Codec) -> Result<bool, DecodeError> {
+    V4l2Decoder::decodes(codec, &V4l2Options::default())
+        .inspect_err(|error| tracing::info!("no V4L2 {codec} check: {error}"))
+}
+
+#[cfg(feature = "v4l2")]
 fn v4l2_main_10() -> Result<bool, DecodeError> {
-    V4l2Decoder::decodes_main_10(&V4l2Options::default())
-        .inspect_err(|error| tracing::info!("no V4L2 Main 10 check: {error}"))
+    v4l2_decodes(Codec::H265Main10)
+}
+
+/// The 8-bit AV1 codec if this build decodes it, and where 10-bit AV1
+/// pictures are left if it decodes those. Only the V4L2 backend decodes
+/// AV1.
+#[cfg(feature = "v4l2")]
+fn av1() -> (CodecSet, Option<PictureMemory>) {
+    let decodes = |codec| v4l2_decodes(codec).is_ok_and(|decodes| decodes);
+    let eight_bit = if decodes(Codec::Av1) {
+        CodecSet::AV1
+    } else {
+        CodecSet::empty()
+    };
+    let ten_bit = decodes(Codec::Av1TenBit).then_some(PictureMemory::Dmabuf);
+    (eight_bit, ten_bit)
+}
+
+#[cfg(all(feature = "ffmpeg", not(feature = "v4l2")))]
+fn av1() -> (CodecSet, Option<PictureMemory>) {
+    (CodecSet::empty(), None)
 }
 
 #[cfg(all(feature = "v4l2", not(feature = "ffmpeg")))]
@@ -486,10 +520,10 @@ fn parse_view_size(text: &str) -> Result<ViewSize, String> {
 mod tests {
     use super::*;
 
-    fn decoders(main_10: Option<PictureMemory>) -> Decoders {
+    fn decoders(ten_bit: Vec<(CodecSet, PictureMemory)>) -> Decoders {
         Decoders {
             codecs: CodecSet::H264 | CodecSet::H265,
-            main_10,
+            ten_bit,
             factory: Arc::new(|_| Err(DecodeError::Backend("no decoder in this test".to_owned()))),
         }
     }
@@ -499,12 +533,29 @@ mod tests {
         let eight = CodecSet::H264 | CodecSet::H265;
         let ten = eight | CodecSet::H265_10BIT;
         for memory in [PictureMemory::System, PictureMemory::Dmabuf] {
-            let decoders = decoders(Some(memory));
+            let decoders = decoders(vec![(CodecSet::H265_10BIT, memory)]);
             assert_eq!(decoders.codecs(|drawn| drawn == memory), ten);
             assert_eq!(decoders.codecs(|_| false), eight);
             // A sink that draws the other kind of memory cannot show them.
             assert_eq!(decoders.codecs(|drawn| drawn != memory), eight);
         }
-        assert_eq!(decoders(None).codecs(|_| true), eight);
+        assert_eq!(decoders(Vec::new()).codecs(|_| true), eight);
+    }
+
+    #[test]
+    fn each_ten_bit_codec_needs_its_own_decoders_memory_drawn() {
+        let decoders = decoders(vec![
+            (CodecSet::H265_10BIT, PictureMemory::System),
+            (CodecSet::AV1_10BIT, PictureMemory::Dmabuf),
+        ]);
+        let eight = CodecSet::H264 | CodecSet::H265;
+        assert_eq!(
+            decoders.codecs(|drawn| drawn == PictureMemory::Dmabuf),
+            eight | CodecSet::AV1_10BIT
+        );
+        assert_eq!(
+            decoders.codecs(|_| true),
+            eight | CodecSet::H265_10BIT | CodecSet::AV1_10BIT
+        );
     }
 }

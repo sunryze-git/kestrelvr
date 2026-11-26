@@ -15,7 +15,7 @@ use nix::errno::Errno;
 
 use super::device::{
     CaptureFormat, Command, Dequeued, Device, DeviceError, DoneBuffer, Event, ExportedBuffer,
-    PIX_FMT_NV12, Queue, Wait,
+    PIX_FMT_AV1, PIX_FMT_NV12, Queue, Wait,
 };
 use crate::{Codec, contains_keyframe};
 
@@ -23,6 +23,12 @@ use crate::{Codec, contains_keyframe};
 pub const CORRUPT: u8 = 0xee;
 /// Input containing this byte produces no picture.
 pub const NO_PICTURE: u8 = 0xdd;
+/// Input containing this byte decodes to an empty picture flagged as
+/// corrupt, with timestamp 0 instead of the input's, as Iris returns them.
+pub const FAILED_WITHOUT_TIMESTAMP: u8 = 0xcc;
+/// Input containing this byte decodes to such a picture followed by a good
+/// one, as Iris may for the keyframe decoding restarts from.
+pub const EXTRA_FAILED_PICTURE: u8 = 0xbb;
 
 pub const OUTPUT_BUFFER_SIZE: usize = 1024;
 
@@ -76,6 +82,9 @@ pub struct FakeDevice {
     /// Exports every CAPTURE buffer as the same file, as a kernel that gives
     /// all dmabufs one inode does.
     pub shared_inode: bool,
+    /// Returns the first picture empty, flagged and with timestamp 0, as
+    /// Iris may for the first AV1 keyframe.
+    pub fail_first_picture: bool,
 }
 
 impl Default for FakeDevice {
@@ -111,6 +120,7 @@ impl Default for FakeDevice {
             commands: Vec::new(),
             idle_waits: 0,
             shared_inode: false,
+            fail_first_picture: false,
         }
     }
 }
@@ -142,13 +152,22 @@ impl FakeDevice {
         self.capture_queued.len()
     }
 
+    fn is_keyframe(&self, data: &[u8]) -> bool {
+        let codec = if self.output_format == Some(PIX_FMT_AV1) {
+            Codec::Av1
+        } else {
+            Codec::H265
+        };
+        contains_keyframe(codec, data)
+    }
+
     fn pump(&mut self) {
         if !self.output_streaming {
             return;
         }
         if !self.header_parsed {
             while let Some((index, _, data)) = self.input.front() {
-                if contains_keyframe(Codec::H265, data) {
+                if self.is_keyframe(data) {
                     self.header_parsed = true;
                     self.events.push_back(Event::ResolutionChange);
                     break;
@@ -161,16 +180,21 @@ impl FakeDevice {
             let Some((index, sequence, data)) = self.input.front() else {
                 break;
             };
-            if self.new_resolution.is_some() && contains_keyframe(Codec::H265, data) {
+            if self.new_resolution.is_some() && self.is_keyframe(data) {
                 self.begin_resolution_change();
                 break;
             }
             let (index, sequence) = (*index, *sequence);
             let corrupt = data.contains(&CORRUPT);
             let no_picture = data.contains(&NO_PICTURE);
+            let without_timestamp = data.contains(&FAILED_WITHOUT_TIMESTAMP);
+            let extra_failed = data.contains(&EXTRA_FAILED_PICTURE);
             self.input.pop_front();
             self.done_output.push_back(index);
-            if !no_picture {
+            if without_timestamp || extra_failed {
+                self.pictures.push_back((0, true));
+            }
+            if !no_picture && !without_timestamp {
                 self.pictures.push_back((sequence, corrupt));
             }
         }
@@ -180,11 +204,12 @@ impl FakeDevice {
         {
             let (sequence, corrupt) = self.pictures.pop_front().expect("checked above");
             let index = self.capture_queued.pop_front().expect("checked above");
+            let failed = std::mem::take(&mut self.fail_first_picture) || sequence == 0;
             self.done_capture.push_back(DoneBuffer {
                 index,
-                sequence,
-                bytes_used: self.capture_length,
-                error: corrupt,
+                sequence: if failed { 0 } else { sequence },
+                bytes_used: if failed { 0 } else { self.capture_length },
+                error: corrupt || failed,
                 last: false,
             });
         }

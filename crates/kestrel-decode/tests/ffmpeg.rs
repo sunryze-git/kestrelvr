@@ -44,6 +44,7 @@ fn encode_as(
             ),
             "hevc",
         ),
+        Codec::Av1 | Codec::Av1TenBit => unreachable!("the libavcodec backend does not decode AV1"),
     };
     let output = Command::new("ffmpeg")
         .args(["-v", "error", "-f", "lavfi", "-i"])
@@ -76,6 +77,7 @@ fn split_access_units(codec: Codec, stream: &[u8]) -> Vec<Vec<u8>> {
     let is_delimiter = |header: u8| match codec {
         Codec::H264 => header & 0x1f == 9,
         Codec::H265 | Codec::H265Main10 => (header >> 1) & 0x3f == 35,
+        Codec::Av1 | Codec::Av1TenBit => unreachable!("the libavcodec backend does not decode AV1"),
     };
     let mut starts: Vec<usize> = stream
         .windows(4)

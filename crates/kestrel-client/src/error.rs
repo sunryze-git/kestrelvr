@@ -1,7 +1,7 @@
 use std::io;
 
 use kestrel_decode::DecodeError;
-use kestrel_proto::control::{CloseReason, Codec};
+use kestrel_proto::control::CloseReason;
 use kestrel_transport::CloseCause;
 
 use crate::sink::SinkError;
@@ -14,8 +14,6 @@ pub enum Error {
     Transport(#[from] kestrel_transport::Error),
     #[error("cannot start a decoder thread: {0}")]
     Thread(#[from] io::Error),
-    #[error("the server chose {0:?}, which this client cannot decode")]
-    UnsupportedCodec(Codec),
     #[error("the {eye:?} eye decoder failed: {source}")]
     Decoder {
         eye: kestrel_transport::Eye,

@@ -2200,7 +2200,8 @@ pub(crate) mod tests {
     fn samples_v4l2_main_10_pictures_like_uploaded_copies() {
         use kestrel_decode::v4l2::{V4l2Decoder, V4l2Options};
 
-        let main_10 = V4l2Decoder::decodes_main_10(&V4l2Options::default());
+        let main_10 =
+            V4l2Decoder::decodes(kestrel_decode::Codec::H265Main10, &V4l2Options::default());
         eprintln!("the V4L2 decoder reports Main 10 to P010: {main_10:?}");
         compare_v4l2_pictures_with_uploads(
             MAIN_10_CLIP,

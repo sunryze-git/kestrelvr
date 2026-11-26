@@ -11,6 +11,8 @@ use nix::errno::Errno;
 pub const PIX_FMT_H264: u32 = u32::from_le_bytes(*b"H264");
 /// `V4L2_PIX_FMT_HEVC`.
 pub const PIX_FMT_HEVC: u32 = u32::from_le_bytes(*b"HEVC");
+/// `V4L2_PIX_FMT_AV1`, a stream of OBUs.
+pub const PIX_FMT_AV1: u32 = u32::from_le_bytes(*b"AV01");
 /// `V4L2_PIX_FMT_NV12`, one memory plane with chroma after luma.
 pub const PIX_FMT_NV12: u32 = u32::from_le_bytes(*b"NV12");
 /// `V4L2_PIX_FMT_P010`, the 10-bit counterpart of NV12.

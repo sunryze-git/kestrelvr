@@ -61,11 +61,17 @@ impl FfmpegDecoder {
     ///
     /// # Errors
     ///
-    /// Returns [`DecodeError::Backend`] if libavcodec lacks the decoder.
+    /// Returns [`DecodeError::Backend`] if libavcodec lacks the decoder, and
+    /// for AV1, which this backend does not decode.
     pub fn new(codec: Codec) -> Result<Self, DecodeError> {
         let id = match codec {
             Codec::H264 => Id::H264,
             Codec::H265 | Codec::H265Main10 => Id::HEVC,
+            Codec::Av1 | Codec::Av1TenBit => {
+                return Err(DecodeError::Backend(
+                    "the libavcodec backend does not decode AV1".to_owned(),
+                ));
+            }
         };
         let decoder = codec::decoder::find(id)
             .ok_or_else(|| DecodeError::Backend(format!("libavcodec has no {codec:?} decoder")))?;
