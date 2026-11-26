@@ -100,6 +100,8 @@ enum Source {
 /// they are sampled through, a descriptor set per eye and the pipeline.
 struct PicturePipeline {
     conversion: Conversion,
+    /// The largest picture the GPU copies into an image of this format.
+    max_upload_extent: vk::Extent2D,
     sampler: vk::Sampler,
     set_layout: vk::DescriptorSetLayout,
     descriptor_pool: vk::DescriptorPool,
@@ -633,6 +635,7 @@ impl PicturePipeline {
                 conversion: vk::SamplerYcbcrConversion::null(),
                 features: vk::FormatFeatureFlags::empty(),
             },
+            max_upload_extent: vk::Extent2D::default(),
             sampler: vk::Sampler::null(),
             set_layout: vk::DescriptorSetLayout::null(),
             descriptor_pool: vk::DescriptorPool::null(),
@@ -695,9 +698,18 @@ impl PicturePipeline {
         self.set_layout = unsafe { device.create_descriptor_set_layout(&layout_info, None) }
             .call("vkCreateDescriptorSetLayout")?;
 
+        let upload = image_support(gpu, format, None)?;
+        self.max_upload_extent = vk::Extent2D {
+            width: upload.max_extent.width,
+            height: upload.max_extent.height,
+        };
         let pool_sizes = [vk::DescriptorPoolSize {
             ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            descriptor_count: 2 * combined_image_sampler_descriptor_count(gpu, format)?,
+            descriptor_count: 2 * combined_image_sampler_descriptor_count(
+                gpu,
+                format,
+                upload.descriptor_count,
+            ),
         }];
         let pool_info = vk::DescriptorPoolCreateInfo::default()
             .max_sets(2)
@@ -824,7 +836,20 @@ impl Texture {
         staging_len: usize,
     ) -> Result<Self, Error> {
         let device = &renderer.device;
-        let conversion = renderer.pipeline(format)?.conversion.conversion;
+        let pipeline = renderer.pipeline(format)?;
+        let max = pipeline.max_upload_extent;
+        if extent.width > max.width || extent.height > max.height {
+            return Err(Error::Unsupported(format!(
+                "the headset GPU copies {} pictures up to {}x{}, and this one is {}x{}; lower the \
+                 eye size",
+                format.name(),
+                max.width,
+                max.height,
+                extent.width,
+                extent.height
+            )));
+        }
+        let conversion = pipeline.conversion.conversion;
         let staging = HostBuffer::new(
             device,
             &renderer.memory_properties,
@@ -1107,24 +1132,31 @@ fn linear_modifier_features(gpu: &Gpu, format: PictureFormat) -> Option<vk::Form
 }
 
 /// How many descriptors the implementation uses for one combined image
-/// sampler of `format`; descriptor pools must count them all.
-fn combined_image_sampler_descriptor_count(gpu: &Gpu, format: PictureFormat) -> Result<u32, Error> {
-    let uploaded = image_sampler_descriptor_count(gpu, format, None)?;
+/// sampler of `format`, given `uploaded` for its upload images; descriptor
+/// pools must count them all.
+fn combined_image_sampler_descriptor_count(gpu: &Gpu, format: PictureFormat, uploaded: u32) -> u32 {
     if !gpu.imports_dmabufs {
-        return Ok(uploaded);
+        return uploaded;
     }
     // The linear layout may be missing, which the first import reports.
-    let linear =
-        image_sampler_descriptor_count(gpu, format, Some(DRM_FORMAT_MOD_LINEAR)).unwrap_or(1);
-    Ok(uploaded.max(linear))
+    let linear = image_support(gpu, format, Some(DRM_FORMAT_MOD_LINEAR))
+        .map_or(1, |support| support.descriptor_count);
+    uploaded.max(linear)
 }
 
-/// The descriptor count of `format` for its upload tiling, or for `modifier`.
-fn image_sampler_descriptor_count(
+/// What the GPU supports for images of one format and layout.
+struct ImageSupport {
+    descriptor_count: u32,
+    max_extent: vk::Extent3D,
+}
+
+/// The support for `format` in upload images, which are copied into and
+/// sampled, or for imports with `modifier`, which are only sampled.
+fn image_support(
     gpu: &Gpu,
     format: PictureFormat,
     modifier: Option<u64>,
-) -> Result<u32, Error> {
+) -> Result<ImageSupport, Error> {
     let mut modifier_info = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
         .drm_format_modifier(modifier.unwrap_or_default())
         .sharing_mode(vk::SharingMode::EXCLUSIVE);
@@ -1132,10 +1164,11 @@ fn image_sampler_descriptor_count(
         .format(format.vk_format())
         .ty(vk::ImageType::TYPE_2D)
         .tiling(format.upload_tiling())
-        .usage(vk::ImageUsageFlags::SAMPLED);
+        .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST);
     if modifier.is_some() {
         format_info = format_info
             .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+            .usage(vk::ImageUsageFlags::SAMPLED)
             .push(&mut modifier_info);
     }
     let mut ycbcr = vk::SamplerYcbcrConversionImageFormatProperties::default();
@@ -1149,7 +1182,11 @@ fn image_sampler_descriptor_count(
         )
     }
     .call("vkGetPhysicalDeviceImageFormatProperties2")?;
-    Ok(ycbcr.combined_image_sampler_descriptor_count.max(1))
+    let max_extent = properties.image_format_properties.max_extent;
+    Ok(ImageSupport {
+        descriptor_count: ycbcr.combined_image_sampler_descriptor_count.max(1),
+        max_extent,
+    })
 }
 
 /// Checks that `planes` hold a whole picture of `extent` that the copy can
