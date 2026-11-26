@@ -12,6 +12,7 @@ use super::gpu::Gpu;
 use super::input::XrPoses;
 #[cfg(feature = "lobby")]
 use super::panel::{Panel, PanelOptions};
+use super::picture::{PictureFormat, PictureMemory};
 use super::renderer::{Renderer, TARGET_FORMATS, Target, color_range};
 use super::sink::{EyeSwapchain, SinkParts, VIEW_CONFIGURATION, XrSink};
 use super::{Call as _, Error};
@@ -40,6 +41,8 @@ pub struct Headset {
     eye_base: EyeBase,
     refresh_rates_millihertz: Vec<u32>,
     eye_gaze: bool,
+    /// Where the renderer reads 10-bit pictures from.
+    ten_bit_memory: Vec<PictureMemory>,
     /// Declared last: the session and everything drawn with the device must
     /// be gone before the device is destroyed.
     _gpu: Gpu,
@@ -134,6 +137,7 @@ impl Headset {
         let poses = XrPoses::new(&instance, &session, space()?, eye_gaze)?;
         let eye_gaze = poses.has_eye_gaze();
         let sink_space = space()?;
+        let ten_bit_memory = ten_bit_memory(&renderer);
         let sink = XrSink::new(SinkParts {
             instance: instance.clone(),
             session,
@@ -155,8 +159,16 @@ impl Headset {
             eye_base,
             refresh_rates_millihertz,
             eye_gaze,
+            ten_bit_memory,
             _gpu: gpu,
         })
+    }
+
+    /// Whether the renderer draws 10-bit pictures that a decoder leaves in
+    /// `memory`.
+    #[must_use]
+    pub fn draws_ten_bit(&self, memory: PictureMemory) -> bool {
+        self.ten_bit_memory.contains(&memory)
     }
 
     /// The runtime's `XrTime`, through `XR_KHR_convert_timespec_time`.
@@ -467,4 +479,14 @@ fn create_swapchain(
         });
     }
     Ok(eye)
+}
+
+/// Where `renderer` reads 10-bit pictures from.
+fn ten_bit_memory(renderer: &Renderer) -> Vec<PictureMemory> {
+    let memory: Vec<_> = [PictureMemory::System, PictureMemory::Dmabuf]
+        .into_iter()
+        .filter(|memory| renderer.samples(PictureFormat::P010, *memory))
+        .collect();
+    tracing::info!("the renderer draws 10-bit pictures from {memory:?}");
+    memory
 }

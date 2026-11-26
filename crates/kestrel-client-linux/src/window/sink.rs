@@ -5,14 +5,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kestrel_client::{EyeView, FrameSink, FrameTiming, SinkError, Summary};
-use kestrel_decode::{FrameStorage, Nv12Planes};
 use kestrel_proto::frame::Foveation;
 use kestrel_transport::XrClock;
 use softbuffer::{SoftBufferError, Surface};
 use winit::window::Window;
 
 use super::canvas::{Canvas, GLYPH_SIZE, text_width};
-use super::convert::{Scale, nv12_to_rgb};
+use super::convert::{CpuPlanes, Scale, to_rgb};
 use crate::pacer::Pacer;
 
 const LETTERBOX: u32 = 0x0023_2a33;
@@ -60,7 +59,7 @@ pub struct WindowSink {
 /// One eye's decoded picture in system memory.
 #[derive(Debug, Clone, Copy)]
 struct EyePicture<'a> {
-    planes: &'a Nv12Planes,
+    planes: CpuPlanes<'a>,
     size: (usize, usize),
     is_new: bool,
     foveation: Option<Foveation>,
@@ -114,15 +113,12 @@ impl WindowSink {
         let pictures = eyes.map(|view| {
             let view = view?;
             let decoded = &view.frame.decoded;
-            match &decoded.storage {
-                FrameStorage::Cpu(planes) => Some(EyePicture {
-                    planes,
-                    size: (decoded.width as usize, decoded.height as usize),
-                    is_new: view.is_new,
-                    foveation: view.frame.metadata.foveation,
-                }),
-                _ => None,
-            }
+            Some(EyePicture {
+                planes: CpuPlanes::of(&decoded.storage)?,
+                size: (decoded.width as usize, decoded.height as usize),
+                is_new: view.is_new,
+                foveation: view.frame.metadata.foveation,
+            })
         });
         compose(&mut canvas, &mut self.eyes, pictures, &self.hud);
         buffer.present().map_err(|error| drawing(&error))
@@ -158,7 +154,7 @@ fn compose(
                 target,
                 foveation: picture.foveation,
             };
-            nv12_to_rgb(picture.planes, scale, &mut image.pixels);
+            to_rgb(picture.planes, scale, &mut image.pixels);
         }
         // The eyes meet at the gutter in the middle of the window.
         let x = if index == 0 {
@@ -285,6 +281,8 @@ impl FrameSink for WindowSink {
 
 #[cfg(test)]
 mod tests {
+    use kestrel_decode::Nv12Planes;
+
     use super::*;
 
     fn hud(connection: Connection) -> Hud {
@@ -335,7 +333,7 @@ mod tests {
         let (left, right) = (grey(eye, 60), grey(eye, 200));
         let picture = |planes| {
             Some(EyePicture {
-                planes,
+                planes: CpuPlanes::Nv12(planes),
                 size: eye,
                 is_new: true,
                 foveation: None,

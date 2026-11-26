@@ -5,16 +5,15 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use kestrel_client::EyeFrame;
-use kestrel_decode::FrameStorage;
 use kestrel_transport::Eye;
 
-use crate::window::convert::{Scale, nv12_to_rgb};
+use crate::window::convert::{CpuPlanes, Scale, to_rgb};
 
 /// Writes the decoded `frame` as a binary PPM named after its eye into `dir`
 /// and returns the path. A foveated frame is written at the eye's size,
 /// through the inverse of its warp.
 pub fn save(dir: &Path, frame: &EyeFrame) -> io::Result<PathBuf> {
-    let FrameStorage::Cpu(planes) = &frame.decoded.storage else {
+    let Some(planes) = CpuPlanes::of(&frame.decoded.storage) else {
         return Err(io::Error::other(
             "only frames in system memory can be saved",
         ));
@@ -23,7 +22,7 @@ pub fn save(dir: &Path, frame: &EyeFrame) -> io::Result<PathBuf> {
     let foveation = frame.metadata.foveation;
     let (width, height) = Scale::eye_size(source, foveation.as_ref());
     let mut pixels = vec![0; width * height];
-    nv12_to_rgb(
+    to_rgb(
         planes,
         Scale {
             source,
