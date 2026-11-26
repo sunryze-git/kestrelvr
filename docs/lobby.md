@@ -66,8 +66,9 @@ Unknown keys are ignored and missing ones take the default.
 | Address entry, `lobby.json`, fonts | `lobby/address.rs`, `lobby/prefs.rs`, `lobby/fonts.rs` |
 | Painter and quad layers | `crates/kestrel-client/src/xr/panel/` |
 | Lobby mode of the binary: discovery, connections, the menu button | `crates/kestrel-client-linux/src/lobby.rs` |
+| The lobby on the Quest, without discovery or streaming | `crates/kestrel-client-android/src/lobby.rs` |
 
-The lobby is the `lobby` feature of `kestrel-client`, not a crate of its own. The painter uses the renderer's Vulkan device, buffers and read backs, which are private to `kestrel-client`. The state drives `kestrel_client::Client`, `discovery` and `settings`, so a separate crate would depend on `kestrel-client` while `kestrel-client`'s headset test needs the screens. Builds without the feature have no egui. `kestrel-client-linux` turns it on.
+The lobby is the `lobby` feature of `kestrel-client`, not a crate of its own. The painter uses the renderer's Vulkan device, buffers and read backs, which are private to `kestrel-client`. The state drives `kestrel_client::Client`, `discovery` and `settings`, so a separate crate would depend on `kestrel-client` while `kestrel-client`'s headset test needs the screens. Builds without the feature have no egui. `kestrel-client-linux` and `kestrel-client-android` turn it on.
 
 The painter is the spike's ([spikes/headset-lobby.md](spikes/headset-lobby.md)). It shares `xr/memory.rs` with the eye renderer: mapped buffers, read backs and the conversion of swapchain pixels to sRGB.
 

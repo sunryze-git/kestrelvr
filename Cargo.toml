@@ -10,6 +10,7 @@ publish = false
 
 [workspace.dependencies]
 adw = { package = "libadwaita", version = "0.9", features = ["gio_v2_80", "v1_6"] }
+android-activity = "0.6"
 anyhow = "1.0"
 async-channel = "2.5"
 ash = { git = "https://github.com/ash-rs/ash", rev = "80e5856982af6651d56337f9a10e46308145c2d2" }
@@ -49,6 +50,7 @@ ndk = { version = "0.9", default-features = false }
 nix = "0.32"
 openxr = { version = "0.22", default-features = false, features = ["loaded"] }
 opus = "0.4"
+paranoid-android = "0.2"
 pipewire = { version = "0.10", features = ["v0_3_50"] }
 png = "0.18"
 proptest = "1.12"

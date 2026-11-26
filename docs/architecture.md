@@ -269,7 +269,7 @@ Measured on a Quest 3 ([results/quest3-probe.md](results/quest3-probe.md)):
 
 Shared design:
 
-- Crate split: `kestrel-client` holds the OpenXR session, renderer, transport, clock sync and telemetry. `kestrel-decode` defines a `Decoder` trait with `mediacodec`, `v4l2` and `ffmpeg` (desktop development) backends behind cargo features; `mediacodec` is for the Android headsets. Thin binary crates per platform (`kestrel-client-linux`, later `kestrel-client-android`) only wire them together.
+- Crate split: `kestrel-client` holds the OpenXR session, renderer, transport, clock sync and telemetry. `kestrel-decode` defines a `Decoder` trait with `mediacodec`, `v4l2` and `ffmpeg` (desktop development) backends behind cargo features; `mediacodec` is for the Android headsets. Thin binary crates per platform (`kestrel-client-linux`, `kestrel-client-android`) only wire them together.
 - Vulkan only. Decoded frames are imported as external memory and sampled with `VkSamplerYcbcrConversion`, as WiVRn does on both platforms.
 - In the headset the client starts in the lobby, an egui panel shown as an OpenXR quad layer, where the user picks, pairs with and connects to a PC ([lobby.md](lobby.md)). Given the PC's address on the command line it connects at once and prints the pairing code to standard output.
 - Required OpenXR extensions are checked at instance creation, and a missing one fails with a clear message naming it. Optional extensions are enabled only when the runtime reports them.
@@ -327,11 +327,11 @@ Rust is the default. A part is written in C++ only when C++ is clearly the bette
 - **Boundary:** the `cxx` crate generates a typed, checked bridge between the C++ layer and the Rust core. The bridge stays narrow: submit frame, get predicted pose, push input, report timing.
 - **Compositor stage and encoding:** in Rust with `ash` on the session's `VkDevice`, taking Monado's queue mutex for every submission to its queue. The Rust core creates the Vulkan 1.3 instance and device, with an encode queue per eye where the hardware has two, and the C++ layer passes them to Monado with `vk_init_from_given`, as WiVRn does ([session.md](session.md)). `kestrel-encode` implements the conversion and H.265 encoding behind a caller-supplied queue lock ([encode.md](encode.md)). The compute pass of section 5 is not written yet.
 - **Client: Rust.** For the Android headsets of phase 4, ALVR shows that MediaCodec decoding works in pure Rust. The non-Rust pieces there are the Android manifest and the Khronos OpenXR loader for Android. On a Quest 3, cargo-apk packaged both without Gradle ([results/quest3-probe.md](results/quest3-probe.md)).
-- **Build:** the `kestrel-session` binary has a CMake top level that builds the pinned Monado and the C++ layer and links the Rust core through Corrosion. Every other crate builds with plain Cargo. `cargo xtask` wraps multi-step jobs (the Frame cross-build in the Steam Runtime container, the loopback harness and, later, APK packaging).
+- **Build:** the `kestrel-session` binary has a CMake top level that builds the pinned Monado and the C++ layer and links the Rust core through Corrosion. Every other crate builds with plain Cargo. `cargo xtask` wraps multi-step jobs (the Frame cross-build in the Steam Runtime container, the loopback harness and the Quest APK).
 
 ### Crate layout
 
-The layout below is the plan. `kestrel-telemetry`, `kestrel-client-android` and `patches/monado/` do not exist yet; stage telemetry lives in `kestrel-session`.
+The layout below is the plan. `kestrel-telemetry` and `patches/monado/` do not exist yet; stage telemetry lives in `kestrel-session`.
 
 ```
 crates/
@@ -355,7 +355,7 @@ crates/
   kestrel-client-android, kestrel-client-linux   thin platform binaries
   kestrel-test-server  streams moving test content without Monado, for client tests and tools
   kestrel-probe        binary: headset and desktop capability report
-  xtask                build tasks (`cargo xtask frame-build`)
+  xtask                build tasks (`cargo xtask frame-build`, `cargo xtask android-build`)
 server/monado/         C++ Monado integration layer, session main and CMake top level; `monado-rev` holds the Monado pin
 patches/monado/        local Monado patches
 ```

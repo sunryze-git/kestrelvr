@@ -1,6 +1,6 @@
 # Quest client
 
-The Quest 3 and Quest 3S join as Android headsets in phase 4 ([architecture.md](architecture.md) section 14). No Android client exists yet. This document holds the plan for it: what the client shares with the Steam Frame client, what is Android-only, how it builds on NixOS, and the order of work. What the Quest 3 offers comes from [results/quest3-probe.md](results/quest3-probe.md). The design it follows is in [architecture.md](architecture.md) section 7.
+The Quest 3 and Quest 3S join as Android headsets in phase 4 ([architecture.md](architecture.md) section 14). The Android client, `kestrel-client-android`, is meant to start the OpenXR session and show the lobby. It has not been run on a Quest 3 yet, and it does not stream. This document holds the plan for it: what the client shares with the Steam Frame client, what is Android-only, how it builds on NixOS, and the order of work. What the Quest 3 offers comes from [results/quest3-probe.md](results/quest3-probe.md). The design it follows is in [architecture.md](architecture.md) section 7.
 
 ## Shared and Android-only parts
 
@@ -19,15 +19,16 @@ Android-only parts:
 - **The `mediacodec` backend in `kestrel-decode`.** It decodes into an `AImageReader` with format `PRIVATE` and usage `GPU_SAMPLED_IMAGE`, and hands out `FrameStorage::HardwareBuffer` frames ([decode.md](decode.md#mediacodec-backend)).
 - **A hardware buffer import in the renderer.** The renderer imports each buffer through `VK_ANDROID_external_memory_android_hardware_buffer` with an external format, and samples it through a YCbCr conversion built from that format.
 - **An AAudio backend in `kestrel-audio`.** It covers playback and the microphone.
-- **An APK build in `cargo xtask`.** `cargo-ndk` compiles the Rust library, and the xtask packages, aligns and signs the APK with `aapt2`, `zipalign` and `apksigner` from the SDK's build tools, without Gradle.
+- **An APK build in `cargo xtask android-build`.** `cargo-ndk` compiles the Rust library, and the xtask packages, aligns and signs the APK with `aapt2`, `zipalign` and `apksigner` from the SDK's build tools, without Gradle.
 
 ## Build environment
 
 The `android` dev shell in `flake.nix` holds the Android toolchain. Enter it with `nix develop .#android`. It provides:
 
 - the Android SDK through nixpkgs `androidenv`: platform 34, build-tools 35.0.0 and NDK 27.3.13750724
-- the Rust toolchain from `rust-toolchain.toml`, `cargo-ndk`, `cmake`, and JDK 17 for `apksigner`
+- the Rust toolchain from `rust-toolchain.toml`, `cargo-ndk`, `cmake`, JDK 17 for `apksigner` and `keytool`, and `zip`
 - `ANDROID_HOME`, `ANDROID_NDK_ROOT`, `ANDROID_NDK_HOME` and `JAVA_HOME`
+- `KESTREL_OPENXR_LOADER_ANDROID`, the path of the OpenXR loader the APK ships, and `KESTREL_FONT_DIR`, the DejaVu fonts' directory
 
 The SDK is unfree, and `androidenv` builds it only after its license is accepted. The `android` shell sets `allowUnfree = true` and `android_sdk.accept_license = true` in its own nixpkgs config, so entering it accepts the Android SDK license. The shell's closure is about 6.4 GiB.
 
@@ -39,7 +40,18 @@ nix develop .#android --command cargo ndk -t arm64-v8a -P 32 check \
   -p kestrel-proto -p kestrel-transport -p kestrel-fec -p kestrel-decode -p kestrel-audio
 ```
 
-**OpenXR loader.** The APK ships the Khronos OpenXR loader for Android. It is `libopenxr_loader.so` from `org.khronos.openxr:openxr_loader_for_android` 1.1.65 on Maven Central. It links only Android system libraries, so the APK needs no `libc++_shared.so`. The client keeps the `openxr` crate's `loaded` feature. The APK build fetches the loader by hash. The `android` shell does not include it. If the loader fails to load, the error names `libopenxr_loader.so` and says to reinstall the app.
+**OpenXR loader.** The APK ships the Khronos OpenXR loader for Android. It is `libopenxr_loader.so` from `org.khronos.openxr:openxr_loader_for_android` 1.1.65 on Maven Central. It links only Android system libraries, so the APK needs no `libc++_shared.so`. The client keeps the `openxr` crate's `loaded` feature. The flake's `openxr-loader-android` package fetches the AAR by hash and extracts `jni/arm64-v8a/libopenxr_loader.so`. The `android` shell names that file in `KESTREL_OPENXR_LOADER_ANDROID`. If the loader fails to load, the error names `libopenxr_loader.so` and says to reinstall the app.
+
+**APK.** `cargo xtask android-build` builds the APK, and `--release` builds the library with the release profile:
+
+```sh
+nix develop .#android
+cargo xtask android-build
+adb install -r target/android/kestrelvr-debug.apk
+adb logcat -s kestrelvr
+```
+
+The job runs `cargo ndk -t arm64-v8a -P 32 build -p kestrel-client-android` and strips the library's debug info with the NDK's `llvm-strip`. `aapt2 link` builds the APK from `crates/kestrel-client-android/AndroidManifest.xml` against platform 34's `android.jar`, with the fonts in `assets/fonts/`, and marks a debug build debuggable. `zip` adds the client library and the loader to `lib/arm64-v8a/` uncompressed, since the manifest sets `extractNativeLibs` to `false`. `zipalign -P 16` aligns them to 16 KiB pages. `apksigner` signs the APK with a debug key that the job creates with `keytool` in `target/android/debug.keystore`. The APK lands in `target/android/kestrelvr-debug.apk`, or `kestrelvr-release.apk`, and is signed with the debug key either way. The package id is `io.github.sunryze_git.KestrelVR.Client`, after the dashboard's application id. The client logs to logcat under the tag `kestrelvr`.
 
 **adb.** The `adb` in the shell's SDK talks to the headset over USB. The Quest 3's ADB interface is class ff/42/01, which systemd's `uaccess` rule covers, so NixOS needs no udev rule. Developer mode is turned on in the Meta Horizon phone app, which needs an account in a verified developer organization ([Meta](https://developers.meta.com/horizon/documentation/android-apps/enable-developer-mode)).
 
@@ -64,15 +76,15 @@ These entries come from WiVRn's manifest and Meta's documentation. The probe APK
 - **Eye size base.** The base is the runtime's recommended 1680x1760, because the Android client leaves `HeadsetOptions::panels` empty. The panel's native 2064x2208 is too much at 120 Hz: two decoders at that size fell behind on 7 to 12% of frames. Whether Horizon OS lets an app read `/sys/class/drm` is unknown, and the client does not rely on it. The lobby's eye resolution setting scales from this base, and passing the panel size instead is a one-line change in `kestrel-client-android`.
 - **Display rate.**
   - The runtime offers 72, 80, 90 and 120 Hz and picks the starting rate itself. In both probe runs it switched from 90 Hz to 72 Hz 25 to 27 ms after the session became focused, without a request.
-  - The client requests a saved rate once the session is focused, and again when `XrEventDataDisplayRefreshRateChangedFB` reports a rate it did not ask for.
-  - Only after the switch does it read `xrGetDisplayRefreshRateFB` for Hello. A stale rate in Hello comes back in the PC's settings, and `Client` would request it again.
+  - The lobby requests the saved rate when it starts. `XrSink` requests it again once the session is focused, and again when `XrEventDataDisplayRefreshRateChangedFB` reports a rate it did not ask for ([client.md](client.md#display-rate)).
+  - Only after the switch does it read `xrGetDisplayRefreshRateFB` for Hello. `XrSink::settled_refresh_millihertz` returns the rate only while the session is focused and the display runs at the requested rate. A stale rate in Hello comes back in the PC's settings, and `Client` would request it again.
 - **Decoder settings.**
   - The decoder is `c2.qti.<codec>.decoder.low_latency`, or the platform's choice, with `vendor.qti-ext-dec-low-latency.enable` set to 1.
   - Neither the low-latency component nor the key changed decode latency, which stays about 4 ms at 1680x1760.
   - The client leaves out `operating-rate` and `priority`, which added about 1.4 ms.
 - **YCbCr range.** For the decoded buffers, `vkGetAndroidHardwareBufferPropertiesANDROID` suggests BT.709 narrow range, which matched the limited-range test clips. The KestrelVR encoder writes full range ([encode.md](encode.md)), so the client sets BT.709 full range itself.
-- **Fonts.** The APK ships the DejaVu fonts as assets, and the client passes their bytes to `lobby::Fonts::from_bytes`.
-- **Config directory.** Keys and `stream-settings.json` live in the app's internal data directory.
+- **Fonts.** The APK ships the DejaVu fonts as assets in `assets/fonts/`, and the client passes their bytes to `lobby::Fonts::from_bytes`.
+- **Config directory.** Keys and `stream-settings.json` live in `config/` in the app's internal data directory. Android creates that directory with mode 0771, and the key store accepts only a directory no other user can write, so `ClientKeys::open` creates `config/` with mode 0700.
 - **`android-activity`.** The workspace uses 0.6.1, which `winit` already brings in. ALVR pins `=0.6.0` because 0.6.1 froze with one of its dependencies ([research.md](research.md#rust-tooling)). If the Quest client freezes, pinning `=0.6.0` is compatible with `winit`'s requirement of 0.6.0.
 - **Event polling.** The NativeActivity glue in `android-activity` holds the activity's lifecycle callbacks until `android_main` polls for events (`set_activity_state` in `native_activity/glue.rs`), so the frame loop polls them each frame. While the session is not running, the client polls them through `XrSink::wait_frame_with` in place of the sink's 50 ms sleep.
 
@@ -90,6 +102,7 @@ Each step is its own pull request. Each keeps the default build, clippy and test
 3. **Android platform info through `Headset::new`.** This changes nothing on Linux.
 4. **`kestrel-client-android` and `cargo xtask android-build`.**
    - The APK reaches a focused session and shows the lobby's empty state.
+   - The lobby does not search for PCs. A connection started from Add manually fails with "This version of the Quest app cannot stream yet."
    - The eye size base and display rate behave as above.
    - On the host, the crate's contents are behind `cfg(target_os = "android")`, so `cargo clippy --workspace` still passes.
 5. **The `mediacodec` backend.**
