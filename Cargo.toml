@@ -45,6 +45,7 @@ kestrel-test-server = { path = "crates/kestrel-test-server" }
 kestrel-transport = { path = "crates/kestrel-transport" }
 libc = "0.2"
 mdns-sd = { version = "0.22", default-features = false }
+ndk = { version = "0.9", default-features = false }
 nix = "0.32"
 openxr = { version = "0.22", default-features = false, features = ["loaded"] }
 opus = "0.4"

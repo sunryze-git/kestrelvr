@@ -2035,6 +2035,7 @@ name = "kestrel-decode"
 version = "0.0.0"
 dependencies = [
  "ffmpeg-next",
+ "ndk",
  "nix 0.32.0",
  "thiserror 2.0.21",
  "tracing",
