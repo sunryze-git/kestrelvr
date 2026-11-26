@@ -76,9 +76,8 @@ Both runs were on 2026-11-25 with the headset worn. In run 2 the wearer saw the 
 ### Refresh rate
 
 - The rates are 72, 80, 90 and 120 Hz.
-- In run 2, the runtime switched to 90 Hz at session creation, then dropped to 72 Hz 27 ms after FOCUSED, without a request.
+- In both runs, the runtime switched from 72 to 90 Hz at session creation, then dropped to 72 Hz without a request, 25 ms after FOCUSED in run 1 and 27 ms in run 2.
 - A request for 120 Hz took effect 42 ms later. A request for 90 Hz took effect 25 ms later. Each change came with an `XrEventDataDisplayRefreshRateChangedFB` event.
-- In run 1, which made no request, the rate stayed at 90 Hz while FOCUSED. An app cannot rely on the starting rate.
 
 ### Time
 

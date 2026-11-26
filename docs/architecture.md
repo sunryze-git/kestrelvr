@@ -249,7 +249,7 @@ The Quest 2 joins with the other Android headsets in phase 4. Its differences fr
 - 1832x1920 per eye, 60 to 120 Hz. No eye tracking; optical hand tracking later.
 - Final OS 2.13 in early 2027, critical fixes until the end of 2027.
 
-The Quest 3 and Quest 3S use the same Android client. Their differences from the Quest 2 ([research.md](research.md#quest-3-and-quest-3s)):
+The Quest 3 and Quest 3S use the same Android client, planned in [quest.md](quest.md). Their differences from the Quest 2 ([research.md](research.md#quest-3-and-quest-3s)):
 
 - Quest 3: 2064x2208 per eye. Quest 3S: 1832x1920 per eye, as on the Quest 2. Both reach 120 Hz.
 - Snapdragon XR2 Gen 2 and Android 14.
@@ -258,7 +258,7 @@ The Quest 3 and Quest 3S use the same Android client. Their differences from the
 
 Measured on a Quest 3 ([results/quest3-probe.md](results/quest3-probe.md)):
 
-- The runtime recommends 1680x1760 per eye and offers 72, 80, 90 and 120 Hz. It picks the starting rate itself. In one run it switched to 72 Hz 27 ms after FOCUSED without a request. The stream follows the headset's rate (protocol 1.5, [session.md](session.md#display-rate)), so a rate the user chooses has to be requested through `XR_FB_display_refresh_rate` once the session is focused. Requests took effect within about 40 ms.
+- The runtime recommends 1680x1760 per eye and offers 72, 80, 90 and 120 Hz. It picks the starting rate itself. In both probe runs it switched from 90 to 72 Hz 25 to 27 ms after FOCUSED without a request. The stream follows the headset's rate (protocol 1.5, [session.md](session.md#display-rate)), so a rate the user chooses has to be requested through `XR_FB_display_refresh_rate` once the session is focused. Requests took effect within about 40 ms.
 - Two decoders at 2064x2208 and 120 fps fall behind. The runtime's 1680x1760 is therefore the eye size base ([client.md](client.md#eye-size)), not the panel's native size.
 - A Vulkan 1.3 instance and device with the renderer's features work through `XR_KHR_vulkan_enable2`, although the runtime reports 1.2.0 as its highest tested version.
 - `XrTime` equals `CLOCK_MONOTONIC` in nanoseconds.

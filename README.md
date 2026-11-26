@@ -11,6 +11,7 @@ KestrelVR is early in development. A session streams `hello_xr` to a desktop cli
 - [Protocol](docs/protocol.md): wire protocol 1.5
 - [Server](docs/server.md) and [dashboard](docs/dashboard.md): the daemon, the `kestrel` CLI and the desktop GUI
 - [Steam Frame builds](docs/frame.md): cross-building and running on the headset
+- [Quest client](docs/quest.md): plan for the Android client on the Quest 3 and 3S
 - [Contributing](CONTRIBUTING.md)
 
 ## Development
