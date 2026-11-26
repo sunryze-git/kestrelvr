@@ -404,6 +404,8 @@ The server builds one frame payload per encoded frame and stream:
 | 7 | `M` | metadata: a field set |
 | `7 + M` | `F - 7 - M` | encoded bitstream |
 
+The encoded bitstream of an H.264 or H.265 frame is one access unit in Annex B form, with the parameter sets before a keyframe. An AV1 frame is one temporal unit of OBUs that carry their size fields: a temporal delimiter, the sequence header before a key frame, and the frame.
+
 The payload is cut into shards of one size `S` for the whole frame, zero-padding the last one. Consecutive data shards form blocks, numbered from 0; each block gets its own `k` and `m`, and parity is computed per block. Reassembly concatenates the data shards of all blocks in order and truncates to `F`. `S` is at least `7 + M`, so the first data shard of block 0 holds the prefix and metadata, and the receiver learns the block count from that shard.
 
 Metadata:

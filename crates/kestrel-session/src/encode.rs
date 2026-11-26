@@ -8,7 +8,7 @@ use std::thread::{self, JoinHandle};
 
 use anyhow::{Context, Result, bail};
 use ash::vk::{self, Handle as _};
-use kestrel_encode::{BitDepth, Device, Encoder, FrameType, InputImage};
+use kestrel_encode::{BitDepth, Codec, Device, Encoder, FrameType, InputImage};
 use kestrel_proto::feedback;
 use kestrel_proto::frame::{Foveation, FrameFlags, FrameMetadata};
 use kestrel_proto::{Fov, Pose};
@@ -276,15 +276,21 @@ impl Worker {
         }
     }
 
-    /// Creates the encoder again if `session` streams another bit depth
-    /// than it encodes, or wants an alpha band where it has none or the
+    /// Creates the encoder again if `session` streams another codec or bit
+    /// depth than it encodes, or wants an alpha band where it has none or the
     /// other way round.
     fn follow_codec(&mut self, session: &ServerSession) -> Result<()> {
         let wanted = self.stream.encoder_config(session);
         let current = self.encoder.config();
-        if wanted.bit_depth == current.bit_depth && wanted.alpha_band == current.alpha_band {
+        if (wanted.codec, wanted.bit_depth, wanted.alpha_band)
+            == (current.codec, current.bit_depth, current.alpha_band)
+        {
             return Ok(());
         }
+        let codec = match wanted.codec {
+            Codec::H265 => "H.265",
+            Codec::Av1 => "AV1",
+        };
         let bits = match wanted.bit_depth {
             BitDepth::Eight => 8,
             BitDepth::Ten => 10,
@@ -295,7 +301,7 @@ impl Worker {
             "without"
         };
         info!(
-            "{:?} eye encodes {bits}-bit {alpha} an alpha band for the new headset",
+            "{:?} eye encodes {bits}-bit {codec} {alpha} an alpha band for the new headset",
             self.eye
         );
         self.encoder = Encoder::new(Arc::clone(&self.device), self.queue, wanted)

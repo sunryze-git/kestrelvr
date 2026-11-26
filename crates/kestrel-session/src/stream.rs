@@ -350,12 +350,7 @@ pub fn bind(audio: AudioSet, encoder_limits: Limits) -> Result<(Listening, Strea
     let keys = ServerKeys::open(&keys::default_dir()?)?;
     let linked = SessionLink::from_env().context("cannot use the sockets kestrel-server passed")?;
     let args = Args::parse();
-    let codecs = if encoder_limits.ten_bit() {
-        CodecSet::H265 | CodecSet::H265_10BIT
-    } else {
-        info!("the GPU does not encode H.265 Main 10; streaming 8-bit only");
-        CodecSet::H265
-    };
+    let codecs = pc_codecs(&encoder_limits);
     let listening = bind_with(&args, keys, audio, codecs, linked)?;
     Ok((
         listening,
@@ -374,6 +369,23 @@ pub fn bind(audio: AudioSet, encoder_limits: Limits) -> Result<(Listening, Strea
             ten_bit: args.ten_bit,
         },
     ))
+}
+
+/// The codecs the PC streams: H.265, and H.265 10-bit, AV1 and AV1 10-bit
+/// where the encoder takes them.
+fn pc_codecs(limits: &Limits) -> CodecSet {
+    if !limits.ten_bit() {
+        info!("the GPU does not encode H.265 Main 10; streaming 8-bit H.265 only");
+    }
+    [
+        (true, CodecSet::H265),
+        (limits.ten_bit(), CodecSet::H265_10BIT),
+        (limits.av1(), CodecSet::AV1),
+        (limits.av1_ten_bit(), CodecSet::AV1_10BIT),
+    ]
+    .into_iter()
+    .filter(|(encodes, _)| *encodes)
+    .fold(CodecSet::empty(), |codecs, (_, codec)| codecs | codec)
 }
 
 fn bind_with(
@@ -541,6 +553,9 @@ impl Stream {
         report(link.as_deref(), &FromSession::Waiting);
         let (incoming, codec) = accept_headset(&server, cancel, options.ten_bit)?
             .context("stopped while waiting for a headset")?;
+        let multiple = options
+            .encoder_limits
+            .map_or((2, 2), |limits| limits.picture_multiple());
         let config = stream_config(incoming.hello(), |width, height, frame_rate| {
             options
                 .encoder_limits
@@ -551,6 +566,7 @@ impl Stream {
                         .peak(options.bitrate_at(frame_rate));
                     limits.largest(width, height, frame_rate, peak)
                 })
+                .map(|size| round_down(size, multiple))
         });
         let options = StreamOptions {
             bitrate_bps: Some(options.bitrate_at(frame_rate(config.refresh_millihertz))),
@@ -558,7 +574,10 @@ impl Stream {
         };
         let identity = headset_identity(incoming.hello());
         let foveation = foveation::share(incoming.hello(), options.foveation);
-        let picture = foveation::picture_size((config.eye_width, config.eye_height), foveation);
+        let picture = round_down(
+            foveation::picture_size((config.eye_width, config.eye_height), foveation),
+            multiple,
+        );
         let alpha = config
             .alpha_blend
             .then(|| AlphaFormat {
@@ -636,9 +655,12 @@ impl Stream {
             bitrate: self.state.options.bitrate_at(frame_rate),
             rate_control: self.state.options.rate_control,
             quality_level: self.state.options.quality_level(width, height, frame_rate),
-            codec: kestrel_encode::Codec::H265,
+            codec: match session.settings().codec {
+                Some(Codec::Av1 | Codec::Av1TenBit) => kestrel_encode::Codec::Av1,
+                _ => kestrel_encode::Codec::H265,
+            },
             bit_depth: match session.settings().codec {
-                Some(Codec::H265TenBit) => BitDepth::Ten,
+                Some(Codec::H265TenBit | Codec::Av1TenBit) => BitDepth::Ten,
                 _ => BitDepth::Eight,
             },
             alpha_band: alpha_for(self.state.alpha, session.hello())
@@ -966,7 +988,11 @@ fn alpha_for(alpha: Option<AlphaFormat>, hello: &Hello) -> Option<AlphaFormat> {
 /// `ten_bit` is on, else H.265.
 fn stream_codec(shared: CodecSet, asked: Option<Codec>, ten_bit: bool) -> Codec {
     match asked {
-        Some(codec @ (Codec::H265 | Codec::H265TenBit)) if shared.contains(codec.flag()) => codec,
+        Some(codec @ (Codec::H265 | Codec::H265TenBit | Codec::Av1 | Codec::Av1TenBit))
+            if shared.contains(codec.flag()) =>
+        {
+            codec
+        }
         _ if ten_bit && shared.contains(CodecSet::H265_10BIT) => Codec::H265TenBit,
         _ => Codec::H265,
     }
@@ -974,9 +1000,18 @@ fn stream_codec(shared: CodecSet, asked: Option<Codec>, ten_bit: bool) -> Codec 
 
 fn codec_name(codec: Codec) -> &'static str {
     match codec {
+        Codec::H264 => "H.264",
+        Codec::H265 => "H.265",
         Codec::H265TenBit => "H.265 10-bit",
-        _ => "H.265",
+        Codec::Av1 => "AV1",
+        Codec::Av1TenBit => "AV1 10-bit",
     }
+}
+
+/// `size` rounded down to multiples of `multiple`, at least one multiple.
+fn round_down(size: (u32, u32), multiple: (u32, u32)) -> (u32, u32) {
+    let round = |length: u32, step: u32| (length - length % step).max(step);
+    (round(size.0, multiple.0), round(size.1, multiple.1))
 }
 
 /// Starts `incoming`'s session with `config` and `encoding`. Monado's HMD
@@ -1549,6 +1584,28 @@ mod tests {
             .expect("frame arrives");
         assert_eq!(frame.frame_index, 0);
         assert!(!REPLACED_STOPPED.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn av1_streams_only_to_a_headset_that_asks_for_it() {
+        let all = CodecSet::H265 | CodecSet::H265_10BIT | CodecSet::AV1 | CodecSet::AV1_10BIT;
+        for codec in [Codec::Av1, Codec::Av1TenBit] {
+            assert_eq!(stream_codec(all, Some(codec), true), codec);
+            // A PC without the codec streams its own choice.
+            assert_eq!(
+                stream_codec(all - codec.flag(), Some(codec), true),
+                Codec::H265TenBit
+            );
+        }
+        assert_eq!(stream_codec(all, None, true), Codec::H265TenBit);
+    }
+
+    #[test]
+    fn sizes_round_down_to_the_picture_multiple() {
+        assert_eq!(round_down((2164, 2164), (8, 2)), (2160, 2164));
+        assert_eq!(round_down((2160, 2160), (8, 2)), (2160, 2160));
+        assert_eq!(round_down((2164, 2164), (2, 2)), (2164, 2164));
+        assert_eq!(round_down((4, 2), (8, 2)), (8, 2));
     }
 
     #[test]

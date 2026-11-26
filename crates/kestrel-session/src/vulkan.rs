@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result, anyhow, bail};
 use ash::khr;
 use ash::vk::{self, TaggedStructure as _};
-use kestrel_encode::{Queue, QueueLock, REQUIRED_DEVICE_EXTENSIONS, RawDevice};
+use kestrel_encode::{
+    AV1_DEVICE_EXTENSION, Queue, QueueLock, REQUIRED_DEVICE_EXTENSIONS, RawDevice,
+};
 use tracing::{info, warn};
 
 use crate::ffi;
@@ -47,7 +49,8 @@ const OPTIONAL_DEVICE_EXTENSIONS: [&CStr; 2] = [
 ];
 
 /// An instance and device with a graphics and compute queue for Monado and
-/// up to two H.265 encode queues for the encoders.
+/// up to two H.265 encode queues for the encoders, which also encode AV1
+/// where the GPU does.
 pub struct Vulkan {
     /// Keeps the Vulkan loader loaded.
     entry: ash::Entry,
@@ -81,6 +84,8 @@ struct Candidate {
     main_family: u32,
     encode_family: u32,
     encode_queue_count: u32,
+    /// Monado's optional extensions and [`AV1_DEVICE_EXTENSION`] where the
+    /// device has them.
     optional: Vec<&'static CStr>,
     /// The core features Monado's shaders use that the device supports.
     features: vk::PhysicalDeviceFeatures,
@@ -196,7 +201,7 @@ impl Vulkan {
             device: self.device.handle(),
             compute_queue: main_queue,
             encode_queues,
-            av1: false,
+            av1: self.enabled_optional.contains(&AV1_DEVICE_EXTENSION),
         };
         // SAFETY: the handles are this struct's, which `Session` drops after the
         // encoders. The device has the encoder's extensions and features, and
@@ -277,12 +282,16 @@ fn create_device(instance: &ash::Instance) -> Result<(Candidate, ash::Device)> {
         .collect();
     let mut vulkan12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
     let mut vulkan13 = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
-    let device_info = vk::DeviceCreateInfo::default()
+    let mut av1 = vk::PhysicalDeviceVideoEncodeAV1FeaturesKHR::default().video_encode_av1(true);
+    let mut device_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(&queue_infos)
         .enabled_extension_names(&extensions)
         .enabled_features(&chosen.features)
         .push(&mut vulkan12)
         .push(&mut vulkan13);
+    if chosen.optional.contains(&AV1_DEVICE_EXTENSION) {
+        device_info = device_info.push(&mut av1);
+    }
     // SAFETY: `device_info` and what it points to live until the call returns.
     let device = unsafe { instance.create_device(chosen.physical_device, &device_info, None) }
         .context("vkCreateDevice failed")?;
@@ -354,6 +363,8 @@ unsafe fn candidate(
         .shader_storage_image_write_without_format(
             supported.shader_storage_image_write_without_format == vk::TRUE,
         );
+    // SAFETY: as above, and the instance has Vulkan 1.3.
+    let av1 = unsafe { kestrel_encode::encodes_av1(instance, physical_device) };
     Ok(Some(Candidate {
         physical_device,
         name: properties
@@ -366,6 +377,7 @@ unsafe fn candidate(
         optional: OPTIONAL_DEVICE_EXTENSIONS
             .into_iter()
             .filter(|name| has(name))
+            .chain(av1.then_some(AV1_DEVICE_EXTENSION))
             .collect(),
         features,
     }))
