@@ -1,7 +1,8 @@
 //! The KestrelVR client for Android headsets ([docs/quest.md]): a
 //! `NativeActivity` through `android-activity` that starts the OpenXR
-//! session and shows the lobby. `cargo xtask android-build` packages it into
-//! an APK. On other targets the crate is empty.
+//! session, shows the lobby and streams from the PC. `cargo xtask
+//! android-build` packages it into an APK. On other targets the crate is
+//! empty.
 //!
 //! [docs/quest.md]: ../../../docs/quest.md
 
@@ -9,7 +10,9 @@
 
 mod activity;
 mod assets;
+mod audio;
 mod lobby;
+mod microphone;
 
 use android_activity::AndroidApp;
 use tracing_subscriber::filter::LevelFilter;

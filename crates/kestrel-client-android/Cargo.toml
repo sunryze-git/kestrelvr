@@ -13,7 +13,9 @@ crate-type = ["cdylib"]
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { workspace = true, features = ["native-activity"] }
 anyhow.workspace = true
+kestrel-audio = { workspace = true, features = ["aaudio"] }
 kestrel-client = { workspace = true, features = ["lobby", "openxr"] }
+kestrel-decode = { workspace = true, features = ["mediacodec"] }
 kestrel-proto.workspace = true
 kestrel-transport.workspace = true
 paranoid-android.workspace = true

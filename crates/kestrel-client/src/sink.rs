@@ -65,6 +65,13 @@ pub trait FrameSink {
         None
     }
 
+    /// The display's refresh rate in millihertz, once it runs at the rate
+    /// last passed to [`set_refresh_rate`](Self::set_refresh_rate), or
+    /// `None` if the sink does not know it yet.
+    fn settled_refresh_millihertz(&self) -> Option<u32> {
+        None
+    }
+
     /// Blocks until the next frame should be composed, like `xrWaitFrame`.
     ///
     /// # Errors

@@ -1,6 +1,6 @@
 # Client
 
-The client is split as [architecture.md](architecture.md) section 7 describes. `kestrel-client` is the platform-independent core. `kestrel-client-linux` builds the `kestrel-client` binary, which presents the stream in a headset through OpenXR (the Steam Frame client), shows it in a desktop window, or runs headless for CI. `kestrel-test-server` streams without Monado or an OpenXR app: it encodes moving test content with `kestrel-encode` and sends it with `kestrel-transport`. The client works the same against `kestrel-session` ([session.md](session.md)).
+The client is split as [architecture.md](architecture.md) section 7 describes. `kestrel-client` is the platform-independent core. `kestrel-client-linux` builds the `kestrel-client` binary, which presents the stream in a headset through OpenXR (the Steam Frame client), shows it in a desktop window, or runs headless for CI. `kestrel-client-android` is the Quest client, an APK that shows the lobby and streams through MediaCodec and AAudio ([quest.md](quest.md)). `kestrel-test-server` streams without Monado or an OpenXR app: it encodes moving test content with `kestrel-encode` and sends it with `kestrel-transport`. The client works the same against `kestrel-session` ([session.md](session.md)).
 
 ## Usage
 
@@ -93,11 +93,11 @@ The panel needs DejaVu Sans, DejaVu Sans Bold and DejaVu Sans Mono (`DejaVuSans.
 
 The client names the rate its display refreshes at in `Hello` field 10 ([protocol.md](protocol.md) section 4.5). The transport takes it from the display period of the latest display timing record it sent, so a reconnect names the current rate. Before the first record it uses `ClientConfig::display_refresh_millihertz`:
 
-- In the lobby, the rate of the render loop's latest display period.
+- In the lobby, the rate `FrameSink::settled_refresh_millihertz` reports when the lobby connects, else the rate of the render loop's latest display period.
 - With `--openxr` and a server, the rate `xrGetDisplayRefreshRateFB` reports after the client switched to the saved `refresh-millihertz`, if the runtime offers that rate.
 - In the desktop modes, the saved `refresh-millihertz` if it is 72, 90 or 120 Hz, else 90 Hz.
 
-`XrSink::set_refresh_rate` calls `xrRequestDisplayRefreshRateFB` when the runtime lists the rate now and does not display it already. The sink keeps that rate. It requests it again when the session becomes focused, and when `XrEventDataDisplayRefreshRateChangedFB` reports another rate, as long as the runtime still lists it. A request for a rate the runtime does not list drops the kept rate. The Quest 3's runtime switches to a rate of its own just after the session becomes focused ([quest.md](quest.md#client-behaviour-on-the-quest)). `XrSink::settled_refresh_millihertz` reports the display's rate only while the session is focused and the display runs at the kept rate. Where the runtime lists one rate or none, the rate is set outside the client. SteamVR sets it per app in its own settings, under the entry for the executable's name, and switches the display when that setting changes, also during a session ([frame.md](frame.md#steamvr-settings-per-binary-name)). SteamVR lists only the rate it displays at. Right after `xrCreateSession` that can be its rate without an app, so with `--openxr` and a server a PC can start at that rate and follow the display once the client sends its timing. When SteamVR's settings switch the display, SteamVR no longer lists the kept rate, and the sink drops it.
+`XrSink::set_refresh_rate` calls `xrRequestDisplayRefreshRateFB` when the runtime lists the rate now and does not display it already. The sink keeps that rate. It requests it again when the session becomes focused, and when `XrEventDataDisplayRefreshRateChangedFB` reports another rate, as long as the runtime still lists it. A request for a rate the runtime does not list drops the kept rate. The Quest 3's runtime switches to a rate of its own just after the session becomes focused ([quest.md](quest.md#client-behaviour-on-the-quest)). `XrSink`'s `settled_refresh_millihertz` reports the display's rate only while the session is focused and the display runs at the kept rate. Where the runtime lists one rate or none, the rate is set outside the client. SteamVR sets it per app in its own settings, under the entry for the executable's name, and switches the display when that setting changes, also during a session ([frame.md](frame.md#steamvr-settings-per-binary-name)). SteamVR lists only the rate it displays at. Right after `xrCreateSession` that can be its rate without an app, so with `--openxr` and a server a PC can start at that rate and follow the display once the client sends its timing. When SteamVR's settings switch the display, SteamVR no longer lists the kept rate, and the sink drops it.
 
 ## Eye views
 
@@ -240,8 +240,8 @@ Headless against the test server on loopback, release build: 90 presented frames
 
 ## Not done
 
-- Audio and the microphone on the Android headsets.
-- The Android binary, which waits for the headsets phase ([architecture.md](architecture.md) section 14).
+- Asking for `RECORD_AUDIO` on Android. Without the permission the Quest client streams without the microphone ([quest.md](quest.md#client-behaviour-on-the-quest)).
+- Streaming from the Quest client on a headset ([quest.md](quest.md#not-tested)).
 - Checking the picture on a Frame's display. SteamVR asked for frames in the 30-minute run, but the images shown were not inspected ([results/phase1-frame.md](results/phase1-frame.md)).
 - The desktop shows no vibration; it only logs it.
 - P010 dmabufs. The desktop window shows only CPU frames.

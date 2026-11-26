@@ -1993,7 +1993,9 @@ version = "0.1.0"
 dependencies = [
  "android-activity",
  "anyhow",
+ "kestrel-audio",
  "kestrel-client",
+ "kestrel-decode",
  "kestrel-proto",
  "kestrel-transport",
  "paranoid-android",
