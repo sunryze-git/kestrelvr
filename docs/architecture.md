@@ -143,7 +143,7 @@ The user makes KestrelVR the default OpenXR runtime from the dashboard or with `
 
 ### Compositor stage (one compute pass)
 
-- Foveation warp: non-uniform resampling toward a configurable center, codec-independent. Fixed in the MVP, eye-tracked later. The warp parameters travel with each frame. Done in `kestrel-encode`'s conversion pass (protocol 1.6, [encode.md](encode.md#foveation)), and off by default: at 60 Mbit/s and 90 Hz it sharpened the center of text and blurred the edges of every clip ([results/foveation.md](results/foveation.md)).
+- Foveation warp: non-uniform resampling toward a configurable center, codec-independent. Fixed in the MVP, eye-tracked later. The warp parameters travel with each frame. Done in `kestrel-encode`'s conversion pass (protocol 1.6, [encode.md](encode.md#foveation)), and off by default ([results/foveation.md](results/foveation.md)).
 - Color conversion to YUV 4:2:0, BT.709 full range as in WiVRn. On AMD the result is written directly into the encoder's input planes. On NVIDIA and other drivers it goes to an intermediate image followed by a plane copy, as WiVRn does, and the copy is counted in the compositor budget (section 8). On RADV, evaluate `VK_VALVE_video_encode_rgb_conversion` to skip the compute conversion on GPUs whose encoder has AMD's format converter (EFC); it is exposed on the RX 9070 XT and needs the compositor's output image to be created with the video profile and encode-source usage.
 - Output: one image array with left and right eye layers, double or triple buffered.
 

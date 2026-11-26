@@ -140,9 +140,7 @@ impl Settings {
     }
 
     /// The foveation a session uses for a headset that does not ask for
-    /// its own. Off unless set: on an RX 9070 XT it sharpened the center
-    /// of text at 60 Mbit/s but blurred the edges of every clip
-    /// (results/foveation.md).
+    /// its own. Off unless set (results/foveation.md).
     pub fn foveation(&self) -> Foveation {
         self.foveation.unwrap_or(Foveation::Off)
     }

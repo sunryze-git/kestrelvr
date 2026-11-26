@@ -8,8 +8,8 @@ use kestrel_proto::control::{Hello, Thousandths};
 /// The protocol minor version from which a headset undoes the warp.
 pub const SINCE_MINOR: u16 = 6;
 
-/// The least share of the eye's width and height the session encodes.
-/// Below it the edges lose more than the band gains.
+/// The least share of the eye's width and height the session encodes. It
+/// is a chosen bound: the measurements stop at 0.6 (results/foveation.md).
 pub const LEAST_SHARE: Thousandths = Thousandths(500);
 
 /// How far the full-resolution band reaches to each side of the center, as
@@ -124,8 +124,9 @@ mod tests {
         let warp = fixed(eye, picture, &symmetric);
         assert!((warp.x.center - 0.5).abs() < f32::EPSILON);
         assert!((warp.y.center - 0.5).abs() < f32::EPSILON);
-        // Wider toward the nose and lower than up: the band moves right and
-        // up, to the pixel grid both images share (216 = gcd(2160, 1512)).
+        // Wider to the left than to the right, and lower than up: the band
+        // moves right and up, to the pixel grid both images share
+        // (216 = gcd(2160, 1512)).
         let left_eye = Fov {
             angle_left: -0.95,
             angle_right: 0.75,
