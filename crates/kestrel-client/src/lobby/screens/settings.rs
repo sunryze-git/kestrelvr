@@ -741,7 +741,7 @@ fn region_rows(lobby: &Lobby) -> Vec<Row> {
                     |(name, _)| (*name).to_owned(),
                 );
             format!(
-                "{name} foveated encoding fits at most {}",
+                "{name} foveated encoding fits at most {} of the view",
                 region_percent(limit)
             )
         }
@@ -791,7 +791,7 @@ fn region_rows(lobby: &Lobby) -> Vec<Row> {
 fn angle_text(decidegrees: i16, positive: &str, negative: &str) -> String {
     let degrees = (decidegrees.unsigned_abs() + 5) / 10;
     match decidegrees.signum() {
-        _ if degrees == 0 => "Straight ahead".to_owned(),
+        _ if degrees == 0 => "0\u{b0}".to_owned(),
         1 => format!("{degrees}\u{b0} {positive}"),
         _ => format!("{degrees}\u{b0} {negative}"),
     }
@@ -825,7 +825,7 @@ fn foveation_row(lobby: &Lobby) -> Row {
             });
     let sub = reason.clone().unwrap_or_else(|| match (chosen, streamed) {
         (None, Some(streamed)) => streamed,
-        _ => "Encodes the edges at lower resolution so the center gets more bits".to_owned(),
+        _ => "Encodes the edges at lower resolution".to_owned(),
     });
     Row {
         name: "Foveated encoding",
