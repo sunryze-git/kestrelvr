@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use egui::{Pos2, pos2};
+use egui::{Pos2, Rect, pos2};
 use kestrel_proto::ViewSize;
 use kestrel_proto::control::{
     AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, GazeOffset, ProtocolVersion,
@@ -19,23 +19,25 @@ use super::input::{ControllerState, HandInput, QuadPlacement};
 use super::kit::PANEL;
 use super::model::{GazeAxis, HeadsetInfo, Lobby, Page, StreamStats};
 use super::prefs::Prefs;
-use super::ui::{Drawn, LobbyUi};
+use super::ui::{Drawn, LobbyUi, PANEL_DISTANCE_M, PANEL_WIDTH_M};
 use crate::State;
 use crate::discovery::DiscoveredServer;
 use crate::display::{EyeBase, EyeBaseSource};
 use crate::settings::Setting;
 
-/// The design's page is the panel's 1280 by 800 pixels at this offset.
+/// The design's page is the panel's 1280 by 800 points at this offset.
 const DESIGN_OFFSET: egui::Vec2 = egui::vec2(320.0, 200.0);
 
 /// A screen to draw: its design file's name, the lobby in that state, the
-/// pointer's position in the design's page and how far to scroll.
+/// pointer's position in the design's page, how far to scroll and whether
+/// the grip holds the panel.
 pub struct Scene {
     pub name: &'static str,
     pub lobby: Lobby,
     pub pointer: Option<Pos2>,
     /// Pixels to scroll down before drawing.
     pub scroll: f32,
+    pub held: bool,
 }
 
 /// The headset the designs assume: 2160 by 2160 per eye, decoding H.264
@@ -183,6 +185,7 @@ pub fn all(config: &Path, now: Instant) -> Vec<Scene> {
             lobby,
             pointer,
             scroll,
+            held: false,
         });
     };
 
@@ -429,22 +432,31 @@ pub fn all(config: &Path, now: Instant) -> Vec<Scene> {
     steamvr_menu.set_runtime_has_controllers(true);
     scene("7-steamvr-menu", steamvr_menu, None, 0.0);
 
+    scenes.push(Scene {
+        name: "8-pcs-held",
+        lobby: lobby(config),
+        pointer: Some(design(960.0, 940.0)),
+        scroll: 0.0,
+        held: true,
+    });
+
     for scene in &mut scenes {
         scene.lobby.take_commands();
     }
     scenes
 }
 
-/// The panel where the scenes put it, 1.2 m ahead at 1.5 m.
+/// The panel where the scenes put it, [`PANEL_DISTANCE_M`] ahead at 1.5 m.
 #[must_use]
 pub fn placement() -> QuadPlacement {
     QuadPlacement {
         pose: kestrel_proto::Pose {
             orientation: [0.0, 0.0, 0.0, 1.0],
-            position: [0.0, 1.5, -1.2],
+            position: [0.0, 1.5, -PANEL_DISTANCE_M],
         },
-        size_m: [1.0, PANEL.y / PANEL.x],
+        size_m: [PANEL_WIDTH_M, PANEL_WIDTH_M * PANEL.y / PANEL.x],
         size_points: PANEL,
+        drawn: Rect::from_min_size(Pos2::ZERO, PANEL),
     }
 }
 
@@ -470,9 +482,10 @@ pub fn input(pointer: Option<Pos2>, scroll: bool) -> ControllerState {
 }
 
 /// Runs `scene` through the lobby's UI as a headset would, with the
-/// pointer moving onto its spot and scrolling first, and returns the
-/// output of every frame that drew. The last one shows the scene; the
-/// earlier ones hold texture changes a painter applies first.
+/// pointer moving onto its spot and scrolling first and, for a held scene,
+/// the grip pulled after the pointer arrives. Returns the output of every
+/// frame that drew. The last one shows the scene; the earlier ones hold
+/// texture changes a painter applies first.
 #[must_use]
 pub fn frames(scene: &mut Scene, fonts: &Fonts, started: Instant) -> Vec<Drawn> {
     let mut ui = LobbyUi::new(fonts, 8192, started);
@@ -497,8 +510,12 @@ pub fn frames(scene: &mut Scene, fonts: &Fonts, started: Instant) -> Vec<Drawn> 
     // Ending 0.6 s in puts the searching rings at 30% of their cycle, as
     // in the design.
     let last = (started + Duration::from_millis(400)).max(now);
+    let mut pointing = input(scene.pointer, false);
     for at in [last, last + step, last + 2 * step] {
-        run(&mut ui, &mut scene.lobby, &input(scene.pointer, false), at);
+        run(&mut ui, &mut scene.lobby, &pointing, at);
+        if scene.held {
+            pointing.hands[1].squeeze = 1.0;
+        }
     }
     drawn
 }

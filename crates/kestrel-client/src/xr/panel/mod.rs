@@ -743,6 +743,7 @@ mod tests {
                 capture: true,
             })
             .expect("the panel");
+        let [width, height] = LobbyUi::size_px().map(|side| side as usize);
         let config = tempfile::tempdir().expect("a temporary directory");
         let started = Instant::now();
         for mut scene in scenes::all(config.path(), started) {
@@ -754,13 +755,13 @@ mod tests {
             for (index, frame) in frames.iter_mut().enumerate() {
                 if index + 1 == count {
                     panel.capture_next_draw();
-                    let mut canvas = Canvas::new(1280, 800);
+                    let mut canvas = Canvas::new(width, height);
                     // The CPU render needs the textures before this frame's
                     // changes are cleared by the panel.
                     let mut copy = frame.textures.clone();
                     copy.free.clear();
                     cpu.apply(&mut copy);
-                    canvas.draw(&cpu, &frame.primitives);
+                    canvas.draw(&cpu, &frame.primitives, frame.pixels_per_point);
                     last = Some(canvas);
                 } else {
                     cpu.apply(&mut frame.textures.clone());
@@ -788,7 +789,7 @@ mod tests {
             let mut differ = 0usize;
             let mut most = 0u8;
             for (index, pixel) in straight.as_chunks::<4>().0.iter().enumerate() {
-                let expected = canvas.srgba(index % 1280, index / 1280);
+                let expected = canvas.srgba(index % width, index / width);
                 let difference = pixel
                     .iter()
                     .zip(expected)
@@ -801,13 +802,18 @@ mod tests {
                 most = most.max(difference);
             }
             println!(
-                "{}: {differ} of 1024000 pixels differ from the CPU render by more than 2, \
+                "{}: {differ} of {} pixels differ from the CPU render by more than 2, \
                  at most by {most}",
-                scene.name
+                scene.name,
+                width * height
             );
             // The GPU's rasterisation and filtering differ from the CPU
             // render's at some edges, so up to 1% of the pixels may differ.
-            assert!(differ < 10_240, "{}: {differ} pixels differ", scene.name);
+            assert!(
+                differ < width * height / 100,
+                "{}: {differ} pixels differ",
+                scene.name
+            );
             if let Some(dir) = &shots {
                 save_png(
                     &dir.join(format!("{}.png", scene.name)),

@@ -1,6 +1,6 @@
 //! The lobby's colours, type and controls, drawn with egui's painter at
-//! fixed positions. Sizes are panel pixels; the panel is 1280 by 800
-//! pixels at one pixel per point.
+//! fixed positions. Sizes are egui points, the design's pixels; the panel
+//! is 1280 by 800 points.
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::sync::Arc;
@@ -16,7 +16,7 @@ use super::fonts::BOLD_FAMILY;
 
 pub const PANEL: Vec2 = vec2(1280.0, 800.0);
 
-pub const SURFACE: Color32 = Color32::from_rgba_unmultiplied_const(36, 39, 43, 245);
+pub const SURFACE: Color32 = Color32::from_rgba_unmultiplied_const(36, 39, 43, 242);
 pub const ROW: Color32 = Color32::from_rgb(0x2f, 0x33, 0x38);
 pub const ROW_HOVER: Color32 = Color32::from_rgb(0x38, 0x3d, 0x43);
 pub const LINE: Color32 = Color32::from_rgb(0x41, 0x46, 0x4c);
@@ -47,8 +47,8 @@ const HOVER_OUTLINE: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 2
 /// its em.
 pub const NORMAL_LINE: f32 = 1.164;
 
-/// Controls a ray can hit are at least this tall: 56 mm, 2.7 degrees, on
-/// the panel 1 m wide at 1.2 m.
+/// Controls a ray can hit are at least this tall: 73 mm, 3.2 degrees, on
+/// the panel 1.3 m wide at 1.3 m.
 pub const CONTROL_HEIGHT: f32 = 72.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,6 +250,17 @@ impl<'a> Kit<'a> {
             radius + 3.0,
             Stroke::new(3.0, HOVER_OUTLINE),
             StrokeKind::Outside,
+        );
+    }
+
+    /// The outline of a panel held with the grip: 3 pixels wide, inside
+    /// its edge.
+    pub fn held_outline(&self, rect: Rect, radius: f32) {
+        self.painter.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(3.0, HOVER_OUTLINE),
+            StrokeKind::Inside,
         );
     }
 

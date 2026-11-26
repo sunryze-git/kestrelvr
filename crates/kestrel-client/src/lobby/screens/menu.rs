@@ -7,12 +7,16 @@ use super::super::kit::{ACCENT_TEXT, ButtonKind, Kit, LINE, PANEL, ROW, SURFACE,
 use super::super::model::{Connection, Lobby, Page};
 use super::settings::hertz;
 
+/// The menu's card, centred on the panel.
+pub(super) fn card() -> Rect {
+    Rect::from_center_size(PANEL.to_pos2() / 2.0, vec2(960.0, 470.0))
+}
+
 pub(super) fn menu(kit: &mut Kit<'_>, lobby: &mut Lobby) {
     let Connection::Streaming { pc, info } = lobby.connection().clone() else {
         return;
     };
-    let size = vec2(960.0, 470.0);
-    let rect = Rect::from_center_size(PANEL.to_pos2() / 2.0, size);
+    let rect = card();
     let shadow = Shadow {
         offset: [0, 14],
         blur: 40,
