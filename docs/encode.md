@@ -53,7 +53,7 @@ Measured on an RX 9070 XT with Mesa 26.3.1:
 - `VK_KHR_video_encode_intra_refresh` is exposed with block, block-row and block-column modes, cycles of up to 256 frames and one active reference picture. For each frame RADV passes the firmware only the offset and size of the refresh region (`radv_enc_intra_refresh`). It does not read `VkVideoReferenceIntraRefreshInfoKHR`, which tells the implementation which regions of a reference picture are not refreshed yet, and Mesa's source does not show whether the VCN firmware keeps motion vectors in refreshed regions from pointing into unrefreshed ones.
 - `VK_VALVE_video_encode_rgb_conversion` is exposed. It is not used yet: the encoder would read the compositor's RGB image directly, which then has to be created with the video profile and `VIDEO_ENCODE_SRC` usage. That belongs with the compositor's output image design.
 - `maxQualityLevels` is 4. `radv_enc_op_preset` maps levels 1, 2 and 3 to VCN's balanced, quality and high quality presets, and level 0 to the speed preset on VCN 5, as on the RX 9070 XT. For every level the preferred settings are rate control mode `DEFAULT`, flags `ATTEMPT_HRD_COMPLIANCE`, a GOP and IDR period of 60, no B pictures, one sub-layer and one L0 reference (`radv_GetPhysicalDeviceVideoEncodeQualityLevelPropertiesKHR`, and the encoder's debug log). With `ATTEMPT_HRD_COMPLIANCE` a new rate control resets rate control state, which a bitrate change mid-stream should not do, so the encoder leaves it out. RADV reads none of the H.265 rate control flags.
-- VBR is VCN's peak-constrained VBR (`radv_enc_rate_control_method`). RADV enables filler data for every picture in either mode.
+- VBR is VCN's peak-constrained VBR (`radv_enc_rate_control_method`). RADV enables filler data for every picture in either mode. On a film clip at 50 Mbit/s, VBR streams ran at 78 to 98 Mbit/s, above a peak of 1.5 times the average ([results/encoder-quality.md](results/encoder-quality.md)).
 
 ## Measurements
 
@@ -93,7 +93,7 @@ Each encoding test encodes moving content, checks the frame types and Annex B fr
 
 ## Picture quality
 
-`crates/kestrel-encode/examples/quality.rs` encodes a lossless clip with the encoder as the session does: upload, conversion to NV12 and Vulkan Video encode. It records each frame's size and GPU times, decodes the stream with ffmpeg and scores every frame with libvmaf against the clip converted to YUV 4:2:0 the way the conversion shader does it, with the same function the GPU tests use. The scores then measure compression alone. Its documentation comment lists the options and outputs. The dev shell's ffmpeg has no libvmaf, so it runs with nixpkgs' `ffmpeg-full`.
+`crates/kestrel-encode/examples/quality.rs` encodes a lossless clip with the encoder as the session does: upload, conversion to NV12 and Vulkan Video encode. It records each frame's size and GPU times, decodes the stream with ffmpeg and scores every frame with libvmaf against the clip converted to YUV 4:2:0 the way the conversion shader does it, with the same function the GPU tests use. The scores then measure compression alone. Its documentation comment lists the options and outputs. The dev shell's ffmpeg has no libvmaf, so it runs with nixpkgs' `ffmpeg-full`. [results/encoder-quality.md](results/encoder-quality.md) has its scores for the quality levels, rate control modes, buffers and bitrates.
 
 ## Not implemented
 
