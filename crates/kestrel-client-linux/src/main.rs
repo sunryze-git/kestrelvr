@@ -469,3 +469,30 @@ fn parse_view_size(text: &str) -> Result<ViewSize, String> {
         height: height.parse().map_err(|_| invalid())?,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decoders(main_10: Option<PictureMemory>) -> Decoders {
+        Decoders {
+            codecs: CodecSet::H264 | CodecSet::H265,
+            main_10,
+            factory: Arc::new(|_| Err(DecodeError::Backend("no decoder in this test".to_owned()))),
+        }
+    }
+
+    #[test]
+    fn ten_bit_is_offered_only_where_the_sink_draws_the_decoders_pictures() {
+        let eight = CodecSet::H264 | CodecSet::H265;
+        let ten = eight | CodecSet::H265_10BIT;
+        for memory in [PictureMemory::System, PictureMemory::Dmabuf] {
+            let decoders = decoders(Some(memory));
+            assert_eq!(decoders.codecs(|drawn| drawn == memory), ten);
+            assert_eq!(decoders.codecs(|_| false), eight);
+            // A sink that draws the other kind of memory cannot show them.
+            assert_eq!(decoders.codecs(|drawn| drawn != memory), eight);
+        }
+        assert_eq!(decoders(None).codecs(|_| true), eight);
+    }
+}
