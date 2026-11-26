@@ -51,8 +51,9 @@ pub struct Config {
     /// How rate control spends the bitrate.
     pub rate_control: RateControl,
     /// The driver's encode quality level, below its `maxQualityLevels`. Higher levels may
-    /// spend more GPU time for a better picture at the same bitrate. On RADV, levels 0 to 3
-    /// select VCN's speed, balanced, quality and high quality presets.
+    /// spend more GPU time for a better picture at the same bitrate. On RADV with VCN 5, as on
+    /// the RX 9070 XT, levels 0 to 3 select VCN's speed, balanced, quality and high quality
+    /// presets.
     pub quality_level: u32,
 }
 
