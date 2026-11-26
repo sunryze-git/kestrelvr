@@ -297,6 +297,76 @@ fn h264_rejects_4_4_4() {
     check_unsupported_format_is_a_backend_error(Codec::H264);
 }
 
+#[test]
+#[ignore = "needs the ffmpeg CLI with libx264 and libx265"]
+fn h265_main_10_comes_out_as_p010() {
+    assert!(FfmpegDecoder::decodes_main_10());
+    let (width, height) = (320, 240);
+    let units = encode_as(Codec::H265, width, height, 3, true, "yuv420p10le");
+    let reference = Command::new("ffmpeg")
+        .args(["-v", "error", "-f", "hevc", "-i", "pipe:0"])
+        .args([
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv420p10le",
+            "-",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write as _;
+            child.stdin.take().unwrap().write_all(&units.concat())?;
+            child.wait_with_output()
+        })
+        .unwrap();
+    assert!(reference.status.success());
+    let samples: Vec<u16> = reference
+        .stdout
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|bytes| u16::from_le_bytes(*bytes))
+        .collect();
+    let (luma, chroma) = ((width * height) as usize, (width * height / 4) as usize);
+    let (y, rest) = samples.split_at(luma);
+    let (cb, cr) = rest.split_at(chroma);
+
+    let mut decoder = FfmpegDecoder::new(Codec::H265).unwrap();
+    let frames = decode_one(&mut decoder, 0, &units[0]).unwrap();
+    let FrameStorage::CpuP010(planes) = &frames[0].storage else {
+        panic!("a Main 10 picture comes out as P010");
+    };
+    let p010 = |plane: &[u8], stride: usize, row: usize, index: usize| {
+        let at = row * stride + index * 2;
+        u16::from_le_bytes([plane[at], plane[at + 1]])
+    };
+    for row in 0..height as usize {
+        for column in 0..width as usize {
+            let sample = p010(&planes.y, planes.y_stride, row, column);
+            assert_eq!(sample & 0x3f, 0, "the low 6 bits are zero");
+            assert_eq!(sample >> 6, y[row * width as usize + column]);
+        }
+    }
+    let chroma_width = width as usize / 2;
+    for row in 0..height as usize / 2 {
+        for column in 0..chroma_width {
+            let at = row * chroma_width + column;
+            assert_eq!(
+                p010(&planes.uv, planes.uv_stride, row, 2 * column) >> 6,
+                cb[at]
+            );
+            assert_eq!(
+                p010(&planes.uv, planes.uv_stride, row, 2 * column + 1) >> 6,
+                cr[at]
+            );
+        }
+    }
+}
+
 fn check_flush_after_drop_waits_for_keyframe(codec: Codec) {
     let units = encode(codec, 320, 240, GOP + 2, false);
     let mut decoder = FfmpegDecoder::new(codec).unwrap();

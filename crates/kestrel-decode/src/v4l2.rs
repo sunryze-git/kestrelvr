@@ -123,6 +123,37 @@ impl V4l2Decoder {
     pub fn device(&self) -> &DeviceInfo {
         self.machine.device.info()
     }
+
+    /// Whether the device [`open`](Self::open) picks for H.265 decodes Main
+    /// 10 into P010 dmabufs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError::Backend`] if no device decodes H.265 or a query
+    /// fails.
+    pub fn decodes_main_10(options: &V4l2Options) -> Result<bool, DecodeError> {
+        let mut device = IoctlDevice::open(PIX_FMT_HEVC, options.device.as_deref())
+            .map_err(DecodeError::Backend)?;
+        decodes_main_10(&mut device, options)
+    }
+}
+
+/// Whether `device` lists the H.265 Main 10 profile and offers P010 on its
+/// CAPTURE queue once its OUTPUT queue takes H.265.
+fn decodes_main_10<D: Device>(device: &mut D, options: &V4l2Options) -> Result<bool, DecodeError> {
+    let accepted = device.set_output_format(
+        PIX_FMT_HEVC,
+        options.coded_width,
+        options.coded_height,
+        MIN_OUTPUT_BUFFER_SIZE,
+    )?;
+    if accepted != PIX_FMT_HEVC {
+        return Ok(false);
+    }
+    let main_10 = device.lists_hevc_main_10()?;
+    let p010 = device.capture_pixel_formats()?.contains(&PIX_FMT_P010);
+    tracing::debug!("V4L2 H.265 Main 10 profile listed: {main_10}; P010 output offered: {p010}");
+    Ok(main_10 && p010)
 }
 
 impl Decoder for V4l2Decoder {
@@ -664,32 +695,31 @@ impl<D: Device> Machine<D> {
         Ok(())
     }
 
-    /// The CAPTURE format, switched to NV12 if the driver proposed something
-    /// other than NV12 or P010.
+    /// The CAPTURE format, switched to NV12, or else P010, if the driver
+    /// proposed something other than NV12 or P010. A driver may refuse NV12
+    /// for a 10-bit stream.
     fn capture_format(&mut self) -> Result<CaptureFormat, DecodeError> {
         let format = self.device.capture_format()?;
         if matches!(format.fourcc, PIX_FMT_NV12 | PIX_FMT_P010) {
             return Ok(format);
         }
         let offered = self.device.capture_pixel_formats()?;
-        if !offered.contains(&PIX_FMT_NV12) {
-            let names: Vec<String> = offered
-                .iter()
-                .map(|fourcc| String::from_utf8_lossy(&fourcc.to_le_bytes()).into_owned())
-                .collect();
-            return Err(DecodeError::Backend(format!(
-                "the V4L2 decoder offers {} output, not NV12 or P010",
-                names.join(", ")
-            )));
+        for fourcc in [PIX_FMT_NV12, PIX_FMT_P010] {
+            if offered.contains(&fourcc) {
+                let format = self.device.set_capture_pixel_format(fourcc)?;
+                if format.fourcc == fourcc {
+                    return Ok(format);
+                }
+            }
         }
-        let format = self.device.set_capture_pixel_format(PIX_FMT_NV12)?;
-        if format.fourcc == PIX_FMT_NV12 {
-            Ok(format)
-        } else {
-            Err(DecodeError::Backend(
-                "the V4L2 decoder did not accept NV12 output".to_owned(),
-            ))
-        }
+        let names: Vec<String> = offered
+            .iter()
+            .map(|fourcc| String::from_utf8_lossy(&fourcc.to_le_bytes()).into_owned())
+            .collect();
+        Err(DecodeError::Backend(format!(
+            "the V4L2 decoder offers {} output and accepted neither NV12 nor P010",
+            names.join(", ")
+        )))
     }
 
     /// Returns a free OUTPUT buffer, waiting until `deadline` for the device

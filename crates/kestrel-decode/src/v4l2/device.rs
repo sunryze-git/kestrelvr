@@ -169,6 +169,10 @@ pub trait Device {
     /// `V4L2_CID_MIN_BUFFERS_FOR_CAPTURE`.
     fn min_capture_buffers(&mut self) -> Result<u32, DeviceError>;
 
+    /// Whether `VIDIOC_QUERYMENU` lists `V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10`
+    /// in `V4L2_CID_MPEG_VIDEO_HEVC_PROFILE`, the profiles the decoder takes.
+    fn lists_hevc_main_10(&mut self) -> Result<bool, DeviceError>;
+
     /// `VIDIOC_REQBUFS` on CAPTURE, then `VIDIOC_QUERYBUF` and
     /// `VIDIOC_EXPBUF` for every buffer.
     fn request_capture_buffers(&mut self, count: u32) -> Result<Vec<ExportedBuffer>, DeviceError>;

@@ -44,6 +44,10 @@ pub struct FakeDevice {
     /// The format `VIDIOC_G_FMT` reports on CAPTURE.
     pub format: CaptureFormat,
     pub offered: Vec<u32>,
+    /// Offered formats `VIDIOC_S_FMT` on CAPTURE does not switch to.
+    pub refused: Vec<u32>,
+    /// The HEVC profile menu lists Main 10.
+    pub lists_main_10: bool,
     pub visible: (u32, u32),
     pub min_buffers: u32,
     pub capture_length: usize,
@@ -87,6 +91,8 @@ impl Default for FakeDevice {
             header_parsed: false,
             format: nv12(1832, 1920),
             offered: vec![PIX_FMT_NV12],
+            refused: Vec::new(),
+            lists_main_10: false,
             visible: (1832, 1920),
             min_buffers: 4,
             capture_length: 1920 * 1920 * 3 / 2,
@@ -283,7 +289,7 @@ impl Device for FakeDevice {
     }
 
     fn set_capture_pixel_format(&mut self, fourcc: u32) -> Result<CaptureFormat, DeviceError> {
-        if self.offered.contains(&fourcc) {
+        if self.offered.contains(&fourcc) && !self.refused.contains(&fourcc) {
             self.format.fourcc = fourcc;
         }
         Ok(self.format)
@@ -295,6 +301,10 @@ impl Device for FakeDevice {
 
     fn min_capture_buffers(&mut self) -> Result<u32, DeviceError> {
         Ok(self.min_buffers)
+    }
+
+    fn lists_hevc_main_10(&mut self) -> Result<bool, DeviceError> {
+        Ok(self.lists_main_10)
     }
 
     fn request_capture_buffers(&mut self, count: u32) -> Result<Vec<ExportedBuffer>, DeviceError> {
