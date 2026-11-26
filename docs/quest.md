@@ -32,12 +32,12 @@ The `android` dev shell in `flake.nix` holds the Android toolchain. Enter it wit
 
 The SDK is unfree, and `androidenv` builds it only after its license is accepted. The `android` shell sets `allowUnfree = true` and `android_sdk.accept_license = true` in its own nixpkgs config, so entering it accepts the Android SDK license. The shell's closure is about 6.4 GiB.
 
-The `android` CI job checks the shared crates for the headset:
+The `android` CI job checks the headset crates:
 
 ```sh
 nix develop .#android --command cargo ndk -t arm64-v8a -P 32 check \
-  -p kestrel-client --features openxr,lobby,kestrel-decode/mediacodec \
-  -p kestrel-proto -p kestrel-transport -p kestrel-fec -p kestrel-decode -p kestrel-audio
+  -p kestrel-client --features openxr,lobby,kestrel-decode/mediacodec,kestrel-audio/aaudio \
+  -p kestrel-proto -p kestrel-transport -p kestrel-fec -p kestrel-decode -p kestrel-audio -p kestrel-client-android
 ```
 
 **OpenXR loader.** The APK ships the Khronos OpenXR loader for Android. It is `libopenxr_loader.so` from `org.khronos.openxr:openxr_loader_for_android` 1.1.65 on Maven Central. It links only Android system libraries, so the APK needs no `libc++_shared.so`. The client keeps the `openxr` crate's `loaded` feature. The flake's `openxr-loader-android` package fetches the AAR by hash and extracts `jni/arm64-v8a/libopenxr_loader.so`. The `android` shell names that file in `KESTREL_OPENXR_LOADER_ANDROID`. If the loader fails to load, the error names `libopenxr_loader.so` and says to reinstall the app.

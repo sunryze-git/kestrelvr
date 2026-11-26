@@ -16,7 +16,7 @@ Run everything inside the dev shell, `nix develop --command <cmd>`:
 | Dependency policy | `cargo deny check` |
 | Steam Frame build | `cargo xtask frame-build` |
 | Quest APK | `cargo xtask android-build`, inside `nix develop .#android` |
-| Android check | `cargo ndk -t arm64-v8a -P 32 check -p kestrel-client --features openxr,lobby,kestrel-decode/mediacodec -p kestrel-proto -p kestrel-transport -p kestrel-fec -p kestrel-decode -p kestrel-audio`, inside `nix develop .#android` |
+| Android check | `cargo ndk -t arm64-v8a -P 32 check -p kestrel-client --features openxr,lobby,kestrel-decode/mediacodec,kestrel-audio/aaudio -p kestrel-proto -p kestrel-transport -p kestrel-fec -p kestrel-decode -p kestrel-audio -p kestrel-client-android`, inside `nix develop .#android` |
 | Session server (C++ and Monado) | `cmake -S server/monado -B build/session -G Ninja` then `cmake --build build/session`; format C++ with `clang-format` |
 
 CI runs format, lint, test and dependency checks. It also checks C++ formatting, builds the session server and checks the headset crates for Android.
