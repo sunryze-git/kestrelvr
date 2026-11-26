@@ -169,7 +169,7 @@ Later connections need no code, since the headset keeps the PC's key in `servers
 
 ## Not tested
 
-- Streaming from the APK beyond the first picture from `kestrel-test-server`: `kestrel-session` with an app, the colours, frame timing, the controllers and haptics in a stream, audio playback and its delay reports, and the microphone.
+- Streaming from the APK beyond `kestrel-test-server`: `kestrel-session` with an app, latency and frame timing, audio playback and its delay reports, and the microphone's audio.
 - The lobby's discovery in the APK. The probe's `mdns-sd` browser found a PC, and the client uses the same crate.
 - A stream while the activity is paused, and the close the PC receives when the activity is destroyed.
 - How MediaCodec decodes the server's reference-recovery frames.
@@ -179,4 +179,3 @@ Later connections need no code, since the headset keeps the PC's key in `servers
 - The Qualcomm decoder's picture-order and software-fence keys. The codec service logs that "early notify" needs them.
 - Decoder threads not attached to the JVM log "Failed to get JNIEnv". Decoding works anyway.
 - The hardware buffer import on a headset: drawing a picture, full-range colours, and the rebuild on an 8-bit to 10-bit switch.
-- The microphone permission request: whether the dialog shows over the immersive session, and whether the activity resumes after the user answers it.

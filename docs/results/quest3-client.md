@@ -27,12 +27,15 @@ Also on 2026-11-26, the client streamed from `kestrel-test-server --size 1680x17
 - Each eye opened `c2.qti.hevc.decoder.low_latency` at 1680x1760. MediaCodec reported color standard 1 (BT.709), range 1 (full) and transfer 2 for its output.
 - The renderer sampled the hardware buffers with external format 506 (0x1fa).
 - AAudio opened the output stream in shared mode with low latency, with bursts of 192 frames and a 1536-frame buffer. The client played audio 30 ms behind the stream.
-- The headset showed the moving test content.
+- The headset showed the moving test content, tinted warm in the left eye and cool in the right as the test server draws it.
+- At start-up the headset asked for the microphone permission over the immersive session, and the user allowed it.
 
-Not checked in this run:
+A later session of 23.6 s sent 2127 frames per eye, 90 per second, with 3 keyframes. The left eye asked for one keyframe after frame 0. The server received 2113 head poses and 3794 controller poses.
 
-- whether the colours were right
-- frame timing, latency and loss
-- the controllers and haptics during the stream
+With `--vibrate`, the test server sent its repeating pattern: 200 ms on the left at 160 Hz, 200 ms on the right, the left for the shortest time, then the right for 1 s and a stop after 300 ms. The controllers vibrated during the stream.
+
+Not checked in these runs:
+
+- latency and the client's frame timing
 - hearing the audio
-- the microphone
+- the microphone's audio reaching the PC
