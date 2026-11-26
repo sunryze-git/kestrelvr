@@ -44,4 +44,8 @@
 
 ## Steam Frame
 
-Not measured: the Frame did not answer on the LAN while this file was written, so Iris's Main 10 decoding and Turnip's import of P010 dmabufs remain untested. The test that checks both is `samples_v4l2_main_10_pictures_like_uploaded_copies` ([frame.md](../frame.md#test-the-renderer-on-the-frame)).
+Measured on 2026-11-26 on SteamOS 0.5.10 (build 20261118.6185655, kernel 7.2.0) with Turnip from Mesa 27.0.0-devel on the Adreno 750, at commit `b8324b2`.
+
+- `samples_v4l2_main_10_pictures_like_uploaded_copies` passed ([frame.md](../frame.md#test-the-renderer-on-the-frame)). Iris reported Main 10 with P010 output and decoded the 60 pictures of `main10-test.h265` at 2160x2160 in 1.89 ms at the median and 1.94 to 1.99 ms at p95. Turnip imported the P010 dmabufs, and each matched its uploaded copy within 1 in every channel. All eight renderer tests passed.
+- A stream from `kestrel-session` with `hello_xr` at 2704x2704 per eye and 120 Hz ran in H.265 10-bit. Iris gave 2752x2704 P010 pictures, coded 2816x2720 with stride 5632, in 12 CAPTURE buffers. The client received 120 frames a second per eye and reported 2.7 to 3.1 ms of decode time in each second. The 8-bit fallback did not trigger.
+- Not measured: nobody wore the headset, so SteamVR kept the session `SYNCHRONIZED` and drew no frame. How the panel shows 10-bit video is unknown.
