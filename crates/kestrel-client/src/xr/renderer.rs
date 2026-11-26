@@ -1,7 +1,8 @@
 //! Draws decoded eye pictures into colour images such as swapchain images.
 //!
 //! Each eye's picture lives in a `G8_B8R8_2PLANE_420_UNORM` image that the
-//! fragment shader samples through a `VkSamplerYcbcrConversion`. Frames in
+//! fragment shader samples through a `VkSamplerYcbcrConversion`, undoing the
+//! frame's foveation warp. Frames in
 //! system memory, from the `ffmpeg` decoder, are copied into an image of the
 //! renderer's through a staging buffer. Frames in dmabufs, from the `v4l2`
 //! decoder, are sampled where the decoder wrote them ([`Imports`]). A frame is
@@ -14,6 +15,7 @@ use std::time::Duration;
 
 use ash::vk::{self, TaggedStructure as _};
 use kestrel_decode::{DRM_FORMAT_MOD_LINEAR, DecodedFrame, FrameStorage, Nv12Planes};
+use kestrel_foveation::{Foveation, ShaderWarp};
 
 use super::gpu::Gpu;
 use super::import::{self, Imports};
@@ -54,7 +56,12 @@ pub(crate) struct Target {
 pub(crate) struct Picture<'a> {
     pub frame: &'a DecodedFrame,
     pub is_new: bool,
+    /// The warp the frame was encoded through, from its metadata.
+    pub foveation: Option<Foveation>,
 }
+
+/// Bytes of `eye.frag`'s push constants: the warp and whether to apply it.
+const PUSH_CONSTANTS_SIZE: u32 = 52;
 
 pub(crate) struct Renderer {
     device: ash::Device,
@@ -214,7 +221,14 @@ impl Renderer {
         self.sets = [sets[0], sets[1]];
 
         let set_layouts = [self.set_layout];
-        let layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
+        let push_constant_ranges = [vk::PushConstantRange {
+            stage_flags: vk::ShaderStageFlags::FRAGMENT,
+            offset: 0,
+            size: PUSH_CONSTANTS_SIZE,
+        }];
+        let layout_info = vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(&set_layouts)
+            .push_constant_ranges(&push_constant_ranges);
         // SAFETY: `layout_info` and what it points to are valid.
         self.pipeline_layout = unsafe { device.create_pipeline_layout(&layout_info, None) }
             .call("vkCreatePipelineLayout")?;
@@ -315,8 +329,9 @@ impl Renderer {
             None
         };
 
+        let warps = pictures.map(|picture| picture.and_then(|picture| picture.foveation));
         let drawn = self
-            .record(sources, targets, read_backs.as_ref())
+            .record(sources, warps, targets, read_backs.as_ref())
             .and_then(|()| self.submit_and_wait());
         if drawn.is_ok()
             && let Some(imports) = &mut self.imports
@@ -346,6 +361,7 @@ impl Renderer {
     fn record(
         &self,
         sources: [Option<Source>; 2],
+        warps: [Option<Foveation>; 2],
         targets: [Target; 2],
         read_backs: Option<&[ReadBack; 2]>,
     ) -> Result<(), Error> {
@@ -370,7 +386,7 @@ impl Renderer {
             }
         }
         for (eye, target) in targets.iter().enumerate() {
-            self.record_draw(eye, *target, sources[eye].is_some());
+            self.record_draw(eye, *target, sources[eye].is_some(), warps[eye]);
         }
         for source in sources {
             if let (Some(Source::Dmabuf(index)), Some(imports)) = (source, &self.imports) {
@@ -498,7 +514,9 @@ impl Renderer {
         Ok(true)
     }
 
-    fn record_draw(&self, eye: usize, target: Target, shown: bool) {
+    /// Records the draw of `eye` into `target`: its picture through the
+    /// inverse of `warp` if `shown` is set, else a clear to black.
+    fn record_draw(&self, eye: usize, target: Target, shown: bool, warp: Option<Foveation>) {
         let device = &self.device;
         let command_buffer = self.command_buffer;
         let range = color_range();
@@ -550,6 +568,13 @@ impl Renderer {
             );
             device.cmd_begin_rendering(command_buffer, &rendering);
             if shown {
+                device.cmd_push_constants(
+                    command_buffer,
+                    self.pipeline_layout,
+                    vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    &push_constants(warp),
+                );
                 device.cmd_bind_pipeline(
                     command_buffer,
                     vk::PipelineBindPoint::GRAPHICS,
@@ -780,6 +805,15 @@ impl Texture {
         }
         self.staging.destroy(device);
     }
+}
+
+/// `eye.frag`'s push constants for a picture encoded through `warp`.
+fn push_constants(warp: Option<Foveation>) -> [u8; PUSH_CONSTANTS_SIZE as usize] {
+    let mut bytes = [0; PUSH_CONSTANTS_SIZE as usize];
+    bytes[..ShaderWarp::SIZE]
+        .copy_from_slice(&warp.unwrap_or(Foveation::IDENTITY).shader_warp().to_bytes());
+    bytes[ShaderWarp::SIZE..].copy_from_slice(&u32::from(warp.is_some()).to_ne_bytes());
+    bytes
 }
 
 /// An eye's read back as 8-bit sRGB-encoded RGB.
@@ -1213,6 +1247,7 @@ pub(crate) mod tests {
             let picture = Picture {
                 frame: &frame,
                 is_new: true,
+                foveation: None,
             };
             let [left, right] = renderer
                 .draw(
@@ -1227,6 +1262,67 @@ pub(crate) mod tests {
             for target in test_targets {
                 target.destroy(&gpu.device);
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU with Vulkan 1.3"]
+    fn undoes_the_foveation_warp() {
+        // The quadrants meet in the middle of the picture. Undoing a warp
+        // centred left of and above the middle moves that point to where
+        // the warp took it from.
+        let axis = |center| kestrel_foveation::Axis {
+            center,
+            scale: 0.5,
+            fovea: 0.05,
+        };
+        let foveation = Foveation {
+            x: axis(0.3),
+            y: axis(0.4),
+        };
+        let [meet_x, meet_y] = foveation.source_of([0.5, 0.5]);
+        let gpu = Gpu::standalone().expect("a Vulkan 1.3 GPU");
+        let format = vk::Format::R8G8B8A8_SRGB;
+        let mut renderer = Renderer::new(&gpu, format).expect("renderer");
+        let extent = vk::Extent2D {
+            width: 256,
+            height: 256,
+        };
+        let test_targets = [0, 1].map(|_| TestTarget::new(&renderer, format, extent));
+        let frame = quadrant_frame(128, 128);
+        let [left, _] = renderer
+            .draw(
+                [
+                    Some(Picture {
+                        frame: &frame,
+                        is_new: true,
+                        foveation: Some(foveation),
+                    }),
+                    None,
+                ],
+                test_targets.each_ref().map(TestTarget::target),
+                true,
+            )
+            .expect("draw")
+            .expect("read back");
+        let luma = |x: u32, y: u32| left.rgb[3 * (y * left.width + x) as usize];
+        // The first column and row whose colour is the right or lower
+        // quadrant's, along a row and column through the top-left quadrant.
+        let first = |along: &dyn Fn(u32) -> u8| {
+            let start = along(0);
+            (0..256)
+                .find(|&at| along(at).abs_diff(start) > 20)
+                .expect("an edge")
+        };
+        let edge_x = first(&|x| luma(x, 10));
+        let edge_y = first(&|y| luma(10, y));
+        #[expect(clippy::cast_precision_loss, reason = "positions below 256")]
+        let (edge_x, edge_y) = (edge_x as f32 / 256.0, edge_y as f32 / 256.0);
+        assert!((edge_x - meet_x).abs() < 3.0 / 256.0, "{edge_x} {meet_x}");
+        assert!((edge_y - meet_y).abs() < 3.0 / 256.0, "{edge_y} {meet_y}");
+        assert!((meet_x - 0.5).abs() > 0.08 && (meet_y - 0.5).abs() > 0.04);
+        for target in test_targets {
+            target.destroy(&gpu.device);
         }
     }
 
@@ -1377,6 +1473,7 @@ pub(crate) mod tests {
             let picture = Picture {
                 frame: &frame,
                 is_new: true,
+                foveation: None,
             };
             let [left, right] = renderer
                 .draw(
@@ -1542,6 +1639,7 @@ pub(crate) mod tests {
                             Some(Picture {
                                 frame,
                                 is_new: true,
+                                foveation: None,
                             })
                         }),
                         targets,

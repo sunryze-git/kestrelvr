@@ -1970,6 +1970,7 @@ dependencies = [
  "ash",
  "egui",
  "kestrel-decode",
+ "kestrel-foveation",
  "kestrel-netsim",
  "kestrel-proto",
  "kestrel-transport",
