@@ -17,6 +17,7 @@ use super::device::{
     CaptureFormat, Command, Dequeued, Device, DeviceError, DoneBuffer, Event, ExportedBuffer,
     Queue, Wait, fail,
 };
+use super::fourcc_name;
 
 /// The node a decoder was opened on, as `VIDIOC_QUERYCAP` names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -592,10 +593,6 @@ fn c_string(bytes: &[u8]) -> String {
         .position(|&byte| byte == 0)
         .unwrap_or(bytes.len());
     String::from_utf8_lossy(&bytes[..end]).into_owned()
-}
-
-fn fourcc_name(fourcc: u32) -> String {
-    String::from_utf8_lossy(&fourcc.to_le_bytes()).into_owned()
 }
 
 /// Layouts and request codes from `linux/videodev2.h`, for 64-bit targets.

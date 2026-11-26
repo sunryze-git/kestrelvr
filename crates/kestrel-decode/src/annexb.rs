@@ -9,7 +9,7 @@ use crate::Codec;
 pub fn contains_keyframe(codec: Codec, data: &[u8]) -> bool {
     nal_headers(data).any(|header| match codec {
         Codec::H264 => header & 0x1f == 5,
-        Codec::H265 => (16..=21).contains(&((header >> 1) & 0x3f)),
+        Codec::H265 | Codec::H265Main10 => (16..=21).contains(&((header >> 1) & 0x3f)),
     })
 }
 

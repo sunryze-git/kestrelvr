@@ -417,6 +417,38 @@ fn p010_is_used_when_the_driver_refuses_nv12() {
     assert_eq!(dmabuf(&output[0]).fourcc, DRM_FORMAT_P010);
 }
 
+fn main_10_machine(device: FakeDevice) -> Machine<FakeDevice> {
+    Machine::new(device, Codec::H265Main10, &V4l2Options::default()).unwrap()
+}
+
+#[test]
+fn main_10_asks_for_p010_where_the_driver_proposes_nv12() {
+    let mut machine = main_10_machine(FakeDevice {
+        offered: vec![PIX_FMT_NV12, PIX_FMT_P010],
+        capture_length: 3840 * 1920 * 3 / 2,
+        ..FakeDevice::default()
+    });
+    let mut output = Vec::new();
+    machine.decode(&unit(1, &IDR), &mut output).unwrap();
+    assert_eq!(dmabuf(&output[0]).fourcc, DRM_FORMAT_P010);
+}
+
+#[test]
+fn main_10_in_nv12_is_a_backend_error() {
+    for offered in [vec![PIX_FMT_NV12], vec![PIX_FMT_NV12, PIX_FMT_P010]] {
+        let mut machine = main_10_machine(FakeDevice {
+            offered,
+            refused: vec![PIX_FMT_P010],
+            ..FakeDevice::default()
+        });
+        let error = machine.decode(&unit(1, &IDR), &mut Vec::new()).unwrap_err();
+        assert!(
+            matches!(&error, DecodeError::Backend(reason) if reason.contains("NV12 pictures for H.265 Main 10")),
+            "{error}"
+        );
+    }
+}
+
 #[test]
 fn main_10_needs_the_profile_and_p010_output() {
     let check = |lists_main_10, offered: &[u32]| {

@@ -65,7 +65,7 @@ impl FfmpegDecoder {
     pub fn new(codec: Codec) -> Result<Self, DecodeError> {
         let id = match codec {
             Codec::H264 => Id::H264,
-            Codec::H265 => Id::HEVC,
+            Codec::H265 | Codec::H265Main10 => Id::HEVC,
         };
         let decoder = codec::decoder::find(id)
             .ok_or_else(|| DecodeError::Backend(format!("libavcodec has no {codec:?} decoder")))?;

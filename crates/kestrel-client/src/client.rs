@@ -491,7 +491,8 @@ impl Client {
     fn start_decoders(&mut self, codec: Option<Codec>) -> Result<(), Error> {
         let decoder_codec = match codec {
             Some(Codec::H264) => kestrel_decode::Codec::H264,
-            Some(Codec::H265 | Codec::H265TenBit) => kestrel_decode::Codec::H265,
+            Some(Codec::H265) => kestrel_decode::Codec::H265,
+            Some(Codec::H265TenBit) => kestrel_decode::Codec::H265Main10,
             Some(other) => return Err(Error::UnsupportedCodec(other)),
             // A complete Settings always names the codec.
             None => return Ok(()),

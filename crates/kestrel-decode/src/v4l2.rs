@@ -3,7 +3,8 @@
 //!
 //! Bitstream goes into mmapped OUTPUT buffers. Decoded pictures come out of
 //! CAPTURE buffers exported with `VIDIOC_EXPBUF` and handed to the renderer as
-//! linear NV12 dmabufs, or P010 when the driver picks it for a 10-bit stream.
+//! linear NV12 dmabufs, or P010 for H.265 Main 10 and where the driver picks
+//! it for a 10-bit stream.
 //! The behaviour follows WiVRn's `client/decoder/v4l2/v4l2_decoder.cpp`
 //! (GPL-3.0-or-later) and the kernel's stateful decoder interface
 //! (`Documentation/userspace-api/media/v4l/dev-decoder.rst`).
@@ -193,7 +194,7 @@ impl From<DeviceError> for DecodeError {
 fn coded_fourcc(codec: Codec) -> u32 {
     match codec {
         Codec::H264 => PIX_FMT_H264,
-        Codec::H265 => PIX_FMT_HEVC,
+        Codec::H265 | Codec::H265Main10 => PIX_FMT_HEVC,
     }
 }
 
@@ -695,16 +696,22 @@ impl<D: Device> Machine<D> {
         Ok(())
     }
 
-    /// The CAPTURE format, switched to NV12, or else P010, if the driver
-    /// proposed something other than NV12 or P010. A driver may refuse NV12
-    /// for a 10-bit stream.
+    /// The CAPTURE format. H.265 Main 10 must come out as P010, which is
+    /// asked for if the driver proposes another format. For other codecs a
+    /// format other than NV12 or P010 is switched to NV12, or else P010,
+    /// since a driver may refuse NV12 for a 10-bit stream.
     fn capture_format(&mut self) -> Result<CaptureFormat, DecodeError> {
-        let format = self.device.capture_format()?;
-        if matches!(format.fourcc, PIX_FMT_NV12 | PIX_FMT_P010) {
-            return Ok(format);
+        let wanted: &[u32] = if self.codec == Codec::H265Main10 {
+            &[PIX_FMT_P010]
+        } else {
+            &[PIX_FMT_NV12, PIX_FMT_P010]
+        };
+        let proposed = self.device.capture_format()?;
+        if wanted.contains(&proposed.fourcc) {
+            return Ok(proposed);
         }
         let offered = self.device.capture_pixel_formats()?;
-        for fourcc in [PIX_FMT_NV12, PIX_FMT_P010] {
+        for &fourcc in wanted {
             if offered.contains(&fourcc) {
                 let format = self.device.set_capture_pixel_format(fourcc)?;
                 if format.fourcc == fourcc {
@@ -712,14 +719,20 @@ impl<D: Device> Machine<D> {
                 }
             }
         }
-        let names: Vec<String> = offered
-            .iter()
-            .map(|fourcc| String::from_utf8_lossy(&fourcc.to_le_bytes()).into_owned())
-            .collect();
-        Err(DecodeError::Backend(format!(
-            "the V4L2 decoder offers {} output and accepted neither NV12 nor P010",
-            names.join(", ")
-        )))
+        let names: Vec<String> = offered.iter().map(|fourcc| fourcc_name(*fourcc)).collect();
+        Err(DecodeError::Backend(if self.codec == Codec::H265Main10 {
+            format!(
+                "the V4L2 decoder gives {} pictures for H.265 Main 10 and did not switch to \
+                 P010 (it offers {})",
+                fourcc_name(proposed.fourcc),
+                names.join(", ")
+            )
+        } else {
+            format!(
+                "the V4L2 decoder offers {} output and accepted neither NV12 nor P010",
+                names.join(", ")
+            )
+        }))
     }
 
     /// Returns a free OUTPUT buffer, waiting until `deadline` for the device
@@ -772,6 +785,11 @@ impl<D: Device> Machine<D> {
 
 /// `kestrel-client` tells dmabufs apart by inode, which a kernel that gives
 /// them all one inode would make every frame look like the first.
+/// A pixel format's four characters, such as `NV12`.
+fn fourcc_name(fourcc: u32) -> String {
+    String::from_utf8_lossy(&fourcc.to_le_bytes()).into_owned()
+}
+
 fn ensure_distinct_inodes(buffers: &[ExportedBuffer]) -> Result<(), DecodeError> {
     let mut seen = HashSet::new();
     for buffer in buffers {

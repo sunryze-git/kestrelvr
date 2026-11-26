@@ -26,6 +26,8 @@ pub enum Codec {
     H264,
     /// H.265, 8-bit.
     H265,
+    /// H.265 Main 10, decoded to P010.
+    H265Main10,
 }
 
 /// One encoded frame in Annex B form, with parameter sets inline before a

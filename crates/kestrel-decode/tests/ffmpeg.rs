@@ -36,7 +36,7 @@ fn encode_as(
             format!("bframes=0:keyint={GOP}:min-keyint={GOP}:scenecut=0:aud=1:repeat-headers=1"),
             "h264",
         ),
-        Codec::H265 => (
+        Codec::H265 | Codec::H265Main10 => (
             "libx265",
             "-x265-params",
             format!(
@@ -75,7 +75,7 @@ fn encode_as(
 fn split_access_units(codec: Codec, stream: &[u8]) -> Vec<Vec<u8>> {
     let is_delimiter = |header: u8| match codec {
         Codec::H264 => header & 0x1f == 9,
-        Codec::H265 => (header >> 1) & 0x3f == 35,
+        Codec::H265 | Codec::H265Main10 => (header >> 1) & 0x3f == 35,
     };
     let mut starts: Vec<usize> = stream
         .windows(4)
@@ -302,7 +302,7 @@ fn h264_rejects_4_4_4() {
 fn h265_main_10_comes_out_as_p010() {
     assert!(FfmpegDecoder::decodes_main_10());
     let (width, height) = (320, 240);
-    let units = encode_as(Codec::H265, width, height, 3, true, "yuv420p10le");
+    let units = encode_as(Codec::H265Main10, width, height, 3, true, "yuv420p10le");
     let reference = Command::new("ffmpeg")
         .args(["-v", "error", "-f", "hevc", "-i", "pipe:0"])
         .args([
@@ -335,7 +335,7 @@ fn h265_main_10_comes_out_as_p010() {
     let (y, rest) = samples.split_at(luma);
     let (cb, cr) = rest.split_at(chroma);
 
-    let mut decoder = FfmpegDecoder::new(Codec::H265).unwrap();
+    let mut decoder = FfmpegDecoder::new(Codec::H265Main10).unwrap();
     let frames = decode_one(&mut decoder, 0, &units[0]).unwrap();
     let FrameStorage::CpuP010(planes) = &frames[0].storage else {
         panic!("a Main 10 picture comes out as P010");
