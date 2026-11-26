@@ -240,9 +240,11 @@ impl StreamOptions {
 }
 
 /// Level 1 if both eyes' encode at level 1 takes at most half the frame
-/// interval, else level 0. The game renders on the same GPU, and in a
-/// session at 2704x2704 and 120 Hz, which this puts at 7.2 ms, the encode
-/// took 5.67 ms p50 and 8.41 ms p99 per eye and the stream ran at 100.9 fps.
+/// interval, else level 0. The other half is for the game, which renders
+/// on the same GPU. The estimate comes from the quality benchmark and is
+/// below what a game session measured: at 2704x2704 and 120 Hz it puts an
+/// eye at 3.6 ms, and the session took 5.67 ms p50 and 8.41 ms p99 per eye
+/// and ran at 100.9 fps.
 fn default_quality_level(width: u32, height: u32, frame_rate: u32) -> u32 {
     let both_eyes_ps = 2 * u64::from(width) * u64::from(height) * LEVEL_1_ENCODE_PS_PER_PIXEL;
     let frame_ps = 1_000_000_000_000 / u64::from(frame_rate.max(1));
