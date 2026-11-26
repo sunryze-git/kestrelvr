@@ -255,12 +255,12 @@ nix develop --command env XR_RUNTIME_JSON=$PWD/build/session/openxr_kestrel-dev.
 
 Started while `hello_xr` or a game runs, `--overlay` draws its quads on top of it.
 
-WayVR has not been run against the session. To try it:
+WayVR's panels stream from the session, with WayVR alone and over a game. To run it:
 
 1. Start the session with `XRT_COMPOSITOR_LOG=debug`, and connect a headset or the headless client with `--snapshot`.
 2. Start a game or `hello_xr` with `XR_RUNTIME_JSON` set to the session's manifest, if WayVR should draw over it.
 3. Start WayVR with the same `XR_RUNTIME_JSON`. `kestrel doctor` shows which runtime a program started without it would load.
-4. The session logs `Client N connected` with WayVR's application name, and `Composited N frames` every 5 s while WayVR's panels are in the frame. Its panels should show in the stream, over the game if one runs.
+4. The session logs `Client N connected` with WayVR's application name, and `Composited N frames` every 5 s while WayVR's panels are in the frame. Its panels show in the stream, over the game if one runs.
 
 WayVR runs as an overlay over the primary app only if it enables `XR_EXTX_overlay`. Without the extension, WayVR is the primary app.
 
@@ -329,7 +329,7 @@ Both `layers` runs streamed at 90 fps per eye with no missing frames. The eye th
 - There is no compute pass of KestrelVR's own. Composited frames are written by Monado's squasher and then warped and converted by the encoder, two passes where section 5 of [architecture.md](architecture.md) plans one.
 - The foveation band is fixed. Eye tracking does not move it yet.
 - UNORM swapchains look darker in place than composited ([Composited](#composited)).
-- Cylinder and equirect2 layers have not been tested, and neither has WayVR.
+- Cylinder and equirect2 layers have not been tested.
 - A headset that asks for H.264 gets H.265.
 - An eye size near the encoder's limit at the starting rate can exceed the driver's highest H.265 level when the display rate rises, as 4206x4206 does at 144 Hz. How the Steam Frame's decoder takes such a stream has not been tested.
 - After the display rate changes, `xrEnumerateDisplayRefreshRatesFB` keeps listing the starting rate.
