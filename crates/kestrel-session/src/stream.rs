@@ -636,6 +636,7 @@ impl Stream {
             bitrate: self.state.options.bitrate_at(frame_rate),
             rate_control: self.state.options.rate_control,
             quality_level: self.state.options.quality_level(width, height, frame_rate),
+            codec: kestrel_encode::Codec::H265,
             bit_depth: match session.settings().codec {
                 Some(Codec::H265TenBit) => BitDepth::Ten,
                 _ => BitDepth::Eight,

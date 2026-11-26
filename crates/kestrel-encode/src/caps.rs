@@ -10,13 +10,39 @@ use crate::{
     error::{Error, VkResultExt as _},
 };
 
+/// The coding format of the encoded stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Codec {
+    /// H.265 Main or Main 10.
+    #[default]
+    H265,
+    /// AV1 Main profile.
+    Av1,
+}
+
+impl Codec {
+    pub(crate) fn operation(self) -> vk::VideoCodecOperationFlagsKHR {
+        match self {
+            Self::H265 => vk::VideoCodecOperationFlagsKHR::ENCODE_H265,
+            Self::Av1 => vk::VideoCodecOperationFlagsKHR::ENCODE_AV1,
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::H265 => "H.265",
+            Self::Av1 => "AV1",
+        }
+    }
+}
+
 /// The bit depth of the encoded stream's samples.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum BitDepth {
-    /// H.265 Main from NV12 input pictures.
+    /// 8-bit samples from NV12 input pictures: H.265 Main or AV1 Main.
     #[default]
     Eight,
-    /// H.265 Main 10 from P010 input pictures: 10-bit samples in the top bits of 16.
+    /// 10-bit samples from P010 input pictures, the top bits of 16: H.265 Main 10 or AV1 Main.
     Ten,
 }
 
@@ -61,11 +87,8 @@ impl BitDepth {
         }
     }
 
-    pub(crate) fn profile_name(self) -> &'static str {
-        match self {
-            Self::Eight => "H.265 Main 8-bit 4:2:0",
-            Self::Ten => "H.265 Main 10 10-bit 4:2:0",
-        }
+    pub(crate) fn bits(self) -> u8 {
+        8 + self.minus8()
     }
 
     pub(crate) fn input_name(self) -> &'static str {
@@ -76,7 +99,7 @@ impl BitDepth {
     }
 }
 
-/// The H.265 4:2:0 encode profile at one bit depth, tuned for low-latency streaming of
+/// A 4:2:0 encode profile of one codec at one bit depth, tuned for low-latency streaming of
 /// rendered content.
 pub(crate) struct Profile {
     // Boxed so the pNext pointers between the parts stay valid when the profile moves.
@@ -84,34 +107,64 @@ pub(crate) struct Profile {
 }
 
 struct ProfileChain {
+    codec: Codec,
     depth: BitDepth,
     info: vk::VideoProfileInfoKHR<'static>,
     h265: vk::VideoEncodeH265ProfileInfoKHR<'static>,
+    av1: vk::VideoEncodeAV1ProfileInfoKHR<'static>,
     usage: vk::VideoEncodeUsageInfoKHR<'static>,
 }
 
 impl Profile {
-    pub(crate) fn new(depth: BitDepth) -> Self {
+    pub(crate) fn new(codec: Codec, depth: BitDepth) -> Self {
         let mut chain = Box::new(ProfileChain {
+            codec,
             depth,
             info: vk::VideoProfileInfoKHR::default()
-                .video_codec_operation(vk::VideoCodecOperationFlagsKHR::ENCODE_H265)
+                .video_codec_operation(codec.operation())
                 .chroma_subsampling(vk::VideoChromaSubsamplingFlagsKHR::TYPE_420)
                 .luma_bit_depth(depth.component_depth())
                 .chroma_bit_depth(depth.component_depth()),
             h265: vk::VideoEncodeH265ProfileInfoKHR::default().std_profile_idc(depth.profile_idc()),
+            av1: vk::VideoEncodeAV1ProfileInfoKHR::default()
+                .std_profile(native::StdVideoAV1Profile_STD_VIDEO_AV1_PROFILE_MAIN),
             usage: vk::VideoEncodeUsageInfoKHR::default()
                 .video_usage_hints(vk::VideoEncodeUsageFlagsKHR::STREAMING)
                 .video_content_hints(vk::VideoEncodeContentFlagsKHR::RENDERED)
                 .tuning_mode(vk::VideoEncodeTuningModeKHR::ULTRA_LOW_LATENCY),
         });
-        chain.h265.p_next = ptr::from_ref(&chain.usage).cast::<c_void>();
-        chain.info.p_next = ptr::from_ref(&chain.h265).cast::<c_void>();
+        let usage = ptr::from_ref(&chain.usage).cast::<c_void>();
+        chain.info.p_next = match codec {
+            Codec::H265 => {
+                chain.h265.p_next = usage;
+                ptr::from_ref(&chain.h265).cast::<c_void>()
+            }
+            Codec::Av1 => {
+                chain.av1.p_next = usage;
+                ptr::from_ref(&chain.av1).cast::<c_void>()
+            }
+        };
         Self { chain }
+    }
+
+    pub(crate) fn codec(&self) -> Codec {
+        self.chain.codec
     }
 
     pub(crate) fn depth(&self) -> BitDepth {
         self.chain.depth
+    }
+
+    pub(crate) fn name(&self) -> String {
+        let profile = match (self.codec(), self.depth()) {
+            (Codec::H265, BitDepth::Ten) => "Main 10",
+            _ => "Main",
+        };
+        format!(
+            "{} {profile} {}-bit 4:2:0",
+            self.codec().name(),
+            self.depth().bits()
+        )
     }
 
     pub(crate) fn info(&self) -> &vk::VideoProfileInfoKHR<'_> {
@@ -123,11 +176,18 @@ impl Profile {
     }
 }
 
+/// The capabilities of one codec.
+#[derive(Clone, Copy)]
+pub(crate) enum CodecCapabilities {
+    H265(vk::VideoEncodeH265CapabilitiesKHR<'static>),
+    Av1(vk::VideoEncodeAV1CapabilitiesKHR<'static>),
+}
+
 /// What the device supports for [`Profile`].
 pub(crate) struct Capabilities {
     pub video: vk::VideoCapabilitiesKHR<'static>,
     pub encode: vk::VideoEncodeCapabilitiesKHR<'static>,
-    pub h265: vk::VideoEncodeH265CapabilitiesKHR<'static>,
+    pub codec: CodecCapabilities,
     pub dpb_format: vk::VideoFormatPropertiesKHR<'static>,
     /// The encode queue can report a failed encode through query result status.
     pub result_status: bool,
@@ -141,7 +201,7 @@ impl Capabilities {
         encode_family_index: u32,
         profile: &Profile,
     ) -> Result<Self, Error> {
-        let (video, encode, h265) = video_capabilities(
+        let (video, encode, codec) = video_capabilities(
             &device.video_queue_instance,
             device.physical_device(),
             profile,
@@ -169,7 +229,7 @@ impl Capabilities {
         Ok(Self {
             video,
             encode,
-            h265,
+            codec,
             dpb_format,
             result_status: encode_family.result_status,
             timestamps: compute_family.timestamp_valid_bits > 0
@@ -219,7 +279,7 @@ impl Capabilities {
     }
 }
 
-/// The video, encode and H.265 capabilities of `physical_device` for `profile`.
+/// The video, encode and codec capabilities of `physical_device` for `profile`.
 pub(crate) fn video_capabilities(
     video_queue: &khr::video_queue::Instance,
     physical_device: vk::PhysicalDevice,
@@ -228,16 +288,20 @@ pub(crate) fn video_capabilities(
     (
         vk::VideoCapabilitiesKHR<'static>,
         vk::VideoEncodeCapabilitiesKHR<'static>,
-        vk::VideoEncodeH265CapabilitiesKHR<'static>,
+        CodecCapabilities,
     ),
     Error,
 > {
     // The chain is linked through raw pointers so the results keep no borrow and can be
     // stored; the links are cleared once the call returns.
     let mut h265 = vk::VideoEncodeH265CapabilitiesKHR::default();
+    let mut av1 = vk::VideoEncodeAV1CapabilitiesKHR::default();
     let mut encode = vk::VideoEncodeCapabilitiesKHR::default();
     let mut video = vk::VideoCapabilitiesKHR::default();
-    encode.p_next = ptr::from_mut(&mut h265).cast::<c_void>();
+    encode.p_next = match profile.codec() {
+        Codec::H265 => ptr::from_mut(&mut h265).cast::<c_void>(),
+        Codec::Av1 => ptr::from_mut(&mut av1).cast::<c_void>(),
+    };
     video.p_next = ptr::from_mut(&mut encode).cast::<c_void>();
     // SAFETY: the profile is valid and the output chain points to live structures.
     let result = unsafe {
@@ -252,15 +316,19 @@ pub(crate) fn video_capabilities(
     result.map_err(|result| {
         Error::Unsupported(format!(
             "the GPU cannot encode {} (vkGetPhysicalDeviceVideoCapabilitiesKHR returned {result})",
-            profile.depth().profile_name()
+            profile.name()
         ))
     })?;
-    Ok((video, encode, h265))
+    let codec = match profile.codec() {
+        Codec::H265 => CodecCapabilities::H265(h265),
+        Codec::Av1 => CodecCapabilities::Av1(av1),
+    };
+    Ok((video, encode, codec))
 }
 
 /// Logs the settings the driver prefers at `quality_level`. The encoder uses none of them, as
-/// the stream fixes each one: IDR pictures come on request instead of with a GOP, P pictures
-/// reference one picture, and rate control is CBR or VBR. Their rate control flags are not
+/// the stream fixes each one: keyframes come on request instead of with a GOP, other frames
+/// reference one frame, and rate control is CBR or VBR. Their rate control flags are not
 /// used either: on RADV they are `ATTEMPT_HRD_COMPLIANCE`, with which a change of rate control
 /// resets it, and the bitrate changes during a stream.
 pub(crate) fn log_quality_level(
@@ -272,7 +340,12 @@ pub(crate) fn log_quality_level(
         .video_profile(profile.info())
         .quality_level(quality_level);
     let mut h265 = vk::VideoEncodeH265QualityLevelPropertiesKHR::default();
-    let mut properties = vk::VideoEncodeQualityLevelPropertiesKHR::default().push(&mut h265);
+    let mut av1 = vk::VideoEncodeAV1QualityLevelPropertiesKHR::default();
+    let properties = vk::VideoEncodeQualityLevelPropertiesKHR::default();
+    let mut properties = match profile.codec() {
+        Codec::H265 => properties.push(&mut h265),
+        Codec::Av1 => properties.push(&mut av1),
+    };
     // SAFETY: the profile is valid and the output chain points to live structures.
     unsafe {
         device
@@ -288,18 +361,32 @@ pub(crate) fn log_quality_level(
         properties.preferred_rate_control_mode,
         properties.preferred_rate_control_layer_count,
     );
-    debug!(
-        quality_level,
-        ?mode,
-        layers,
-        flags = ?h265.preferred_rate_control_flags,
-        gop_frames = h265.preferred_gop_frame_count,
-        idr_period = h265.preferred_idr_period,
-        b_frames = h265.preferred_consecutive_b_frame_count,
-        sub_layers = h265.preferred_sub_layer_count,
-        l0_references = h265.preferred_max_l0_reference_count,
-        "driver's preferred settings for the quality level"
-    );
+    match profile.codec() {
+        Codec::H265 => debug!(
+            quality_level,
+            ?mode,
+            layers,
+            flags = ?h265.preferred_rate_control_flags,
+            gop_frames = h265.preferred_gop_frame_count,
+            idr_period = h265.preferred_idr_period,
+            b_frames = h265.preferred_consecutive_b_frame_count,
+            sub_layers = h265.preferred_sub_layer_count,
+            l0_references = h265.preferred_max_l0_reference_count,
+            "driver's preferred settings for the quality level"
+        ),
+        Codec::Av1 => debug!(
+            quality_level,
+            ?mode,
+            layers,
+            flags = ?av1.preferred_rate_control_flags,
+            gop_frames = av1.preferred_gop_frame_count,
+            key_frame_period = av1.preferred_key_frame_period,
+            bipredictive_frames = av1.preferred_consecutive_bipredictive_frame_count,
+            temporal_layers = av1.preferred_temporal_layer_count,
+            single_references = av1.preferred_max_single_reference_count,
+            "driver's preferred settings for the quality level"
+        ),
+    }
     Ok(())
 }
 

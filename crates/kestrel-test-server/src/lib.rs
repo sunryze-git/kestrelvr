@@ -146,6 +146,7 @@ fn encoder_config(config: &Config, codec: Codec) -> kestrel_encode::Config {
         bitrate: config.bitrate_bps,
         rate_control: RateControl::default(),
         quality_level: 0,
+        codec: kestrel_encode::Codec::H265,
         bit_depth: if codec == Codec::H265TenBit {
             BitDepth::Ten
         } else {

@@ -1,7 +1,7 @@
 //! Encodes synthetic moving content on the GPU, decodes the stream with ffmpeg and compares it
 //! with a CPU reference conversion of the same content.
 //!
-//! These tests need a GPU with Vulkan Video H.265 encode and the ffmpeg CLI, so they are
+//! These tests need a GPU with Vulkan Video H.265 and AV1 encode and the ffmpeg CLI, so they are
 //! ignored by default. Run them with
 //! `cargo nextest run -p kestrel-encode --run-ignored only --no-capture --test-threads 1`.
 
@@ -21,8 +21,8 @@ mod support;
 
 use ash::vk;
 use kestrel_encode::{
-    AlphaBand, BitDepth, Config, Device, EncodedFrame, Encoder, Error, FrameType, InputImage,
-    Limits, Queue, QueueLock, RateControl, RateControlMode, RawDevice,
+    AlphaBand, BitDepth, Codec, Config, Device, EncodedFrame, Encoder, Error, FrameType,
+    InputImage, Limits, Queue, QueueLock, RateControl, RateControlMode, RawDevice,
 };
 use kestrel_foveation::{Axis, Foveation};
 use support::{Upload, raw_pix_fmt, to_bytes, yuv420_codes};
@@ -97,6 +97,76 @@ fn keeps_the_foveated_band_in_main_10() {
 }
 
 #[test]
+#[ignore = "needs a GPU with Vulkan Video AV1 encode and ffmpeg; run with --run-ignored only"]
+fn encodes_quest2_eye_in_av1() {
+    run(Case {
+        width: 1832,
+        height: 1920,
+        format: vk::Format::R8G8B8A8_UNORM,
+        frames: 3 * FRAME_RATE as usize,
+        codec: Codec::Av1,
+        ..Case::STREAMING
+    });
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video AV1 encode and ffmpeg; run with --run-ignored only"]
+fn encodes_steam_frame_eye_in_av1_at_the_session_defaults() {
+    run(Case {
+        width: 2160,
+        height: 2160,
+        format: vk::Format::R8G8B8A8_UNORM,
+        frames: 3 * FRAME_RATE as usize,
+        bitrate: 60_000_000,
+        rate_control: RateControl {
+            mode: RateControlMode::Cbr,
+            buffer_frames: 2,
+        },
+        quality_level: 1,
+        codec: Codec::Av1,
+        ..Case::STREAMING
+    });
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video AV1 encode and ffmpeg; run with --run-ignored only"]
+fn encodes_steam_frame_eye_in_av1_ten_bit() {
+    run(Case {
+        width: 2160,
+        height: 2160,
+        format: vk::Format::R8G8B8A8_UNORM,
+        frames: 3 * FRAME_RATE as usize,
+        codec: Codec::Av1,
+        bit_depth: BitDepth::Ten,
+        ..Case::STREAMING
+    });
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video AV1 encode; run with --run-ignored only"]
+fn av1_takes_only_aligned_pictures() {
+    let device = Device::new().expect("a Vulkan device with AV1 encode");
+    let config = |width| Config {
+        width,
+        height: 2160,
+        frame_rate: FRAME_RATE,
+        max_frame_rate: FRAME_RATE,
+        bitrate: STREAMING_BITRATE.into(),
+        rate_control: RateControl::default(),
+        quality_level: 0,
+        codec: Codec::Av1,
+        bit_depth: BitDepth::Eight,
+        alpha_band: None,
+    };
+    assert!(Encoder::new(Arc::clone(&device), 0, config(2160)).is_ok());
+    // 2164 pixels would be coded as 2168, which AV1 cannot crop.
+    assert!(matches!(
+        Encoder::new(Arc::clone(&device), 0, config(2164)),
+        Err(Error::Unsupported(_))
+    ));
+}
+
+#[test]
 #[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
 fn encodes_srgb_bgra_input() {
     run(Case {
@@ -140,6 +210,7 @@ fn foveated_band(bit_depth: BitDepth) {
             bitrate: case.bitrate.into(),
             rate_control: case.rate_control,
             quality_level: case.quality_level,
+            codec: case.codec,
             bit_depth: case.bit_depth,
             alpha_band: None,
         },
@@ -240,6 +311,7 @@ fn alpha_band(scale: u32, from_source: bool) {
             bitrate: STREAMING_BITRATE.into(),
             rate_control: RateControl::default(),
             quality_level: 0,
+            codec: Codec::H265,
             bit_depth: BitDepth::Eight,
             alpha_band: Some(band),
         },
@@ -368,11 +440,22 @@ fn holds_a_constrained_bitrate() {
 #[test]
 #[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
 fn recovers_from_an_older_frame() {
+    recovers_from_an_older_frame_in(Codec::H265);
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video AV1 encode and ffmpeg; run with --run-ignored only"]
+fn recovers_from_an_older_frame_in_av1() {
+    recovers_from_an_older_frame_in(Codec::Av1);
+}
+
+fn recovers_from_an_older_frame_in(codec: Codec) {
     let case = Case {
         width: 2160,
         height: 2160,
         format: vk::Format::R8G8B8A8_UNORM,
         frames: FRAME_RATE as usize,
+        codec,
         ..Case::STREAMING
     };
     // Frames 18 and 19 are lost, and the client asks to recover from 17. Later it asks for
@@ -391,6 +474,7 @@ fn recovers_from_an_older_frame() {
             bitrate: case.bitrate.into(),
             rate_control: case.rate_control,
             quality_level: case.quality_level,
+            codec: case.codec,
             bit_depth: case.bit_depth,
             alpha_band: None,
         },
@@ -436,8 +520,9 @@ fn recovers_from_an_older_frame() {
         .filter(|index| !lost.contains(index))
         .collect();
     let path = std::env::temp_dir().join(format!(
-        "kestrel-encode-recovery-{}.h265",
-        std::process::id()
+        "kestrel-encode-recovery-{}.{}",
+        std::process::id(),
+        case.extension()
     ));
     let stream: Vec<u8> = decoded
         .iter()
@@ -488,6 +573,7 @@ fn follows_a_bitrate_change_without_a_keyframe() {
             frame_rate: FRAME_RATE,
             max_frame_rate: FRAME_RATE,
             bitrate: high.into(),
+            codec: Codec::H265,
             bit_depth: BitDepth::Eight,
             rate_control: RateControl::default(),
             quality_level: 0,
@@ -586,6 +672,7 @@ fn keeps_the_quality_level_and_vbr_through_a_bitrate_change() {
                 frame_rate: FRAME_RATE,
                 max_frame_rate: FRAME_RATE,
                 bitrate: high.into(),
+                codec: Codec::H265,
                 bit_depth: BitDepth::Eight,
                 rate_control,
                 quality_level,
@@ -690,6 +777,7 @@ fn follows_a_frame_rate_change_without_a_keyframe() {
             frame_rate: FRAME_RATE,
             max_frame_rate: faster,
             bitrate: bitrate.into(),
+            codec: Codec::H265,
             bit_depth: BitDepth::Eight,
             rate_control: RateControl::default(),
             quality_level: 0,
@@ -790,7 +878,7 @@ fn encodes_both_eyes_at_once() {
             .collect()
     });
     for frames in &eyes {
-        check_frames(frames, case.frames / 2);
+        check_frames(frames, case.frames / 2, case.codec);
     }
     assert_eq!(lock.count.load(Ordering::Relaxed), 2 * 3 * case.frames);
 }
@@ -809,6 +897,7 @@ fn rejects_what_the_device_cannot_use() {
         frame_rate: FRAME_RATE,
         max_frame_rate: FRAME_RATE,
         bitrate: STREAMING_BITRATE.into(),
+        codec: Codec::H265,
         bit_depth: BitDepth::Eight,
         rate_control: RateControl::default(),
         quality_level: 0,
@@ -841,8 +930,9 @@ fn the_limits_say_which_sizes_an_encoder_takes() {
     // SAFETY: the instance and physical device are the live device's.
     let limits = unsafe { Limits::probe(&entry, device.instance(), device.physical_device()) }
         .expect("the device encodes H.265");
-    // RADV on the RX 9070 XT encodes Main 10.
+    // RADV on the RX 9070 XT encodes Main 10, and AV1 at both bit depths.
     assert!(limits.ten_bit());
+    assert!(limits.av1() && limits.av1_ten_bit());
     let bitrate = u64::from(STREAMING_BITRATE);
     let largest = |rate| {
         limits
@@ -859,6 +949,7 @@ fn the_limits_say_which_sizes_an_encoder_takes() {
                 frame_rate,
                 max_frame_rate: frame_rate,
                 bitrate,
+                codec: Codec::H265,
                 bit_depth: BitDepth::Eight,
                 rate_control: RateControl::default(),
                 quality_level: 0,
@@ -895,6 +986,7 @@ fn the_limits_say_which_sizes_an_encoder_takes() {
                     buffer_frames: 2,
                 },
                 quality_level: 1,
+                codec: Codec::H265,
                 bit_depth: BitDepth::Eight,
                 alpha_band: None,
             },
@@ -944,6 +1036,7 @@ fn wrap_in_raw_device_with(
         device: owner.device().handle(),
         compute_queue: with_lock(owner.compute_queue()),
         encode_queues: owner.encode_queues().iter().map(with_lock).collect(),
+        av1: owner.av1(),
     };
     // SAFETY: the handles belong to `owner`, which outlives the returned device in the tests,
     // and every submission to them goes through `lock`.
@@ -968,6 +1061,7 @@ struct Case {
     min_frame_psnr_db: f64,
     rate_control: RateControl,
     quality_level: u32,
+    codec: Codec,
     bit_depth: BitDepth,
 }
 
@@ -986,11 +1080,28 @@ impl Case {
             buffer_frames: 1,
         },
         quality_level: 0,
+        codec: Codec::H265,
         bit_depth: BitDepth::Eight,
     };
 
     fn size(self) -> (usize, usize) {
         (self.width as usize, self.height as usize)
+    }
+
+    /// The file extension from which ffmpeg picks the demuxer.
+    fn extension(self) -> &'static str {
+        match self.codec {
+            Codec::H265 => "h265",
+            Codec::Av1 => "obu",
+        }
+    }
+
+    /// ffmpeg's options for the decoder. Its own AV1 decoder needs a hardware decoder.
+    fn decoder(self) -> &'static [&'static str] {
+        match self.codec {
+            Codec::H265 => &[],
+            Codec::Av1 => &["-c:v", "libdav1d"],
+        }
     }
 
     /// Bytes per frame at the target bitrate.
@@ -1025,6 +1136,7 @@ fn encode_stream(
             bitrate: case.bitrate.into(),
             rate_control: case.rate_control,
             quality_level: case.quality_level,
+            codec: case.codec,
             bit_depth: case.bit_depth,
             alpha_band: None,
         },
@@ -1051,15 +1163,17 @@ fn run_on(device: &Arc<Device>, case: Case) {
     let idr_frame = case.frames / 2;
     let frames = encode_stream(device, 0, case, &canvas);
 
-    check_frames(&frames, idr_frame);
+    check_frames(&frames, idr_frame, case.codec);
 
     let path = std::env::temp_dir().join(format!(
-        "kestrel-encode-{}x{}-{:?}-{:?}-{}.h265",
+        "kestrel-encode-{}x{}-{:?}-{:?}-{:?}-{}.{}",
         case.width,
         case.height,
         case.format,
+        case.codec,
         case.bit_depth,
-        std::process::id()
+        std::process::id(),
+        case.extension()
     ));
     let stream: Vec<u8> = frames
         .iter()
@@ -1098,7 +1212,7 @@ fn run_on(device: &Arc<Device>, case: Case) {
 }
 
 /// Checks that frames are IDR at the start and at `idr_frame` and P otherwise.
-fn check_frames(frames: &[EncodedFrame], idr_frame: usize) {
+fn check_frames(frames: &[EncodedFrame], idr_frame: usize, codec: Codec) {
     for (index, frame) in frames.iter().enumerate() {
         let expected = if index == 0 || index == idr_frame {
             FrameType::Idr
@@ -1106,8 +1220,28 @@ fn check_frames(frames: &[EncodedFrame], idr_frame: usize) {
             FrameType::P
         };
         assert_eq!(frame.frame_type, expected, "frame {index}");
-        check_nal_units(&frame.data, expected, index);
+        match codec {
+            Codec::H265 => check_nal_units(&frame.data, expected, index),
+            Codec::Av1 => check_obus(&frame.data, expected, index),
+        }
     }
+}
+
+/// Checks that a temporal unit starts with a temporal delimiter, followed by the sequence
+/// header (OBU type 1) in a key frame and by the frame (OBU type 6) in a P frame.
+fn check_obus(data: &[u8], frame_type: FrameType, index: usize) {
+    let [0x12, 0x00, header, ..] = data else {
+        panic!("frame {index} does not start with a temporal delimiter");
+    };
+    let obu_type = (header >> 3) & 0x0f;
+    let expected = match frame_type {
+        FrameType::Idr => 1,
+        FrameType::P => 6,
+    };
+    assert_eq!(
+        obu_type, expected,
+        "frame {index} starts with OBU {obu_type}"
+    );
 }
 
 /// Checks Annex B framing and the first NAL unit type: VPS (32) on IDR frames, a slice
@@ -1126,7 +1260,9 @@ fn check_nal_units(data: &[u8], frame_type: FrameType, index: usize) {
 
 fn check_decode(path: &Path, case: Case, frames: usize) {
     let output = Command::new("ffmpeg")
-        .args(["-v", "error", "-xerror", "-i"])
+        .args(["-v", "error", "-xerror"])
+        .args(case.decoder())
+        .arg("-i")
         .arg(path)
         .args(["-f", "null", "-"])
         .output()
@@ -1138,7 +1274,9 @@ fn check_decode(path: &Path, case: Case, frames: usize) {
     );
 
     let output = Command::new("ffprobe")
-        .args(["-v", "error", "-count_frames", "-select_streams", "v:0"])
+        .args(["-v", "error"])
+        .args(case.decoder())
+        .args(["-count_frames", "-select_streams", "v:0"])
         .args([
             "-show_entries",
             "stream=codec_name,profile,width,height,color_range,nb_read_frames",
@@ -1157,11 +1295,12 @@ fn check_decode(path: &Path, case: Case, frames: usize) {
             .unwrap_or_else(|| panic!("ffprobe reported no {name}: {fields}"))
             .to_owned()
     };
-    assert_eq!(field("codec_name"), "hevc");
-    let profile = match case.bit_depth {
-        BitDepth::Eight => "Main",
-        BitDepth::Ten => "Main 10",
+    let (codec_name, profile) = match (case.codec, case.bit_depth) {
+        (Codec::H265, BitDepth::Eight) => ("hevc", "Main"),
+        (Codec::H265, BitDepth::Ten) => ("hevc", "Main 10"),
+        (Codec::Av1, _) => ("av1", "Main"),
     };
+    assert_eq!(field("codec_name"), codec_name);
     assert_eq!(field("profile"), profile);
     assert_eq!(field("width"), case.width.to_string());
     assert_eq!(field("height"), case.height.to_string());
@@ -1205,7 +1344,9 @@ fn psnr(
         stats.display()
     );
     let mut child = Command::new("ffmpeg")
-        .args(["-v", "info", "-nostats", "-framerate", &rate, "-i"])
+        .args(["-v", "info", "-nostats", "-framerate", &rate])
+        .args(case.decoder())
+        .arg("-i")
         .arg(path)
         .args([
             "-f",

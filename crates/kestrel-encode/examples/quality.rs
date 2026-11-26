@@ -48,7 +48,7 @@ use anyhow::{Context, Result, bail, ensure};
 use ash::vk;
 use clap::{Parser, ValueEnum};
 use kestrel_encode::{
-    BitDepth, Config, Device, Encoder, FrameType, InputImage, RateControl, RateControlMode,
+    BitDepth, Codec, Config, Device, Encoder, FrameType, InputImage, RateControl, RateControlMode,
 };
 use kestrel_foveation::{Axis, Foveation, encoded_len};
 use serde_json::json;
@@ -267,6 +267,7 @@ fn encode(args: &Args, width: u32, height: u32) -> Result<Vec<FrameRecord>> {
                 buffer_frames: args.rate_buffer,
             },
             quality_level: args.quality_level,
+            codec: Codec::H265,
             bit_depth: args.bit_depth(),
             alpha_band: None,
         },

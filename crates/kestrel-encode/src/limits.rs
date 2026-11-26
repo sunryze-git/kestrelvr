@@ -1,15 +1,17 @@
-//! The picture sizes the device's H.265 encoder takes, before an encoder exists.
+//! The picture sizes the device's H.265 encoder takes, and the codecs it encodes, before an
+//! encoder exists.
 
 use ash::khr;
 use ash::vk::{self, native};
 
-use crate::caps::{self, BitDepth, Capabilities, Profile};
+use crate::caps::{self, BitDepth, Codec, CodecCapabilities, Profile};
+use crate::device;
 use crate::error::Error;
 use crate::h265;
 
 /// What the device's H.265 encoder takes: the coded sizes, the alignment a picture is rounded up
 /// to, the highest level, the most bitrate, the number of quality levels and whether it encodes
-/// Main 10.
+/// Main 10. Also whether the device encodes AV1 at 8 and 10 bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub(crate) min_coded: vk::Extent2D,
@@ -19,12 +21,17 @@ pub struct Limits {
     pub(crate) max_bitrate: u64,
     pub(crate) max_quality_levels: u32,
     pub(crate) ten_bit: bool,
+    pub(crate) av1: bool,
+    pub(crate) av1_ten_bit: bool,
+    /// The multiple of the AV1 encoder's picture sides, which AV1 cannot crop.
+    pub(crate) av1_alignment: vk::Extent2D,
 }
 
 impl Limits {
     /// Asks the driver what `physical_device` encodes with the encoder's 8-bit H.265 profile,
-    /// and whether it also takes the encoder's Main 10 profile and input pictures with the same
-    /// limits.
+    /// whether it also takes the encoder's Main 10 profile and input pictures with the same
+    /// limits, and whether it takes the encoder's AV1 profile and input pictures at each bit
+    /// depth.
     ///
     /// # Errors
     ///
@@ -40,34 +47,66 @@ impl Limits {
         physical_device: vk::PhysicalDevice,
     ) -> Result<Self, Error> {
         let video_queue = khr::video_queue::Instance::load(entry, instance);
-        let profile = Profile::new(BitDepth::Eight);
-        let (video, encode, h265) =
-            caps::video_capabilities(&video_queue, physical_device, &profile)?;
-        let limits = Self::from_parts(&video, &encode, &h265, false);
-        let ten_bit_profile = Profile::new(BitDepth::Ten);
-        let ten_bit = caps::video_capabilities(&video_queue, physical_device, &ten_bit_profile)
-            .and_then(|(video, encode, h265)| {
-                if Self::from_parts(&video, &encode, &h265, false) != limits {
+        let h265_limits = |depth| {
+            let profile = Profile::new(Codec::H265, depth);
+            match caps::video_capabilities(&video_queue, physical_device, &profile)? {
+                (video, encode, CodecCapabilities::H265(h265)) => {
+                    Ok((Self::from_capabilities(&video, &encode, &h265), profile))
+                }
+                _ => unreachable!("an H.265 profile has H.265 capabilities"),
+            }
+        };
+        let (limits, _) = h265_limits(BitDepth::Eight)?;
+        let ten_bit = h265_limits(BitDepth::Ten)
+            .and_then(|(ten_bit_limits, profile)| {
+                if ten_bit_limits != limits {
                     return Err(Error::Unsupported(
                         "Main 10 has other limits than Main".into(),
                     ));
                 }
-                caps::check_input(&video_queue, instance, physical_device, &ten_bit_profile)
+                caps::check_input(&video_queue, instance, physical_device, &profile)
             })
             .inspect_err(|error| tracing::debug!("no 10-bit encoding: {error}"))
             .is_ok();
-        Ok(Self { ten_bit, ..limits })
+        // SAFETY: the caller guarantees the handles belong together.
+        let av1_device = unsafe { device::encodes_av1(instance, physical_device) };
+        let av1 = |depth| {
+            if !av1_device {
+                return None;
+            }
+            let profile = Profile::new(Codec::Av1, depth);
+            let alignment = match caps::video_capabilities(&video_queue, physical_device, &profile)
+            {
+                Ok((video, encode, CodecCapabilities::Av1(av1))) => {
+                    av1_alignment(&video, &encode, &av1)
+                }
+                Ok(_) => unreachable!("an AV1 profile has AV1 capabilities"),
+                Err(error) => {
+                    tracing::debug!("no {} encoding: {error}", profile.name());
+                    return None;
+                }
+            };
+            caps::check_input(&video_queue, instance, physical_device, &profile)
+                .inspect_err(|error| tracing::debug!("no {} encoding: {error}", profile.name()))
+                .ok()
+                .map(|()| alignment)
+        };
+        let (eight, ten) = (av1(BitDepth::Eight), av1(BitDepth::Ten));
+        let av1_alignment = [eight, ten].into_iter().flatten().fold(EVEN, max_extent);
+        Ok(Self {
+            ten_bit,
+            av1: eight.is_some(),
+            av1_ten_bit: ten.is_some(),
+            av1_alignment,
+            ..limits
+        })
     }
 
-    pub(crate) fn from_capabilities(caps: &Capabilities) -> Self {
-        Self::from_parts(&caps.video, &caps.encode, &caps.h265, false)
-    }
-
-    fn from_parts(
+    /// The H.265 limits in the capabilities, with no other profile.
+    pub(crate) fn from_capabilities(
         video: &vk::VideoCapabilitiesKHR<'_>,
         encode: &vk::VideoEncodeCapabilitiesKHR<'_>,
         h265: &vk::VideoEncodeH265CapabilitiesKHR<'_>,
-        ten_bit: bool,
     ) -> Self {
         let min_cb_size = 1 << h265::MIN_CB_LOG2;
         Self {
@@ -84,14 +123,37 @@ impl Limits {
             max_level_idc: h265.max_level_idc,
             max_bitrate: encode.max_bitrate,
             max_quality_levels: encode.max_quality_levels,
-            ten_bit,
+            ten_bit: false,
+            av1: false,
+            av1_ten_bit: false,
+            av1_alignment: EVEN,
         }
     }
 
-    /// Whether the encoder takes [`BitDepth::Ten`].
+    /// Whether the encoder takes [`BitDepth::Ten`] for H.265.
     #[must_use]
     pub fn ten_bit(&self) -> bool {
         self.ten_bit
+    }
+
+    /// Whether the encoder takes [`Codec::Av1`] at [`BitDepth::Eight`].
+    #[must_use]
+    pub fn av1(&self) -> bool {
+        self.av1
+    }
+
+    /// Whether the encoder takes [`Codec::Av1`] at [`BitDepth::Ten`].
+    #[must_use]
+    pub fn av1_ten_bit(&self) -> bool {
+        self.av1_ten_bit
+    }
+
+    /// The multiples of width and height that a picture must have for every codec the device
+    /// encodes to take it whole: 2 by 2 for 4:2:0 H.265, which crops its padding, and the AV1
+    /// encoder's alignment where it encodes AV1, as AV1 cannot crop.
+    #[must_use]
+    pub fn picture_multiple(&self) -> (u32, u32) {
+        (self.av1_alignment.width, self.av1_alignment.height)
     }
 
     /// The highest encode quality level the driver offers.
@@ -177,6 +239,35 @@ impl Limits {
     }
 }
 
+/// The multiple of a 4:2:0 picture's sides.
+const EVEN: vk::Extent2D = vk::Extent2D {
+    width: 2,
+    height: 2,
+};
+
+fn max_extent(a: vk::Extent2D, b: vk::Extent2D) -> vk::Extent2D {
+    vk::Extent2D {
+        width: a.width.max(b.width),
+        height: a.height.max(b.height),
+    }
+}
+
+/// The multiple of the AV1 encoder's picture sides: its coded picture alignment and picture
+/// granularities.
+pub(crate) fn av1_alignment(
+    video: &vk::VideoCapabilitiesKHR<'_>,
+    encode: &vk::VideoEncodeCapabilitiesKHR<'_>,
+    av1: &vk::VideoEncodeAV1CapabilitiesKHR<'_>,
+) -> vk::Extent2D {
+    [
+        av1.coded_picture_alignment,
+        video.picture_access_granularity,
+        encode.encode_input_picture_granularity,
+    ]
+    .into_iter()
+    .fold(EVEN, max_extent)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,6 +290,12 @@ mod tests {
         max_bitrate: 1_000_000_000,
         max_quality_levels: 4,
         ten_bit: true,
+        av1: true,
+        av1_ten_bit: true,
+        av1_alignment: vk::Extent2D {
+            width: 8,
+            height: 2,
+        },
     };
 
     const BITRATE: u64 = 50_000_000;
@@ -271,6 +368,18 @@ mod tests {
         let (width, height) = RX_9070_XT.largest(2000, 4400, 30, BITRATE).unwrap();
         assert!(height <= 4352 && width < 2000, "{width}x{height}");
         assert!(width.is_multiple_of(2) && height.is_multiple_of(2));
+    }
+
+    #[test]
+    fn pictures_follow_the_av1_alignment_where_the_device_encodes_av1() {
+        assert_eq!(RX_9070_XT.picture_multiple(), (8, 2));
+        let h265_only = Limits {
+            av1: false,
+            av1_ten_bit: false,
+            av1_alignment: EVEN,
+            ..RX_9070_XT
+        };
+        assert_eq!(h265_only.picture_multiple(), (2, 2));
     }
 
     #[test]

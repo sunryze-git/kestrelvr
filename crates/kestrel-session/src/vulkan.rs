@@ -196,6 +196,7 @@ impl Vulkan {
             device: self.device.handle(),
             compute_queue: main_queue,
             encode_queues,
+            av1: false,
         };
         // SAFETY: the handles are this struct's, which `Session` drops after the
         // encoders. The device has the encoder's extensions and features, and

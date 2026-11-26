@@ -10,6 +10,7 @@ use ash::{
 };
 use tracing::info;
 
+use crate::caps::Codec;
 use crate::error::{Error, VkResultExt as _};
 
 /// Device extensions the encoder uses. Callers that bring their own device must enable them.
@@ -18,6 +19,36 @@ pub const REQUIRED_DEVICE_EXTENSIONS: [&CStr; 3] = [
     khr::video_encode_queue::NAME,
     khr::video_encode_h265::NAME,
 ];
+
+/// The device extension for AV1 encoding. Callers that bring their own device enable it, with
+/// the `videoEncodeAV1` feature of `VkPhysicalDeviceVideoEncodeAV1FeaturesKHR`, where
+/// [`encodes_av1`] says the device has both.
+pub const AV1_DEVICE_EXTENSION: &CStr = khr::video_encode_av1::NAME;
+
+/// Whether `physical_device` has [`AV1_DEVICE_EXTENSION`] and its `videoEncodeAV1` feature.
+///
+/// # Safety
+///
+/// `physical_device` must belong to `instance`, which must have Vulkan 1.1 or
+/// `VK_KHR_get_physical_device_properties2`.
+#[must_use]
+pub unsafe fn encodes_av1(instance: &ash::Instance, physical_device: vk::PhysicalDevice) -> bool {
+    // SAFETY: the caller guarantees the handles belong together.
+    let extensions = unsafe { instance.enumerate_device_extension_properties(physical_device) };
+    let listed = extensions.is_ok_and(|extensions| {
+        extensions
+            .iter()
+            .any(|extension| extension.extension_name_as_c_str() == Ok(AV1_DEVICE_EXTENSION))
+    });
+    if !listed {
+        return false;
+    }
+    let mut av1 = vk::PhysicalDeviceVideoEncodeAV1FeaturesKHR::default();
+    let mut features = vk::PhysicalDeviceFeatures2::default().push(&mut av1);
+    // SAFETY: as above, and the device lists the extension that defines the chained structure.
+    unsafe { instance.get_physical_device_features2(physical_device, &mut features) };
+    av1.video_encode_av1 == vk::TRUE
+}
 
 /// Serializes access to a `VkQueue` that other code also submits to.
 ///
@@ -93,6 +124,9 @@ pub struct RawDevice {
     /// Queues that run the encoders, at least one. Each family must support H.265 encode. Give
     /// each eye its own queue where the hardware has several.
     pub encode_queues: Vec<Queue>,
+    /// Whether `device` was created with [`AV1_DEVICE_EXTENSION`] and its `videoEncodeAV1`
+    /// feature.
+    pub av1: bool,
 }
 
 /// A Vulkan device the encoder runs on, with the function tables it needs.
@@ -115,6 +149,7 @@ pub struct Device {
     memory_properties: vk::PhysicalDeviceMemoryProperties,
     compute_queue: Queue,
     encode_queues: Vec<Queue>,
+    av1: bool,
     owned: bool,
 }
 
@@ -125,6 +160,7 @@ impl fmt::Debug for Device {
             .field("device", &self.device.handle())
             .field("compute_queue", &self.compute_queue)
             .field("encode_queues", &self.encode_queues)
+            .field("av1", &self.av1)
             .field("owned", &self.owned)
             .finish_non_exhaustive()
     }
@@ -155,7 +191,7 @@ impl Device {
         check_raw(&instance, &raw)?;
         // SAFETY: the caller guarantees `raw.device` was created from `raw.instance`.
         let device = unsafe { ash::Device::load(instance.fp_v1_0(), raw.device) };
-        Ok(Arc::new(Self::load(
+        let mut device = Self::load(
             entry,
             instance,
             raw.physical_device,
@@ -163,11 +199,14 @@ impl Device {
             raw.compute_queue,
             raw.encode_queues,
             false,
-        )))
+        );
+        device.av1 = raw.av1;
+        Ok(Arc::new(device))
     }
 
     /// Creates an instance and device of its own, on the first GPU that can encode H.265,
-    /// preferring discrete GPUs. For tests and tools; the session uses [`Device::from_raw`].
+    /// preferring discrete GPUs, with AV1 encoding where the GPU has it. For tests and tools;
+    /// the session uses [`Device::from_raw`].
     ///
     /// # Errors
     ///
@@ -200,7 +239,7 @@ impl Device {
                         .map(|index| queue(created.encode_family, index))
                         .collect()
                 };
-                Ok(Arc::new(Self::load(
+                let mut device = Self::load(
                     entry,
                     instance,
                     created.physical_device,
@@ -208,7 +247,9 @@ impl Device {
                     compute_queue,
                     encode_queues,
                     true,
-                )))
+                );
+                device.av1 = created.av1;
+                Ok(Arc::new(device))
             }
             Err(error) => {
                 // SAFETY: nothing created from the instance is alive.
@@ -242,8 +283,24 @@ impl Device {
             memory_properties,
             compute_queue,
             encode_queues,
+            av1: false,
             owned,
         }
+    }
+
+    /// Whether the device was created with [`AV1_DEVICE_EXTENSION`] and its `videoEncodeAV1`
+    /// feature.
+    #[must_use]
+    pub fn av1(&self) -> bool {
+        self.av1
+    }
+
+    /// Whether queues of `family_index` can encode `codec` on this device.
+    pub(crate) fn encodes(&self, family_index: u32, codec: Codec) -> bool {
+        (codec != Codec::Av1 || self.av1)
+            && queue_families(&self.instance, self.physical_device)
+                .get(family_index as usize)
+                .is_some_and(|family| family.encodes(codec))
     }
 
     /// The instance.
@@ -332,6 +389,7 @@ struct Created {
     encode_family: u32,
     /// Zero when the encode family is the compute family and the encoders share its queue.
     encode_queue_count: u32,
+    av1: bool,
 }
 
 fn create_device(instance: &ash::Instance) -> Result<(Created, ash::Device), Error> {
@@ -375,14 +433,25 @@ fn create_device(instance: &ash::Instance) -> Result<(Created, ash::Device), Err
                 .queue_priorities(&priorities[..encode_queue_count as usize]),
         );
     }
-    let extensions = REQUIRED_DEVICE_EXTENSIONS.map(CStr::as_ptr);
+    // SAFETY: the physical device was enumerated from `instance`, which has Vulkan 1.3.
+    let av1 = unsafe { encodes_av1(instance, chosen.physical_device) };
+    let extensions: Vec<_> = REQUIRED_DEVICE_EXTENSIONS
+        .iter()
+        .chain(av1.then_some(&AV1_DEVICE_EXTENSION))
+        .map(|name| name.as_ptr())
+        .collect();
     let mut vulkan12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
     let mut vulkan13 = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
-    let device_info = vk::DeviceCreateInfo::default()
+    let mut av1_features =
+        vk::PhysicalDeviceVideoEncodeAV1FeaturesKHR::default().video_encode_av1(true);
+    let mut device_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(&queue_infos)
         .enabled_extension_names(&extensions)
         .push(&mut vulkan12)
         .push(&mut vulkan13);
+    if av1 {
+        device_info = device_info.push(&mut av1_features);
+    }
     // SAFETY: `device_info` and what it points to live until the call returns.
     let device = unsafe { instance.create_device(chosen.physical_device, &device_info, None) }
         .call("vkCreateDevice")?;
@@ -392,6 +461,7 @@ fn create_device(instance: &ash::Instance) -> Result<(Created, ash::Device), Err
             compute_family: chosen.compute_family,
             encode_family: chosen.encode_family,
             encode_queue_count,
+            av1,
         },
         device,
     ))
@@ -461,10 +531,12 @@ impl QueueFamily {
     }
 
     fn can_encode_h265(&self) -> bool {
+        self.encodes(Codec::H265)
+    }
+
+    fn encodes(&self, codec: Codec) -> bool {
         self.flags.contains(vk::QueueFlags::VIDEO_ENCODE_KHR)
-            && self
-                .video_codecs
-                .contains(vk::VideoCodecOperationFlagsKHR::ENCODE_H265)
+            && self.video_codecs.contains(codec.operation())
     }
 }
 

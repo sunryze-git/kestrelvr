@@ -1,6 +1,6 @@
-# H.265 encoder
+# Encoder
 
-`kestrel-encode` turns the compositor's RGB eye images into H.265 with Vulkan Video ([architecture.md](architecture.md) sections 5 and 11). The session creates one `Encoder` per eye on a shared `Device`, which wraps Monado's instance, device and queues (`Device::from_raw`) and takes the caller's lock around every queue submission. `RawDevice` lists the encode queues, and `Encoder::new` takes the index of the queue to run on, so each eye can have its own where the hardware has several. `from_raw` also takes the `apiVersion` the instance was created with and rejects anything below 1.3. `Device::new` creates a device of its own for tests and tools.
+`kestrel-encode` turns the compositor's RGB eye images into H.265 or AV1 with Vulkan Video ([architecture.md](architecture.md) sections 5 and 11). The session creates one `Encoder` per eye on a shared `Device`, which wraps Monado's instance, device and queues (`Device::from_raw`) and takes the caller's lock around every queue submission. `RawDevice` lists the encode queues, and `Encoder::new` takes the index of the queue to run on, so each eye can have its own where the hardware has several. `from_raw` also takes the `apiVersion` the instance was created with and rejects anything below 1.3. `Device::new` creates a device of its own for tests and tools.
 
 ## Pipeline
 
@@ -64,6 +64,18 @@ The shader maps each picture pixel's center back into the image and averages the
 - VPS, SPS and PPS come from `vkGetEncodedVideoSessionParametersKHR` and precede every IDR picture.
 - Filler data NAL units are removed from the output (see below).
 
+## AV1
+
+`Config::codec` selects H.265 or AV1. AV1 uses the Main profile at 8 or 10 bits, from the same NV12 or P010 pictures and conversion. It needs `VK_KHR_video_encode_av1` and its `videoEncodeAV1` feature on the device. `encodes_av1` says whether the GPU has both. `Device::new` enables them where it does, and a caller of `Device::from_raw` enables them and sets `RawDevice::av1`. `Limits::av1` and `Limits::av1_ten_bit` say whether the encoder takes each bit depth.
+
+- Each frame is a temporal unit: a temporal delimiter OBU, the sequence header OBU from `vkGetEncodedVideoSessionParametersKHR` before a key frame, and the frame OBU the driver writes. Every OBU carries its size field. Padding OBUs are dropped.
+- The level is the lowest high tier level from 5.0 up that allows the frame size, frame rate and peak bitrate (AV1 specification, annex A.3), up to the driver's highest, chosen as for H.265.
+- AV1 cannot crop, so the encoder takes only pictures whose sides are multiples of its alignment: the coded picture alignment and the picture granularities, 8x2 on RADV. `Encoder::new` returns `Unsupported` for other sizes. `Limits::picture_multiple` gives the multiple, and the session rounds its sizes down to it ([session.md](session.md#eye-size)).
+- Every frame refreshes all eight reference slots. An inter frame predicts from `LAST_FRAME` in slot 0 and takes its entropy coding state from that frame. A decoder that skipped the frames between a recovery frame and its reference therefore still holds the reference in every slot, so recovery works as for H.265. The stream has no order hints, so a recovery frame may reference any frame the encoder holds, without H.265's 128-frame limit.
+- The sequence header turns every optional coding tool off, as AMD's own encoder does (`radeon_bs_av1_seq` in Mesa's `radeon_bitstream.c`). CDEF is off too, as in ffmpeg's `av1_vulkan`: RADV passes the frame's CDEF strengths to the hardware instead of choosing them. Without order hints, frames cannot use compound prediction, skip mode or motion field projection, and the encoder predicts from one reference only. RADV turns loop restoration off itself.
+- BT.709 primaries and matrix, the sRGB transfer function and full range, as for H.265. AV1 cannot signal chroma at the centre of each 2x2 block, so the chroma sample position is left unknown.
+- Rate control, the quality level, `set_bitrate` and `set_frame_rate` work as for H.265.
+
 ## RADV
 
 Measured on an RX 9070 XT with Mesa 26.3.1:
@@ -71,6 +83,7 @@ Measured on an RX 9070 XT with Mesa 26.3.1:
 - The input picture granularity is 64x16, so a 1832x1920 eye is coded as 1856x1920 and 2160x2160 as 2176x2160. The SPS conformance window crops the padding, which the shader fills by repeating the edge pixels.
 - 64x64 CTBs only, transform blocks 4 to 32, level 6.1 at most, maximum bitrate 1 Gbit/s, one active reference picture, one encode queue. Both eyes share that queue.
 - CBR pads every picture to the bitrate with filler data NAL units: `radv_video_enc.c` sets `enabled_filler_data` for all pictures. In the 1832x1920 test at 50 Mbit/s the stream was exactly 50.0 Mbit/s, and 89% of it was filler. The encoder drops filler, so the configured bitrate is an upper bound and frames are as small as the content allows.
+- AV1 on the same GPU: Main at 8 and 10 bits up to level 6.1, 9 DPB slots, `LAST_FRAME` as the only single reference, a coded picture alignment of 8x2, 64x64 superblocks and up to two tile columns. RADV writes the frame header from the picture info (`radv_enc_av1_obu_instruction`) and chooses the tiles when `pTileInfo` is null. The validation layers require `pSegmentation` to be null.
 - `VkQueueFamilyQueryResultStatusPropertiesKHR::queryResultStatusSupport` is reported as 64 rather than `VK_TRUE`, so the encoder tests it for nonzero.
 - `maxDpbSlots` is 17, and `maxActiveReferencePictures` and `maxPPictureL0ReferenceCount` are 1 (`vulkaninfo --show-video-props`). RADV takes the reference picture from the DPB slot in `RefPicList0[0]` (`radv_enc_params_hevc` in Mesa's `src/amd/vulkan/radv_video_enc.c`, tag `mesa-26.3.1`) and writes the slice header's short-term reference picture set from the application's `pShortTermRefPicSet` (`radv_enc_hevc_st_ref_pic_set`). The application therefore chooses which held picture a frame references, with short-term references only.
 - `VK_KHR_video_encode_intra_refresh` is exposed with block, block-row and block-column modes, cycles of up to 256 frames and one active reference picture. For each frame RADV passes the firmware only the offset and size of the refresh region (`radv_enc_intra_refresh`). It does not read `VkVideoReferenceIntraRefreshInfoKHR`, which tells the implementation which regions of a reference picture are not refreshed yet, and Mesa's source does not show whether the VCN firmware keeps motion vectors in refreshed regions from pointing into unrefreshed ones.
@@ -100,19 +113,31 @@ The test content needs far less than 50 Mbit/s. At a 2 Mbit/s target the 1832x19
 
 `keeps_the_quality_level_and_vbr_through_a_bitrate_change` encodes 270 frames of noise over moving bars at 1832x1920, which no streaming bitrate holds, three times: at the default settings, at quality level 3, and with VBR at a peak of 200% and a buffer of 2 frames. Each lowers the bitrate from 50 to 10 Mbit/s at frame 90 and raises it at frame 180. Leaving out the first 10 frames after lowering it, the GPU encode took 13.83 ms per frame at level 3 against 1.42 ms at level 0, and the largest VBR frame was 361,109 bytes against 14,904 bytes with CBR. ffmpeg decoded both streams without error. With the rate control command setting level 0, level 3 took 1.42 ms after the change, and with it setting CBR, the largest VBR frame was 14,642 bytes; the test failed both times.
 
+In AV1, from the same tests:
+
+| | 1832x1920, 50 Mbit/s | 2160x2160, 60 Mbit/s, level 1 | 2160x2160 10-bit, 50 Mbit/s |
+|---|---|---|---|
+| GPU encode, mean | 1.48 ms | 2.28 ms | 1.92 ms |
+| Bitrate, padding removed | 15.9 Mbit/s | 19.7 Mbit/s | 10.2 Mbit/s |
+| PSNR, mean of all frames (lowest frame) | 55.0 dB (44.0 dB) | 55.1 dB (44.2 dB) | 54.7 dB (44.2 dB) |
+
+`recovers_from_an_older_frame_in_av1` repeats the recovery test in AV1. libdav1d decodes the stream without frames 18 and 19 at a mean PSNR of 53.0 dB, 43.7 dB for the lowest frame.
+
+On the same 1832x1920 content, AV1 rate control fell short where the content needs far more than the bitrate. At a 2 Mbit/s target the stream ran at 2.86 Mbit/s with a mean PSNR of 27.3 dB, where H.265 held 1.98 Mbit/s at 35.5 dB. At 4 Mbit/s AV1 ran at 4.1 Mbit/s for 28.7 dB, and H.265 at 3.6 Mbit/s for 40.7 dB. At 10 Mbit/s, which the content needs less than, AV1 used 3.4 Mbit/s for 46.9 dB and H.265 4.0 Mbit/s for 45.8 dB. With every frame a key frame, AV1 reached 35.4 dB at 22.7 Mbit/s and H.265 33.6 dB at 22.2 Mbit/s, so the low-bitrate loss is in inter frames. In each of these runs U had the lowest PSNR of the three planes, in both codecs. `holds_a_constrained_bitrate` therefore has no AV1 counterpart.
+
 The conversion reads an image that was uploaded just before, so it is probably served from the GPU's cache; a compositor output written just before encoding should behave the same.
 
 ## Tests
 
-The GPU tests in `crates/kestrel-encode/tests/encode.rs` are ignored by default, as they need a GPU with H.265 encode and the ffmpeg CLI. Run them in the dev shell:
+The GPU tests in `crates/kestrel-encode/tests/encode.rs` are ignored by default, as they need a GPU with H.265 and AV1 encode and the ffmpeg CLI. Run them in the dev shell:
 
 ```sh
 nix develop --command cargo nextest run -p kestrel-encode --run-ignored only --no-capture --test-threads 1
 ```
 
-`keeps_the_foveated_band_at_full_resolution` encodes a 2160x2160 eye at 1404x1404 with the band reaching 0.1 of the eye to each side of the center, and compares the band's 432x432 pixels in the decoded stream with the same pixels of the source: 51.7 dB mean PSNR, against the 40 dB threshold of the unwarped tests. `encodes_on_a_device_from_raw_handles` runs one through `Device::from_raw` with a counting `QueueLock` and checks that every submission took it. `encodes_both_eyes_at_once` encodes two streams on separate threads on one device. `rejects_what_the_device_cannot_use` covers a 1.0 instance version, an oversized picture and a missing encode queue. `encodes_steam_frame_eye_at_the_session_defaults` encodes a 2160x2160 eye at the session's defaults for 90 Hz: 60 Mbit/s, CBR with a 2-frame buffer and quality level 1. `the_limits_say_which_sizes_an_encoder_takes` checks that `Limits::ten_bit` reports Main 10, and creates an encoder at those settings for 144 Hz, at 96 Mbit/s and at 200 Mbit/s, the most the daemon's `bitrate` setting takes. `encodes_steam_frame_eye_in_main_10` and `keeps_the_foveated_band_in_main_10` repeat two of the tests in Main 10, compared at 10 bits with a 10-bit reference: 53.9 dB mean PSNR on the whole eye and 53.6 dB in the band. ffprobe must report the `Main 10` profile. CI has no GPU, so these run by hand.
+`keeps_the_foveated_band_at_full_resolution` encodes a 2160x2160 eye at 1404x1404 with the band reaching 0.1 of the eye to each side of the center, and compares the band's 432x432 pixels in the decoded stream with the same pixels of the source: 51.7 dB mean PSNR, against the 40 dB threshold of the unwarped tests. `encodes_on_a_device_from_raw_handles` runs one through `Device::from_raw` with a counting `QueueLock` and checks that every submission took it. `encodes_both_eyes_at_once` encodes two streams on separate threads on one device. `rejects_what_the_device_cannot_use` covers a 1.0 instance version, an oversized picture and a missing encode queue. `encodes_steam_frame_eye_at_the_session_defaults` encodes a 2160x2160 eye at the session's defaults for 90 Hz: 60 Mbit/s, CBR with a 2-frame buffer and quality level 1. `the_limits_say_which_sizes_an_encoder_takes` checks that `Limits::ten_bit` reports Main 10, and creates an encoder at those settings for 144 Hz, at 96 Mbit/s and at 200 Mbit/s, the most the daemon's `bitrate` setting takes. `encodes_steam_frame_eye_in_main_10` and `keeps_the_foveated_band_in_main_10` repeat two of the tests in Main 10, compared at 10 bits with a 10-bit reference: 53.9 dB mean PSNR on the whole eye and 53.6 dB in the band. ffprobe must report the `Main 10` profile. `encodes_quest2_eye_in_av1`, `encodes_steam_frame_eye_in_av1_at_the_session_defaults` and `encodes_steam_frame_eye_in_av1_ten_bit` encode in AV1, and ffmpeg decodes them with libdav1d. `av1_takes_only_aligned_pictures` checks that an AV1 encoder takes 2160 pixels across and refuses 2164. `the_limits_say_which_sizes_an_encoder_takes` also checks that `Limits` reports AV1 at both bit depths. CI has no GPU, so these run by hand.
 
-Each encoding test encodes moving content, checks the frame types and Annex B framing, decodes the stream with `ffmpeg` and `ffprobe` (frame count, size, profile, colour range), and compares every decoded frame with a CPU BT.709 conversion of the source using ffmpeg's `psnr` filter. Replacing the shader's BT.709 luma weights with BT.601 ones drops the mean PSNR to 29.5 dB, and limited range luma drops it to 34.0 dB; both fail the 40 dB threshold. The Vulkan validation layers (1.4.363) report no errors on these tests. Without the quality level in the session parameters, they report `VUID-vkCmdEncodeVideoKHR-None-08318` for the frames encoded at level 3.
+Each encoding test encodes moving content, checks the frame types and the Annex B or OBU framing, decodes the stream with `ffmpeg` and `ffprobe` (frame count, size, profile, colour range), and compares every decoded frame with a CPU BT.709 conversion of the source using ffmpeg's `psnr` filter. Replacing the shader's BT.709 luma weights with BT.601 ones drops the mean PSNR to 29.5 dB, and limited range luma drops it to 34.0 dB; both fail the 40 dB threshold. The Vulkan validation layers (1.4.363) report no errors on these tests, the AV1 ones included. Without the quality level in the session parameters, they report `VUID-vkCmdEncodeVideoKHR-None-08318` for the frames encoded at level 3.
 
 ## Picture quality
 

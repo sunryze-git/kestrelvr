@@ -6,6 +6,8 @@ use std::ptr;
 use ash::vk::{self, native};
 
 use crate::caps::BitDepth;
+use crate::encoder::FrameType;
+use crate::zeroed::{Zeroed, impl_zeroed};
 
 /// Marks an unused entry in a reference picture list.
 const NO_REFERENCE_PICTURE: u8 = 0xFF;
@@ -15,23 +17,6 @@ pub(crate) const MIN_CB_LOG2: u32 = 3;
 
 /// POC LSBs in slice headers: they wrap every 256 pictures.
 pub(crate) const POC_LSB_BITS: u8 = 8;
-
-/// Vulkan Video std structures, which have no `Default` in ash.
-trait Zeroed {
-    fn zeroed() -> Self;
-}
-
-macro_rules! impl_zeroed {
-    ($($ty:ty),* $(,)?) => {
-        $(impl Zeroed for $ty {
-            fn zeroed() -> Self {
-                // SAFETY: a C struct of integers, bitfields, arrays and raw pointers, for which
-                // all-zero bytes are a valid value.
-                unsafe { std::mem::zeroed() }
-            }
-        })*
-    };
-}
 
 impl_zeroed!(
     native::StdVideoH265ProfileTierLevel,
@@ -47,21 +32,10 @@ impl_zeroed!(
     native::StdVideoEncodeH265ReferenceInfo,
 );
 
-/// Picture type of an encoded frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FrameType {
-    /// Instantaneous decoder refresh: decodable on its own, preceded by VPS, SPS and PPS.
-    Idr,
-    /// Predicted from one earlier frame.
-    P,
-}
-
-impl FrameType {
-    fn picture_type(self) -> native::StdVideoH265PictureType {
-        match self {
-            Self::Idr => native::StdVideoH265PictureType_STD_VIDEO_H265_PICTURE_TYPE_IDR,
-            Self::P => native::StdVideoH265PictureType_STD_VIDEO_H265_PICTURE_TYPE_P,
-        }
+fn picture_type(frame_type: FrameType) -> native::StdVideoH265PictureType {
+    match frame_type {
+        FrameType::Idr => native::StdVideoH265PictureType_STD_VIDEO_H265_PICTURE_TYPE_IDR,
+        FrameType::P => native::StdVideoH265PictureType_STD_VIDEO_H265_PICTURE_TYPE_P,
     }
 }
 
@@ -324,7 +298,7 @@ impl Picture {
             info.flags.set_IrapPicFlag(1);
             info.flags.set_no_output_of_prior_pics_flag(1);
         }
-        info.pic_type = frame_type.picture_type();
+        info.pic_type = picture_type(frame_type);
         info.PicOrderCntVal = poc;
 
         Self {
@@ -339,7 +313,7 @@ impl Picture {
     /// Points the picture info at the reference structures. Call after the value has reached
     /// its final place.
     pub(crate) fn link(&mut self) {
-        if self.info.pic_type == FrameType::P.picture_type() {
+        if self.info.pic_type == picture_type(FrameType::P) {
             self.info.pRefLists = &raw const self.reference_lists;
             self.info.pShortTermRefPicSet = &raw const self.short_term_rps;
         } else {
@@ -396,7 +370,7 @@ pub(crate) fn reference_info(
     poc: i32,
 ) -> native::StdVideoEncodeH265ReferenceInfo {
     let mut reference = native::StdVideoEncodeH265ReferenceInfo::zeroed();
-    reference.pic_type = frame_type.picture_type();
+    reference.pic_type = picture_type(frame_type);
     reference.PicOrderCntVal = poc;
     reference
 }
