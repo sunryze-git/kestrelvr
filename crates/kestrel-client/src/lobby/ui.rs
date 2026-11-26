@@ -22,10 +22,11 @@ pub const PANEL_WIDTH_M: f32 = 1.0;
 pub const PANEL_DISTANCE_M: f32 = 1.2;
 
 /// How far below the head's height the panel sits while the foveation
-/// calibration shows the band, in radians. Its top edge then stays below
-/// the default band, which reaches about 20 degrees below the center of
+/// calibration shows the band, in radians. Its top edge, about 26.6
+/// degrees down, then stays below the largest band Light foveated encoding
+/// allows, 40% of the view, which reaches 25.5 degrees below the center of
 /// Monado's 100-degree views (`server/monado/hmd.cpp`).
-const CALIBRATION_PITCH: f32 = 0.61;
+const CALIBRATION_PITCH: f32 = 0.72;
 
 /// Where the panel stands before the head is tracked: 1.5 m up and
 /// [`PANEL_DISTANCE_M`] ahead in the reference space.
