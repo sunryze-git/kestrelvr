@@ -174,7 +174,10 @@ fn foveation_text(settings: &HashMap<String, String>) -> Option<String> {
     let band = value(stream_settings::FOVEA)
         .and_then(|fovea| fovea.parse::<f64>().ok())
         .map_or_else(String::new, |fovea| {
-            format!(", full detail over {} of its width", round(2.0 * fovea))
+            format!(
+                ", full detail over {} of its width and height",
+                round(2.0 * fovea)
+            )
         });
     Some(format!("{center}, {share} of each eye{band}"))
 }
@@ -550,7 +553,7 @@ mod tests {
              Bitrate:   adaptive, 10 to 60 Mbit/s per eye\n\
              Pacing:    0.25 of the frame interval\n\
              Parity:    0.1 to 0.3 per data shard\n\
-             Foveation: eye-tracked, 0.7 of each eye, full detail over 0.3 of its width\n\
+             Foveation: eye-tracked, 0.7 of each eye, full detail over 0.3 of its width and height\n\
              Video:     90.0 fps per eye, 41.2 Mbit/s\n\
              Network:   43.0 Mbit/s received, 0.50% loss, parity 0.10, rate lowered once\n\
              Recovery:  3 requests, 1 recovery frame, 2 keyframes\n\
@@ -597,7 +600,7 @@ mod tests {
         );
         assert_eq!(
             foveation_text(&fixed).unwrap(),
-            "fixed center, 0.8 of each eye, full detail over 0.4 of its width"
+            "fixed center, 0.8 of each eye, full detail over 0.4 of its width and height"
         );
     }
 
