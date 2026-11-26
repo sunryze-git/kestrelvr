@@ -173,6 +173,12 @@ impl XrSink {
         self.should_render
     }
 
+    /// Tints the full-resolution band of each foveated frame shown from now
+    /// on, with a dot at its center, or stops.
+    pub fn show_foveation_band(&mut self, on: bool) {
+        self.renderer.show_band(on);
+    }
+
     /// Copies both swapchain images back after the next frame that is
     /// submitted with a projection layer. Does nothing unless the headset
     /// was created with [`HeadsetOptions::capture`](super::HeadsetOptions).

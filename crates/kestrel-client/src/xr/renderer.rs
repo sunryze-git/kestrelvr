@@ -60,7 +60,8 @@ pub(crate) struct Picture<'a> {
     pub foveation: Option<Foveation>,
 }
 
-/// Bytes of `eye.frag`'s push constants: the warp and whether to apply it.
+/// Bytes of `eye.frag`'s push constants: the warp, and whether to apply it
+/// and show its band.
 const PUSH_CONSTANTS_SIZE: u32 = 52;
 
 pub(crate) struct Renderer {
@@ -83,6 +84,8 @@ pub(crate) struct Renderer {
     texture_bound: [bool; 2],
     /// `None` where the GPU cannot import dmabufs.
     imports: Option<Imports>,
+    /// Tint each warped picture's full-resolution band and mark its center.
+    show_band: bool,
 }
 
 /// Where an eye's picture is sampled from in a draw.
@@ -135,6 +138,7 @@ impl Renderer {
             textures: [None, None],
             texture_bound: [false; 2],
             imports: None,
+            show_band: false,
         };
         // On failure, dropping `renderer` destroys what was created.
         renderer.create(gpu)?;
@@ -304,6 +308,12 @@ impl Renderer {
         Ok(pipelines
             .map_err(|(_, result)| result)
             .call("vkCreateGraphicsPipelines")?[0])
+    }
+
+    /// Tints the full-resolution band of each warped picture drawn from now
+    /// on, with a dot at its center, or stops.
+    pub fn show_band(&mut self, on: bool) {
+        self.show_band = on;
     }
 
     /// Draws each eye's picture into its target, or clears the target to
@@ -573,7 +583,7 @@ impl Renderer {
                     self.pipeline_layout,
                     vk::ShaderStageFlags::FRAGMENT,
                     0,
-                    &push_constants(warp),
+                    &push_constants(warp, self.show_band),
                 );
                 device.cmd_bind_pipeline(
                     command_buffer,
@@ -807,12 +817,21 @@ impl Texture {
     }
 }
 
-/// `eye.frag`'s push constants for a picture encoded through `warp`.
-fn push_constants(warp: Option<Foveation>) -> [u8; PUSH_CONSTANTS_SIZE as usize] {
+/// `eye.frag`'s push constants for a picture encoded through `warp`, with
+/// its band shown if `show_band` is set. A picture without a warp has no
+/// band.
+fn push_constants(warp: Option<Foveation>, show_band: bool) -> [u8; PUSH_CONSTANTS_SIZE as usize] {
+    const WARPED: u32 = 1;
+    const SHOW_BAND: u32 = 2;
     let mut bytes = [0; PUSH_CONSTANTS_SIZE as usize];
     bytes[..ShaderWarp::SIZE]
         .copy_from_slice(&warp.unwrap_or(Foveation::IDENTITY).shader_warp().to_bytes());
-    bytes[ShaderWarp::SIZE..].copy_from_slice(&u32::from(warp.is_some()).to_ne_bytes());
+    let flags = match (warp, show_band) {
+        (None, _) => 0,
+        (Some(_), false) => WARPED,
+        (Some(_), true) => WARPED | SHOW_BAND,
+    };
+    bytes[ShaderWarp::SIZE..].copy_from_slice(&flags.to_ne_bytes());
     bytes
 }
 
@@ -1321,6 +1340,79 @@ pub(crate) mod tests {
         assert!((edge_x - meet_x).abs() < 3.0 / 256.0, "{edge_x} {meet_x}");
         assert!((edge_y - meet_y).abs() < 3.0 / 256.0, "{edge_y} {meet_y}");
         assert!((meet_x - 0.5).abs() > 0.08 && (meet_y - 0.5).abs() > 0.04);
+        for target in test_targets {
+            target.destroy(&gpu.device);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU with Vulkan 1.3"]
+    fn tints_the_band_and_marks_its_center() {
+        let axis = |center| kestrel_foveation::Axis {
+            center,
+            scale: 0.5,
+            fovea: 0.1,
+        };
+        let foveation = Foveation {
+            x: axis(0.4),
+            y: axis(0.6),
+        };
+        let gpu = Gpu::standalone().expect("a Vulkan 1.3 GPU");
+        let format = vk::Format::R8G8B8A8_SRGB;
+        let mut renderer = Renderer::new(&gpu, format).expect("renderer");
+        let extent = vk::Extent2D {
+            width: 256,
+            height: 256,
+        };
+        let test_targets = [0, 1].map(|_| TestTarget::new(&renderer, format, extent));
+        let frame = quadrant_frame(128, 128);
+        let draw = |renderer: &mut Renderer, show: bool| {
+            renderer.show_band(show);
+            let [left, _] = renderer
+                .draw(
+                    [
+                        Some(Picture {
+                            frame: &frame,
+                            is_new: true,
+                            foveation: Some(foveation),
+                        }),
+                        None,
+                    ],
+                    test_targets.each_ref().map(TestTarget::target),
+                    true,
+                )
+                .expect("draw")
+                .expect("read back");
+            left
+        };
+        let plain = draw(&mut renderer, false);
+        let shown = draw(&mut renderer, true);
+        let rgb = |image: &EyeImage, x: u32, y: u32| {
+            let at = 3 * (y * image.width + x) as usize;
+            [image.rgb[at], image.rgb[at + 1], image.rgb[at + 2]]
+        };
+        // The band spans 0.3 to 0.5 across and 0.5 to 0.7 down: 77 to 128
+        // and 128 to 179 pixels. Its center is at 102, 154.
+        assert_eq!(rgb(&shown, 102, 154), [255; 3], "the dot");
+        assert_eq!(rgb(&shown, 102, 162), [0; 3], "the dot's ring");
+        for (x, y) in [(80, 133), (122, 175), (90, 170)] {
+            let [red, green, blue] = rgb(&plain, x, y);
+            let [tinted_red, tinted_green, tinted_blue] = rgb(&shown, x, y);
+            assert!(
+                tinted_red < red || tinted_green > green || tinted_blue < blue,
+                "({x}, {y}) is not tinted"
+            );
+        }
+        for (x, y) in [
+            (70, 154),
+            (135, 154),
+            (102, 120),
+            (102, 186),
+            (10, 10),
+            (250, 250),
+        ] {
+            assert_eq!(rgb(&shown, x, y), rgb(&plain, x, y), "({x}, {y}) changed");
+        }
         for target in test_targets {
             target.destroy(&gpu.device);
         }
