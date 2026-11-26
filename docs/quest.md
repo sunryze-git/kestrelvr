@@ -39,7 +39,7 @@ nix develop .#android --command cargo ndk -t arm64-v8a -P 32 check \
   -p kestrel-proto -p kestrel-transport -p kestrel-fec -p kestrel-decode -p kestrel-audio
 ```
 
-**OpenXR loader.** The APK ships the Khronos OpenXR loader for Android. It is `libopenxr_loader.so` from `org.khronos.openxr:openxr_loader_for_android` 1.1.65 on Maven Central. It links only Android system libraries, so the APK needs no `libc++_shared.so`. The client keeps the `openxr` crate's `loaded` feature. The APK build fetches the loader by hash. The `android` shell does not include it.
+**OpenXR loader.** The APK ships the Khronos OpenXR loader for Android. It is `libopenxr_loader.so` from `org.khronos.openxr:openxr_loader_for_android` 1.1.65 on Maven Central. It links only Android system libraries, so the APK needs no `libc++_shared.so`. The client keeps the `openxr` crate's `loaded` feature. The APK build fetches the loader by hash. The `android` shell does not include it. If the loader fails to load, the error names `libopenxr_loader.so` and says to reinstall the app.
 
 **adb.** The `adb` in the shell's SDK talks to the headset over USB. The Quest 3's ADB interface is class ff/42/01, which systemd's `uaccess` rule covers, so NixOS needs no udev rule. Developer mode is turned on in the Meta Horizon phone app, which needs an account in a verified developer organization ([Meta](https://developers.meta.com/horizon/documentation/android-apps/enable-developer-mode)).
 
@@ -71,9 +71,10 @@ These entries come from WiVRn's manifest and Meta's documentation. The probe APK
   - Neither the low-latency component nor the key changed decode latency, which stays about 4 ms at 1680x1760.
   - The client leaves out `operating-rate` and `priority`, which added about 1.4 ms.
 - **YCbCr range.** For the decoded buffers, `vkGetAndroidHardwareBufferPropertiesANDROID` suggests BT.709 narrow range, which matched the limited-range test clips. The KestrelVR encoder writes full range ([encode.md](encode.md)), so the client sets BT.709 full range itself.
+- **Fonts.** The APK ships the DejaVu fonts as assets, and the client passes their bytes to `lobby::Fonts::from_bytes`.
 - **Config directory.** Keys and `stream-settings.json` live in the app's internal data directory.
 - **`android-activity`.** The workspace uses 0.6.1, which `winit` already brings in. ALVR pins `=0.6.0` because 0.6.1 froze with one of its dependencies ([research.md](research.md#rust-tooling)). If the Quest client freezes, pinning `=0.6.0` is compatible with `winit`'s requirement of 0.6.0.
-- **Event polling.** The NativeActivity glue in `android-activity` holds the activity's lifecycle callbacks until `android_main` polls for events (`set_activity_state` in `native_activity/glue.rs`), so the frame loop polls them each frame.
+- **Event polling.** The NativeActivity glue in `android-activity` holds the activity's lifecycle callbacks until `android_main` polls for events (`set_activity_state` in `native_activity/glue.rs`), so the frame loop polls them each frame. While the session is not running, the client polls them through `XrSink::wait_frame_with` in place of the sink's 50 ms sleep.
 
 ## Order of work
 
