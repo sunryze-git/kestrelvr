@@ -721,9 +721,13 @@ impl<D: Device> Machine<D> {
         }
         let names: Vec<String> = offered.iter().map(|fourcc| fourcc_name(*fourcc)).collect();
         Err(DecodeError::Backend(if self.codec == Codec::H265Main10 {
+            let refusal = if offered.contains(&PIX_FMT_P010) {
+                "did not switch to P010"
+            } else {
+                "offers no P010 output"
+            };
             format!(
-                "the V4L2 decoder gives {} pictures for H.265 Main 10 and did not switch to \
-                 P010 (it offers {})",
+                "the V4L2 decoder gives {} pictures for H.265 Main 10 and {refusal} (it offers {})",
                 fourcc_name(proposed.fourcc),
                 names.join(", ")
             )
@@ -783,8 +787,6 @@ impl<D: Device> Machine<D> {
     }
 }
 
-/// `kestrel-client` tells dmabufs apart by inode, which a kernel that gives
-/// them all one inode would make every frame look like the first.
 /// A pixel format's four characters, such as `NV12`.
 fn fourcc_name(fourcc: u32) -> String {
     String::from_utf8_lossy(&fourcc.to_le_bytes()).into_owned()
