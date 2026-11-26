@@ -15,6 +15,9 @@
 //! width or height from its left or top edge, in both images. protocol.md section 5.3 carries
 //! the parameters with each frame.
 
+/// How far [`Axis::aligned`] moves the center to align the band, as a share of the eye image.
+pub const MAX_ALIGNMENT_SHIFT: f32 = 0.01;
+
 /// One eye's warp.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Foveation {
@@ -83,10 +86,11 @@ impl Axis {
         fovea: 0.0,
     };
 
-    /// The axis of an eye image `source` pixels long encoded into `encoded` pixels, with the
-    /// center moved to the nearest position where the band's pixels map one to one onto
-    /// encoded pixels, so that the band is not resampled. `center` is held within 0.25 and
-    /// 0.75.
+    /// The axis of an eye image `source` pixels long encoded into `encoded` pixels. `center`
+    /// is held within 0.25 and 0.75, then moved to the nearest position where the band's
+    /// pixels map one to one onto encoded pixels, so that the band is not resampled. Sizes
+    /// whose pixel grids meet too rarely to find that position within
+    /// [`MAX_ALIGNMENT_SHIFT`] keep the held center.
     #[must_use]
     pub fn aligned(source: u32, encoded: u32, center: f32, fovea: f32) -> Self {
         // Both images have a pixel edge at multiples of 1 / gcd.
@@ -94,8 +98,14 @@ impl Axis {
         let grid = gcd(source, encoded).max(1) as f32;
         #[expect(clippy::cast_precision_loss, reason = "image sizes are far below 2^24")]
         let scale = encoded.min(source) as f32 / source.max(1) as f32;
+        let center = center.clamp(0.25, 0.75);
+        let snapped = (center * grid).round() / grid;
         Self {
-            center: (center.clamp(0.25, 0.75) * grid).round() / grid,
+            center: if (snapped - center).abs() <= MAX_ALIGNMENT_SHIFT {
+                snapped
+            } else {
+                center
+            },
             scale,
             fovea: fovea.clamp(0.0, 0.5),
         }
@@ -352,6 +362,16 @@ mod tests {
             assert!((pair[1] - pair[0] - 1.0).abs() < 2e-3, "{pair:?}");
             assert!((pair[0].fract() - 0.5).abs() < 2e-3, "{pair:?}");
         }
+    }
+
+    #[test]
+    fn sizes_with_a_coarse_shared_grid_keep_the_center() {
+        // gcd(1832, 1466) = 2 puts the nearest aligned position at 1.0.
+        let axis = Axis::aligned(1832, 1466, 0.9, 0.15);
+        assert_eq!(axis.center, 0.75);
+        assert!(axis.is_valid());
+        // gcd(2064, 1444) = 4 puts it at 0.5.
+        assert_eq!(Axis::aligned(2064, 1444, 0.58, 0.15).center, 0.58);
     }
 
     #[test]
