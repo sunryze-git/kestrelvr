@@ -89,7 +89,7 @@ The file is a JSON object whose keys all may be left out: `codec` (`h264`, `h265
 
 The lobby keeps the stream settings in `stream-settings.json` and its own choices, such as Passthrough, the microphone and the audio buffer, in `lobby.json`. A connection from the lobby offers the microphone when the lobby's Microphone setting or `--microphone` is on, and plays audio `audio-buffer-ms` behind the stream; `--no-audio`, `--audio-output`, `--microphone-input`, `--udp-port`, `--advertise-udp-port` and `--mdns-interface` apply as with a server. It gives up on a PC that does not answer for 15 s.
 
-The panel needs DejaVu Sans, DejaVu Sans Bold and DejaVu Sans Mono (`DejaVuSans.ttf`, `DejaVuSans-Bold.ttf` and `DejaVuSansMono.ttf`), read from `/usr/share/fonts/truetype/dejavu`, where Steam Linux Runtime 4 ships them, or from the directory in `KESTREL_FONT_DIR`.
+The panel needs Adwaita Sans and Adwaita Mono (`AdwaitaSans-Regular.ttf` and `AdwaitaMono-Regular.ttf`) from `/run/host/fonts/Adwaita`, or else DejaVu Sans, DejaVu Sans Bold and DejaVu Sans Mono from `/usr/share/fonts/truetype/dejavu`, or either set from the directory in `KESTREL_FONT_DIR` ([lobby.md](lobby.md)).
 
 ## Display rate
 

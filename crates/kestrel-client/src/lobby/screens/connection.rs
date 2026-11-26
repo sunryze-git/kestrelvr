@@ -347,7 +347,7 @@ fn checked(parts: &[(&str, bool)]) -> LayoutJob {
 /// The space between inline code and its chip's edges.
 const CODE_PADDING: f32 = 10.0;
 
-/// Inline code: `DejaVu` Sans Mono at 92% of the text around it.
+/// Inline code: the monospace face at 92% of the text around it.
 fn code_font() -> FontId {
     font(27.6, Weight::Mono)
 }

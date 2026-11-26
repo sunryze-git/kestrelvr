@@ -43,9 +43,9 @@ pub const SCROLLBAR: Color32 = Color32::from_rgb(0x6a, 0x70, 0x76);
 pub const MARK: Color32 = Color32::from_rgb(0x05, 0x96, 0x69);
 const HOVER_OUTLINE: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 191);
 
-/// CSS `line-height: normal` for `DejaVu` Sans: its ascent and descent over
-/// its em.
-pub const NORMAL_LINE: f32 = 1.164;
+/// CSS `line-height: normal` for Adwaita Sans: its ascent and descent over
+/// its em. `DejaVu` Sans, the fallback, has 1.164.
+pub const NORMAL_LINE: f32 = 1.210;
 
 /// Controls a ray can hit are at least this tall: 73 mm, 3.2 degrees, on
 /// the panel 1.3 m wide at 1.3 m.
