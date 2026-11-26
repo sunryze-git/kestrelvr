@@ -26,7 +26,7 @@ mod store;
 pub mod pipewire;
 
 pub use packetizer::{Packet, Packetizer};
-pub use playout::{Playout, PlayoutMark, PlayoutStats};
+pub use playout::{Playout, PlayoutMark, PlayoutStats, pull_from};
 pub use queue::{Quantum, QuantumReceiver, QuantumSender, quantum_queue};
 
 /// Sample rate of the stream and of both ends' audio.

@@ -11,7 +11,7 @@
 use std::io::Cursor;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use pipewire as pw;
@@ -23,6 +23,7 @@ use pw::spa::pod::{Object, Pod, Value};
 use pw::spa::utils::{Direction, SpaTypes};
 use pw::stream::{Stream, StreamFlags, StreamRc, StreamState};
 
+pub use crate::pull_from;
 use crate::{CHANNELS, Error, Playout, SAMPLE_RATE};
 
 /// Node name of the session's sink, for `wpctl` and `pw-link`.
@@ -152,17 +153,6 @@ impl VirtualSource {
             Ok((stream, listener))
         })?;
         Ok(Self { _running: running })
-    }
-}
-
-/// A [`VirtualSource`] or [`Playback`] fill that pulls from `playout`. A
-/// cycle that finds the buffer locked plays silence instead of waiting; the
-/// network thread holds the lock only to store a packet.
-pub fn pull_from(playout: Arc<Mutex<Playout>>) -> impl FnMut(&mut [f32], u64) + Send + 'static {
-    move |samples, played_ns| match playout.try_lock() {
-        Ok(mut playout) => playout.pull(samples, played_ns),
-        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().pull(samples, played_ns),
-        Err(TryLockError::WouldBlock) => {}
     }
 }
 
