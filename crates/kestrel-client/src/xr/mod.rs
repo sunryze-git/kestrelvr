@@ -7,8 +7,15 @@
 //! frame for, so the runtime reprojects it to the latest head pose. Its
 //! [`XrPoses`] locates the head and controllers for the server.
 
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+mod external_format;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod foreign;
 mod gpu;
+#[cfg(target_os = "android")]
+mod hardware_buffer;
 mod headset;
+#[cfg(target_os = "linux")]
 mod import;
 mod input;
 mod memory;
