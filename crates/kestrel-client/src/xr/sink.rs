@@ -78,6 +78,9 @@ pub struct XrSink {
     running: bool,
     session_state: xr::SessionState,
     should_render: bool,
+    /// The display refresh rate the client asked for last, in Hz as the
+    /// runtime lists it.
+    requested_refresh_hz: Option<f32>,
     capture: Capture,
     counts: FrameCounts,
 }
@@ -130,6 +133,7 @@ impl XrSink {
             running: false,
             session_state: xr::SessionState::UNKNOWN,
             should_render: false,
+            requested_refresh_hz: None,
             capture: if parts.capture {
                 Capture::Idle
             } else {
@@ -225,6 +229,7 @@ impl XrSink {
     /// Handles pending runtime events and returns whether the session is
     /// running.
     fn poll_events(&mut self) -> Result<bool, Error> {
+        let mut check_refresh_rate = false;
         while let Some(event) = self
             .instance
             .poll_event(&mut self.events)
@@ -242,6 +247,7 @@ impl XrSink {
                                 .call("xrBeginSession")?;
                             self.running = true;
                         }
+                        xr::SessionState::FOCUSED => check_refresh_rate = true,
                         xr::SessionState::STOPPING => {
                             self.session.end().call("xrEndSession")?;
                             self.running = false;
@@ -253,13 +259,23 @@ impl XrSink {
                     }
                 }
                 xr::Event::InstanceLossPending(_) => return Err(Error::SessionEnded),
-                xr::Event::DisplayRefreshRateChangedFB(change) => tracing::info!(
-                    "the display refresh rate changed from {} to {} Hz",
-                    change.from_display_refresh_rate(),
-                    change.to_display_refresh_rate()
-                ),
+                xr::Event::DisplayRefreshRateChangedFB(change) => {
+                    let to = change.to_display_refresh_rate();
+                    tracing::info!(
+                        "the display refresh rate changed from {} to {to} Hz",
+                        change.from_display_refresh_rate(),
+                    );
+                    check_refresh_rate |= self
+                        .requested_refresh_hz
+                        .is_some_and(|requested| !same_rate_hz(requested, to));
+                }
                 _ => {}
             }
+        }
+        // The Quest 3's runtime switches the display to a rate of its own
+        // about 25 ms after the session becomes focused (docs/quest.md).
+        if check_refresh_rate {
+            self.restore_requested_refresh_rate();
         }
         Ok(self.running)
     }
@@ -417,6 +433,61 @@ fn view_is_valid(metadata: &FrameMetadata) -> bool {
 }
 
 impl XrSink {
+    /// Asks for `rate` unless the display runs at it already.
+    fn request_refresh_rate(&self, rate: f32) {
+        if self
+            .display_refresh_millihertz()
+            .is_some_and(|current| feedback::same_refresh_rate(current, to_millihertz(rate)))
+        {
+            return;
+        }
+        match self.session.request_display_refresh_rate(rate) {
+            Ok(()) => tracing::info!("display refresh rate set to {rate} Hz"),
+            Err(error) => {
+                tracing::warn!("cannot set the display refresh rate to {rate} Hz: {error}");
+            }
+        }
+    }
+
+    /// Asks again for the rate the client requested last, if the runtime
+    /// still offers it. SteamVR lists only the rate it displays at, so once
+    /// its own settings switch the display, the requested rate is no longer
+    /// offered and the client keeps SteamVR's.
+    fn restore_requested_refresh_rate(&mut self) {
+        let Some(rate) = self.requested_refresh_hz else {
+            return;
+        };
+        if !self
+            .refresh_rates()
+            .iter()
+            .any(|offered| same_rate_hz(*offered, rate))
+        {
+            tracing::info!("the runtime no longer offers {rate} Hz; keeping its rate");
+            self.requested_refresh_hz = None;
+            return;
+        }
+        self.request_refresh_rate(rate);
+    }
+
+    /// The rate for `Hello`, in millihertz: what `xrGetDisplayRefreshRateFB`
+    /// reports while the session is focused and the display runs at the
+    /// rate the client requested, or at any rate if it requested none.
+    /// `None` otherwise, since a rate read earlier can be one the runtime is
+    /// about to leave.
+    #[must_use]
+    pub fn settled_refresh_millihertz(&self) -> Option<u32> {
+        if self.session_state != xr::SessionState::FOCUSED {
+            return None;
+        }
+        let current = self.display_refresh_millihertz()?;
+        match self.requested_refresh_hz {
+            Some(requested) if !feedback::same_refresh_rate(current, to_millihertz(requested)) => {
+                None
+            }
+            _ => Some(current),
+        }
+    }
+
     /// The rates `XR_FB_display_refresh_rate` offers now, in Hz; empty
     /// without it. SteamVR lists only the rate it displays at, which
     /// changes when it switches the display to the client's own rate.
@@ -440,14 +511,26 @@ impl XrSink {
             .get_display_refresh_rate()
             .inspect_err(|error| tracing::warn!("xrGetDisplayRefreshRateFB failed: {error}"))
             .ok()?;
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "display refresh rates are small positive numbers"
-        )]
-        let millihertz = (hz * 1000.0).round() as u32;
+        let millihertz = to_millihertz(hz);
         (millihertz > 0).then_some(millihertz)
     }
+}
+
+/// A rate in Hz, as `XR_FB_display_refresh_rate` gives it, in millihertz.
+fn to_millihertz(hz: f32) -> u32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "display refresh rates are small positive numbers"
+    )]
+    let millihertz = (hz * 1000.0).round() as u32;
+    millihertz
+}
+
+/// Whether two rates in Hz are the same display mode, as
+/// [`feedback::same_refresh_rate`] decides for millihertz.
+fn same_rate_hz(a: f32, b: f32) -> bool {
+    feedback::same_refresh_rate(to_millihertz(a), to_millihertz(b))
 }
 
 impl FrameSink for XrSink {
@@ -458,26 +541,17 @@ impl FrameSink for XrSink {
         )]
         let wanted = millihertz as f32 / 1000.0;
         let offered = self.refresh_rates();
-        let Some(&rate) = offered.iter().find(|rate| (*rate - wanted).abs() < 0.5) else {
+        let Some(&rate) = offered.iter().find(|rate| same_rate_hz(**rate, wanted)) else {
             if !offered.is_empty() {
                 tracing::warn!(
                     "cannot switch the display to {wanted} Hz; the runtime offers {offered:?} Hz"
                 );
             }
+            self.requested_refresh_hz = None;
             return;
         };
-        if self
-            .display_refresh_millihertz()
-            .is_some_and(|current| feedback::same_refresh_rate(current, millihertz))
-        {
-            return;
-        }
-        match self.session.request_display_refresh_rate(rate) {
-            Ok(()) => tracing::info!("display refresh rate set to {rate} Hz"),
-            Err(error) => {
-                tracing::warn!("cannot set the display refresh rate to {rate} Hz: {error}");
-            }
-        }
+        self.requested_refresh_hz = Some(rate);
+        self.request_refresh_rate(rate);
     }
 
     /// The views `xrLocateViews` reports for now. The IPD is the distance
@@ -602,6 +676,14 @@ mod tests {
             flags: FrameFlags::empty(),
             reference: None,
         }
+    }
+
+    #[test]
+    fn rates_in_hz_match_the_display_mode_they_name() {
+        assert_eq!(to_millihertz(72.0), 72_000);
+        assert_eq!(to_millihertz(89.999_99), 90_000);
+        assert!(same_rate_hz(120.0, 119.88));
+        assert!(!same_rate_hz(72.0, 80.0));
     }
 
     #[test]
