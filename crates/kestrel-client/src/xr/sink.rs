@@ -193,6 +193,35 @@ impl XrSink {
         }
     }
 
+    /// [`wait_frame`](FrameSink::wait_frame) with `idle` in place of its
+    /// sleep: while the session is not running, the sink calls `idle` with
+    /// the interval to wait before it checks the runtime's events again.
+    /// A caller with its own event loop can poll it there, such as Android's
+    /// `NativeActivity` glue in `android-activity`, which holds the
+    /// activity's lifecycle callbacks until they are polled. An error from
+    /// `idle` ends the wait and is returned.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `idle` fails, an OpenXR call fails or the runtime ends the
+    /// session.
+    pub fn wait_frame_with(
+        &mut self,
+        mut idle: impl FnMut(Duration) -> Result<(), SinkError>,
+    ) -> Result<FrameTiming, SinkError> {
+        while !self.poll_events()? {
+            idle(IDLE_POLL_INTERVAL)?;
+        }
+        let state = self.waiter.wait().call("xrWaitFrame")?;
+        self.stream.begin().call("xrBeginFrame")?;
+        self.counts.waited += 1;
+        self.should_render = state.should_render;
+        Ok(FrameTiming {
+            predicted_display_time: state.predicted_display_time.as_nanos(),
+            predicted_display_period_ns: state.predicted_display_period.as_nanos(),
+        })
+    }
+
     /// Handles pending runtime events and returns whether the session is
     /// running.
     fn poll_events(&mut self) -> Result<bool, Error> {
@@ -452,16 +481,9 @@ impl FrameSink for XrSink {
     }
 
     fn wait_frame(&mut self) -> Result<FrameTiming, SinkError> {
-        while !self.poll_events()? {
-            thread::sleep(IDLE_POLL_INTERVAL);
-        }
-        let state = self.waiter.wait().call("xrWaitFrame")?;
-        self.stream.begin().call("xrBeginFrame")?;
-        self.counts.waited += 1;
-        self.should_render = state.should_render;
-        Ok(FrameTiming {
-            predicted_display_time: state.predicted_display_time.as_nanos(),
-            predicted_display_period_ns: state.predicted_display_period.as_nanos(),
+        self.wait_frame_with(|interval| {
+            thread::sleep(interval);
+            Ok(())
         })
     }
 
