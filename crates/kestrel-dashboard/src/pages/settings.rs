@@ -22,7 +22,12 @@ const NETWORK: [(&str, &str); 3] = [
 ];
 const STREAM: [(&str, &str); 1] = [("bitrate", "Bitrate per eye (Mbit/s)")];
 /// The foveation setting's values, with their titles.
-const FOVEATION: [(&str, &str); 3] = [("off", "Off"), ("light", "Light"), ("strong", "Strong")];
+const FOVEATION: [(&str, &str); 4] = [
+    ("off", "Off"),
+    ("light", "Light"),
+    ("medium", "Medium"),
+    ("strong", "Strong"),
+];
 /// The on and off settings, with their titles and subtitles.
 const PRIVACY: [(&str, &str, &str); 2] = [
     (

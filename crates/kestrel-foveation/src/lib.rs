@@ -275,17 +275,19 @@ impl ShaderWarp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Level {
     Light,
+    Medium,
     Strong,
 }
 
 impl Level {
-    pub const ALL: [Self; 2] = [Self::Light, Self::Strong];
+    pub const ALL: [Self; 3] = [Self::Light, Self::Medium, Self::Strong];
 
     /// The share of each eye's width and height encoded, in thousandths.
     #[must_use]
     pub const fn thousandths(self) -> u16 {
         match self {
             Self::Light => 800,
+            Self::Medium => 750,
             Self::Strong => 700,
         }
     }
@@ -294,6 +296,7 @@ impl Level {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Light => "light",
+            Self::Medium => "medium",
             Self::Strong => "strong",
         }
     }

@@ -76,11 +76,12 @@ pub struct Settings {
 pub enum Foveation {
     Off,
     Light,
+    Medium,
     Strong,
 }
 
 impl Foveation {
-    const ALL: [Self; 3] = [Self::Off, Self::Light, Self::Strong];
+    const ALL: [Self; 4] = [Self::Off, Self::Light, Self::Medium, Self::Strong];
 
     /// The value as `kestrel config` and kestrel-session's `--foveation`
     /// take it.
@@ -88,6 +89,7 @@ impl Foveation {
         match self {
             Self::Off => "off",
             Self::Light => "light",
+            Self::Medium => "medium",
             Self::Strong => "strong",
         }
     }
@@ -144,9 +146,9 @@ impl Settings {
     }
 
     /// The foveation a session uses for a headset that does not ask for
-    /// its own. Off unless set (results/foveation.md).
+    /// its own. Medium unless set (results/frame-worn.md).
     pub fn foveation(&self) -> Foveation {
-        self.foveation.unwrap_or(Foveation::Off)
+        self.foveation.unwrap_or(Foveation::Medium)
     }
 
     /// Whether a session streams 10-bit to a headset that leaves the bit
@@ -253,7 +255,7 @@ impl Settings {
                         .into_iter()
                         .find(|level| level.name() == value)
                         .ok_or_else(|| {
-                            format!("The {FOVEATION} setting takes off, light or strong.")
+                            format!("The {FOVEATION} setting takes off, light, medium or strong.")
                         })?,
                 );
             }
@@ -355,7 +357,7 @@ mod tests {
         assert_eq!(values[ADVERTISE], "off");
         assert_eq!(values[MICROPHONE], "off");
         assert_eq!(values[BITRATE], "auto");
-        assert_eq!(values[FOVEATION], "off");
+        assert_eq!(values[FOVEATION], "medium");
         assert_eq!(values.len(), KEYS.len());
         assert_eq!(settings.fixed_udp_port(), None);
     }
@@ -429,14 +431,14 @@ mod tests {
     #[test]
     fn foveation_is_off_or_a_level_the_session_knows() {
         let mut settings = Settings::default();
-        assert_eq!(settings.foveation(), Foveation::Off);
+        assert_eq!(settings.foveation(), Foveation::Medium);
         for level in kestrel_foveation::Level::ALL {
             settings.set(FOVEATION, level.name()).unwrap();
             assert_eq!(settings.values()[FOVEATION], level.name());
         }
         assert_eq!(settings.foveation(), Foveation::Strong);
         let error = settings.set(FOVEATION, "70").unwrap_err();
-        assert!(error.contains("off, light or strong"), "{error}");
+        assert!(error.contains("off, light, medium or strong"), "{error}");
         settings.set(FOVEATION, " light ").unwrap();
         assert_eq!(settings.foveation(), Foveation::Light);
         settings.reset(FOVEATION).unwrap();

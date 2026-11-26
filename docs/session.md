@@ -131,7 +131,7 @@ The center is where a direction in the head's view space meets the image, throug
 
 The session logs when the band starts or stops following the gaze and tells kestrel-server, whose `StreamSettings` property shows it ([server.md](server.md#stream-settings)).
 
-Foveation is off by default. At 60 Mbit/s and 90 Hz it sharpened the center of text and blurred the edges of every clip ([results/foveation.md](results/foveation.md)).
+Without `--foveation` and without a share from the headset, the session encodes the whole eye. kestrel-server passes `medium` unless its `foveation` setting says otherwise ([server.md](server.md#settings)). At 60 Mbit/s and 90 Hz, a share of 0.7 sharpened the center of text and blurred the edges of every clip ([results/foveation.md](results/foveation.md)). On a worn Frame, the wearer did not notice a share of 0.8 that followed the eyes ([results/frame-worn.md](results/frame-worn.md)).
 
 ## Bit depth
 
@@ -214,7 +214,7 @@ libpipewire finds the PipeWire socket in `$XDG_RUNTIME_DIR`. A session started w
 | `--rate-control MODE` | `KESTREL_RATE_CONTROL` | `cbr`, the default, or `vbr`. With `vbr` each eye's bitrate is the encoder's average, and `--vbr-peak` times it the most ([encode.md](encode.md#stream)). |
 | `--vbr-peak MULTIPLE` | `KESTREL_VBR_PEAK` | The most bitrate as a multiple of the average with `--rate-control vbr`, from 1 to 10 (default 2). |
 | `--rate-buffer FRAMES` | `KESTREL_RATE_BUFFER` | The encoder's rate control buffer in frame intervals (default 2). A larger buffer lets single frames take more than their share of the bitrate, and so more time to send. At 50 Mbit/s and level 1, 2 frames raised the lowest frame's VMAF 4K from 89.5 to 94.1 on text at 120 Hz and added at most 0.11 ms to the p99 send time; 4 frames added little ([results/encoder-quality.md](results/encoder-quality.md)). |
-| `--foveation SHARE` | `KESTREL_FOVEATION` | Encode each eye at this share of its width and height, from 0.5 to 1, through the foveation warp ([Foveation](#foveation)). `light` is 0.8, `strong` is 0.7, and `off`, the default, encodes the whole eye. At 60 Mbit/s and 90 Hz, 0.7 raised the VMAF 4K mean of text's central third from 99.26 to 99.88, cut the GPU encode time per eye from 2.39 to 1.29 ms at p50 and lowered the whole frame's VMAF 4K from 99.16 to 76.84 ([results/foveation.md](results/foveation.md)). A headset of protocol 1.6 or later can ask for another share. |
+| `--foveation SHARE` | `KESTREL_FOVEATION` | Encode each eye at this share of its width and height, from 0.5 to 1, through the foveation warp ([Foveation](#foveation)). `light` is 0.8, `medium` 0.75, `strong` 0.7, and `off`, the default, encodes the whole eye. At 60 Mbit/s and 90 Hz, 0.7 raised the VMAF 4K mean of text's central third from 99.26 to 99.88, cut the GPU encode time per eye from 2.39 to 1.29 ms at p50 and lowered the whole frame's VMAF 4K from 99.16 to 76.84 ([results/foveation.md](results/foveation.md)). A headset of protocol 1.6 or later can ask for another share. |
 | `--ten-bit on\|off` | `KESTREL_TEN_BIT` | Stream 10-bit to a headset that leaves the bit depth to the PC, where both sides support it ([Bit depth](#bit-depth)). On by default. |
 | | `KESTREL_CONFIG_DIR` | Key store directory instead of `$XDG_CONFIG_HOME/kestrelvr`. Session and client may share one, since their files differ. |
 

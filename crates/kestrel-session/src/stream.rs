@@ -163,7 +163,7 @@ struct Args {
     #[arg(long, env = "KESTREL_RATE_BUFFER", default_value_t = RATE_BUFFER_FRAMES, value_parser = clap::value_parser!(u32).range(1..))]
     rate_buffer: u32,
     /// Encode each eye at this share of its width and height, 0.5 to 1,
-    /// through the foveation warp. `light` is 0.8, `strong` is 0.7 and
+    /// through the foveation warp. `light` is 0.8, `medium` 0.75, `strong` 0.7 and
     /// `off` encodes the whole eye. A headset of protocol 1.6 or later can
     /// ask for another share [default: off].
     #[arg(long, env = "KESTREL_FOVEATION", value_parser = parse_foveation)]
@@ -197,7 +197,7 @@ fn parse_foveation(value: &str) -> Result<Thousandths, String> {
     }
     let share: f32 = value
         .parse()
-        .map_err(|_| format!("`{value}` is not off, light, strong or a number"))?;
+        .map_err(|_| format!("`{value}` is not off, light, medium, strong or a number"))?;
     let least = foveation::LEAST_SHARE.ratio();
     if (least..=1.0).contains(&share) {
         Ok(Thousandths::from_ratio(share))
@@ -2114,10 +2114,11 @@ mod tests {
         assert_eq!(StreamOptions::default().foveation, Thousandths::ONE);
         assert_eq!(parse("off"), Some(Thousandths::ONE));
         assert_eq!(parse("light"), Some(Thousandths(800)));
+        assert_eq!(parse("medium"), Some(Thousandths(750)));
         assert_eq!(parse("strong"), Some(Thousandths(700)));
         assert_eq!(parse("0.65"), Some(Thousandths(650)));
         assert_eq!(parse("0.5"), Some(Thousandths(500)));
-        for wrong in ["0.4", "1.2", "medium", ""] {
+        for wrong in ["0.4", "1.2", "heavy", ""] {
             assert_eq!(parse(wrong), None, "{wrong}");
         }
     }

@@ -274,11 +274,11 @@ async fn the_bitrate_and_foveation_settings_reach_the_next_session() {
     assert_eq!(proxy.settings().await.expect("settings")["bitrate"], "70");
     assert_eq!(
         proxy.settings().await.expect("settings")["foveation"],
-        "off"
+        "medium"
     );
     assert_eq!(
-        proxy.set_setting("foveation", "medium").await.unwrap_err(),
-        Error::InvalidSetting("The foveation setting takes off, light or strong.".into())
+        proxy.set_setting("foveation", "heavy").await.unwrap_err(),
+        Error::InvalidSetting("The foveation setting takes off, light, medium or strong.".into())
     );
     proxy
         .set_setting("foveation", "strong")
