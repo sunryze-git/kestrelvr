@@ -23,21 +23,23 @@ Android-only parts:
 
 ## Build environment
 
-The default dev shell stays as it is. An `android` dev shell adds:
+The `android` dev shell in `flake.nix` holds the Android toolchain. Enter it with `nix develop .#android`. It provides:
 
 - the Android SDK through nixpkgs `androidenv`: platform 34, build-tools 35.0.0 and NDK 27.3.13750724
-- `cargo-ndk`, `cmake`, and JDK 17 for `apksigner`
-- `ANDROID_HOME`, `ANDROID_NDK_ROOT` and `ANDROID_NDK_HOME`
+- the Rust toolchain from `rust-toolchain.toml`, `cargo-ndk`, `cmake`, and JDK 17 for `apksigner`
+- `ANDROID_HOME`, `ANDROID_NDK_ROOT`, `ANDROID_NDK_HOME` and `JAVA_HOME`
 
-The SDK is unfree, and `androidenv` builds it only after its license is accepted. The `android` shell sets `allowUnfree = true` and `android_sdk.accept_license = true` in its nixpkgs config, so entering it accepts the Android SDK license. The shell's closure is about 6.4 GiB.
+The SDK is unfree, and `androidenv` builds it only after its license is accepted. The `android` shell sets `allowUnfree = true` and `android_sdk.accept_license = true` in its own nixpkgs config, so entering it accepts the Android SDK license. The shell's closure is about 6.4 GiB.
 
-Crates are checked with:
+The `android` CI job checks the shared crates for the headset:
 
 ```sh
-cargo ndk -t arm64-v8a -P 32 check -p kestrel-client --features openxr,lobby
+nix develop .#android --command cargo ndk -t arm64-v8a -P 32 check \
+  -p kestrel-client --features openxr,lobby \
+  -p kestrel-proto -p kestrel-transport -p kestrel-fec -p kestrel-decode -p kestrel-audio
 ```
 
-**OpenXR loader.** The APK ships the Khronos OpenXR loader for Android. It is `libopenxr_loader.so` from `org.khronos.openxr:openxr_loader_for_android` 1.1.65 on Maven Central, fetched by hash. It links only Android system libraries, so the APK needs no `libc++_shared.so`. The client keeps the `openxr` crate's `loaded` feature.
+**OpenXR loader.** The APK ships the Khronos OpenXR loader for Android. It is `libopenxr_loader.so` from `org.khronos.openxr:openxr_loader_for_android` 1.1.65 on Maven Central. It links only Android system libraries, so the APK needs no `libc++_shared.so`. The client keeps the `openxr` crate's `loaded` feature. The APK build fetches the loader by hash. The `android` shell does not include it.
 
 **adb.** The `adb` in the shell's SDK talks to the headset over USB. The Quest 3's ADB interface is class ff/42/01, which systemd's `uaccess` rule covers, so NixOS needs no udev rule. Developer mode is turned on in the Meta Horizon phone app, which needs an account in a verified developer organization ([Meta](https://developers.meta.com/horizon/documentation/android-apps/enable-developer-mode)).
 
