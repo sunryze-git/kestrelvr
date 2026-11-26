@@ -615,7 +615,8 @@ impl Client {
                 .unwrap_or_else(PoisonError::into_inner)
                 .clear();
         }
-        self.codecs.remove(CodecSet::H265_10BIT);
+        self.codecs
+            .remove(CodecSet::H265_10BIT | CodecSet::AV1_10BIT);
         self.ten_bit_failure = Some(reason);
         self.state = State::Reconnecting;
         self.transport.start_new_session(
