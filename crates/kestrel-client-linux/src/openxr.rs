@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use kestrel_client::display::{DrmPanels, PanelSource as _};
+use kestrel_client::settings;
 use kestrel_client::xr::{self, Headset, HeadsetOptions, XrSink};
 use kestrel_client::{EyeView, FrameSink, FrameTiming, SinkError};
 use kestrel_proto::control::{Capabilities, FecSet, Settings};
@@ -74,6 +75,7 @@ pub fn run(
         panels: DrmPanels::system().eye_sizes(),
     })
     .context("cannot start the OpenXR session")?;
+    let choices = &settings::headset_defaults(*choices);
     let audio = args.audio();
     let mut config = client_config(
         args,

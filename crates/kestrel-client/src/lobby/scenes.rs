@@ -394,7 +394,7 @@ pub fn all(config: &Path, now: Instant) -> Vec<Scene> {
     );
 
     let mut region = lobby_on(config, steam_frame());
-    region.choose_foveation(Some(Thousandths(800)));
+    region.choose_foveation(Thousandths(800));
     region.connect(0);
     let mut light = session(7, BitrateMode::Adaptive);
     light.settings.foveation = Some(Thousandths(800));
@@ -420,7 +420,7 @@ pub fn all(config: &Path, now: Instant) -> Vec<Scene> {
             ..headset()
         },
     );
-    before_stream.choose_foveation(Some(Thousandths(700)));
+    before_stream.choose_foveation(Thousandths(700));
     before_stream.step(Setting::Fovea, 10);
     before_stream.show_page(Page::Calibration);
     scene(

@@ -16,6 +16,7 @@ use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
+use kestrel_foveation::Level;
 use kestrel_proto::control::{
     BitrateMode, Codec, GazeOffset, ProtocolVersion, Settings, Thousandths,
 };
@@ -103,6 +104,21 @@ pub fn offered_by(server: ProtocolVersion) -> Vec<Setting> {
         .into_iter()
         .filter(|setting| setting.is_offered_by(server))
         .collect()
+}
+
+/// The foveation a headset asks for unless the user chose another.
+pub const DEFAULT_FOVEATION: Thousandths = Thousandths(Level::Medium.thousandths());
+
+/// `choices` with the headset's defaults for what the user left open:
+/// 10-bit H.265 and [`DEFAULT_FOVEATION`]. The PC streams 8-bit where
+/// either side has no 10-bit codec.
+#[must_use]
+pub fn headset_defaults(choices: Settings) -> Settings {
+    Settings {
+        codec: choices.codec.or(Some(Codec::H265TenBit)),
+        foveation: choices.foveation.or(Some(DEFAULT_FOVEATION)),
+        ..choices
+    }
 }
 
 /// Makes a connection ask for `choices`: the eye size goes into `Hello`, so
@@ -340,6 +356,14 @@ mod tests {
             fovea: Some(Thousandths(180)),
             fixed_gaze: Some(GazeOffset { right: 0, up: -50 }),
         }
+    }
+
+    #[test]
+    fn a_headset_asks_for_ten_bit_and_medium_foveation_unless_chosen() {
+        let open = headset_defaults(Settings::default());
+        assert_eq!(open.codec, Some(Codec::H265TenBit));
+        assert_eq!(open.foveation, Some(Thousandths(750)));
+        assert_eq!(headset_defaults(choices()), choices());
     }
 
     #[test]

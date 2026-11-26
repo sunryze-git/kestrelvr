@@ -21,7 +21,7 @@ use super::prefs::{AUDIO_BUFFER_MS, Prefs};
 use crate::State;
 use crate::discovery::{DiscoveredServer, MAX_SERVERS};
 use crate::display::EyeBase;
-use crate::settings::Setting;
+use crate::settings::{DEFAULT_FOVEATION, Setting};
 
 /// How long a pairing code stays valid on the PC (protocol.md section 9.3).
 pub const PAIRING_TIME: Duration = Duration::from_secs(120);
@@ -306,8 +306,6 @@ const EYE_GAZE_MINOR: u16 = 7;
 /// The bit depth the next stream asks the PC for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TenBit {
-    /// The PC chooses.
-    Automatic,
     On,
     Off,
 }
@@ -1000,8 +998,7 @@ impl Lobby {
     #[must_use]
     pub fn ten_bit(&self) -> TenBit {
         match self.choices.codec {
-            None => TenBit::Automatic,
-            Some(Codec::H265TenBit | Codec::Av1TenBit) => TenBit::On,
+            None | Some(Codec::H265TenBit | Codec::Av1TenBit) => TenBit::On,
             Some(_) => TenBit::Off,
         }
     }
@@ -1029,11 +1026,13 @@ impl Lobby {
         }
     }
 
-    /// The foveation share of the stream, or else the one chosen for the
-    /// next stream. `None` before a stream while the PC chooses.
+    /// The foveation share of the stream, or else the one the next stream
+    /// asks for.
     #[must_use]
-    pub fn foveation_share(&self) -> Option<Thousandths> {
-        self.streamed_foveation().or(self.choices.foveation)
+    pub fn foveation_share(&self) -> Thousandths {
+        self.streamed_foveation()
+            .or(self.choices.foveation)
+            .unwrap_or(DEFAULT_FOVEATION)
     }
 
     /// Whether the foveation band shows in the stream now: the calibration
@@ -1073,11 +1072,10 @@ impl Lobby {
     }
 
     /// The most the band can reach at the share in
-    /// [`foveation_share`](Self::foveation_share), if one is known and
-    /// below one.
+    /// [`foveation_share`](Self::foveation_share), if it is below one.
     #[must_use]
     pub fn fovea_limit(&self) -> Option<Thousandths> {
-        self.foveation_share()
+        Some(self.foveation_share())
             .filter(|share| *share < Thousandths::ONE)
             .map(|share| Thousandths(kestrel_foveation::fovea_limit(share.0)))
     }
@@ -1142,21 +1140,19 @@ impl Lobby {
     }
 
     /// Chooses the share of each eye's width and height the next stream
-    /// encodes: `None` lets the PC choose, and one thousand turns
-    /// foveation off.
-    pub fn choose_foveation(&mut self, share: Option<Thousandths>) {
+    /// encodes: one thousand turns foveation off.
+    pub fn choose_foveation(&mut self, share: Thousandths) {
         self.choices.foveation = None;
         self.change(Settings {
-            foveation: share,
+            foveation: Some(share),
             ..Settings::default()
         });
     }
 
-    /// Asks for 10-bit or 8-bit colour in the chosen codec, or H.265 when
-    /// the PC chooses the codec, or leaves both to the PC.
+    /// Asks for 10-bit or 8-bit colour in the chosen codec, or in H.265
+    /// when the PC chooses the codec.
     pub fn choose_ten_bit(&mut self, ten_bit: TenBit) {
         let codec = match (self.choices.codec, ten_bit) {
-            (_, TenBit::Automatic) => None,
             (Some(Codec::Av1 | Codec::Av1TenBit), TenBit::On) => Some(Codec::Av1TenBit),
             (_, TenBit::On) => Some(Codec::H265TenBit),
             (Some(Codec::Av1 | Codec::Av1TenBit), TenBit::Off) => Some(Codec::Av1),
@@ -1819,11 +1815,10 @@ mod tests {
         let (mut lobby, mut transport) = lobby(dir.path());
         let now = Instant::now();
         assert_eq!(lobby.eye_tracking(), EyeTracking::Available);
-        // Under Automatic and before a stream, only the range holds the
-        // band.
+        // Before a stream, the default medium share holds the band.
         lobby.step(Setting::Fovea, 20);
-        assert_eq!(lobby.effective().fovea, Some(Thousandths(250)));
-        lobby.choose_foveation(Some(Thousandths(700)));
+        assert_eq!(lobby.effective().fovea, Some(Thousandths(187)));
+        lobby.choose_foveation(Thousandths(700));
         assert_eq!(lobby.fovea_limit(), Some(Thousandths(175)));
 
         let mut strong = session(7);

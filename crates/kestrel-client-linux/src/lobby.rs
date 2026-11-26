@@ -358,7 +358,7 @@ impl Connector<'_> {
         config.vendor_id = Some(self.vendor_id);
         config.display_refresh_millihertz = lobby.display_refresh_millihertz();
         config.clock = self.clock.clone();
-        settings::configure(&mut config, lobby.choices());
+        settings::configure(&mut config, &settings::headset_defaults(*lobby.choices()));
         tracing::info!(
             "connecting to {} at {}{}",
             pc.name,

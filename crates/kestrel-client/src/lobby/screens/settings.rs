@@ -22,7 +22,7 @@ use super::{
     row_text, tab_header,
 };
 use crate::display::EyeBaseSource;
-use crate::settings::Setting;
+use crate::settings::{DEFAULT_FOVEATION, Setting};
 
 /// A row of a settings page.
 struct Row {
@@ -92,11 +92,7 @@ enum Toggle {
 }
 
 /// The 10-bit color row's options.
-const TEN_BIT: [(&str, TenBit); 3] = [
-    ("Automatic", TenBit::Automatic),
-    ("On", TenBit::On),
-    ("Off", TenBit::Off),
-];
+const TEN_BIT: [(&str, TenBit); 2] = [("On", TenBit::On), ("Off", TenBit::Off)];
 
 /// What the user did on a settings page.
 enum Action {
@@ -578,38 +574,30 @@ fn video_rows(lobby: &Lobby) -> Vec<Row> {
     ]
 }
 
-/// The bit depth: Automatic leaves it to the PC and says what the PC
-/// streams with. The row is dimmed where this headset or the PC has no
-/// 10-bit codec.
+/// The bit depth. The row is dimmed and shows Off where this headset or
+/// the PC has no 10-bit codec.
 fn ten_bit_row(lobby: &Lobby) -> Row {
     let ten_bit = CodecSet::H265_10BIT | CodecSet::AV1_10BIT;
-    let pc = lobby.settings_pc();
     let reason = if lobby.headset().ten_bit_failed {
         Some("10-bit failed on this headset, so it streams 8-bit".to_owned())
     } else if lobby.headset().codecs.intersects(ten_bit) {
-        pc.filter(|(_, _, codecs)| !codecs.intersects(ten_bit))
+        lobby
+            .settings_pc()
+            .filter(|(_, _, codecs)| !codecs.intersects(ten_bit))
             .map(|(name, _, _)| format!("{name} streams 8-bit only"))
     } else {
         Some("This headset cannot play 10-bit video".to_owned())
     };
-    let chosen = lobby.ten_bit();
-    let streamed = pc.zip(lobby.streamed_codec()).map(|((name, _, _), codec)| {
-        let depth = if matches!(codec, Codec::H265TenBit | Codec::Av1TenBit) {
-            "10-bit"
-        } else {
-            "8-bit"
-        };
-        format!("{name} streams {depth} color")
-    });
-    let sub = reason.clone().unwrap_or_else(|| match (chosen, streamed) {
-        (TenBit::Automatic, Some(streamed)) => streamed,
-        _ => "Less banding in the video's gradients".to_owned(),
-    });
+    let chosen = if reason.is_some() {
+        TenBit::Off
+    } else {
+        lobby.ten_bit()
+    };
     Row {
         name: "10-bit color",
         next_stream: true,
         off: reason.is_some(),
-        sub,
+        sub: reason.unwrap_or_else(|| "Less banding in the video's gradients".to_owned()),
         control: Control::Segments {
             options: TEN_BIT
                 .iter()
@@ -737,8 +725,8 @@ fn region_status(lobby: &Lobby) -> String {
         );
     }
     if lobby.fovea_limit().is_none() {
-        return "This stream has no foveated encoding. Choose Light or Strong under Foveated \
-                encoding, then start a new stream to see the region."
+        return "This stream has no foveated encoding. Choose Light, Medium or Strong under \
+                Foveated encoding, then start a new stream to see the region."
             .to_owned();
     }
     match tracking {
@@ -766,12 +754,12 @@ fn region_rows(lobby: &Lobby) -> Vec<Row> {
     let high = limit.unwrap_or(*FOVEA_RANGE.end());
     let chosen = lobby.choices().fovea.map(|fovea| fovea.0);
     let size_sub = match (limit, lobby.foveation_share()) {
-        (Some(limit), Some(share))
+        (Some(limit), share)
             if limit < *FOVEA_RANGE.end() && (fovea >= limit || chosen > Some(limit)) =>
         {
             let name = FOVEATION
                 .iter()
-                .find(|(_, level)| *level == Some(share))
+                .find(|(_, level)| *level == share)
                 .map_or_else(
                     || format!("{}%", share.0 / 10),
                     |(name, _)| (*name).to_owned(),
@@ -834,40 +822,22 @@ fn angle_text(decidegrees: i16, positive: &str, negative: &str) -> String {
 }
 
 /// The foveation choices: their names and the share each asks for.
-const FOVEATION: [(&str, Option<Thousandths>); 4] = [
-    ("Automatic", None),
-    ("Off", Some(Thousandths::ONE)),
-    ("Light", Some(Thousandths(Level::Light.thousandths()))),
-    ("Strong", Some(Thousandths(Level::Strong.thousandths()))),
+const FOVEATION: [(&str, Thousandths); 4] = [
+    ("Off", Thousandths::ONE),
+    ("Light", Thousandths(Level::Light.thousandths())),
+    ("Medium", Thousandths(Level::Medium.thousandths())),
+    ("Strong", Thousandths(Level::Strong.thousandths())),
 ];
 
 /// Foveated encoding: which of [`FOVEATION`] the next stream asks for.
-/// Under Automatic the line says what the PC streams now.
 fn foveation_row(lobby: &Lobby) -> Row {
-    let chosen = lobby.choices().foveation;
+    let chosen = lobby.choices().foveation.unwrap_or(DEFAULT_FOVEATION);
     let reason = lobby.unsupported_reason(Setting::Foveation);
-    let streamed =
-        lobby
-            .settings_pc()
-            .zip(lobby.streamed_foveation())
-            .map(|((name, _, _), share)| {
-                match FOVEATION.iter().find(|(_, level)| *level == Some(share)) {
-                    Some((label, _)) if share < Thousandths::ONE => {
-                        format!("{name} streams {label}")
-                    }
-                    _ if share < Thousandths::ONE => format!("{name} streams {}%", share.0 / 10),
-                    _ => format!("{name} streams without foveation"),
-                }
-            });
-    let sub = reason.clone().unwrap_or_else(|| match (chosen, streamed) {
-        (None, Some(streamed)) => streamed,
-        _ => "Encodes the edges at lower resolution".to_owned(),
-    });
     Row {
         name: "Foveated encoding",
         next_stream: true,
         off: reason.is_some(),
-        sub,
+        sub: reason.unwrap_or_else(|| "Encodes the edges at lower resolution".to_owned()),
         control: Control::Segments {
             options: FOVEATION
                 .iter()
@@ -1077,7 +1047,7 @@ mod tests {
     }
 
     #[test]
-    fn ten_bit_is_automatic_on_or_off_where_the_headset_plays_it() {
+    fn ten_bit_is_on_or_off_and_off_where_the_headset_cannot_play_it() {
         let dir = tempfile::tempdir().unwrap();
         let selected = |lobby: &Lobby| {
             let row = ten_bit_row(lobby);
@@ -1087,7 +1057,7 @@ mod tests {
             (row.off, selected)
         };
         let eight = lobby(dir.path(), Vec::new(), "");
-        assert_eq!(selected(&eight), (true, Some(0)));
+        assert_eq!(selected(&eight), (true, Some(1)));
         assert_eq!(
             ten_bit_row(&eight).sub,
             "This headset cannot play 10-bit video"
@@ -1100,17 +1070,15 @@ mod tests {
             CodecSet::H265 | CodecSet::H265_10BIT,
         );
         assert_eq!(selected(&ten), (false, Some(0)));
-        apply(&mut ten, Action::Choose(Choice::TenBit, 1));
+        assert_eq!(ten.choices().codec, None);
+        apply(&mut ten, Action::Choose(Choice::TenBit, 0));
         assert_eq!(ten.choices().codec, Some(Codec::H265TenBit));
-        assert_eq!(selected(&ten), (false, Some(1)));
         // Choosing H.265 keeps 10-bit, and Off asks for 8-bit.
         apply(&mut ten, Action::Choose(Choice::Codec, 2));
         assert_eq!(ten.choices().codec, Some(Codec::H265TenBit));
-        apply(&mut ten, Action::Choose(Choice::TenBit, 2));
+        apply(&mut ten, Action::Choose(Choice::TenBit, 1));
         assert_eq!(ten.choices().codec, Some(Codec::H265));
-        assert_eq!(selected(&ten), (false, Some(2)));
-        apply(&mut ten, Action::Choose(Choice::TenBit, 0));
-        assert_eq!(ten.choices().codec, None);
+        assert_eq!(selected(&ten), (false, Some(1)));
     }
 
     #[test]
