@@ -14,7 +14,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::builder::BoolishValueParser;
 use clap::{ArgAction, Parser, ValueEnum};
-use kestrel_encode::{Limits, RateControl, RateControlMode};
+use kestrel_encode::{BitDepth, Limits, RateControl, RateControlMode};
 use kestrel_foveation::Level;
 use kestrel_proto::control::{
     AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, GazeOffset, Hello, Settings,
@@ -168,6 +168,17 @@ struct Args {
     /// ask for another share [default: off].
     #[arg(long, env = "KESTREL_FOVEATION", value_parser = parse_foveation)]
     foveation: Option<Thousandths>,
+    /// Stream H.265 10-bit to a headset that leaves the bit depth to the PC,
+    /// where the GPU encodes Main 10 and the headset shows it. A headset can
+    /// ask for either bit depth.
+    #[arg(
+        long,
+        env = "KESTREL_TEN_BIT",
+        default_value_t = true,
+        action = ArgAction::Set,
+        value_parser = BoolishValueParser::new()
+    )]
+    ten_bit: bool,
 }
 
 /// `--rate-control`.
@@ -255,6 +266,8 @@ pub struct StreamOptions {
     pub encoder_limits: Option<Limits>,
     /// See `--foveation`. [`Thousandths::ONE`] is off.
     pub foveation: Thousandths,
+    /// See `--ten-bit`.
+    pub ten_bit: bool,
 }
 
 impl StreamOptions {
@@ -310,6 +323,7 @@ impl Default for StreamOptions {
             quality_level: None,
             encoder_limits: None,
             foveation: FOVEATION,
+            ten_bit: true,
         }
     }
 }
@@ -323,19 +337,26 @@ pub struct Listening {
 }
 
 /// Binds the server headsets connect to, as the command line or the
-/// environment says, offering the audio streams in `audio`. When
-/// kestrel-server started the process, the server accepts on the daemon's
-/// listener and the daemon handles pairing.
+/// environment says, offering the audio streams in `audio` and the codecs
+/// an encoder with `encoder_limits` takes. When kestrel-server started the
+/// process, the server accepts on the daemon's listener and the daemon
+/// handles pairing.
 ///
 /// # Errors
 ///
 /// Fails if the sockets cannot be bound or the daemon's descriptors cannot
 /// be used.
-pub fn bind(audio: AudioSet) -> Result<(Listening, StreamOptions)> {
+pub fn bind(audio: AudioSet, encoder_limits: Limits) -> Result<(Listening, StreamOptions)> {
     let keys = ServerKeys::open(&keys::default_dir()?)?;
     let linked = SessionLink::from_env().context("cannot use the sockets kestrel-server passed")?;
     let args = Args::parse();
-    let listening = bind_with(&args, keys, audio, linked)?;
+    let codecs = if encoder_limits.ten_bit() {
+        CodecSet::H265 | CodecSet::H265_10BIT
+    } else {
+        info!("the GPU does not encode H.265 Main 10; streaming 8-bit only");
+        CodecSet::H265
+    };
+    let listening = bind_with(&args, keys, audio, codecs, linked)?;
     Ok((
         listening,
         StreamOptions {
@@ -348,8 +369,9 @@ pub fn bind(audio: AudioSet) -> Result<(Listening, StreamOptions)> {
             microphone: args.microphone,
             rate_control: args.rate_control(),
             quality_level: args.quality_level,
-            encoder_limits: None,
+            encoder_limits: Some(encoder_limits),
             foveation: args.foveation.unwrap_or(FOVEATION),
+            ten_bit: args.ten_bit,
         },
     ))
 }
@@ -358,11 +380,13 @@ fn bind_with(
     args: &Args,
     keys: ServerKeys,
     audio: AudioSet,
+    codecs: CodecSet,
     linked: Option<(TcpListener, Arc<SessionLink>)>,
 ) -> Result<Listening> {
     let mut config = server_config(args.listen, keys);
     config.name = Some(args.name.clone());
     config.capabilities.audio = audio;
+    config.capabilities.codecs = codecs;
     config.udp_port = args.udp_port;
     config.advertised_udp_port = args.advertise_udp_port;
     if let Some(min_bitrate) = args.min_bitrate {
@@ -460,6 +484,8 @@ struct StreamState {
     foveation: Thousandths,
     /// The encoded picture's width and height.
     picture: (u32, u32),
+    /// The codec the encoders run, from the first headset's `Hello`.
+    codec: Codec,
     /// The first headset's, like `config`.
     identity: HeadsetIdentity,
     /// The headset is reachable. Frames are not encoded while it is away.
@@ -512,8 +538,8 @@ impl Stream {
             );
         }
         report(link.as_deref(), &FromSession::Waiting);
-        let incoming =
-            accept_headset(&server, cancel)?.context("stopped while waiting for a headset")?;
+        let incoming = accept_headset(&server, cancel, Codec::H265)?
+            .context("stopped while waiting for a headset")?;
         let config = stream_config(incoming.hello(), |width, height, frame_rate| {
             options
                 .encoder_limits
@@ -533,11 +559,19 @@ impl Stream {
         let foveation = foveation::share(incoming.hello(), options.foveation);
         let picture = foveation::picture_size((config.eye_width, config.eye_height), foveation);
         let microphone = wants_microphone(link.as_deref(), options);
+        let codec = stream_codec(
+            incoming.capabilities().codecs,
+            incoming.hello().codec,
+            options.ten_bit,
+        );
         let (session, events) = start_streaming(
             incoming,
             &config,
-            options,
-            foveation,
+            Encoding {
+                options,
+                foveation,
+                codec,
+            },
             microphone,
             link.as_deref(),
         )?;
@@ -552,6 +586,7 @@ impl Stream {
             options,
             foveation,
             picture,
+            codec,
             identity,
             link_up: AtomicBool::new(true),
             wanted: Default::default(),
@@ -596,7 +631,10 @@ impl Stream {
             bitrate: self.state.options.bitrate_at(frame_rate),
             rate_control: self.state.options.rate_control,
             quality_level: self.state.options.quality_level(width, height, frame_rate),
-            bit_depth: kestrel_encode::BitDepth::Eight,
+            bit_depth: match self.state.codec {
+                Codec::H265TenBit => BitDepth::Ten,
+                _ => BitDepth::Eight,
+            },
         }
     }
 
@@ -752,7 +790,7 @@ impl StreamState {
     /// Streams to the headset that replaced the current one and returns the
     /// new session's events, or `None` if the stream ends first.
     fn replace_headset(&self) -> Result<Option<Receiver<ServerEvent>>> {
-        let Some(incoming) = accept_headset(&self.server, &self.ending)? else {
+        let Some(incoming) = accept_headset(&self.server, &self.ending, self.codec)? else {
             return Ok(None);
         };
         let microphone = wants_microphone(self.link.as_deref(), self.options);
@@ -767,8 +805,11 @@ impl StreamState {
         let (session, events) = start_streaming(
             incoming,
             &config,
-            self.options,
-            self.foveation,
+            Encoding {
+                options: self.options,
+                foveation: self.foveation,
+                codec: self.codec,
+            },
             microphone,
             self.link.as_deref(),
         )?;
@@ -853,23 +894,28 @@ fn wants_microphone(link: Option<&SessionLink>, options: StreamOptions) -> bool 
         .unwrap_or(options.microphone)
 }
 
-/// Waits for a headset that decodes H.265. Returns `None` once `give_up` is
-/// set. The server is locked for one poll at a time, so that the link
+/// Waits for a headset that decodes `codec`. Returns `None` once `give_up`
+/// is set. The server is locked for one poll at a time, so that the link
 /// thread can turn pairing on and off in between.
-fn accept_headset(server: &Mutex<Server>, give_up: &AtomicBool) -> Result<Option<Incoming>> {
+fn accept_headset(
+    server: &Mutex<Server>,
+    give_up: &AtomicBool,
+    codec: Codec,
+) -> Result<Option<Incoming>> {
     while !give_up.load(Ordering::Relaxed) {
         let accepted = server
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .accept_timeout(IDLE_POLL);
         match accepted {
-            Ok(Some(incoming)) if incoming.capabilities().codecs.contains(CodecSet::H265) => {
+            Ok(Some(incoming)) if incoming.capabilities().codecs.contains(codec.flag()) => {
                 return Ok(Some(incoming));
             }
             Ok(None) => {}
             Ok(Some(incoming)) => warn!(
-                "turned away {}: it cannot decode H.265",
-                incoming.peer_addr()
+                "turned away {}: it cannot decode {}, which the stream runs",
+                incoming.peer_addr(),
+                codec_name(codec)
             ),
             Err(error @ Error::VersionMismatch { .. }) => warn!("{error}"),
             Err(error) => return Err(error).context("cannot accept headsets"),
@@ -878,24 +924,57 @@ fn accept_headset(server: &Mutex<Server>, give_up: &AtomicBool) -> Result<Option
     Ok(None)
 }
 
-/// Starts `incoming`'s session with `config`. Monado's HMD keeps the first
-/// headset's eye size, so a later headset gets that size too.
+/// How the encoders run: the stream's options, the foveation share and the
+/// codec.
+#[derive(Debug, Clone, Copy)]
+struct Encoding {
+    options: StreamOptions,
+    foveation: Thousandths,
+    codec: Codec,
+}
+
+/// The codec a stream starts with: the one the headset asks for where both
+/// sides have it, else H.265 10-bit where both sides have it and the PC's
+/// `ten_bit` is on, else H.265.
+fn stream_codec(shared: CodecSet, asked: Option<Codec>, ten_bit: bool) -> Codec {
+    match asked {
+        Some(codec @ (Codec::H265 | Codec::H265TenBit)) if shared.contains(codec.flag()) => codec,
+        _ if ten_bit && shared.contains(CodecSet::H265_10BIT) => Codec::H265TenBit,
+        _ => Codec::H265,
+    }
+}
+
+fn codec_name(codec: Codec) -> &'static str {
+    match codec {
+        Codec::H265TenBit => "H.265 10-bit",
+        _ => "H.265",
+    }
+}
+
+/// Starts `incoming`'s session with `config` and `encoding`. Monado's HMD
+/// keeps the first headset's eye size, so a later headset gets that size
+/// too, and the encoders keep the first headset's codec.
 fn start_streaming(
     incoming: Incoming,
     config: &StreamConfig,
-    options: StreamOptions,
-    foveation: Thousandths,
+    encoding: Encoding,
     microphone: bool,
     link: Option<&SessionLink>,
 ) -> Result<(ServerSession, Receiver<ServerEvent>)> {
+    let Encoding {
+        options,
+        foveation,
+        codec,
+    } = encoding;
     info!(
-        "{} connected from {}; streaming {}x{} per eye at {} Hz",
+        "{} connected from {}; streaming {} {}x{} per eye at {} Hz",
         incoming
             .hello()
             .device_name
             .as_deref()
             .unwrap_or("a headset"),
         incoming.peer_addr(),
+        codec_name(codec),
         config.eye_width,
         config.eye_height,
         f64::from(config.refresh_millihertz) / 1000.0
@@ -916,7 +995,7 @@ fn start_streaming(
         .contains(AudioSet::MICROPHONE)
         .then_some(microphone);
     let started = incoming
-        .accept(settings(config, options, foveation, microphone))
+        .accept(settings(config, options, foveation, codec, microphone))
         .context("cannot start the session")?;
     report(link, &FromSession::Streaming { headset });
     report(
@@ -994,16 +1073,17 @@ fn headset_identity(hello: &Hello) -> HeadsetIdentity {
     }
 }
 
-/// H.265 at the configured bitrate and mode with the foveation share, and
+/// `codec` at the configured bitrate and mode with the foveation share, and
 /// the microphone if the headset streams it.
 fn settings(
     config: &StreamConfig,
     options: StreamOptions,
     foveation: Thousandths,
+    codec: Codec,
     microphone: Option<bool>,
 ) -> Settings {
     Settings {
-        codec: Some(Codec::H265),
+        codec: Some(codec),
         view_size: Some(ViewSize {
             width: u16::try_from(config.eye_width).unwrap_or(u16::MAX),
             height: u16::try_from(config.eye_height).unwrap_or(u16::MAX),
@@ -1480,8 +1560,14 @@ mod tests {
         ])
         .expect("arguments parse");
         let keys = paired_keys();
-        let listening =
-            bind_with(&args, keys.server.clone(), AudioSet::empty(), None).expect("server binds");
+        let listening = bind_with(
+            &args,
+            keys.server.clone(),
+            AudioSet::empty(),
+            CodecSet::H265,
+            None,
+        )
+        .expect("server binds");
         let (udp_addr, tcp_addr) = {
             let server = listening.server.lock().unwrap();
             (server.udp_addr(), server.local_addr())
@@ -1626,7 +1712,14 @@ mod tests {
         assert_eq!(answer, stream.session().settings());
         assert_eq!(
             answer,
-            settings(&stream.config(), StreamOptions::default(), FOVEATION, None).merged(request)
+            settings(
+                &stream.config(),
+                StreamOptions::default(),
+                FOVEATION,
+                Codec::H265,
+                None
+            )
+            .merged(request)
         );
         assert_eq!(stream.session().video_bitrate(), 30_000_000);
         let parity = stream.session().parity_ratio();
@@ -1865,7 +1958,13 @@ mod tests {
             }
         );
         assert_eq!(
-            settings(&config, StreamOptions::default(), FOVEATION, None),
+            settings(
+                &config,
+                StreamOptions::default(),
+                FOVEATION,
+                Codec::H265,
+                None
+            ),
             Settings {
                 codec: Some(Codec::H265),
                 view_size: Some(ViewSize {
@@ -1892,7 +1991,14 @@ mod tests {
                 eye_height: 2160,
                 refresh_millihertz,
             };
-            settings(&config, StreamOptions::default(), FOVEATION, None).bitrate_bps
+            settings(
+                &config,
+                StreamOptions::default(),
+                FOVEATION,
+                Codec::H265,
+                None,
+            )
+            .bitrate_bps
         };
         assert_eq!(at(72_000), Some(48_000_000));
         assert_eq!(at(90_000), Some(60_000_000));
@@ -1904,11 +2010,49 @@ mod tests {
         };
         let config = stream_config(&hello(2160, 2160), |width, height, _| Some((width, height)));
         assert_eq!(
-            settings(&config, set, FOVEATION, None).bitrate_bps,
+            settings(&config, set, FOVEATION, Codec::H265, None).bitrate_bps,
             Some(70_000_000)
         );
         let args = Args::try_parse_from(["kestrel-session", "--bitrate", "70"]).unwrap();
         assert_eq!(args.bitrate, Some(70));
+    }
+
+    #[test]
+    fn ten_bit_streams_only_where_both_sides_have_it() {
+        let eight = CodecSet::H265;
+        let both = CodecSet::H265 | CodecSet::H265_10BIT;
+        // A headset or PC without 10-bit leaves it out of the shared set, as
+        // older peers do, and asking for it changes nothing.
+        for asked in [None, Some(Codec::H265), Some(Codec::H265TenBit)] {
+            for ten_bit in [false, true] {
+                assert_eq!(stream_codec(eight, asked, ten_bit), Codec::H265);
+            }
+        }
+        // A headset that leaves the bit depth to the PC gets the PC's.
+        assert_eq!(stream_codec(both, None, true), Codec::H265TenBit);
+        assert_eq!(stream_codec(both, None, false), Codec::H265);
+        // A headset that asks gets what it asks for.
+        for ten_bit in [false, true] {
+            assert_eq!(
+                stream_codec(both, Some(Codec::H265TenBit), ten_bit),
+                Codec::H265TenBit
+            );
+            assert_eq!(stream_codec(both, Some(Codec::H265), ten_bit), Codec::H265);
+        }
+        // A codec the PC does not stream leaves the choice to it.
+        assert_eq!(
+            stream_codec(both | CodecSet::H264, Some(Codec::H264), true),
+            Codec::H265TenBit
+        );
+
+        let ten_bit = |args: &[&str]| {
+            Args::try_parse_from([&["kestrel-session"], args].concat())
+                .map(|args| args.ten_bit)
+                .ok()
+        };
+        assert_eq!(ten_bit(&[]), Some(true));
+        assert_eq!(ten_bit(&["--ten-bit", "off"]), Some(false));
+        assert_eq!(ten_bit(&["--ten-bit", "on"]), Some(true));
     }
 
     #[test]

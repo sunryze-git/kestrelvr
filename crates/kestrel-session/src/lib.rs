@@ -310,12 +310,12 @@ fn start_session() -> Result<ffi::StreamConfig> {
         let microphone = MicrophoneSource::start()
             .inspect_err(|error| warn!("the microphone is off: {error:#}"))
             .ok();
-        let (listening, mut options) = stream::bind(
+        let vulkan = Vulkan::new()?;
+        let (listening, options) = stream::bind(
             AudioOutput::capabilities(audio.as_ref())
                 | MicrophoneSource::capabilities(microphone.as_ref()),
+            vulkan.encode_limits()?,
         )?;
-        let vulkan = Vulkan::new()?;
-        options.encoder_limits = Some(vulkan.encode_limits()?);
         let stream = Stream::start(listening, options, &START_CANCELLED, stop_monado)?;
         let config = stream.config();
         let stream = Arc::new(stream);
