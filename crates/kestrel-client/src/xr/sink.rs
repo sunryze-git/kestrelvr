@@ -320,6 +320,7 @@ impl XrSink {
             Some(Picture {
                 frame: &view.frame.decoded,
                 is_new: view.is_new,
+                foveation: view.frame.metadata.foveation,
             })
         });
         let read_back = matches!(self.capture, Capture::Requested);
@@ -545,6 +546,7 @@ mod tests {
             },
             flags: FrameFlags::empty(),
             reference: None,
+            foveation: None,
         }
     }
 

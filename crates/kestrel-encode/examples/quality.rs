@@ -5,7 +5,12 @@
 //! writes the H.265 stream and each frame's size and GPU times, decodes the stream with ffmpeg
 //! and scores it with libvmaf against the source converted to YUV 4:2:0 as the conversion
 //! shader does, so the scores measure compression alone. libvmaf runs the 4K model
-//! (`vmaf_4k_v0.6.1`), the default model (`vmaf_v0.6.1`), PSNR and SSIM on every frame.
+//! (`vmaf_4k_v0.6.1`), the default model (`vmaf_v0.6.1`), PSNR and SSIM on every frame, once on
+//! the whole frame and once on its central third in each dimension.
+//!
+//! With `--foveation`, the encoder warps each frame into a smaller picture as the session does
+//! for a headset with foveation, and the tool undoes the warp on the CPU after decoding, as the
+//! headset does, so the scores compare the defoveated frames with the source at its full size.
 //!
 //! The source must be lossless, such as FFV1, and its frames even-sized. The ffmpeg must have
 //! libvmaf, which the dev shell's does not; nixpkgs' `ffmpeg-full` does:
@@ -16,8 +21,8 @@
 //!   --source clip.mkv --frame-rate 120 --bitrate 50 --out results/clip-50
 //! ```
 //!
-//! `--out` receives `frames.csv` (frame type, bytes and GPU times per frame), `vmaf.csv`
-//! (libvmaf's per-frame scores) and `summary.json`. `stream.h265` is removed after scoring
+//! `--out` receives `frames.csv` (frame type, bytes and GPU times per frame), `vmaf.csv` and
+//! `vmaf-center.csv` (libvmaf's per-frame scores) and `summary.json`. `stream.h265` is removed after scoring
 //! unless `--keep-stream` is given. `RUST_LOG=kestrel_encode=debug` logs the encoder's settings
 //! and the ones the driver prefers for the quality level.
 
@@ -26,7 +31,7 @@ mod support;
 
 use std::{
     fs::{self, File},
-    io::{BufWriter, Read, Write},
+    io::{BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Stdio},
     sync::Arc,
@@ -36,7 +41,10 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use ash::vk;
 use clap::{Parser, ValueEnum};
-use kestrel_encode::{Config, Device, Encoder, FrameType, RateControl, RateControlMode};
+use kestrel_encode::{
+    Config, Device, Encoder, FrameType, InputImage, RateControl, RateControlMode,
+};
+use kestrel_foveation::{Axis, Foveation, encoded_len};
 use serde_json::json;
 use support::Upload;
 use tracing_subscriber::EnvFilter;
@@ -75,6 +83,31 @@ struct Args {
     /// The ffmpeg to run, built with libvmaf. ffprobe is taken from the same directory.
     #[arg(long, default_value = "ffmpeg")]
     ffmpeg: PathBuf,
+    /// Encode each frame at this share of its width and height through the foveation warp,
+    /// centred on the frame.
+    #[arg(long)]
+    foveation: Option<f32>,
+    /// How far the full-resolution band reaches to each side of the center with --foveation,
+    /// as a share of the frame's width and height.
+    #[arg(long, default_value_t = 0.1)]
+    fovea: f32,
+}
+
+impl Args {
+    /// The warp and the encoded picture size for a frame of `width` by `height`.
+    fn foveation(&self, width: u32, height: u32) -> Option<(Foveation, u32, u32)> {
+        let share = self.foveation?;
+        let (picture_width, picture_height) =
+            (encoded_len(width, share), encoded_len(height, share));
+        Some((
+            Foveation {
+                x: Axis::aligned(width, picture_width, 0.5, self.fovea),
+                y: Axis::aligned(height, picture_height, 0.5, self.fovea),
+            },
+            picture_width,
+            picture_height,
+        ))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -178,6 +211,9 @@ fn encode(args: &Args, width: u32, height: u32) -> Result<Vec<FrameRecord>> {
         },
     };
     let device = Device::new()?;
+    let foveation = args.foveation(width, height);
+    let (picture_width, picture_height) =
+        foveation.map_or((width, height), |(_, width, height)| (width, height));
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -188,8 +224,8 @@ fn encode(args: &Args, width: u32, height: u32) -> Result<Vec<FrameRecord>> {
         Arc::clone(&device),
         0,
         Config {
-            width,
-            height,
+            width: picture_width,
+            height: picture_height,
             frame_rate: args.frame_rate,
             max_frame_rate: args.frame_rate,
             bitrate,
@@ -211,7 +247,12 @@ fn encode(args: &Args, width: u32, height: u32) -> Result<Vec<FrameRecord>> {
         // SAFETY: the upload image is live, in SHADER_READ_ONLY_OPTIMAL with the frame's
         // format and size, owned by the compute family, and written by a copy that has
         // completed.
-        let frame = unsafe { encoder.encode(&upload.input()) }?;
+        let frame = unsafe {
+            encoder.encode(&InputImage {
+                foveation: foveation.map(|(foveation, _, _)| foveation),
+                ..upload.input()
+            })
+        }?;
         stream.write_all(&frame.data)?;
         let ms = |time: Option<std::time::Duration>| {
             time.map_or(f64::NAN, |time| time.as_secs_f64() * 1000.0)
@@ -261,38 +302,73 @@ fn write_frames_csv(path: &Path, records: &[FrameRecord]) -> Result<()> {
 }
 
 /// Runs libvmaf on the stream against the reference conversion of the first `frames` frames,
-/// which a thread streams to ffmpeg's stdin.
+/// which a thread streams to ffmpeg's stdin, on whole frames and on their central third. A
+/// foveated stream is defoveated on the way.
 fn score(args: &Args, width: u32, height: u32, frames: usize) -> Result<()> {
     let rate = args.frame_rate;
-    let log = args.out.join("vmaf.csv");
+    let threads = thread::available_parallelism().map_or(1, usize::from) / 2;
+    let libvmaf = |log: &str| {
+        format!(
+            "libvmaf=model=version=vmaf_4k_v0.6.1\\\\:name=vmaf_4k|version=vmaf_v0.6.1\\\\:name=vmaf:\
+             feature=name=psnr|name=float_ssim:n_threads={}:log_fmt=csv:log_path={}",
+            threads.max(1),
+            args.out.join(log).display()
+        )
+    };
+    let (center_width, center_height) = ((width / 3) & !1, (height / 3) & !1);
+    let crop = format!(
+        "crop={center_width}:{center_height}:{}:{}",
+        ((width - center_width) / 2) & !1,
+        ((height - center_height) / 2) & !1
+    );
     // Frame-index timestamps in one time base make libvmaf pair frame n with frame n. setparams
     // gives both inputs the stream's range and matrix, so no conversion happens on the way.
     let filter = format!(
-        "[0:v]settb=1/{rate},setpts=N,setparams=range=pc:colorspace=bt709[decoded];\
-         [1:v]settb=1/{rate},setpts=N,setparams=range=pc:colorspace=bt709[reference];\
-         [decoded][reference]libvmaf=\
-         model=version=vmaf_4k_v0.6.1\\\\:name=vmaf_4k|version=vmaf_v0.6.1\\\\:name=vmaf:\
-         feature=name=psnr|name=float_ssim:n_threads={}:log_fmt=csv:log_path={}",
-        thread::available_parallelism().map_or(1, usize::from),
-        log.display()
+        "[0:v]settb=1/{rate},setpts=N,setparams=range=pc:colorspace=bt709,split[decoded][d];\
+         [1:v]settb=1/{rate},setpts=N,setparams=range=pc:colorspace=bt709,split[reference][r];\
+         [d]{crop}[decoded_center];[r]{crop}[reference_center];\
+         [decoded][reference]{}[whole];[decoded_center][reference_center]{}[center]",
+        libvmaf("vmaf.csv"),
+        libvmaf("vmaf-center.csv"),
     );
     let size = format!("{width}x{height}");
-    let mut scorer = Command::new(&args.ffmpeg)
-        .args([
-            "-v",
-            "error",
-            "-nostats",
-            "-framerate",
-            &rate.to_string(),
-            "-i",
-        ])
-        .arg(args.out.join("stream.h265"))
+    let foveation = args.foveation(width, height);
+    let fifo = args.out.join("defoveated.yuv");
+    let mut scorer = Command::new(&args.ffmpeg);
+    scorer.args(["-v", "error", "-nostats", "-framerate", &rate.to_string()]);
+    if foveation.is_some() {
+        let _ = fs::remove_file(&fifo);
+        ensure!(
+            Command::new("mkfifo").arg(&fifo).status()?.success(),
+            "cannot create {}",
+            fifo.display()
+        );
+        scorer.args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", &size, "-i"]);
+        scorer.arg(&fifo);
+    } else {
+        scorer.arg("-i").arg(args.out.join("stream.h265"));
+    }
+    let mut scorer = scorer
         .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", &size])
         .args(["-framerate", &rate.to_string(), "-i", "pipe:0"])
-        .args(["-lavfi", &filter, "-f", "null", "-"])
+        .args(["-filter_complex", &filter])
+        .args([
+            "-map", "[whole]", "-f", "null", "-", "-map", "[center]", "-f", "null", "-",
+        ])
         .stdin(Stdio::piped())
         .spawn()
         .context("cannot run ffmpeg")?;
+    let defoveation = foveation
+        .map(|(foveation, picture_width, picture_height)| {
+            let picture = (picture_width as usize, picture_height as usize);
+            let size = (width as usize, height as usize);
+            let decoded = decode_stream(args, picture_width, picture_height)?;
+            let fifo = fifo.clone();
+            Ok::<_, anyhow::Error>(thread::spawn(move || {
+                defoveate_stream(decoded, &fifo, &foveation, picture, size, frames)
+            }))
+        })
+        .transpose()?;
     let mut reference = scorer.stdin.take().context("ffmpeg's stdin is piped")?;
     let (mut decoder, mut source) = decode_source(args)?;
     let (width, height) = (width as usize, height as usize);
@@ -310,7 +386,98 @@ fn score(args: &Args, width: u32, height: u32, frames: usize) -> Result<()> {
     let _ = decoder.kill();
     let _ = decoder.wait();
     ensure!(scorer.wait()?.success(), "ffmpeg libvmaf failed");
+    if let Some(defoveation) = defoveation {
+        defoveation
+            .join()
+            .map_err(|_| anyhow::anyhow!("the defoveation thread panicked"))??;
+        fs::remove_file(&fifo)?;
+    }
     Ok(())
+}
+
+/// Decodes the stream to planar YUV 4:2:0 frames of `width` by `height` on stdout.
+fn decode_stream(args: &Args, width: u32, height: u32) -> Result<(Child, ChildStdout)> {
+    let mut child = Command::new(&args.ffmpeg)
+        .args(["-v", "error", "-nostdin", "-i"])
+        .arg(args.out.join("stream.h265"))
+        .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s"])
+        .arg(format!("{width}x{height}"))
+        .arg("-")
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("cannot run ffmpeg")?;
+    let stdout = child.stdout.take().context("ffmpeg's stdout is piped")?;
+    Ok((child, stdout))
+}
+
+/// Writes `frames` decoded pictures of `picture` size to `fifo` as frames of `size`, sampled
+/// back through the inverse of `foveation` with bilinear filtering, as the headset's renderer
+/// does.
+fn defoveate_stream(
+    (mut decoder, pictures): (Child, ChildStdout),
+    fifo: &Path,
+    foveation: &Foveation,
+    picture: (usize, usize),
+    size: (usize, usize),
+    frames: usize,
+) -> Result<()> {
+    let mut pictures = BufReader::new(pictures);
+    let mut out = BufWriter::new(File::create(fifo)?);
+    let mut frame = vec![0; picture.0 * picture.1 * 3 / 2];
+    let planes = [
+        (picture, size),
+        ((picture.0 / 2, picture.1 / 2), (size.0 / 2, size.1 / 2)),
+        ((picture.0 / 2, picture.1 / 2), (size.0 / 2, size.1 / 2)),
+    ];
+    let positions: Vec<_> = planes
+        .iter()
+        .map(|&(from, to)| {
+            (
+                foveation.x.encoded_positions(to.0, from.0),
+                foveation.y.encoded_positions(to.1, from.1),
+            )
+        })
+        .collect();
+    for _ in 0..frames {
+        ensure!(
+            read_frame(&mut pictures, &mut frame)?,
+            "the stream decoded to fewer frames than were encoded"
+        );
+        let mut start = 0;
+        for (&(from, _), (xs, ys)) in planes.iter().zip(&positions) {
+            let plane = &frame[start..start + from.0 * from.1];
+            start += from.0 * from.1;
+            for &y in ys {
+                let row: Vec<u8> = xs.iter().map(|&x| bilinear(plane, from, x, y)).collect();
+                out.write_all(&row)?;
+            }
+        }
+    }
+    out.flush()?;
+    drop(pictures);
+    let _ = decoder.kill();
+    let _ = decoder.wait();
+    Ok(())
+}
+
+/// The value of `plane`, `size` texels, at texel position (`x`, `y`) where texel `i` covers
+/// `i` to `i + 1`, clamped to the edge.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "positions lie within planes of a few thousand texels"
+)]
+fn bilinear(plane: &[u8], size: (usize, usize), x: f32, y: f32) -> u8 {
+    let clamp = |position: f32, len: usize| position.clamp(0.0, (len - 1) as f32);
+    let (x, y) = (clamp(x - 0.5, size.0), clamp(y - 0.5, size.1));
+    let (x0, y0) = (x as usize, y as usize);
+    let (x1, y1) = ((x0 + 1).min(size.0 - 1), (y0 + 1).min(size.1 - 1));
+    let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+    let at = |x: usize, y: usize| f32::from(plane[y * size.0 + x]);
+    let top = at(x0, y0) + (at(x1, y0) - at(x0, y0)) * fx;
+    let bottom = at(x0, y1) + (at(x1, y1) - at(x0, y1)) * fx;
+    (top + (bottom - top) * fy).round() as u8
 }
 
 /// Per-frame scores from libvmaf's CSV log.
@@ -395,6 +562,7 @@ fn summarize(
     records: &[FrameRecord],
 ) -> Result<serde_json::Value> {
     let scores = read_scores(&args.out.join("vmaf.csv"))?;
+    let center = read_scores(&args.out.join("vmaf-center.csv"))?;
     ensure!(
         scores.vmaf.len() == records.len(),
         "libvmaf scored {} frames of {}",
@@ -426,10 +594,18 @@ fn summarize(
         "rate_buffer_frames": args.rate_buffer,
         "quality_level": args.quality_level,
         "achieved_mbps": total_bytes as f64 * 8.0 / seconds / 1e6,
+        "foveation": args.foveation,
+        "fovea": args.foveation.map(|_| args.fovea),
+        "picture_width": args.foveation(width, height).map_or(width, |(_, width, _)| width),
+        "picture_height": args.foveation(width, height).map_or(height, |(_, _, height)| height),
         "vmaf_4k": stats(&scores.vmaf_4k),
         "vmaf": stats(&scores.vmaf),
         "psnr_y": stats(&scores.psnr_y),
         "ssim": stats(&scores.ssim),
+        "center_vmaf_4k": stats(&center.vmaf_4k),
+        "center_vmaf": stats(&center.vmaf),
+        "center_psnr_y": stats(&center.psnr_y),
+        "center_ssim": stats(&center.ssim),
         "gpu_encode_ms": stats(&gpu_encode),
         "gpu_convert_ms": stats(&gpu_convert),
         "p_frame_bytes": stats(&p_bytes),

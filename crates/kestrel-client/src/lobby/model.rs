@@ -851,6 +851,7 @@ impl Lobby {
                     view_size: None,
                     refresh_millihertz: None,
                     microphone: None,
+                    foveation: None,
                     ..info.settings
                 };
                 chosen.merged(live)
@@ -900,6 +901,7 @@ impl Lobby {
                 view_size: None,
                 refresh_millihertz: None,
                 microphone: None,
+                foveation: None,
                 ..change
             };
             if !live.is_empty() {
@@ -914,6 +916,29 @@ impl Lobby {
         self.choices.codec = None;
         self.change(Settings {
             codec,
+            ..Settings::default()
+        });
+    }
+
+    /// The foveation share the PC streams with now, during a stream with a
+    /// PC of protocol 1.6 or later.
+    #[must_use]
+    pub fn streamed_foveation(&self) -> Option<Thousandths> {
+        match &self.connection {
+            Connection::Streaming { info, .. } | Connection::Reconnecting { info, .. } => {
+                info.settings.foveation
+            }
+            _ => None,
+        }
+    }
+
+    /// Chooses the share of each eye's width and height the next stream
+    /// encodes: `None` lets the PC choose, and one thousand turns
+    /// foveation off.
+    pub fn choose_foveation(&mut self, share: Option<Thousandths>) {
+        self.choices.foveation = None;
+        self.change(Settings {
+            foveation: share,
             ..Settings::default()
         });
     }
@@ -1048,7 +1073,7 @@ impl Lobby {
                 self.choose_eye_percent(u16::try_from(percent.max(0)).unwrap_or(u16::MAX));
                 return;
             }
-            Setting::Codec | Setting::RefreshRate | Setting::BitrateMode => {
+            Setting::Codec | Setting::RefreshRate | Setting::BitrateMode | Setting::Foveation => {
                 return;
             }
         };
@@ -1079,13 +1104,15 @@ impl Lobby {
         self.changed = true;
     }
 
-    /// Reset Advanced Settings: the codec, eye size, bitrate mode, minimum
-    /// bitrate, pacing, error correction and audio buffer go back to their
-    /// defaults. During a stream the PC is asked for the defaults at once.
+    /// Reset Advanced Settings: the codec, eye size, foveation, bitrate
+    /// mode, minimum bitrate, pacing, error correction and audio buffer go
+    /// back to their defaults. During a stream the PC is asked for the
+    /// defaults at once.
     pub fn reset_advanced(&mut self) {
         self.choices = Settings {
             codec: None,
             view_size: None,
+            foveation: None,
             bitrate_mode: None,
             min_bitrate_bps: None,
             pacing: None,

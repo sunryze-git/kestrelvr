@@ -1970,6 +1970,7 @@ dependencies = [
  "ash",
  "egui",
  "kestrel-decode",
+ "kestrel-foveation",
  "kestrel-netsim",
  "kestrel-proto",
  "kestrel-transport",
@@ -2061,6 +2062,7 @@ dependencies = [
  "anyhow",
  "ash",
  "clap",
+ "kestrel-foveation",
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
@@ -2075,6 +2077,13 @@ dependencies = [
  "proptest",
  "reed-solomon-simd",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "kestrel-foveation"
+version = "0.0.0"
+dependencies = [
+ "proptest",
 ]
 
 [[package]]
@@ -2107,6 +2116,7 @@ name = "kestrel-proto"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.13.2",
+ "kestrel-foveation",
  "proptest",
  "thiserror 2.0.21",
 ]
@@ -2130,6 +2140,7 @@ dependencies = [
  "command-fds",
  "futures-util",
  "kestrel-dbus",
+ "kestrel-foveation",
  "kestrel-proto",
  "kestrel-runtime",
  "kestrel-session-link",
@@ -2156,6 +2167,7 @@ dependencies = [
  "glam",
  "kestrel-audio",
  "kestrel-encode",
+ "kestrel-foveation",
  "kestrel-netsim",
  "kestrel-proto",
  "kestrel-session-link",

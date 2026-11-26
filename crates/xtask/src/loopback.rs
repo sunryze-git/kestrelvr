@@ -83,6 +83,9 @@ struct Args {
     /// The session's `--max-parity`.
     #[arg(long)]
     max_parity: Option<f32>,
+    /// The session's `--foveation`.
+    #[arg(long, value_name = "SHARE")]
+    foveation: Option<String>,
     /// Directory for the summaries and each run's logs and statistics.
     #[arg(long, default_value = "target/loopback")]
     out: PathBuf,
@@ -115,6 +118,9 @@ impl Args {
         }
         if let Some(mode) = &self.bitrate_mode {
             flags.extend(["--bitrate-mode".to_owned(), mode.clone()]);
+        }
+        if let Some(share) = &self.foveation {
+            flags.extend(["--foveation".to_owned(), share.clone()]);
         }
         for (flag, value) in [
             ("--pacing", self.pacing),

@@ -20,6 +20,7 @@ lobby = ["dep:egui"]
 ash = { workspace = true, optional = true }
 egui = { workspace = true, optional = true }
 kestrel-decode.workspace = true
+kestrel-foveation.workspace = true
 kestrel-proto.workspace = true
 kestrel-transport.workspace = true
 mdns-sd.workspace = true

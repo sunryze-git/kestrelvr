@@ -1,5 +1,6 @@
 // Converts an RGB eye image to NV12, BT.709 full range, into the planes of the encoder's input
-// picture. Rebuild rgb_to_nv12.spv after editing; the command is in src/convert.rs.
+// picture, resampling it through the foveation warp when the picture is smaller. Rebuild
+// rgb_to_nv12.spv after editing; the command is in src/convert.rs.
 
 #version 460
 
@@ -10,21 +11,71 @@ layout(set = 0, binding = 1, r8) uniform writeonly restrict image2D luma;
 layout(set = 0, binding = 2, rg8) uniform writeonly restrict image2D chroma;
 
 layout(push_constant) uniform PushConstants {
-    // Last valid source texel. The coded picture can be larger than the source, and the padding
-    // repeats the edge so the encoder does not spend bits on a hard border.
+    // kestrel-foveation's ShaderWarp: for x and y, the band and falloff before the center and
+    // after it, then the centers and scales.
+    vec4 sides[2];
+    vec2 center;
+    vec2 scale;
+    vec2 source_size;
+    // Last texel of the picture. The coded picture can be larger, and the padding repeats the
+    // edge so the encoder does not spend bits on a hard border.
+    ivec2 picture_max;
+    // Last valid source texel.
     ivec2 source_max;
     // Nonzero when sampling decodes sRGB to linear, which has to be undone: video carries the
     // gamma-encoded values.
     uint srgb_source;
+    // Nonzero to resample through the warp. Zero reads the source texel for texel.
+    uint resample;
 } pc;
 
 const vec3 BT709_LUMA = vec3(0.2126, 0.7152, 0.0722);
+
+// The most samples per axis that average one picture texel's footprint.
+const int MAX_TAPS = 8;
 
 vec3 linear_to_srgb(vec3 linear) {
     return mix(
         12.92 * linear,
         1.055 * pow(linear, vec3(1.0 / 2.4)) - 0.055,
         greaterThanEqual(linear, vec3(0.0031308)));
+}
+
+// kestrel-foveation's Axis::source_of and Axis::source_span on one axis: the source position of
+// encoded position `encoded` and the source length one encoded length covers there.
+vec2 unwarp(float encoded, float center, float scale, vec4 sides) {
+    bool after = encoded >= center;
+    vec2 side = after ? sides.zw : sides.xy;
+    float distance = abs(encoded - center);
+    float band = side.x / scale;
+    float beyond = max(distance - band, 0.0);
+    float denominator = 1.0 - scale * side.y * beyond;
+    float source_distance = distance <= band ? distance * scale : side.x + scale * beyond / denominator;
+    return vec2(center + (after ? source_distance : -source_distance), scale / (denominator * denominator));
+}
+
+// The picture texel at `luma_pos`: the source texel itself, or the average of the source over
+// the texel's footprint under the warp.
+vec3 picture_texel(ivec2 luma_pos) {
+    if (pc.resample == 0) {
+        return texelFetch(source, min(luma_pos, pc.source_max), 0).rgb;
+    }
+    vec2 picture_size = vec2(pc.picture_max + 1);
+    vec2 encoded = (vec2(min(luma_pos, pc.picture_max)) + 0.5) / picture_size;
+    vec2 x = unwarp(encoded.x, pc.center.x, pc.scale.x, pc.sides[0]);
+    vec2 y = unwarp(encoded.y, pc.center.y, pc.scale.y, pc.sides[1]);
+    vec2 position = vec2(x.x, y.x) * pc.source_size;
+    vec2 footprint = vec2(x.y, y.y) * pc.source_size / picture_size;
+    ivec2 taps = clamp(ivec2(ceil(footprint - 1e-3)), ivec2(1), ivec2(MAX_TAPS));
+    vec2 step = footprint / vec2(taps);
+    vec2 first = position - 0.5 * footprint + 0.5 * step;
+    vec3 sum = vec3(0.0);
+    for (int ty = 0; ty < taps.y; ++ty) {
+        for (int tx = 0; tx < taps.x; ++tx) {
+            sum += texture(source, (first + vec2(tx, ty) * step) / pc.source_size).rgb;
+        }
+    }
+    return sum / float(taps.x * taps.y);
 }
 
 // One invocation per 2x2 luma block, which shares one chroma sample.
@@ -38,7 +89,7 @@ void main() {
     for (int dy = 0; dy < 2; ++dy) {
         for (int dx = 0; dx < 2; ++dx) {
             ivec2 luma_pos = 2 * chroma_pos + ivec2(dx, dy);
-            vec3 rgb = texelFetch(source, min(luma_pos, pc.source_max), 0).rgb;
+            vec3 rgb = picture_texel(luma_pos);
             if (pc.srgb_source != 0) {
                 rgb = linear_to_srgb(rgb);
             }

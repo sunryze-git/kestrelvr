@@ -9,6 +9,7 @@ use std::{
 };
 
 use ash::vk::{self, TaggedStructure as _, native};
+use kestrel_foveation::Foveation;
 use tracing::{debug, info, warn};
 
 use crate::{
@@ -125,7 +126,7 @@ pub struct InputImage {
     pub image: vk::Image,
     /// One of `R8G8B8A8_UNORM`, `R8G8B8A8_SRGB`, `B8G8R8A8_UNORM` or `B8G8R8A8_SRGB`.
     pub format: vk::Format,
-    /// Size of the image, equal to the configured picture size.
+    /// Size of the image: the configured picture size, or any size with `foveation`.
     pub extent: vk::Extent2D,
     /// Array layer holding this eye.
     pub array_layer: u32,
@@ -134,6 +135,9 @@ pub struct InputImage {
     /// Semaphore to wait for before reading. Without it, the work that wrote the image must
     /// have been submitted to the compute queue before [`Encoder::encode`].
     pub wait: Option<SemaphoreWait>,
+    /// The warp that resamples the image to the picture size. [`Foveation::IDENTITY`] scales it
+    /// uniformly.
+    pub foveation: Option<Foveation>,
 }
 
 /// One encoded frame.
@@ -502,11 +506,31 @@ impl Encoder {
                 input.format
             ))
         })?;
-        if input.extent.width != self.config.width || input.extent.height != self.config.height {
-            return Err(Error::InvalidInput(format!(
-                "input image is {}x{} but the encoder was configured for {}x{}",
-                input.extent.width, input.extent.height, self.config.width, self.config.height
-            )));
+        match input.foveation {
+            Some(foveation) if !foveation.is_valid() => {
+                return Err(Error::InvalidInput(format!(
+                    "the foveation warp {foveation:?} is outside its ranges"
+                )));
+            }
+            Some(foveation)
+                if !foveation.x.maps(input.extent.width, self.config.width)
+                    || !foveation.y.maps(input.extent.height, self.config.height) =>
+            {
+                return Err(Error::InvalidInput(format!(
+                    "the foveation warp {foveation:?} does not map the {}x{} input image to the \
+                     {}x{} picture the encoder was configured for",
+                    input.extent.width, input.extent.height, self.config.width, self.config.height
+                )));
+            }
+            None if input.extent.width != self.config.width
+                || input.extent.height != self.config.height =>
+            {
+                return Err(Error::InvalidInput(format!(
+                    "input image is {}x{} but the encoder was configured for {}x{}",
+                    input.extent.width, input.extent.height, self.config.width, self.config.height
+                )));
+            }
+            _ => {}
         }
         if !matches!(
             input.layout,
@@ -612,6 +636,11 @@ impl Encoder {
                     layout: input.layout,
                     extent: input.extent,
                     srgb,
+                    foveation: input.foveation,
+                },
+                vk::Extent2D {
+                    width: self.config.width,
+                    height: self.config.height,
                 },
                 self.coded,
             );

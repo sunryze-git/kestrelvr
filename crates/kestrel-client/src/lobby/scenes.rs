@@ -136,6 +136,7 @@ fn session(minor: u16, mode: BitrateMode) -> SessionInfo {
             pacing: (minor >= 4).then_some(kestrel_proto::control::Thousandths(250)),
             min_parity: (minor >= 4).then_some(kestrel_proto::control::Thousandths(100)),
             max_parity: (minor >= 4).then_some(kestrel_proto::control::Thousandths(100)),
+            foveation: (minor >= 6).then_some(kestrel_proto::control::Thousandths::ONE),
         },
     }
 }

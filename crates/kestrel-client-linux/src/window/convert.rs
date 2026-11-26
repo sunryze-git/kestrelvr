@@ -1,7 +1,9 @@
 //! NV12 to RGB on the CPU, scaled to the window as it converts, so the cost
-//! follows the window size rather than the stream size.
+//! follows the window size rather than the stream size. A foveated picture
+//! is sampled back through the inverse of its warp.
 
 use kestrel_decode::Nv12Planes;
+use kestrel_proto::frame::{Axis, Foveation};
 use rayon::prelude::*;
 
 /// BT.709 full range, the colour space `kestrel-encode` signals (encode.md),
@@ -16,6 +18,32 @@ const CB_TO_B: i32 = 121_608;
 pub struct Scale {
     pub source: (usize, usize),
     pub target: (usize, usize),
+    /// The warp the picture was encoded through.
+    pub foveation: Option<Foveation>,
+}
+
+impl Scale {
+    /// The eye size a picture of `source` size was warped from, or `source`
+    /// if it is not foveated.
+    #[must_use]
+    pub fn eye_size(source: (usize, usize), foveation: Option<&Foveation>) -> (usize, usize) {
+        let unscaled = |len: usize, axis: &Axis| {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                clippy::cast_precision_loss,
+                reason = "picture sizes are far below 2^24 and scales are above 0"
+            )]
+            let len = (len as f32 / axis.scale).round() as usize;
+            len
+        };
+        foveation.map_or(source, |foveation| {
+            (
+                unscaled(source.0, &foveation.x),
+                unscaled(source.1, &foveation.y),
+            )
+        })
+    }
 }
 
 /// Writes `planes`, scaled per `scale`, into `out` as `0x00RRGGBB` rows of
@@ -28,23 +56,51 @@ pub fn nv12_to_rgb(planes: &Nv12Planes, scale: Scale, out: &mut [u32]) {
     if width == 0 || height == 0 || source_width < 2 || source_height < 2 {
         return;
     }
+    let rows = source_pixels(
+        height,
+        source_height,
+        scale.foveation.as_ref().map(|warp| &warp.y),
+    );
+    let columns = source_pixels(
+        width,
+        source_width,
+        scale.foveation.as_ref().map(|warp| &warp.x),
+    );
     out[..width * height]
         .par_chunks_exact_mut(width)
-        .enumerate()
-        .for_each(|(y, row)| {
-            let source_y = (y * source_height / height).min(source_height - 2);
-            convert_row(planes, scale, source_y, row);
-        });
+        .zip(rows)
+        .for_each(|(row, source_y)| convert_row(planes, &columns, source_y, row));
 }
 
-fn convert_row(planes: &Nv12Planes, scale: Scale, source_y: usize, row: &mut [u32]) {
-    let (width, _) = scale.target;
-    let source_width = scale.source.0;
+/// For each of `target` pixels along an axis, the first of the two source
+/// pixels it averages, through the inverse of `warp` if there is one.
+fn source_pixels(target: usize, source: usize, warp: Option<&Axis>) -> Vec<usize> {
+    (0..target)
+        .map(|pixel| {
+            let first = warp.map_or(pixel * source / target, |axis| {
+                // The pair of source pixels centred nearest the position.
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    clippy::cast_precision_loss,
+                    reason = "positions lie within pictures of a few thousand pixels"
+                )]
+                let first = (axis.encoded_of((pixel as f32 + 0.5) / target as f32) * source as f32
+                    - 1.0)
+                    .round()
+                    .max(0.0) as usize;
+                first
+            });
+            first.min(source - 2)
+        })
+        .collect()
+}
+
+fn convert_row(planes: &Nv12Planes, columns: &[usize], source_y: usize, row: &mut [u32]) {
     let luma = &planes.y[source_y * planes.y_stride..];
     let luma_below = &planes.y[(source_y + 1) * planes.y_stride..];
     let chroma = &planes.uv[source_y / 2 * planes.uv_stride..];
-    for (column, pixel) in row.iter_mut().enumerate() {
-        let x = (column * source_width / width).min(source_width - 2);
+    for (&x, pixel) in columns.iter().zip(row.iter_mut()) {
         let y = (u32::from(luma[x])
             + u32::from(luma[x + 1])
             + u32::from(luma_below[x])
@@ -83,7 +139,15 @@ mod tests {
 
     fn convert(planes: &Nv12Planes, source: (usize, usize), target: (usize, usize)) -> Vec<u32> {
         let mut out = vec![0; target.0 * target.1];
-        nv12_to_rgb(planes, Scale { source, target }, &mut out);
+        nv12_to_rgb(
+            planes,
+            Scale {
+                source,
+                target,
+                foveation: None,
+            },
+            &mut out,
+        );
         out
     }
 
@@ -106,6 +170,47 @@ mod tests {
             red >> 16 >= 250 && red >> 8 & 0xff <= 3 && red & 0xff <= 3,
             "{red:06x}"
         );
+    }
+
+    #[test]
+    fn undoes_the_foveation_warp() {
+        // The halves meet in the middle of the picture, which the warp took
+        // from left of the middle of the eye.
+        let axis = Axis {
+            center: 0.3,
+            scale: 0.5,
+            fovea: 0.05,
+        };
+        let foveation = Foveation {
+            x: axis,
+            y: Axis::IDENTITY,
+        };
+        let (width, height) = (128, 8);
+        let mut planes = uniform(width, height, 0, 128, 128);
+        for row in planes.y.chunks_exact_mut(width) {
+            row[width / 2..].fill(255);
+        }
+        let eye = Scale::eye_size((width, height), Some(&foveation));
+        assert_eq!(eye, (256, 8));
+        let mut out = vec![0; eye.0 * eye.1];
+        nv12_to_rgb(
+            &planes,
+            Scale {
+                source: (width, height),
+                target: eye,
+                foveation: Some(foveation),
+            },
+            &mut out,
+        );
+        let edge = out[..eye.0]
+            .iter()
+            .position(|&pixel| pixel != 0)
+            .expect("an edge");
+        #[expect(clippy::cast_precision_loss, reason = "positions below 256")]
+        let edge = edge as f32 / 256.0;
+        let expected = foveation.x.source_of(0.5);
+        assert!((edge - expected).abs() < 2.0 / 256.0, "{edge} {expected}");
+        assert!(expected < 0.45);
     }
 
     #[test]

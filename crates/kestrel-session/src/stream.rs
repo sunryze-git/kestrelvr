@@ -15,12 +15,15 @@ use anyhow::{Context, Result};
 use clap::builder::BoolishValueParser;
 use clap::{ArgAction, Parser, ValueEnum};
 use kestrel_encode::{Limits, RateControl, RateControlMode};
+use kestrel_foveation::Level;
 use kestrel_proto::control::{
-    AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, Hello, Settings, TrackingSet,
+    AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, Hello, Settings, Thousandths,
+    TrackingSet,
 };
 use kestrel_proto::feedback::{FeedbackRecord, FrameTimes, frame_rate};
+use kestrel_proto::frame::Foveation;
 use kestrel_proto::input::{Haptics, InputRecord};
-use kestrel_proto::{DEFAULT_PORT, ViewSize};
+use kestrel_proto::{DEFAULT_PORT, Fov, ViewSize};
 use kestrel_session_link::{FromSession, Headset, SessionLink, SharedServer, StreamSettings};
 use kestrel_transport::{
     ClockOffset, CloseCause, Error, Eye, Incoming, Server, ServerConfig, ServerEvent, ServerKeys,
@@ -32,7 +35,7 @@ use crate::ffi::{HeadsetIdentity, StreamConfig};
 use crate::pacing::HeadsetTiming;
 use crate::pose::Motion;
 use crate::telemetry::{self, ClientTimes, LinkState, Telemetry};
-use crate::{HEAD_POSES, audio, controllers, frame_pacer, microphone, recovery};
+use crate::{HEAD_POSES, audio, controllers, foveation, frame_pacer, microphone, recovery};
 
 /// Eye size when the headset reports none: the Quest 2's.
 const DEFAULT_EYE_SIZE: ViewSize = ViewSize {
@@ -68,6 +71,10 @@ const LEVEL_1_ENCODE_PS_PER_PIXEL: u64 = 490;
 /// none. On text at 120 Hz two frames raised the lowest frame's VMAF 4K
 /// from 89.5 to 94.1 without a longer send time (results/encoder-quality.md).
 const RATE_BUFFER_FRAMES: u32 = 2;
+
+/// The share of each eye's width and height encoded when neither the
+/// command line nor the headset names one.
+const FOVEATION: Thousandths = Thousandths::ONE;
 
 /// How long the event thread waits for an event before checking whether a
 /// telemetry summary is due, and how long a wait for a headset goes before
@@ -152,6 +159,12 @@ struct Args {
     /// Size of the encoder's rate control buffer in frame intervals.
     #[arg(long, env = "KESTREL_RATE_BUFFER", default_value_t = RATE_BUFFER_FRAMES, value_parser = clap::value_parser!(u32).range(1..))]
     rate_buffer: u32,
+    /// Encode each eye at this share of its width and height, 0.5 to 1,
+    /// through the foveation warp. `light` is 0.8, `strong` is 0.7 and
+    /// `off` encodes the whole eye. A headset of protocol 1.6 or later can
+    /// ask for another share [default: off].
+    #[arg(long, env = "KESTREL_FOVEATION", value_parser = parse_foveation)]
+    foveation: Option<Thousandths>,
 }
 
 /// `--rate-control`.
@@ -159,6 +172,24 @@ struct Args {
 enum RateControlArg {
     Cbr,
     Vbr,
+}
+
+fn parse_foveation(value: &str) -> Result<Thousandths, String> {
+    if value == "off" {
+        return Ok(Thousandths::ONE);
+    }
+    if let Some(level) = Level::from_name(value) {
+        return Ok(Thousandths(level.thousandths()));
+    }
+    let share: f32 = value
+        .parse()
+        .map_err(|_| format!("`{value}` is not off, light, strong or a number"))?;
+    let least = foveation::LEAST_SHARE.ratio();
+    if (least..=1.0).contains(&share) {
+        Ok(Thousandths::from_ratio(share))
+    } else {
+        Err(format!("{share} is outside {least} to 1"))
+    }
 }
 
 fn parse_vbr_peak(value: &str) -> Result<f32, String> {
@@ -219,6 +250,8 @@ pub struct StreamOptions {
     /// The sizes the encoder takes, which hold the eye size the headset
     /// asks for. `None` holds it to nothing.
     pub encoder_limits: Option<Limits>,
+    /// See `--foveation`. [`Thousandths::ONE`] is off.
+    pub foveation: Thousandths,
 }
 
 impl StreamOptions {
@@ -228,7 +261,7 @@ impl StreamOptions {
             .unwrap_or_else(|| default_bitrate_bps(frame_rate))
     }
 
-    /// The encoder's quality level for `width` by `height` eyes at
+    /// The encoder's quality level for `width` by `height` pictures at
     /// `frame_rate`.
     fn quality_level(&self, width: u32, height: u32, frame_rate: u32) -> u32 {
         self.quality_level.unwrap_or_else(|| {
@@ -273,6 +306,7 @@ impl Default for StreamOptions {
             },
             quality_level: None,
             encoder_limits: None,
+            foveation: FOVEATION,
         }
     }
 }
@@ -312,6 +346,7 @@ pub fn bind(audio: AudioSet) -> Result<(Listening, StreamOptions)> {
             rate_control: args.rate_control(),
             quality_level: args.quality_level,
             encoder_limits: None,
+            foveation: args.foveation.unwrap_or(FOVEATION),
         },
     ))
 }
@@ -417,6 +452,11 @@ struct StreamState {
     link: Option<Arc<SessionLink>>,
     config: StreamConfig,
     options: StreamOptions,
+    /// The share of each eye's width and height encoded, from the first
+    /// headset's `Hello` like `config`.
+    foveation: Thousandths,
+    /// The encoded picture's width and height.
+    picture: (u32, u32),
     /// The first headset's, like `config`.
     identity: HeadsetIdentity,
     /// The headset is reachable. Frames are not encoded while it is away.
@@ -475,9 +515,17 @@ impl Stream {
             ..options
         };
         let identity = headset_identity(incoming.hello());
+        let foveation = foveation::share(incoming.hello(), options.foveation);
+        let picture = foveation::picture_size((config.eye_width, config.eye_height), foveation);
         let microphone = wants_microphone(link.as_deref(), options);
-        let (session, events) =
-            start_streaming(incoming, &config, options, microphone, link.as_deref())?;
+        let (session, events) = start_streaming(
+            incoming,
+            &config,
+            options,
+            foveation,
+            microphone,
+            link.as_deref(),
+        )?;
         let microphone = AtomicBool::new(
             microphone && session.capabilities().audio.contains(AudioSet::MICROPHONE),
         );
@@ -487,6 +535,8 @@ impl Stream {
             link,
             config,
             options,
+            foveation,
+            picture,
             identity,
             link_up: AtomicBool::new(true),
             wanted: Default::default(),
@@ -520,12 +570,8 @@ impl Stream {
     /// stream started at. The quality level stays when the display rate
     /// changes, since the encoder's session parameters were created for it.
     pub fn encoder_config(&self) -> kestrel_encode::Config {
-        let StreamConfig {
-            eye_width: width,
-            eye_height: height,
-            refresh_millihertz,
-        } = self.state.config;
-        let frame_rate = frame_rate(refresh_millihertz);
+        let (width, height) = self.state.picture;
+        let frame_rate = frame_rate(self.state.config.refresh_millihertz);
         kestrel_encode::Config {
             width,
             height,
@@ -534,6 +580,26 @@ impl Stream {
             bitrate: self.state.options.bitrate_at(frame_rate),
             rate_control: self.state.options.rate_control,
             quality_level: self.state.options.quality_level(width, height, frame_rate),
+        }
+    }
+
+    /// The warp of one eye's frame with `fov` to `session`'s headset: for
+    /// the encoder, and for the frame's metadata. A headset before protocol
+    /// 1.6, which joined a stream set up for one that undoes the warp, gets
+    /// the eye scaled uniformly to the picture size.
+    pub fn foveation(
+        &self,
+        session: &ServerSession,
+        fov: &Fov,
+    ) -> (Option<Foveation>, Option<Foveation>) {
+        let eye = (self.state.config.eye_width, self.state.config.eye_height);
+        if self.state.picture == eye {
+            (None, None)
+        } else if session.protocol_minor() >= foveation::SINCE_MINOR {
+            let warp = foveation::fixed(eye, self.state.picture, fov);
+            (Some(warp), Some(warp))
+        } else {
+            (Some(Foveation::IDENTITY), None)
         }
     }
 
@@ -627,6 +693,7 @@ impl StreamState {
             incoming,
             &config,
             self.options,
+            self.foveation,
             microphone,
             self.link.as_deref(),
         )?;
@@ -742,6 +809,7 @@ fn start_streaming(
     incoming: Incoming,
     config: &StreamConfig,
     options: StreamOptions,
+    foveation: Thousandths,
     microphone: bool,
     link: Option<&SessionLink>,
 ) -> Result<(ServerSession, Receiver<ServerEvent>)> {
@@ -757,6 +825,11 @@ fn start_streaming(
         config.eye_height,
         f64::from(config.refresh_millihertz) / 1000.0
     );
+    if foveation < Thousandths::ONE {
+        let (width, height) =
+            foveation::picture_size((config.eye_width, config.eye_height), foveation);
+        info!("foveation encodes each eye as {width}x{height}");
+    }
     let headset = Headset {
         name: incoming.hello().device_name.clone(),
         address: incoming.peer_addr(),
@@ -768,7 +841,7 @@ fn start_streaming(
         .contains(AudioSet::MICROPHONE)
         .then_some(microphone);
     let started = incoming
-        .accept(settings(config, options, microphone))
+        .accept(settings(config, options, foveation, microphone))
         .context("cannot start the session")?;
     report(link, &FromSession::Streaming { headset });
     report(
@@ -846,9 +919,14 @@ fn headset_identity(hello: &Hello) -> HeadsetIdentity {
     }
 }
 
-/// H.265 at the configured bitrate and mode, and the microphone if the
-/// headset streams it.
-fn settings(config: &StreamConfig, options: StreamOptions, microphone: Option<bool>) -> Settings {
+/// H.265 at the configured bitrate and mode with the foveation share, and
+/// the microphone if the headset streams it.
+fn settings(
+    config: &StreamConfig,
+    options: StreamOptions,
+    foveation: Thousandths,
+    microphone: Option<bool>,
+) -> Settings {
     Settings {
         codec: Some(Codec::H265),
         view_size: Some(ViewSize {
@@ -859,6 +937,7 @@ fn settings(config: &StreamConfig, options: StreamOptions, microphone: Option<bo
         bitrate_bps: Some(options.bitrate_at(frame_rate(config.refresh_millihertz))),
         bitrate_mode: Some(options.bitrate_mode),
         microphone,
+        foveation: Some(foveation),
         ..Default::default()
     }
 }
@@ -1209,6 +1288,7 @@ mod tests {
             fov: Fov::default(),
             flags: FrameFlags::KEYFRAME,
             reference: None,
+            foveation: None,
         };
         let index = stream
             .session()
@@ -1450,7 +1530,7 @@ mod tests {
         assert_eq!(answer, stream.session().settings());
         assert_eq!(
             answer,
-            settings(&stream.config(), StreamOptions::default(), None).merged(request)
+            settings(&stream.config(), StreamOptions::default(), FOVEATION, None).merged(request)
         );
         assert_eq!(stream.session().video_bitrate(), 30_000_000);
         let parity = stream.session().parity_ratio();
@@ -1672,6 +1752,7 @@ mod tests {
             refresh_rates_millihertz: vec![72_000, 90_000],
             vendor_id: None,
             display_refresh_millihertz: None,
+            foveation: None,
         }
     }
 
@@ -1687,7 +1768,7 @@ mod tests {
             }
         );
         assert_eq!(
-            settings(&config, StreamOptions::default(), None),
+            settings(&config, StreamOptions::default(), FOVEATION, None),
             Settings {
                 codec: Some(Codec::H265),
                 view_size: Some(ViewSize {
@@ -1698,6 +1779,7 @@ mod tests {
                 bitrate_bps: Some(60_000_000),
                 bitrate_mode: Some(BitrateMode::Adaptive),
                 microphone: None,
+                foveation: Some(Thousandths::ONE),
                 ..Default::default()
             }
         );
@@ -1711,7 +1793,7 @@ mod tests {
                 eye_height: 2160,
                 refresh_millihertz,
             };
-            settings(&config, StreamOptions::default(), None).bitrate_bps
+            settings(&config, StreamOptions::default(), FOVEATION, None).bitrate_bps
         };
         assert_eq!(at(72_000), Some(48_000_000));
         assert_eq!(at(90_000), Some(60_000_000));
@@ -1722,9 +1804,31 @@ mod tests {
             ..StreamOptions::default()
         };
         let config = stream_config(&hello(2160, 2160), |width, height, _| Some((width, height)));
-        assert_eq!(settings(&config, set, None).bitrate_bps, Some(70_000_000));
+        assert_eq!(
+            settings(&config, set, FOVEATION, None).bitrate_bps,
+            Some(70_000_000)
+        );
         let args = Args::try_parse_from(["kestrel-session", "--bitrate", "70"]).unwrap();
         assert_eq!(args.bitrate, Some(70));
+    }
+
+    #[test]
+    fn foveation_is_off_a_level_or_a_share_from_one_half() {
+        let parse = |value| {
+            Args::try_parse_from(["kestrel-session", "--foveation", value])
+                .map(|args| args.foveation)
+                .ok()
+                .flatten()
+        };
+        assert_eq!(StreamOptions::default().foveation, Thousandths::ONE);
+        assert_eq!(parse("off"), Some(Thousandths::ONE));
+        assert_eq!(parse("light"), Some(Thousandths(800)));
+        assert_eq!(parse("strong"), Some(Thousandths(700)));
+        assert_eq!(parse("0.65"), Some(Thousandths(650)));
+        assert_eq!(parse("0.5"), Some(Thousandths(500)));
+        for wrong in ["0.4", "1.2", "medium", ""] {
+            assert_eq!(parse(wrong), None, "{wrong}");
+        }
     }
 
     #[test]
@@ -1764,6 +1868,7 @@ mod tests {
             stream_config(
                 &Hello {
                     display_refresh_millihertz: display,
+                    foveation: None,
                     refresh_rates_millihertz: offered.to_vec(),
                     ..hello(2160, 2160)
                 },

@@ -22,6 +22,7 @@ use tracing_subscriber::EnvFilter;
 mod audio;
 pub mod controller;
 mod encode;
+mod foveation;
 mod microphone;
 mod pacing;
 pub mod pose;

@@ -580,6 +580,7 @@ impl ClientCore {
                 self.display_refresh_millihertz.load(Ordering::Relaxed),
             )
             .filter(|millihertz| *millihertz != 0),
+            foveation: lock(&self.settings_request).foveation,
         }
     }
 

@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use kestrel_client::{EyeView, FrameSink, FrameTiming, SinkError, Summary};
 use kestrel_decode::{FrameStorage, Nv12Planes};
+use kestrel_proto::frame::Foveation;
 use kestrel_transport::XrClock;
 use softbuffer::{SoftBufferError, Surface};
 use winit::window::Window;
@@ -62,6 +63,7 @@ struct EyePicture<'a> {
     planes: &'a Nv12Planes,
     size: (usize, usize),
     is_new: bool,
+    foveation: Option<Foveation>,
 }
 
 /// An eye converted to RGB at the size it is shown.
@@ -117,6 +119,7 @@ impl WindowSink {
                     planes,
                     size: (decoded.width as usize, decoded.height as usize),
                     is_new: view.is_new,
+                    foveation: view.frame.metadata.foveation,
                 }),
                 _ => None,
             }
@@ -143,13 +146,17 @@ fn compose(
     let mut shown = false;
     for (index, (picture, image)) in pictures.into_iter().zip(images).enumerate() {
         let Some(picture) = picture else { continue };
-        let target = fit(picture.size, area);
+        let target = fit(
+            Scale::eye_size(picture.size, picture.foveation.as_ref()),
+            area,
+        );
         if picture.is_new || (image.width, image.height) != target {
             image.pixels.resize(target.0 * target.1, 0);
             (image.width, image.height) = target;
             let scale = Scale {
                 source: picture.size,
                 target,
+                foveation: picture.foveation,
             };
             nv12_to_rgb(picture.planes, scale, &mut image.pixels);
         }
@@ -331,6 +338,7 @@ mod tests {
                 planes,
                 size: eye,
                 is_new: true,
+                foveation: None,
             })
         };
         let pixels = compose_into(

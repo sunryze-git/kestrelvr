@@ -263,6 +263,7 @@ fn hello() -> ControlMessage {
         refresh_rates_millihertz: vec![90_000],
         vendor_id: None,
         display_refresh_millihertz: None,
+        foveation: None,
     })
 }
 

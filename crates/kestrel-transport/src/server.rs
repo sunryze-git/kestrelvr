@@ -21,7 +21,7 @@ use kestrel_proto::control::{
 };
 use kestrel_proto::datagram::{Header, ShardHeader, StreamId, TAG_LEN};
 use kestrel_proto::feedback::{self, FeedbackRecord};
-use kestrel_proto::frame::{FrameFlags, FrameMetadata, FramePayload};
+use kestrel_proto::frame::{Foveation, FrameFlags, FrameMetadata, FramePayload};
 use kestrel_proto::input::{self, Haptics, InputRecord};
 use kestrel_proto::{Fov, PROTOCOL_MAJOR, PROTOCOL_MINOR, Pose};
 
@@ -147,6 +147,7 @@ impl ServerConfig {
                 fov: Fov::default(),
                 flags: FrameFlags::empty(),
                 reference: Some(0),
+                foveation: Some(Foveation::IDENTITY),
             },
             bitstream: &[],
         };
@@ -154,7 +155,7 @@ impl ServerConfig {
         // section 5.3).
         if !(smallest_frame.encoded_len()..=1400).contains(&self.shard_payload) {
             return Err(Error::Config(
-                "shard payload must be within 84 and 1400 bytes",
+                "shard payload must be within 112 and 1400 bytes",
             ));
         }
         if self.protocol_minor > PROTOCOL_MINOR {
@@ -505,11 +506,18 @@ impl ServerSession {
         self.core.capabilities
     }
 
+    /// The protocol minor version of the session: the lower of the
+    /// client's and the server's.
+    #[must_use]
+    pub fn protocol_minor(&self) -> u16 {
+        self.core.minor
+    }
+
     /// Sends one eye's encoded frame and returns its frame index, which
     /// feedback and recovery requests refer to. The frame is split into
     /// shards with parity as configured. The metadata's reference is left
-    /// out for a client older than protocol 1.2. While the link is lost the
-    /// frame is dropped.
+    /// out for a client older than protocol 1.2, and its foveation for one
+    /// older than 1.6. While the link is lost the frame is dropped.
     ///
     /// # Errors
     ///
@@ -534,6 +542,9 @@ impl ServerSession {
         };
         if session.minor < 2 {
             payload.metadata.reference = None;
+        }
+        if session.minor < 6 {
+            payload.metadata.foveation = None;
         }
         let model = session.rate_model();
         let len = payload.encoded_len();

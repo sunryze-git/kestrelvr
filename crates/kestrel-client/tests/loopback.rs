@@ -298,6 +298,7 @@ impl Harness {
                 FrameFlags::empty()
             },
             reference,
+            foveation: None,
         };
         self.session
             .send_frame(eye, &metadata, &[kind; 3000])

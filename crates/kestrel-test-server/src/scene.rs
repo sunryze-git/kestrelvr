@@ -164,6 +164,7 @@ impl EyeScene {
             array_layer: 0,
             layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             wait: None,
+            foveation: None,
         })
     }
 

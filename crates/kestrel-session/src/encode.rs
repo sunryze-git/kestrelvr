@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use ash::vk::{self, Handle as _};
 use kestrel_encode::{Device, Encoder, FrameType, InputImage};
 use kestrel_proto::feedback;
-use kestrel_proto::frame::{FrameFlags, FrameMetadata};
+use kestrel_proto::frame::{Foveation, FrameFlags, FrameMetadata};
 use kestrel_proto::{Fov, Pose};
 use kestrel_transport::{Eye, ServerSession, monotonic_ns};
 use tracing::{info, warn};
@@ -158,6 +158,7 @@ fn input_image(eye: &ffi::EyeImage) -> InputImage {
         // Monado's waiter thread has waited for the app's rendering before
         // the frame reaches the compositor.
         wait: None,
+        foveation: None,
     }
 }
 
@@ -197,6 +198,11 @@ impl Worker {
             self.sent_to = Arc::downgrade(&session);
             self.follow_bitrate(&session);
             self.follow_frame_rate(&session);
+            let (warp, sent_warp) = self.stream.foveation(&session, &job.fov);
+            let input = InputImage {
+                foveation: warp,
+                ..job.input
+            };
             let encode_start_ns = monotonic_ns();
             // SAFETY: the compositor passes a live image of the session's
             // device, created with SAMPLED usage, in the layout it names and
@@ -205,11 +211,18 @@ impl Worker {
             // submitted its own to that queue before the frame.
             // `EyeEncoders::encode` keeps the image unmodified until this
             // thread reports below that the encode has returned.
-            let result = unsafe { self.encoder.encode(&job.input) };
+            let result = unsafe { self.encoder.encode(&input) };
             let encode_end_ns = monotonic_ns();
             let _ = self.gpu_done.send(());
             match result {
-                Ok(frame) => self.send(&session, &job, &frame, encode_start_ns, encode_end_ns),
+                Ok(frame) => self.send(
+                    &session,
+                    &job,
+                    &frame,
+                    sent_warp,
+                    encode_start_ns,
+                    encode_end_ns,
+                ),
                 Err(error) => warn!("cannot encode the {:?} eye: {error}", self.eye),
             }
         }
@@ -244,6 +257,7 @@ impl Worker {
         session: &ServerSession,
         job: &Job,
         frame: &kestrel_encode::EncodedFrame,
+        foveation: Option<Foveation>,
         encode_start_ns: u64,
         encode_end_ns: u64,
     ) {
@@ -263,6 +277,7 @@ impl Worker {
             reference: frame
                 .reference
                 .and_then(|number| self.recovery.frame_index(number)),
+            foveation,
         };
         let padded;
         let kestrel_encode::Config {

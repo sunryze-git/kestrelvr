@@ -37,10 +37,11 @@ pub enum Setting {
     Pacing,
     MinParity,
     MaxParity,
+    Foveation,
 }
 
 impl Setting {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Codec,
         Self::EyeSize,
         Self::RefreshRate,
@@ -50,6 +51,7 @@ impl Setting {
         Self::Pacing,
         Self::MinParity,
         Self::MaxParity,
+        Self::Foveation,
     ];
 
     /// The protocol minor version that added it.
@@ -60,6 +62,7 @@ impl Setting {
                 0
             }
             Self::MinBitrate | Self::Pacing | Self::MinParity | Self::MaxParity => 4,
+            Self::Foveation => 6,
         }
     }
 
@@ -72,11 +75,14 @@ impl Setting {
     }
 
     /// Whether a server applies a change from the next frame. The codec,
-    /// eye size and refresh rate decide the encoder's setup and what apps
-    /// render, so a server may keep them until its session ends.
+    /// eye size, refresh rate and foveation decide the encoder's setup and
+    /// what apps render, so a server may keep them until its session ends.
     #[must_use]
     pub fn applies_during_stream(self) -> bool {
-        !matches!(self, Self::Codec | Self::EyeSize | Self::RefreshRate)
+        !matches!(
+            self,
+            Self::Codec | Self::EyeSize | Self::RefreshRate | Self::Foveation
+        )
     }
 }
 
@@ -92,7 +98,8 @@ pub fn offered_by(server: ProtocolVersion) -> Vec<Setting> {
 
 /// Makes a connection ask for `choices`: the eye size goes into `Hello`, so
 /// the PC can start its session at that size, and the rest is asked for at
-/// the start of each new session. The microphone is the PC's to turn on,
+/// the start of each new session. `Hello` also carries the foveation from
+/// the request. The microphone is the PC's to turn on,
 /// and the refresh rate is the headset's own, so both are left out.
 pub fn configure(config: &mut ClientConfig, choices: &Settings) {
     if let Some(view_size) = choices.view_size {
@@ -187,6 +194,8 @@ struct SettingsFile {
     min_parity_thousandths: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_parity_thousandths: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    foveation_thousandths: Option<u16>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,6 +247,7 @@ impl From<Settings> for SettingsFile {
             pacing_thousandths: settings.pacing.map(|share| share.0),
             min_parity_thousandths: settings.min_parity.map(|share| share.0),
             max_parity_thousandths: settings.max_parity.map(|share| share.0),
+            foveation_thousandths: settings.foveation.map(|share| share.0),
         }
     }
 }
@@ -267,6 +277,7 @@ impl From<SettingsFile> for Settings {
             pacing: file.pacing_thousandths.map(Thousandths),
             min_parity: file.min_parity_thousandths.map(Thousandths),
             max_parity: file.max_parity_thousandths.map(Thousandths),
+            foveation: file.foveation_thousandths.map(Thousandths),
         }
     }
 }
@@ -295,6 +306,7 @@ mod tests {
             pacing: Some(Thousandths(300)),
             min_parity: Some(Thousandths(50)),
             max_parity: Some(Thousandths(250)),
+            foveation: Some(Thousandths(700)),
         }
     }
 
@@ -337,6 +349,7 @@ mod tests {
                 "pacing-thousandths": 300,
                 "min-parity-thousandths": 50,
                 "max-parity-thousandths": 250,
+                "foveation-thousandths": 700,
             })
         );
     }
@@ -372,7 +385,8 @@ mod tests {
                 Setting::BitrateMode
             ]
         );
-        assert_eq!(offered_by(version(4)), Setting::ALL);
+        assert_eq!(offered_by(version(5)).len(), Setting::ALL.len() - 1);
+        assert_eq!(offered_by(version(6)), Setting::ALL);
         assert_eq!(offered_by(ProtocolVersion { major: 2, minor: 4 }), []);
     }
 
