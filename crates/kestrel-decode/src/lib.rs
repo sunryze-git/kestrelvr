@@ -7,6 +7,8 @@
 
 mod annexb;
 mod frame;
+#[cfg(all(feature = "v4l2", target_os = "linux"))]
+mod h265_sps;
 mod obu;
 
 #[cfg(feature = "ffmpeg")]
