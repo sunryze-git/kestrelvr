@@ -234,7 +234,11 @@ fn encode(args: &Args, width: u32, height: u32) -> Result<Vec<FrameRecord>> {
         status.success() || args.frames.is_some(),
         "ffmpeg failed to decode the source"
     );
-    ensure!(!records.is_empty(), "the source has no frames");
+    ensure!(
+        records.len() >= 2,
+        "encoded {} frames; the summary needs at least one P frame after the IDR frame",
+        records.len()
+    );
     Ok(records)
 }
 
