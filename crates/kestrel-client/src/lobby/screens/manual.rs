@@ -4,7 +4,7 @@ use egui::{Align2, Id, Pos2, Rect, pos2, vec2};
 
 use super::super::address::{DEFAULT_PORT, Field, Key};
 use super::super::kit::{
-    ACCENT_TEXT, BUTTON, BUTTON_HOVER, ButtonKind, ERROR, ERROR_TEXT, Icon, Kit, LINE, NORMAL_LINE,
+    ACCENT_TEXT, BUTTON, BUTTON_HOVER, ButtonKind, EDGE, ERROR, ERROR_TEXT, Icon, Kit, NORMAL_LINE,
     TEXT, TEXT_2, Text, WELL,
 };
 use super::super::model::Lobby;
@@ -119,7 +119,7 @@ fn address_field(
     let (border, width) = match (wrong, focused) {
         (true, _) => (ERROR, 3.0),
         (false, true) => (ACCENT_TEXT, 3.0),
-        (false, false) => (LINE, 2.0),
+        (false, false) => (EDGE, 2.0),
     };
     kit.painter().rect_stroke(
         rect,
@@ -161,6 +161,7 @@ fn number_pad(kit: &mut Kit<'_>, origin: Pos2) -> Option<Key> {
         let response = kit.interact(rect, Id::unique(("key", index)), true);
         let hovered = response.as_ref().is_some_and(egui::Response::hovered);
         kit.fill(rect, 18, if hovered { BUTTON_HOVER } else { BUTTON });
+        kit.edge(rect, 18.0);
         match key {
             Key::Backspace => kit.icon(
                 Rect::from_center_size(rect.center(), vec2(40.0, 40.0)),

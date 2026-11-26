@@ -136,6 +136,7 @@ In lobby mode on the Frame, the client listed `[OPAQUE, ALPHA_BLEND]` as blend m
 - Eye resolution is a stepper with a Native button in place of the four presets ([Advanced, eye resolution](#screens)).
 - The bitrate stepper has a PC Default button ([Settings, bitrate chosen](#screens)).
 - Segments, stepper buttons, switches and the number pad's keys show the hover outline too.
+- Buttons other than the primary one, the number pad's keys and the address fields have a 1.5 pixel edge in #80878d, and the switch's off track is #7b8288. Against the rows and wells behind them, these reach the 3:1 that WCAG 1.4.11 asks of controls. The primary button's hover is a darker green, #076a4b, so its white text keeps 6.6:1.
 - The port field's "Default: 9770" hint and the menu's last line use the secondary text colour, #aab1b6, in place of the design's #80878d. The panel holds linear colour and blends in linear light, so a white room or game frame behind the panel's background lifts it to mid grey. There, text in #eef0f1 reaches 7.7:1, #aab1b6 4.0:1 and #80878d 2.4:1. Over black they reach 13.3:1, 7.0:1 and 4.2:1. Text on rows and controls keeps its contrast.
 
 ## Not done

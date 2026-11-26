@@ -25,15 +25,19 @@ pub const TEXT_2: Color32 = Color32::from_rgb(0xaa, 0xb1, 0xb6);
 pub const TEXT_3: Color32 = Color32::from_rgb(0x80, 0x87, 0x8d);
 pub const GROUP_TITLE: Color32 = Color32::from_rgb(0xc6, 0xcc, 0xd0);
 pub const ACCENT: Color32 = Color32::from_rgb(0x0a, 0x7f, 0x5c);
-pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0x0d, 0x91, 0x6a);
+/// Darker than [`ACCENT`], so white text keeps its contrast while hovered.
+pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0x07, 0x6a, 0x4b);
 pub const ACCENT_TEXT: Color32 = Color32::from_rgb(0x4c, 0xc8, 0x9b);
 pub const BUTTON: Color32 = Color32::from_rgb(0x3b, 0x40, 0x46);
 pub const BUTTON_HOVER: Color32 = Color32::from_rgb(0x4a, 0x50, 0x57);
+/// The edge of a button and of a text field, at least 3:1 against the rows
+/// and wells behind them (WCAG 1.4.11).
+pub const EDGE: Color32 = Color32::from_rgb(0x80, 0x87, 0x8d);
 pub const WELL: Color32 = Color32::from_rgb(0x1d, 0x1f, 0x22);
 pub const DISABLED: Color32 = Color32::from_rgb(0x33, 0x37, 0x3c);
 pub const DISABLED_TEXT: Color32 = Color32::from_rgb(0x6c, 0x73, 0x78);
 pub const SEGMENT_OFF: Color32 = Color32::from_rgb(0x5d, 0x63, 0x69);
-pub const SWITCH_OFF: Color32 = Color32::from_rgb(0x50, 0x56, 0x5c);
+pub const SWITCH_OFF: Color32 = Color32::from_rgb(0x7b, 0x82, 0x88);
 pub const KNOB_OFF: Color32 = Color32::from_rgb(0xe6, 0xe8, 0xea);
 pub const TAG_LINE: Color32 = Color32::from_rgb(0x5a, 0x60, 0x66);
 pub const TAG_TEXT: Color32 = Color32::from_rgb(0xdf, 0xe3, 0xe6);
@@ -243,6 +247,12 @@ impl<'a> Kit<'a> {
         );
     }
 
+    /// The thin edge that sets a button apart from the row behind it.
+    pub fn edge(&self, rect: Rect, radius: f32) {
+        self.painter
+            .rect_stroke(rect, radius, Stroke::new(1.5, EDGE), StrokeKind::Inside);
+    }
+
     /// The outline of a hovered control: 3 pixels wide, 3 pixels out.
     pub fn hover_outline(&self, rect: Rect, radius: f32) {
         self.painter.rect_stroke(
@@ -383,6 +393,9 @@ impl<'a> Kit<'a> {
             }
         };
         self.fill(rect, 16, fill);
+        if kind == ButtonKind::Normal && enabled {
+            self.edge(rect, 16.0);
+        }
         self.text(rect.center(), Align2::CENTER_CENTER, text);
         if hovered {
             self.hover_outline(rect, 16.0);
@@ -491,6 +504,9 @@ impl<'a> Kit<'a> {
             let fill = if hovered { BUTTON_HOVER } else { BUTTON };
             let color = if can { TEXT } else { DISABLED_TEXT };
             self.fill(rect, 16, dim(fill));
+            if enabled && can {
+                self.edge(rect, 16.0);
+            }
             self.icon(
                 Rect::from_center_size(rect.center(), vec2(32.0, 32.0)),
                 icon,
