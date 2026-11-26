@@ -22,7 +22,7 @@ use kestrel_proto::feedback::{
     self, AudioCapture, AudioPlayback, DisplayTiming, FeedbackRecord, FrameTimes, ReceiveSample,
 };
 use kestrel_proto::input::{self, Haptics, InputRecord};
-use kestrel_proto::{PROTOCOL_MAJOR, PROTOCOL_MINOR, ViewSize};
+use kestrel_proto::{Fov, PROTOCOL_MAJOR, PROTOCOL_MINOR, ViewSize};
 
 use crate::clock::MinWindow;
 use crate::control::{self, ControlLink, Interrupted, LinkEvent, LinkLoss, Role};
@@ -91,6 +91,11 @@ pub struct ClientConfig {
     /// loop reports its display period with
     /// [`Client::send_display_timing`]. `Hello` carries the latest.
     pub display_refresh_millihertz: Option<u32>,
+    /// Each eye's field of view, left first, as `xrLocateViews` reports
+    /// it.
+    pub eye_fovs: Option<[Fov; 2]>,
+    /// The distance between the eyes in micrometers.
+    pub ipd_micrometers: Option<u32>,
     /// How long after its first shard a frame may stay incomplete. Then it
     /// is dropped and the eye's next keyframe requested.
     pub frame_deadline: Duration,
@@ -145,6 +150,8 @@ impl ClientConfig {
             view_size,
             refresh_rates_millihertz,
             display_refresh_millihertz: None,
+            eye_fovs: None,
+            ipd_micrometers: None,
             frame_deadline: Duration::from_millis(100),
             reconnect_window: Duration::from_secs(30),
             clock: XrClock::monotonic(),
@@ -580,7 +587,10 @@ impl ClientCore {
                 self.display_refresh_millihertz.load(Ordering::Relaxed),
             )
             .filter(|millihertz| *millihertz != 0),
+            eye_fovs: config.eye_fovs,
+            ipd_micrometers: config.ipd_micrometers,
         }
+        .for_minor(self.minor())
     }
 
     fn send_event(&self, event: ClientEvent) {

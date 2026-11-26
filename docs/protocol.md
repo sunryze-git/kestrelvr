@@ -2,7 +2,7 @@
 
 This is the wire format between `kestrel-session` on the PC (server) and the headset client (client). The design behind it is in [architecture.md](architecture.md) section 6, and the threat model in [security.md](security.md).
 
-This document is version 1.5, which `kestrel-proto` and `kestrel-transport` implement. The TCP-only wired mode is not part of it.
+This document is version 1.6, which `kestrel-proto` and `kestrel-transport` implement. The TCP-only wired mode is not part of it.
 
 ## 1. Conventions
 
@@ -29,6 +29,7 @@ The protocol version is a major and a minor number, both `u16`.
 | 3 | the microphone: its bit in the audio set (section 4.5), the microphone setting (section 4.9), the microphone stream (section 5.4), the audio capture feedback record (section 7) |
 | 4 | settings from the headset: the least bitrate, pacing and parity fields of `Settings` and `SettingsRequest`, and the server's answer to `SettingsRequest` (section 4.9) |
 | 5 | the headset's display rate: the display refresh rate in `Hello` (section 4.5), and the server streaming at the headset's display rate (section 4.9) |
+| 6 | the headset's eyes: each eye's field of view and the IPD in `Hello` (section 4.5) |
 
 These parts are frozen across all major versions, so any two builds can recognize a mismatch: the control framing (section 4.1), message types `0x0001` to `0x0003`, field 1 of `Hello` and `Welcome`, and fields 1 to 3 of `Close`.
 
@@ -78,6 +79,7 @@ A peer that receives a malformed frame, or a message it does not expect in the c
 | `view_size` | width `u16`, height `u16`, in pixels per eye |
 | `token` | 16 bytes |
 | `thousandths` | `u16`, a share from 0 to 1 in thousandths: 250 is 0.25 |
+| `fov[2]` | two fov (section 5.3), the left eye's first: 32 bytes |
 
 ### 4.3 Message types
 
@@ -145,6 +147,8 @@ Before `AuthResponse`, only `Hello`, `Welcome`, `Close`, the pairing messages, `
 | 8 | headset vendor id | `u32` | no |
 | 9 | audio | `u32`, audio set | no |
 | 10 | display refresh rate the headset shows now, millihertz | `u32` | no |
+| 11 | field of view of each eye | `fov[2]` | no |
+| 12 | IPD, the distance between the eyes, micrometers | `u32` | no |
 
 `Welcome`:
 
@@ -160,6 +164,8 @@ Before `AuthResponse`, only `Hello`, `Welcome`, `Close`, the pairing messages, `
 A client on an OpenXR runtime sends the runtime's `XrSystemProperties` `systemName` as the device name and `vendorId` as the vendor id. The server presents the headset to apps under that name and vendor id where its runtime lets it.
 
 Field 10 is from version 1.5. The client sets it to the rate of the display period its runtime predicted for its latest frame (`XrFrameState` `predictedDisplayPeriod`), or before its first frame to the rate its runtime reports (`xrGetDisplayRefreshRateFB`). It leaves the field out if it knows neither. Field 7 lists the rates the client can switch its display to.
+
+Fields 11 and 12 are from version 1.6. An OpenXR client takes them from `xrLocateViews` for its primary stereo view configuration: field 11 from each view's `fov`, and field 12 from the distance between the two views' positions. It leaves out field 12 while the runtime does not report the positions as valid (`XR_VIEW_STATE_POSITION_VALID_BIT`). The server renders for these fields of view and places the eyes at this distance. Without them it chooses its own.
 
 Fields 2 to 4 and 6 of `Welcome` hold the bitwise AND of both sides' sets; an absent audio field is an empty set. Unknown bits are kept, so a newer peer's bits pass through an older one unchanged.
 

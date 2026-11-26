@@ -99,6 +99,10 @@ The client names the rate its display refreshes at in `Hello` field 10 ([protoco
 
 `XrSink::set_refresh_rate` calls `xrRequestDisplayRefreshRateFB` when the runtime lists the rate now and does not display it already. Where the runtime lists one rate or none, the rate is set outside the client. SteamVR sets it per app in its own settings, under the entry for the executable's name, and switches the display when that setting changes, also during a session ([frame.md](frame.md#steamvr-settings-per-binary-name)). SteamVR lists only the rate it displays at. Right after `xrCreateSession` that can be its rate without an app, so with `--openxr` and a server a PC can start at that rate and follow the display once the client sends its timing. The client logs `XrEventDataDisplayRefreshRateChangedFB` events.
 
+## Eye views
+
+The client names each eye's field of view and the IPD in `Hello` fields 11 and 12 ([protocol.md](protocol.md) section 4.5), and the PC renders for them ([session.md](session.md#views)). `FrameSink::eye_views` reports them. `XrSink` calls `xrLocateViews` for the current time in its reference space, takes each view's `fov`, and takes the distance between the two view positions when the runtime marks them valid. The client reads them when it connects: with `--openxr` and a server after `xrCreateSession`, before the session begins, and in the lobby each time it connects to a PC. A reconnect names the same values. The desktop modes send neither. Whether the Quest 3 and SteamVR report valid eye positions before the session begins has not been tested.
+
 ## Core loop
 
 `kestrel_client::Client` owns a `kestrel_transport::Client` and one decoder thread per eye. The platform supplies two traits:

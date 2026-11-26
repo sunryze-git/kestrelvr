@@ -141,6 +141,18 @@ mod ffi {
         has_vendor_id: bool,
     }
 
+    /// The headset's eyes, from `Hello` (protocol.md section 4.5), for
+    /// Monado's HMD.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct HeadsetViews {
+        /// Each eye's field of view, left first. Valid if `has_fovs`.
+        fovs: [Fov; 2],
+        has_fovs: bool,
+        /// The distance between the eyes in meters: the headset's, or else
+        /// Monado's default.
+        ipd_m: f32,
+    }
+
     /// The Vulkan handles Monado's `vk_init_from_given` takes. Handles are
     /// the raw 64-bit values.
     #[derive(Debug)]
@@ -210,6 +222,10 @@ mod ffi {
         /// The streamed headset's name and vendor id. Valid after
         /// `start_session` returned.
         fn headset_identity() -> Result<HeadsetIdentity>;
+
+        /// The streamed headset's fields of view and IPD. Valid after
+        /// `start_session` returned.
+        fn headset_views() -> Result<HeadsetViews>;
 
         /// Makes a running or later `start_session` fail instead of waiting
         /// for a headset. Safe to call from any thread.
@@ -335,6 +351,14 @@ fn headset_identity() -> Result<ffi::HeadsetIdentity> {
         let session = session();
         let session = session.as_ref().context("the session has not started")?;
         Ok(session.stream.identity())
+    })
+}
+
+fn headset_views() -> Result<ffi::HeadsetViews> {
+    guarded(|| {
+        let session = session();
+        let session = session.as_ref().context("the session has not started")?;
+        Ok(session.stream.views())
     })
 }
 

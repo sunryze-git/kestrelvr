@@ -10,7 +10,7 @@ use bitflags::bitflags;
 use crate::codec::{FieldReader, FieldValue, FieldWriter, Put, Reader, exact};
 use crate::datagram::StreamId;
 use crate::error::{DecodeError, EncodeError};
-use crate::types::ViewSize;
+use crate::types::{Fov, ViewSize};
 
 /// Largest value of the frame length field.
 pub const MAX_FRAME_LEN: u32 = 65_536;
@@ -185,7 +185,7 @@ impl Capabilities {
 }
 
 /// Client to server, first message on every connection.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Hello {
     pub version: ProtocolVersion,
     pub capabilities: Capabilities,
@@ -201,6 +201,11 @@ pub struct Hello {
     /// The rate the headset's display refreshes at now, in millihertz.
     /// Added in protocol 1.5.
     pub display_refresh_millihertz: Option<u32>,
+    /// Each eye's field of view, left first, `XrView::fov` from
+    /// `xrLocateViews`. Added in protocol 1.6.
+    pub eye_fovs: Option<[Fov; 2]>,
+    /// The distance between the eyes in micrometers. Added in protocol 1.6.
+    pub ipd_micrometers: Option<u32>,
 }
 
 /// Server to client, accepting a [`Hello`] with the same major version.
@@ -487,6 +492,24 @@ trait Body: Sized {
 
 impl Hello {
     const AUDIO: u16 = 9;
+
+    /// `self` without the optional fields protocol minor version `minor`
+    /// lacks, as a peer of that version sends it.
+    #[must_use]
+    pub fn for_minor(self, minor: u16) -> Self {
+        let mut hello = self;
+        if minor < 1 {
+            hello.vendor_id = None;
+        }
+        if minor < 5 {
+            hello.display_refresh_millihertz = None;
+        }
+        if minor < 6 {
+            hello.eye_fovs = None;
+            hello.ipd_micrometers = None;
+        }
+        hello
+    }
 }
 
 impl Body for Hello {
@@ -497,7 +520,9 @@ impl Body for Hello {
         fields.put(6, &self.view_size)?;
         fields.put(7, &self.refresh_rates_millihertz)?;
         fields.put_opt(8, self.vendor_id.as_ref())?;
-        fields.put_opt(10, self.display_refresh_millihertz.as_ref())
+        fields.put_opt(10, self.display_refresh_millihertz.as_ref())?;
+        fields.put_opt(11, self.eye_fovs.as_ref())?;
+        fields.put_opt(12, self.ipd_micrometers.as_ref())
     }
 
     fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError> {
@@ -509,6 +534,8 @@ impl Body for Hello {
             refresh_rates_millihertz: fields.required(7)?,
             vendor_id: fields.optional(8)?,
             display_refresh_millihertz: fields.optional(10)?,
+            eye_fovs: fields.optional(11)?,
+            ipd_micrometers: fields.optional(12)?,
         })
     }
 }
@@ -703,7 +730,7 @@ impl Body for RecoveryRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ControlMessage {
     Hello(Hello),
     Welcome(Welcome),
@@ -730,7 +757,7 @@ pub enum ControlMessage {
 }
 
 /// A frame taken off the control stream.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Received {
     Message(ControlMessage),
     /// A message type from a newer minor version. The receiver ignores it.
@@ -964,7 +991,7 @@ mod tests {
 
     use super::*;
     use crate::codec::put_record;
-    use crate::types::strategy::view_size;
+    use crate::types::strategy::{fov, view_size};
 
     fn version() -> impl Strategy<Value = ProtocolVersion> {
         (any::<u16>(), any::<u16>()).prop_map(|(major, minor)| ProtocolVersion { major, minor })
@@ -1056,6 +1083,8 @@ mod tests {
                 proptest::collection::vec(any::<u32>(), 0..8),
                 any::<Option<u32>>(),
                 any::<Option<u32>>(),
+                proptest::option::of([fov(), fov()]),
+                any::<Option<u32>>(),
             )
                 .prop_map(
                     |(
@@ -1066,6 +1095,8 @@ mod tests {
                         refresh,
                         vendor_id,
                         display,
+                        eye_fovs,
+                        ipd_micrometers,
                     )| {
                         ControlMessage::Hello(Hello {
                             version,
@@ -1075,6 +1106,8 @@ mod tests {
                             refresh_rates_millihertz: refresh,
                             vendor_id,
                             display_refresh_millihertz: display,
+                            eye_fovs,
+                            ipd_micrometers,
                         })
                     }
                 ),
@@ -1160,6 +1193,8 @@ mod tests {
             refresh_rates_millihertz: vec![90_000],
             vendor_id: Some(0x28de),
             display_refresh_millihertz: None,
+            eye_fovs: None,
+            ipd_micrometers: None,
         });
         #[rustfmt::skip]
         let expected = [
@@ -1268,6 +1303,8 @@ mod tests {
             refresh_rates_millihertz: vec![72_000, 90_000],
             vendor_id: None,
             display_refresh_millihertz: None,
+            eye_fovs: None,
+            ipd_micrometers: None,
         };
         let frame = encode(&ControlMessage::Hello(older.clone()));
         assert!(!frame.windows(4).any(|header| header == [10, 0, 4, 0]));
@@ -1299,6 +1336,90 @@ mod tests {
         );
     }
 
+    fn eye_views_hello() -> Hello {
+        Hello {
+            version: ProtocolVersion::CURRENT,
+            capabilities: Capabilities {
+                codecs: CodecSet::H265,
+                fec: FecSet::empty(),
+                tracking: TrackingSet::empty(),
+                audio: AudioSet::empty(),
+            },
+            device_name: None,
+            view_size: ViewSize {
+                width: 2,
+                height: 2,
+            },
+            refresh_rates_millihertz: Vec::new(),
+            vendor_id: Some(0x2833),
+            display_refresh_millihertz: Some(90_000),
+            eye_fovs: Some([
+                Fov {
+                    angle_left: -1.0,
+                    angle_right: 0.75,
+                    angle_up: 1.0,
+                    angle_down: -1.25,
+                },
+                Fov {
+                    angle_left: -0.75,
+                    angle_right: 1.0,
+                    angle_up: 1.0,
+                    angle_down: -1.25,
+                },
+            ]),
+            ipd_micrometers: Some(63_500),
+        }
+    }
+
+    #[test]
+    fn eye_fields_of_view_and_ipd_are_fields_11_and_12_of_hello() {
+        let hello = eye_views_hello();
+        let frame = encode(&ControlMessage::Hello(hello.clone()));
+        #[rustfmt::skip]
+        let fovs = [
+            11, 0, 32, 0,
+            0, 0, 0x80, 0xbf, 0, 0, 0x40, 0x3f, 0, 0, 0x80, 0x3f, 0, 0, 0xa0, 0xbf,
+            0, 0, 0x40, 0xbf, 0, 0, 0x80, 0x3f, 0, 0, 0x80, 0x3f, 0, 0, 0xa0, 0xbf,
+        ];
+        assert!(frame.windows(fovs.len()).any(|record| record == fovs));
+        assert!(
+            frame
+                .windows(8)
+                .any(|record| record == [12, 0, 4, 0, 0x0c, 0xf8, 0, 0])
+        );
+        assert_eq!(
+            decode_frame(&frame),
+            Ok(Some((
+                Received::Message(ControlMessage::Hello(hello)),
+                frame.len()
+            )))
+        );
+    }
+
+    #[test]
+    fn a_minor_5_peer_sends_no_eye_views() {
+        let hello = eye_views_hello();
+        assert_eq!(hello.clone().for_minor(6), hello);
+        assert_eq!(
+            hello.clone().for_minor(5),
+            Hello {
+                eye_fovs: None,
+                ipd_micrometers: None,
+                ..hello.clone()
+            }
+        );
+        assert_eq!(
+            hello.clone().for_minor(4),
+            Hello {
+                display_refresh_millihertz: None,
+                eye_fovs: None,
+                ipd_micrometers: None,
+                ..hello.clone()
+            }
+        );
+        assert_eq!(hello.clone().for_minor(0).vendor_id, None);
+    }
+
     #[test]
     fn audio_set_is_field_9_of_hello_and_6_of_welcome() {
         let capabilities = Capabilities {
@@ -1318,6 +1439,8 @@ mod tests {
             refresh_rates_millihertz: Vec::new(),
             vendor_id: None,
             display_refresh_millihertz: None,
+            eye_fovs: None,
+            ipd_micrometers: None,
         }));
         let welcome = encode(&ControlMessage::Welcome(Welcome {
             version: ProtocolVersion::CURRENT,
