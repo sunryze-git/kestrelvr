@@ -174,7 +174,8 @@ struct DecodeLoop {
     /// How long after its first frame the decoder must return a picture,
     /// until it has.
     first_picture_within: Option<Duration>,
-    /// When the first frame arrived.
+    /// When the first frame went to the decoder, moved later by each pause
+    /// in the stream.
     first_frame_at: Option<Instant>,
     output: Vec<DecodedFrame>,
 }
@@ -204,10 +205,15 @@ impl DecodeLoop {
             }
             let frame = match frames.recv_timeout(POLL) {
                 Ok(frame) => frame,
-                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Timeout) => {
+                    // A lost link is not the decoder's delay.
+                    if let Some(first_frame_at) = &mut self.first_frame_at {
+                        *first_frame_at += POLL;
+                    }
+                    continue;
+                }
                 Err(RecvTimeoutError::Disconnected) => return,
             };
-            self.first_frame_at.get_or_insert_with(Instant::now);
             if let Err(error) = self.decode(decoder.as_mut(), &frame) {
                 self.fail(error);
                 return;
@@ -266,6 +272,7 @@ impl DecodeLoop {
             times,
         });
         self.last_passed = Some(frame.frame_index);
+        self.first_frame_at.get_or_insert_with(Instant::now);
         let unit = AccessUnit {
             frame_id: frame.frame_index.into(),
             timestamp_us: u64::try_from(frame.metadata.display_time / 1000).unwrap_or(0),

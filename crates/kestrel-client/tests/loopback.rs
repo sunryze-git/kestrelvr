@@ -851,6 +851,67 @@ fn a_ten_bit_decoder_that_fails_brings_the_client_back_in_eight_bit() {
     assert!(reason.contains("no Main 10 here"), "{reason}");
 }
 
+/// A decoder that takes every access unit and returns no picture.
+struct SilentDecoder;
+
+impl Decoder for SilentDecoder {
+    fn decode(
+        &mut self,
+        _unit: &AccessUnit<'_>,
+        _output: &mut Vec<DecodedFrame>,
+    ) -> Result<(), DecodeError> {
+        Ok(())
+    }
+
+    fn flush(&mut self, _output: &mut Vec<DecodedFrame>) -> Result<(), DecodeError> {
+        Ok(())
+    }
+}
+
+fn silent_ten_bit() -> Harness {
+    let decoders: DecoderFactory = Arc::new(|_| Ok(Box::new(SilentDecoder) as Box<dyn Decoder>));
+    let harness = Harness::ten_bit(RecordingSink::default(), decoders);
+    harness.wait_for_datagrams();
+    harness
+}
+
+#[test]
+fn a_ten_bit_decoder_without_pictures_brings_the_client_back_in_eight_bit() {
+    let mut harness = silent_ten_bit();
+    let deadline = Instant::now() + TIMEOUT;
+    while harness.client.ten_bit_failure().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the 10-bit failure"
+        );
+        harness.send(Eye::Left, b'K');
+        harness.send(Eye::Right, b'K');
+        harness
+            .client
+            .run_frame(&mut harness.sink, &mut harness.poses)
+            .expect("the render loop runs");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let reason = reconnects_for_eight_bit(&mut harness);
+    assert!(reason.contains("no picture came out"), "{reason}");
+}
+
+#[test]
+fn a_pause_in_a_ten_bit_stream_does_not_count_against_its_decoder() {
+    let mut harness = silent_ten_bit();
+    harness.send(Eye::Left, b'K');
+    harness.send(Eye::Right, b'K');
+    let quiet_until = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < quiet_until {
+        harness
+            .client
+            .run_frame(&mut harness.sink, &mut harness.poses)
+            .expect("the render loop runs");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(harness.client.ten_bit_failure(), None);
+}
+
 #[test]
 fn a_ten_bit_picture_the_sink_cannot_draw_brings_the_client_back_in_eight_bit() {
     let sink = RecordingSink {
