@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use kestrel_client::lobby::driver;
-use kestrel_client::xr::{self, Headset, HeadsetOptions};
+use kestrel_client::xr::{self, Headset, HeadsetOptions, PictureMemory};
 use kestrel_client::{DecoderFactory, settings};
 use kestrel_decode::mediacodec::{MediaCodecDecoder, MediaCodecOptions};
 use kestrel_decode::{Codec, DecodeError, Decoder};
@@ -48,6 +48,7 @@ pub fn run(activity: &Activity<'_>) -> anyhow::Result<()> {
         tracing::warn!("{error}; streaming with the PC's settings");
         Settings::default()
     });
+    let codecs = codecs(&headset);
     let decoders = decoders(headset.eye_base().size);
     driver::run(
         &mut headset,
@@ -56,8 +57,7 @@ pub fn run(activity: &Activity<'_>) -> anyhow::Result<()> {
             keys,
             fonts,
             choices,
-            // The session streams H.265 only (docs/quest.md, "PC-side gaps").
-            codecs: CodecSet::H265,
+            codecs,
             decoders,
             audio: AAudio,
             offer_microphone: false,
@@ -68,6 +68,27 @@ pub fn run(activity: &Activity<'_>) -> anyhow::Result<()> {
         |timeout| activity.poll(timeout),
     )?;
     Ok(())
+}
+
+/// The codecs the headset has a `MediaCodec` decoder for, 10-bit ones only
+/// where the renderer draws hardware buffers. A 10-bit stream the decoder or
+/// renderer then fails on falls back to 8-bit (docs/client.md, "10-bit
+/// pictures").
+fn codecs(headset: &Headset) -> CodecSet {
+    let ten_bit = headset.draws_ten_bit(PictureMemory::HardwareBuffer);
+    let codecs = [
+        (Codec::H265, CodecSet::H265, false),
+        (Codec::H265Main10, CodecSet::H265_10BIT, true),
+        (Codec::Av1, CodecSet::AV1, false),
+        (Codec::Av1TenBit, CodecSet::AV1_10BIT, true),
+    ]
+    .into_iter()
+    .filter(|&(codec, _, is_ten_bit)| {
+        (ten_bit || !is_ten_bit) && MediaCodecDecoder::has_decoder(codec)
+    })
+    .fold(CodecSet::empty(), |codecs, (_, set, _)| codecs | set);
+    tracing::info!("offering codecs {codecs:?}");
+    codecs
 }
 
 /// Opens `MediaCodec` decoders configured for `eye_size`. They follow the
