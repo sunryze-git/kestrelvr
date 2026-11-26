@@ -86,6 +86,47 @@
             }''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
           '';
         };
+
+        android =
+          let
+            # The Android SDK is unfree, and androidenv builds it only after its license is accepted.
+            androidPkgs = import nixpkgs {
+              inherit (pkgs.stdenv.hostPlatform) system;
+              overlays = [ rust-overlay.overlays.default ];
+              config = {
+                allowUnfree = true;
+                android_sdk.accept_license = true;
+              };
+            };
+            ndkVersion = "27.3.13750724";
+            androidComposition = androidPkgs.androidenv.composeAndroidPackages {
+              platformVersions = [ "34" ];
+              buildToolsVersions = [ "35.0.0" ];
+              includeNDK = true;
+              ndkVersions = [ ndkVersion ];
+              includeEmulator = false;
+              includeSystemImages = false;
+              includeCmake = false;
+            };
+            androidSdk = "${androidComposition.androidsdk}/libexec/android-sdk";
+          in
+          androidPkgs.mkShell {
+            packages = with androidPkgs; [
+              (rust-bin.fromRustupToolchainFile ./rust-toolchain.toml)
+              androidComposition.androidsdk
+              cargo-ndk
+              # opusic-sys in kestrel-audio builds libopus with CMake
+              cmake
+              # apksigner
+              jdk17
+            ];
+            env = {
+              ANDROID_HOME = androidSdk;
+              ANDROID_NDK_ROOT = "${androidSdk}/ndk/${ndkVersion}";
+              ANDROID_NDK_HOME = "${androidSdk}/ndk/${ndkVersion}";
+              JAVA_HOME = androidPkgs.jdk17.home;
+            };
+          };
       });
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt);
