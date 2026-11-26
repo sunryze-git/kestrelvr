@@ -39,3 +39,31 @@ Not checked in these runs:
 - latency and the client's frame timing
 - hearing the audio
 - the microphone's audio reaching the PC
+
+## Session with `hello_xr`
+
+Also on 2026-11-26, `kestrel-server` on the PC (RX 7800 XT, RADV) with `advertise` on and `udp-port` 9870 started `kestrel-session` when the headset connected. The lobby listed the PC under the name the daemon advertised. The headset paired through `kestrel pair` and connected from that list.
+
+- The session streamed 1680x1760 per eye at 72 Hz. The headset named 72 Hz in Hello, which the runtime had chosen, since the client had no saved rate.
+- `hello_xr` saw the system "Meta Quest 3" with vendor id 10291 (0x2833) and the `OPAQUE` blend mode. It bound its grab, pose, menu and haptic actions to the Oculus Touch controllers.
+- The picture looked right in the headset. The client sends the Quest's fields of view and IPD in Hello fields 11 and 12. The session's log does not show which values it used.
+- Audio played on the PC's "KestrelVR headset" sink was heard in the headset.
+
+The session's telemetry over 5 s windows, from the second window on, in ms at p50/p99:
+
+| Stage | p50 | p99 |
+|---|---|---|
+| Encode, left eye | 3.98 to 4.02 | 6.40 to 7.23 |
+| Encode, right eye | 6.03 to 6.05 | 6.44 to 7.23 |
+| Commit to received | 6.82 to 7.52 | 8.94 to 10.57 |
+| Decode | 3.62 to 4.26 | 4.78 to 5.22 |
+| Commit to decoded | 10.32 to 11.90 | 12.59 to 14.85 |
+| Commit to presented | 14.83 to 16.81 | 16.21 to 19.24 |
+
+The stream ran at 71.9 to 72.2 fps with no loss and parity at 0.11. `hello_xr` needed 0.7 to 22 Mbit/s of the 50 Mbit/s each encoder was given. The first window, which held the session's start, ran at 63.7 fps.
+
+Not checked in this run:
+
+- the microphone's audio reaching the PC
+- a stream at 90 or 120 Hz from the session
+- a game
