@@ -530,6 +530,47 @@ fn new_headset_replaces_a_session_waiting_for_its_client() {
 }
 
 #[test]
+fn a_new_session_replaces_the_clients_own_with_other_codecs() {
+    let link = Link::new(15, |_| {});
+    let session = link.session();
+    session
+        .client
+        .start_new_session(
+            CodecSet::H265,
+            Settings {
+                codec: Some(Codec::H265),
+                ..Settings::default()
+            },
+        )
+        .expect("client runs");
+    wait_for(&session.receivers.events, "the lost link", |event| {
+        matches!(event, ClientEvent::LinkLost).then_some(())
+    });
+    let incoming = link.server.accept().expect("client comes back");
+    assert_eq!(incoming.hello().capabilities.codecs, CodecSet::H265);
+    assert_eq!(incoming.hello().codec, Some(Codec::H265));
+    let cause = wait_for(
+        &session.events,
+        "the end of the first session",
+        |event| match event {
+            ServerEvent::Closed(cause) => Some(cause),
+            _ => None,
+        },
+    );
+    assert_eq!(cause, CloseCause::Replaced);
+    incoming.accept(settings()).expect("second session starts");
+    let resumed = wait_for(
+        &session.receivers.events,
+        "the new session",
+        |event| match event {
+            ClientEvent::Connected { resumed, .. } => Some(resumed),
+            _ => None,
+        },
+    );
+    assert!(!resumed);
+}
+
+#[test]
 fn second_headset_is_turned_away_while_one_streams() {
     let link = Link::new(10, |_| {});
     let _session = link.session();
