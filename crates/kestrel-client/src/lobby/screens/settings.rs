@@ -2,6 +2,7 @@
 //! "Next stream" tag, a line under it and a control on the right.
 
 use egui::{Align2, Color32, Id, Rect, pos2, vec2};
+use kestrel_foveation::Level;
 use kestrel_proto::control::{BitrateMode, Codec, CodecSet, Settings, Thousandths};
 use kestrel_proto::feedback;
 
@@ -62,6 +63,7 @@ enum Control {
 enum Choice {
     Refresh(Vec<u32>),
     Codec,
+    Foveation,
     Mode,
 }
 
@@ -95,6 +97,7 @@ fn apply(lobby: &mut Lobby, action: Action) {
                 [None, Some(Codec::H264), Some(Codec::H265), Some(Codec::Av1)][index],
             );
         }
+        Action::Choose(Choice::Foveation, index) => lobby.choose_foveation(FOVEATION[index].1),
         Action::Choose(Choice::Mode, index) => lobby.change(Settings {
             bitrate_mode: Some(if index == 0 {
                 BitrateMode::Adaptive
@@ -539,7 +542,55 @@ fn video_rows(lobby: &Lobby) -> Vec<Row> {
             },
         },
         eye_size_row(lobby),
+        foveation_row(lobby),
     ]
+}
+
+/// The foveation choices: their names and the share each asks for.
+const FOVEATION: [(&str, Option<Thousandths>); 4] = [
+    ("Automatic", None),
+    ("Off", Some(Thousandths::ONE)),
+    ("Light", Some(Thousandths(Level::Light.thousandths()))),
+    ("Strong", Some(Thousandths(Level::Strong.thousandths()))),
+];
+
+/// Foveated encoding: which of [`FOVEATION`] the next stream asks for.
+/// Under Automatic the line says what the PC streams now.
+fn foveation_row(lobby: &Lobby) -> Row {
+    let chosen = lobby.choices().foveation;
+    let reason = lobby.unsupported_reason(Setting::Foveation);
+    let streamed =
+        lobby
+            .settings_pc()
+            .zip(lobby.streamed_foveation())
+            .map(|((name, _, _), share)| {
+                match FOVEATION.iter().find(|(_, level)| *level == Some(share)) {
+                    Some((label, _)) if share < Thousandths::ONE => {
+                        format!("{name} streams {label}")
+                    }
+                    _ if share < Thousandths::ONE => format!("{name} streams {}%", share.0 / 10),
+                    _ => format!("{name} streams without foveation"),
+                }
+            });
+    let sub = reason.clone().unwrap_or_else(|| match (chosen, streamed) {
+        (None, Some(streamed)) => streamed,
+        _ => "Encodes the edges at lower resolution so the center gets more bits".to_owned(),
+    });
+    Row {
+        name: "Foveated encoding",
+        next_stream: true,
+        off: reason.is_some(),
+        sub,
+        control: Control::Segments {
+            options: FOVEATION
+                .iter()
+                .map(|(label, _)| ((*label).to_owned(), true))
+                .collect(),
+            selected: FOVEATION.iter().position(|(_, share)| *share == chosen),
+            small: true,
+            choice: Choice::Foveation,
+        },
+    }
 }
 
 /// The eye size: its pixels per eye, as a share of the base, and the PC's
