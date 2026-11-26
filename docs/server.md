@@ -225,7 +225,7 @@ The daemon keeps the settings that were set in `settings.json` in the key direct
 | `name` | the host name | Server name shown on the headset, 1 to 255 bytes |
 | `advertise` | `off` | `on` advertises the PC over mDNS on every network it listens on, so headsets can find it by name ([Discovery](#discovery)); without it they connect by address |
 | `microphone` | `off` | `on` streams the headset's microphone to the "KestrelVR headset microphone" source while a headset that offers it streams ([audio.md](audio.md#microphone)). Off by default, since it records the room around the headset. Takes effect at once, also in a running session. |
-| `bitrate` | `auto` | Each eye's bitrate in Mbit/s, 10 to 200: fixed, or the most in adaptive mode. `auto` leaves the session's default of two thirds of a megabit per frame at the display rate the stream starts at, 60 Mbit/s at 90 Hz and 80 at 120 Hz ([session.md](session.md#running)). A headset can ask for a lower bitrate during the stream, and the session holds what it asks for to at most this one ([session.md](session.md#settings-from-the-headset)). |
+| `bitrate` | `auto` | Each eye's bitrate in Mbit/s, 10 to 200: fixed, or the most in adaptive mode. `auto` leaves the session's default of two thirds of a megabit per frame at the display rate the stream starts at, 60 Mbit/s at 90 Hz and 80 at 120 Hz, which holds when the display rate changes during the stream ([session.md](session.md#running)). A headset can ask for a lower bitrate during the stream, and the session holds what it asks for to at most this one ([session.md](session.md#settings-from-the-headset)). |
 
 ## kestrel
 
