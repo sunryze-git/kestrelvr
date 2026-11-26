@@ -26,8 +26,8 @@ struct Args {
     #[arg(long)]
     json: bool,
 
-    /// Also decode a bundled H.265 clip with the V4L2 hardware decoder and
-    /// compare each picture with a software decode.
+    /// Also decode bundled H.265 and AV1 10-bit clips with the V4L2 hardware
+    /// decoder and compare each picture with a software decode.
     #[arg(long)]
     decode: bool,
 

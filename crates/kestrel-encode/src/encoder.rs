@@ -8,16 +8,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ash::vk::{self, TaggedStructure as _};
+use ash::vk::{self, TaggedStructure as _, native};
+use kestrel_foveation::Foveation;
 use tracing::{debug, info, warn};
 
 use crate::{
-    caps::{self, Capabilities, PICTURE_FORMAT, Profile},
+    av1,
+    caps::{self, BitDepth, Capabilities, Codec, CodecCapabilities, Profile},
     convert::{self, Converter},
     device::{Device, Queue},
     error::{Error, VkResultExt as _},
-    h265::{self, BlockSizes, FrameType, Picture, Sequence},
-    limits::Limits,
+    h265::{self, BlockSizes},
+    limits::{self, Limits},
 };
 
 /// How long `encode` waits for the GPU before giving up on a frame.
@@ -27,15 +29,26 @@ const FRAME_TIMEOUT: Duration = Duration::from_secs(1);
 /// pictures a later one may reference.
 const MAX_DPB_SLOTS: u32 = 16;
 
-/// A P picture references a picture less than this far back in picture order count: half the
-/// POC LSB range of the SPS, so that a decoder that skipped the pictures in between still
-/// derives the order count.
+/// An H.265 P picture references a picture less than this far back in picture order count:
+/// half the POC LSB range of the SPS, so that a decoder that skipped the pictures in between
+/// still derives the order count.
 const MAX_REFERENCE_DISTANCE: i32 = 1 << (h265::POC_LSB_BITS - 1);
+
+/// Picture type of an encoded frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameType {
+    /// Decodable on its own: an H.265 IDR picture, preceded by VPS, SPS and PPS, or an AV1 key
+    /// frame, preceded by the sequence header.
+    Idr,
+    /// Predicted from one earlier frame.
+    P,
+}
 
 /// Stream settings for one encoder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
-    /// Picture width in pixels. Must be even.
+    /// Picture width in pixels. Must be even, and for AV1 a multiple of the encoder's
+    /// alignment, 8 on RADV, as AV1 cannot crop a picture.
     pub width: u32,
     /// Picture height in pixels. Must be even.
     pub height: u32,
@@ -44,9 +57,100 @@ pub struct Config {
     /// The highest frame rate [`Encoder::set_frame_rate`] may set. The stream's level is the
     /// lowest that allows it, or the driver's highest if none does.
     pub max_frame_rate: u32,
-    /// Constant bitrate in bits per second. Clamped to the driver's maximum. It is also the
-    /// most [`Encoder::set_bitrate`] allows, as the stream's level is chosen for it.
+    /// Bitrate in bits per second: the constant bitrate, or the average with
+    /// [`RateControlMode::Vbr`]. Clamped to the driver's maximum. It is also the most
+    /// [`Encoder::set_bitrate`] allows, as the stream's level is chosen for it.
     pub bitrate: u64,
+    /// How rate control spends the bitrate.
+    pub rate_control: RateControl,
+    /// The driver's encode quality level, below its `maxQualityLevels`. Higher levels may
+    /// spend more GPU time for a better picture at the same bitrate. On RADV with VCN 5, as on
+    /// the RX 9070 XT, levels 0 to 3 select VCN's speed, balanced, quality and high quality
+    /// presets.
+    pub quality_level: u32,
+    /// The coding format of the stream.
+    pub codec: Codec,
+    /// The bit depth of the stream: H.265 Main or Main 10, or AV1 Main at 8 or 10 bits.
+    pub bit_depth: BitDepth,
+    /// Rows below the picture that carry its alpha, or `None` for a picture of colour alone.
+    pub alpha_band: Option<AlphaBand>,
+}
+
+impl Config {
+    /// Height of the encoded picture: the colour, and the alpha band where there is one.
+    #[must_use]
+    pub fn encoded_height(&self) -> u32 {
+        self.alpha_band
+            .map_or(self.height, |band| band.top + band.rows)
+    }
+}
+
+/// Where the picture's alpha lies in the luma plane, as protocol.md section 5.3 lays it out.
+/// The alpha image has a texel for each `scale` by `scale` block of the picture. It is cut
+/// into `scale` strips of `rows` rows, which lie side by side from row `top`, each
+/// `width / scale` texels wide. The band's chroma is neutral.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AlphaBand {
+    /// 2 or 4.
+    pub scale: u32,
+    /// The band's first row: even, and at least four rows below the colour. The two rows above
+    /// it repeat its first row with neutral chroma, so that the chroma filter of a decoder's
+    /// first band row does not reach the colour.
+    pub top: u32,
+    /// Rows of each strip, even.
+    pub rows: u32,
+}
+
+/// Rate control settings. The default is constant bitrate with a virtual buffer of one frame
+/// interval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RateControl {
+    /// Constant or variable bitrate.
+    pub mode: RateControlMode,
+    /// Size of the virtual buffer in frame intervals, rounded up to whole milliseconds. A larger
+    /// buffer lets single frames take more than their share of the bitrate.
+    pub buffer_frames: u32,
+}
+
+impl Default for RateControl {
+    fn default() -> Self {
+        Self {
+            mode: RateControlMode::Cbr,
+            buffer_frames: 1,
+        }
+    }
+}
+
+/// The rate control mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RateControlMode {
+    /// Constant bitrate at [`Config::bitrate`].
+    #[default]
+    Cbr,
+    /// Variable bitrate: [`Config::bitrate`] on average, up to `peak_percent` percent of it,
+    /// at least 100.
+    Vbr {
+        /// The most bitrate as a percentage of the average.
+        peak_percent: u32,
+    },
+}
+
+impl RateControlMode {
+    /// The most bitrate for an average of `bitrate`. The stream's level is chosen for it.
+    #[must_use]
+    pub fn peak(self, bitrate: u64) -> u64 {
+        match self {
+            Self::Cbr => bitrate,
+            Self::Vbr { peak_percent } => bitrate.saturating_mul(peak_percent.into()) / 100,
+        }
+    }
+
+    fn flags(self) -> vk::VideoEncodeRateControlModeFlagsKHR {
+        match self {
+            Self::Cbr => vk::VideoEncodeRateControlModeFlagsKHR::CBR,
+            Self::Vbr { .. } => vk::VideoEncodeRateControlModeFlagsKHR::VBR,
+        }
+    }
 }
 
 /// A timeline semaphore value to wait for before reading the input image.
@@ -65,7 +169,7 @@ pub struct InputImage {
     pub image: vk::Image,
     /// One of `R8G8B8A8_UNORM`, `R8G8B8A8_SRGB`, `B8G8R8A8_UNORM` or `B8G8R8A8_SRGB`.
     pub format: vk::Format,
-    /// Size of the image, equal to the configured picture size.
+    /// Size of the image: the configured picture size, or any size with `foveation`.
     pub extent: vk::Extent2D,
     /// Array layer holding this eye.
     pub array_layer: u32,
@@ -74,19 +178,27 @@ pub struct InputImage {
     /// Semaphore to wait for before reading. Without it, the work that wrote the image must
     /// have been submitted to the compute queue before [`Encoder::encode`].
     pub wait: Option<SemaphoreWait>,
+    /// The warp that resamples the image to the picture size. [`Foveation::IDENTITY`] scales it
+    /// uniformly.
+    pub foveation: Option<Foveation>,
+    /// Write the image's alpha into the alpha band. Without it the band is opaque.
+    pub alpha: bool,
 }
 
 /// One encoded frame.
 #[derive(Clone, Debug)]
 pub struct EncodedFrame {
-    /// H.265 Annex B byte stream for the frame. IDR frames start with VPS, SPS and PPS.
+    /// For H.265, the Annex B byte stream of the frame. IDR frames start with VPS, SPS and PPS.
     /// Filler data NAL units are removed, so frames can be smaller than the bitrate allows.
+    /// For AV1, the temporal unit: a temporal delimiter, the sequence header before a key
+    /// frame, and the frame, as OBUs with size fields and without padding OBUs.
     pub data: Vec<u8>,
     /// Picture type.
     pub frame_type: FrameType,
     /// The frame's number, counting every frame this encoder returned from 0.
     pub number: u64,
-    /// The number of the frame this P picture references, `None` for an IDR picture.
+    /// The number of the frame this P frame references, `None` for an IDR picture or key
+    /// frame.
     pub reference: Option<u64>,
     /// Time spent on the frame.
     pub timing: Timing,
@@ -103,17 +215,18 @@ pub struct Timing {
     pub gpu_encode: Option<Duration>,
 }
 
-/// An H.265 encode session for one eye.
+/// An H.265 or AV1 encode session for one eye.
 ///
-/// Each frame is an IDR picture or a P picture that references one earlier frame: the frame
-/// before it, or after [`request_recovery`](Self::request_recovery) an older one the encoder
-/// still holds. Rate control is constant bitrate with a virtual buffer of about one frame.
+/// Each frame is an IDR picture or AV1 key frame, or a P frame that references one earlier
+/// frame: the frame before it, or after [`request_recovery`](Self::request_recovery) an older
+/// one the encoder still holds. Rate control follows [`Config::rate_control`].
 pub struct Encoder {
     resources: Resources,
     converter: Converter,
     config: Config,
     coded: vk::Extent2D,
-    /// Annex B VPS, SPS and PPS, sent before every IDR picture.
+    /// Annex B VPS, SPS and PPS, or the AV1 sequence header OBU, sent before every IDR picture
+    /// or key frame.
     parameter_sets: Vec<u8>,
     result_status: bool,
     timestamp_period: Option<f64>,
@@ -122,9 +235,11 @@ pub struct Encoder {
     /// The frame the next P picture references instead of the last one.
     recover_from: Option<u64>,
     /// The rate control last set on the session, or `None` before the first frame.
-    session_rate: Option<Rate>,
+    session_rate: Option<RateTarget>,
     /// The bitrate the stream's level was chosen for.
     max_bitrate: u64,
+    /// The driver's most bitrate, which caps the peak of variable bitrate.
+    driver_max_bitrate: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -142,16 +257,19 @@ struct References {
     held: VecDeque<Reference>,
     /// DPB slots of the session; `held` uses at most all but one.
     slots: usize,
+    /// Whether a reference must lie less than [`MAX_REFERENCE_DISTANCE`] back.
+    limit_distance: bool,
     next_number: u64,
     /// Picture order count of the next P picture.
     next_poc: i32,
 }
 
 impl References {
-    fn new(slots: u32) -> Self {
+    fn new(slots: u32, limit_distance: bool) -> Self {
         Self {
             held: VecDeque::new(),
             slots: slots as usize,
+            limit_distance,
             next_number: 0,
             next_poc: 0,
         }
@@ -162,7 +280,9 @@ impl References {
         self.held
             .iter()
             .find(|held| held.number == number)
-            .filter(|held| self.next_poc - held.poc < MAX_REFERENCE_DISTANCE)
+            .filter(|held| {
+                !self.limit_distance || self.next_poc - held.poc < MAX_REFERENCE_DISTANCE
+            })
             .copied()
     }
 
@@ -231,9 +351,10 @@ impl Encoder {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Unsupported`] if the device cannot encode H.265 Main 8-bit 4:2:0 with
-    /// CBR rate control at this size, and [`Error::InvalidInput`] for an invalid `config` or an
-    /// `encode_queue` the device does not have.
+    /// Returns [`Error::Unsupported`] if the device cannot encode the configured codec in 4:2:0
+    /// at the configured bit depth, size, rate control and quality level, and
+    /// [`Error::InvalidInput`] for an invalid `config` or an `encode_queue` the device does not
+    /// have.
     pub fn new(device: Arc<Device>, encode_queue: usize, config: Config) -> Result<Self, Error> {
         check_config(&config)?;
         let queue = device
@@ -246,62 +367,55 @@ impl Encoder {
                     device.encode_queues().len()
                 ))
             })?;
-        let profile = Profile::new();
+        if !device.encodes(queue.family_index, config.codec) {
+            return Err(Error::Unsupported(format!(
+                "encode queue {encode_queue} cannot encode {}{}",
+                config.codec.name(),
+                if config.codec == Codec::Av1 {
+                    ", or the device was created without VK_KHR_video_encode_av1"
+                } else {
+                    ""
+                }
+            )));
+        }
+        let profile = Profile::new(config.codec, config.bit_depth);
         let caps = Capabilities::probe(&device, queue.family_index, &profile)?;
         caps.check()?;
+        check_driver_support(&config, &caps.encode)?;
+        caps::log_quality_level(&device, &profile, config.quality_level)?;
 
         let picture = vk::Extent2D {
             width: config.width,
-            height: config.height,
+            height: config.encoded_height(),
         };
-        let limits = Limits::from_capabilities(&caps);
-        let coded = limits.coded(config.width, config.height).ok_or_else(|| {
-            let (min, max) = (limits.min_coded, limits.max_coded);
-            Error::Unsupported(format!(
-                "the encoder supports pictures from {}x{} to {}x{}; {}x{} is outside that range",
-                min.width, min.height, max.width, max.height, config.width, config.height
-            ))
-        })?;
-
+        let driver_max_bitrate = caps.encode.max_bitrate;
         let mut config = config;
-        if config.bitrate > limits.max_bitrate {
+        if config.bitrate > driver_max_bitrate {
             warn!(
                 requested = config.bitrate,
-                max = limits.max_bitrate,
+                max = driver_max_bitrate,
                 "bitrate above the driver's maximum, clamping"
             );
-            config.bitrate = limits.max_bitrate;
+            config.bitrate = driver_max_bitrate;
         }
-        let level = limits
-            .level_up_to(
-                coded,
-                config.frame_rate,
-                config.max_frame_rate,
-                config.bitrate,
-            )
-            .ok_or_else(|| {
-                Error::Unsupported(format!(
-                    "no H.265 level up to the driver's maximum ({}) allows {}x{} at {} Hz and \
-                     {} bit/s",
-                    limits.max_level_idc,
-                    coded.width,
-                    coded.height,
-                    config.frame_rate,
-                    config.bitrate
-                ))
-            })?;
-        let blocks = BlockSizes::from_capabilities(&caps.h265).ok_or_else(|| {
-            Error::Unsupported("the driver lists no H.265 CTB or transform sizes".into())
-        })?;
-        let sequence = Sequence::new(picture, coded, level, blocks);
+        let peak_bitrate = config
+            .rate_control
+            .mode
+            .peak(config.bitrate)
+            .min(driver_max_bitrate);
+        let (coded, level, sequence) = stream_syntax(&caps, picture, &config, peak_bitrate)?;
 
         let dpb_slots = caps.video.max_dpb_slots.min(MAX_DPB_SLOTS);
         let mut resources = Resources::new(device, queue, dpb_slots);
-        resources.create(&profile, &caps, coded, &sequence)?;
-        let parameter_sets = resources.encoded_parameter_sets()?;
+        resources.create(&profile, &caps, coded, &sequence, config.quality_level)?;
+        let parameter_sets = resources.encoded_parameter_sets(config.codec)?;
         let device = &resources.device;
-        let converter =
-            Converter::new(device.device(), resources.luma_view, resources.chroma_view)?;
+        let converter = Converter::new(
+            device.device(),
+            resources.luma_view,
+            resources.chroma_view,
+            config.bit_depth,
+        )?;
 
         let timestamp_period = caps.timestamps.then(|| {
             // SAFETY: the physical device belongs to the instance.
@@ -319,8 +433,13 @@ impl Encoder {
             coded_height = coded.height,
             frame_rate = config.frame_rate,
             bitrate = config.bitrate,
+            peak_bitrate,
+            rate_control = ?config.rate_control,
+            quality_level = config.quality_level,
             level,
-            "created H.265 encoder"
+            bit_depth = ?config.bit_depth,
+            "created {} encoder",
+            config.codec.name()
         );
         Ok(Self {
             resources,
@@ -330,11 +449,12 @@ impl Encoder {
             parameter_sets,
             result_status: caps.result_status,
             timestamp_period,
-            references: References::new(dpb_slots),
+            references: References::new(dpb_slots, config.codec == Codec::H265),
             idr_requested: true,
             recover_from: None,
             session_rate: None,
             max_bitrate: config.bitrate,
+            driver_max_bitrate,
         })
     }
 
@@ -345,7 +465,8 @@ impl Encoder {
     }
 
     /// Sets the bitrate from the next frame on, at most the bitrate the encoder was created
-    /// with. Rate control keeps its state, so the stream needs no IDR picture.
+    /// with. Rate control keeps its state and mode, and the encoder its quality level, so the
+    /// stream needs no IDR picture.
     pub fn set_bitrate(&mut self, bitrate: u64) {
         self.config.bitrate = bitrate.clamp(1, self.max_bitrate);
     }
@@ -357,13 +478,13 @@ impl Encoder {
         self.config.frame_rate = frame_rate.max(1);
     }
 
-    /// Makes the next frame an IDR picture.
+    /// Makes the next frame an IDR picture or key frame.
     pub fn request_idr(&mut self) {
         self.idr_requested = true;
     }
 
-    /// Makes the next frame a P picture that references frame `number` alone, or an IDR
-    /// picture if the encoder no longer holds that frame. Frames encoded after `number` cannot
+    /// Makes the next frame a P frame that references frame `number` alone, or an IDR picture or
+    /// key frame if the encoder no longer holds that frame. Frames encoded after `number` cannot
     /// be referenced afterwards, as a decoder recovering from `number` never had them.
     pub fn request_recovery(&mut self, number: u64) {
         self.recover_from = Some(number);
@@ -375,7 +496,7 @@ impl Encoder {
         self.references.get(number).is_some()
     }
 
-    /// Converts `input` to NV12 and encodes it, waiting for the result.
+    /// Converts `input` to NV12 or P010 and encodes it, waiting for the result.
     ///
     /// The input image can be reused once this returns, except after [`Error::Timeout`]: the GPU
     /// may still read it until a later call succeeds or the encoder is dropped.
@@ -385,7 +506,7 @@ impl Encoder {
     /// Returns [`Error::InvalidInput`] if `input` does not match the configuration,
     /// [`Error::Timeout`] if the GPU does not finish within a second, and
     /// [`Error::EncodeFailed`] or [`Error::Vulkan`] if the driver fails. After an error from
-    /// the GPU work the next frame is an IDR picture.
+    /// the GPU work the next frame is an IDR picture or key frame.
     ///
     /// # Safety
     ///
@@ -411,14 +532,18 @@ impl Encoder {
         let (bitstream_offset, bitstream_size) =
             self.encode_picture(input, srgb, frame_type, poc, slot, reference)?;
 
-        let mut data = Vec::new();
+        let bitstream = self.resources.bitstream(bitstream_offset, bitstream_size)?;
+        let mut data = Vec::with_capacity(bitstream.len() + self.parameter_sets.len() + 2);
+        if self.config.codec == Codec::Av1 {
+            data.extend_from_slice(&av1::TEMPORAL_DELIMITER);
+        }
         if frame_type == FrameType::Idr {
             data.extend_from_slice(&self.parameter_sets);
         }
-        h265::append_without_filler(
-            self.resources.bitstream(bitstream_offset, bitstream_size)?,
-            &mut data,
-        );
+        match self.config.codec {
+            Codec::H265 => h265::append_without_filler(bitstream, &mut data),
+            Codec::Av1 => av1::append_without_padding(bitstream, &mut data),
+        }
         let (gpu_convert, gpu_encode) = self.gpu_times()?;
 
         let number = self.references.push(held, slot, frame_type, poc);
@@ -444,11 +569,31 @@ impl Encoder {
                 input.format
             ))
         })?;
-        if input.extent.width != self.config.width || input.extent.height != self.config.height {
-            return Err(Error::InvalidInput(format!(
-                "input image is {}x{} but the encoder was configured for {}x{}",
-                input.extent.width, input.extent.height, self.config.width, self.config.height
-            )));
+        match input.foveation {
+            Some(foveation) if !foveation.is_valid() => {
+                return Err(Error::InvalidInput(format!(
+                    "the foveation warp {foveation:?} is outside its ranges"
+                )));
+            }
+            Some(foveation)
+                if !foveation.x.maps(input.extent.width, self.config.width)
+                    || !foveation.y.maps(input.extent.height, self.config.height) =>
+            {
+                return Err(Error::InvalidInput(format!(
+                    "the foveation warp {foveation:?} does not map the {}x{} input image to the \
+                     {}x{} picture the encoder was configured for",
+                    input.extent.width, input.extent.height, self.config.width, self.config.height
+                )));
+            }
+            None if input.extent.width != self.config.width
+                || input.extent.height != self.config.height =>
+            {
+                return Err(Error::InvalidInput(format!(
+                    "input image is {}x{} but the encoder was configured for {}x{}",
+                    input.extent.width, input.extent.height, self.config.width, self.config.height
+                )));
+            }
+            _ => {}
         }
         if !matches!(
             input.layout,
@@ -486,11 +631,14 @@ impl Encoder {
             unsafe { vk_device.create_image_view(&view_info, None) }.call("vkCreateImageView")?;
 
         self.record_convert(input, srgb)?;
-        let mut picture = Picture::new(
-            frame_type,
-            poc,
-            reference.map(|reference| (slot_index(reference.slot), reference.poc)),
-        );
+        let mut picture = match self.config.codec {
+            Codec::H265 => Picture::H265(Box::new(h265::Picture::new(
+                frame_type,
+                poc,
+                reference.map(|reference| (slot_index(reference.slot), reference.poc)),
+            ))),
+            Codec::Av1 => Picture::Av1(Box::new(av1::Picture::new(frame_type))),
+        };
         picture.link();
         self.record_encode(&picture, slot, reference)?;
         self.resources.submit(input.wait)?;
@@ -554,7 +702,13 @@ impl Encoder {
                     layout: input.layout,
                     extent: input.extent,
                     srgb,
+                    foveation: input.foveation,
                 },
+                vk::Extent2D {
+                    width: self.config.width,
+                    height: self.config.height,
+                },
+                self.config.alpha_band.map(|band| (band, input.alpha)),
                 self.coded,
             );
             if resources.timestamp_pool != vk::QueryPool::null() {
@@ -576,33 +730,53 @@ impl Encoder {
         reference: Option<Reference>,
     ) -> Result<(), Error> {
         let resources = &self.resources;
-        let device = &resources.device;
-        let cmd = resources.encode_command_buffer;
-
         let dpb: Vec<_> = resources
             .dpb_views
             .iter()
             .map(|&view| self.picture_resource(view))
             .collect();
-        let mut setup_h265 =
-            vk::VideoEncodeH265DpbSlotInfoKHR::default().std_reference_info(&picture.reference);
+        let (h265_picture, av1_picture) = match picture {
+            Picture::H265(picture) => (Some(&**picture), None),
+            Picture::Av1(picture) => (None, Some(&**picture)),
+        };
+
+        let mut setup_h265 = h265_picture.map(|picture| {
+            vk::VideoEncodeH265DpbSlotInfoKHR::default().std_reference_info(&picture.reference)
+        });
+        let mut setup_av1 = av1_picture.map(|picture| {
+            vk::VideoEncodeAV1DpbSlotInfoKHR::default().std_reference_info(&picture.reference)
+        });
         let setup_slot = vk::VideoReferenceSlotInfoKHR::default()
             .slot_index(slot_index(slot).into())
-            .picture_resource(&dpb[slot])
-            .push(&mut setup_h265);
-        let reference_std =
-            reference.map(|reference| h265::reference_info(reference.frame_type, reference.poc));
-        let mut reference_h265 = reference_std
+            .picture_resource(&dpb[slot]);
+        let setup_slot = match (setup_h265.as_mut(), setup_av1.as_mut()) {
+            (Some(h265), _) => setup_slot.push(h265),
+            (_, Some(av1)) => setup_slot.push(av1),
+            (None, None) => setup_slot,
+        };
+
+        let reference_h265_std = reference
+            .filter(|_| h265_picture.is_some())
+            .map(|reference| h265::reference_info(reference.frame_type, reference.poc));
+        let reference_av1_std = reference
+            .filter(|_| av1_picture.is_some())
+            .map(|reference| av1::reference_info(reference.frame_type));
+        let mut reference_h265 = reference_h265_std
             .as_ref()
             .map(|std| vk::VideoEncodeH265DpbSlotInfoKHR::default().std_reference_info(std));
-        let reference_slot = reference
-            .zip(reference_h265.as_mut())
-            .map(|(reference, h265)| {
-                vk::VideoReferenceSlotInfoKHR::default()
-                    .slot_index(slot_index(reference.slot).into())
-                    .picture_resource(&dpb[reference.slot])
-                    .push(h265)
-            });
+        let mut reference_av1 = reference_av1_std
+            .as_ref()
+            .map(|std| vk::VideoEncodeAV1DpbSlotInfoKHR::default().std_reference_info(std));
+        let reference_slot = reference.map(|reference| {
+            let slot = vk::VideoReferenceSlotInfoKHR::default()
+                .slot_index(slot_index(reference.slot).into())
+                .picture_resource(&dpb[reference.slot]);
+            match (reference_h265.as_mut(), reference_av1.as_mut()) {
+                (Some(h265), _) => slot.push(h265),
+                (_, Some(av1)) => slot.push(av1),
+                (None, None) => slot,
+            }
+        });
 
         // Begin binds the setup picture without a slot, as it is about to be written, plus the
         // reference picture.
@@ -615,6 +789,52 @@ impl Encoder {
             })
             .collect();
 
+        let slice_segments: Vec<_> = h265_picture
+            .map(|picture| {
+                vk::VideoEncodeH265NaluSliceSegmentInfoKHR::default()
+                    .std_slice_segment_header(&picture.slice_header)
+            })
+            .into_iter()
+            .collect();
+        let mut picture_h265 = h265_picture.map(|picture| {
+            vk::VideoEncodeH265PictureInfoKHR::default()
+                .nalu_slice_segment_entries(&slice_segments)
+                .std_picture_info(&picture.info)
+        });
+        let mut picture_av1 = av1_picture.map(|picture| {
+            vk::VideoEncodeAV1PictureInfoKHR::default()
+                .prediction_mode(picture.prediction_mode())
+                .rate_control_group(picture.rate_control_group())
+                .std_picture_info(&picture.info)
+                .reference_name_slot_indices(av1::reference_name_slots(
+                    reference.map(|reference| slot_index(reference.slot)),
+                ))
+        });
+        let encode_info = vk::VideoEncodeInfoKHR::default()
+            .dst_buffer(resources.bitstream.buffer)
+            .dst_buffer_offset(0)
+            .dst_buffer_range(resources.bitstream.size)
+            .src_picture_resource(self.picture_resource(resources.picture_view))
+            .setup_reference_slot(&setup_slot)
+            .reference_slots(reference_slot.as_slice());
+        let encode_info = match (picture_h265.as_mut(), picture_av1.as_mut()) {
+            (Some(h265), _) => encode_info.push(h265),
+            (_, Some(av1)) => encode_info.push(av1),
+            (None, None) => encode_info,
+        };
+
+        self.record_coding(&bound_slots, &encode_info)
+    }
+
+    /// Records the encode command buffer around one encode command.
+    fn record_coding(
+        &self,
+        bound_slots: &[vk::VideoReferenceSlotInfoKHR<'_>],
+        encode_info: &vk::VideoEncodeInfoKHR<'_>,
+    ) -> Result<(), Error> {
+        let resources = &self.resources;
+        let device = &resources.device;
+        let cmd = resources.encode_command_buffer;
         // Begin restates the rate control in effect on the session; a control command sets a
         // new one.
         let current_layers = self.session_rate.map(|rate| [rate_control_layer(rate)]);
@@ -623,24 +843,7 @@ impl Encoder {
             .zip(current_layers.as_ref())
             .map(|(rate, layers)| rate_control(rate, layers));
         let mut current_rate_control_h265 = rate_control_h265();
-        let new_layers = [rate_control_layer(self.rate())];
-        let mut new_rate_control = rate_control(self.rate(), &new_layers);
-        let mut new_rate_control_h265 = rate_control_h265();
-
-        let slice_segments = [vk::VideoEncodeH265NaluSliceSegmentInfoKHR::default()
-            .std_slice_segment_header(&picture.slice_header)];
-        let mut picture_h265 = vk::VideoEncodeH265PictureInfoKHR::default()
-            .nalu_slice_segment_entries(&slice_segments)
-            .std_picture_info(&picture.info);
-        let encode_info = vk::VideoEncodeInfoKHR::default()
-            .dst_buffer(resources.bitstream.buffer)
-            .dst_buffer_offset(0)
-            .dst_buffer_range(resources.bitstream.size)
-            .src_picture_resource(self.picture_resource(resources.picture_view))
-            .setup_reference_slot(&setup_slot)
-            .reference_slots(reference_slot.as_slice())
-            .push(&mut picture_h265);
-
+        let mut current_rate_control_av1 = rate_control_av1();
         let vk_device = device.device();
         // SAFETY: the previous submission has completed, so the command buffer and every
         // object recorded into it are idle. Every structure the commands point to lives until
@@ -650,41 +853,73 @@ impl Encoder {
             let mut begin_info = vk::VideoBeginCodingInfoKHR::default()
                 .video_session(resources.session)
                 .video_session_parameters(resources.parameters)
-                .reference_slots(&bound_slots);
+                .reference_slots(bound_slots);
             if let Some(rate_control) = current_rate_control.as_mut() {
-                begin_info = begin_info
-                    .push(rate_control)
-                    .push(&mut current_rate_control_h265);
+                begin_info = begin_info.push(rate_control);
+                begin_info = match self.config.codec {
+                    Codec::H265 => begin_info.push(&mut current_rate_control_h265),
+                    Codec::Av1 => begin_info.push(&mut current_rate_control_av1),
+                };
             }
             device.video_queue.cmd_begin_video_coding(cmd, &begin_info);
-            if self.session_rate != Some(self.rate()) {
-                let flags = if self.session_rate.is_none() {
-                    vk::VideoCodingControlFlagsKHR::RESET
-                        | vk::VideoCodingControlFlagsKHR::ENCODE_RATE_CONTROL
-                } else {
-                    vk::VideoCodingControlFlagsKHR::ENCODE_RATE_CONTROL
-                };
-                let control = vk::VideoCodingControlInfoKHR::default()
-                    .flags(flags)
-                    .push(&mut new_rate_control)
-                    .push(&mut new_rate_control_h265);
-                device.video_queue.cmd_control_video_coding(cmd, &control);
-            }
+            self.record_control(cmd);
             vk_device.cmd_begin_query(
                 cmd,
                 resources.feedback_pool,
                 0,
                 vk::QueryControlFlags::empty(),
             );
-            device
-                .video_encode_queue
-                .cmd_encode_video(cmd, &encode_info);
+            device.video_encode_queue.cmd_encode_video(cmd, encode_info);
             vk_device.cmd_end_query(cmd, resources.feedback_pool, 0);
             device
                 .video_queue
                 .cmd_end_video_coding(cmd, &vk::VideoEndCodingInfoKHR::default());
 
             self.end_encode_commands(cmd)
+        }
+    }
+
+    /// Records the control command that resets the session on the first frame, or sets a new
+    /// rate control after a change.
+    ///
+    /// # Safety
+    ///
+    /// The command buffer must be recording, inside a video coding scope.
+    unsafe fn record_control(&self, cmd: vk::CommandBuffer) {
+        let flags = if self.session_rate.is_none() {
+            // A reset sets quality level 0. The session parameters were created for the
+            // configured level, which must be the current one when encoding.
+            vk::VideoCodingControlFlagsKHR::RESET
+                | vk::VideoCodingControlFlagsKHR::ENCODE_RATE_CONTROL
+                | vk::VideoCodingControlFlagsKHR::ENCODE_QUALITY_LEVEL
+        } else if self.session_rate != Some(self.rate()) {
+            vk::VideoCodingControlFlagsKHR::ENCODE_RATE_CONTROL
+        } else {
+            return;
+        };
+        let layers = [rate_control_layer(self.rate())];
+        let mut rate_control = rate_control(self.rate(), &layers);
+        let mut rate_control_h265 = rate_control_h265();
+        let mut rate_control_av1 = rate_control_av1();
+        let mut quality_level =
+            vk::VideoEncodeQualityLevelInfoKHR::default().quality_level(self.config.quality_level);
+        let control = vk::VideoCodingControlInfoKHR::default()
+            .flags(flags)
+            .push(&mut rate_control);
+        let mut control = match self.config.codec {
+            Codec::H265 => control.push(&mut rate_control_h265),
+            Codec::Av1 => control.push(&mut rate_control_av1),
+        };
+        if flags.contains(vk::VideoCodingControlFlagsKHR::ENCODE_QUALITY_LEVEL) {
+            control = control.push(&mut quality_level);
+        }
+        // SAFETY: the caller guarantees the command buffer is recording a video coding scope,
+        // and the structures live until the call returns.
+        unsafe {
+            self.resources
+                .device
+                .video_queue
+                .cmd_control_video_coding(cmd, &control);
         }
     }
 
@@ -695,10 +930,16 @@ impl Encoder {
     }
 
     /// The rate control the configuration asks for.
-    fn rate(&self) -> Rate {
-        Rate {
+    fn rate(&self) -> RateTarget {
+        let control = self.config.rate_control;
+        RateTarget {
             bitrate: self.config.bitrate,
+            peak_bitrate: control
+                .mode
+                .peak(self.config.bitrate)
+                .min(self.driver_max_bitrate),
             frame_rate: self.config.frame_rate,
+            control,
         }
     }
 
@@ -887,31 +1128,38 @@ impl Drop for Encoder {
 
 /// What rate control is set up for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Rate {
+struct RateTarget {
     bitrate: u64,
+    peak_bitrate: u64,
     frame_rate: u32,
+    control: RateControl,
 }
 
-fn rate_control_layer(rate: Rate) -> vk::VideoEncodeRateControlLayerInfoKHR<'static> {
+fn rate_control_layer(rate: RateTarget) -> vk::VideoEncodeRateControlLayerInfoKHR<'static> {
     vk::VideoEncodeRateControlLayerInfoKHR::default()
         .average_bitrate(rate.bitrate)
-        .max_bitrate(rate.bitrate)
+        .max_bitrate(rate.peak_bitrate)
         .frame_rate_numerator(rate.frame_rate)
         .frame_rate_denominator(1)
 }
 
-/// Constant bitrate with a virtual buffer of one frame interval, rounded up to whole
-/// milliseconds.
+/// The configured mode with a virtual buffer of whole milliseconds, which starts full.
 fn rate_control<'a>(
-    rate: Rate,
+    rate: RateTarget,
     layers: &'a [vk::VideoEncodeRateControlLayerInfoKHR<'static>],
 ) -> vk::VideoEncodeRateControlInfoKHR<'a> {
-    let buffer_ms = 1000_u32.div_ceil(rate.frame_rate);
+    let buffer_ms = virtual_buffer_ms(rate.control.buffer_frames, rate.frame_rate);
     vk::VideoEncodeRateControlInfoKHR::default()
-        .rate_control_mode(vk::VideoEncodeRateControlModeFlagsKHR::CBR)
+        .rate_control_mode(rate.control.mode.flags())
         .layers(layers)
         .virtual_buffer_size_in_ms(buffer_ms)
         .initial_virtual_buffer_size_in_ms(buffer_ms)
+}
+
+/// `frames` frame intervals at `frame_rate`, rounded up to whole milliseconds.
+fn virtual_buffer_ms(frames: u32, frame_rate: u32) -> u32 {
+    let ms = (u64::from(frames) * 1000).div_ceil(u64::from(frame_rate.max(1)));
+    u32::try_from(ms).unwrap_or(u32::MAX)
 }
 
 /// No reference pattern flag: those require a regular GOP, and IDRs come on request.
@@ -920,6 +1168,115 @@ fn rate_control_h265() -> vk::VideoEncodeH265RateControlInfoKHR<'static> {
         .gop_frame_count(u32::MAX)
         .idr_period(u32::MAX)
         .sub_layer_count(1)
+}
+
+/// As for H.265: no reference pattern flag, and key frames come on request.
+fn rate_control_av1() -> vk::VideoEncodeAV1RateControlInfoKHR<'static> {
+    vk::VideoEncodeAV1RateControlInfoKHR::default()
+        .gop_frame_count(u32::MAX)
+        .key_frame_period(u32::MAX)
+        .temporal_layer_count(1)
+}
+
+/// The coded size, level and sequence syntax of a stream of `picture`s.
+fn stream_syntax(
+    caps: &Capabilities,
+    picture: vk::Extent2D,
+    config: &Config,
+    peak_bitrate: u64,
+) -> Result<(vk::Extent2D, u32, Sequence), Error> {
+    match caps.codec {
+        CodecCapabilities::H265(h265_caps) => {
+            let limits = Limits::from_capabilities(&caps.video, &caps.encode, &h265_caps);
+            let coded = limits
+                .coded(picture.width, picture.height)
+                .ok_or_else(|| outside_range(&caps.video, picture))?;
+            let level = stream_level(&limits, coded, config, peak_bitrate)?;
+            let blocks = BlockSizes::from_capabilities(&h265_caps).ok_or_else(|| {
+                Error::Unsupported("the driver lists no H.265 CTB or transform sizes".into())
+            })?;
+            let sequence = h265::Sequence::new(picture, coded, level, blocks, config.bit_depth);
+            Ok((coded, level, Sequence::H265(sequence)))
+        }
+        CodecCapabilities::Av1(av1_caps) => {
+            av1_frame(caps, &av1_caps, picture)?;
+            let level = av1::level_up_to(
+                picture,
+                config.frame_rate,
+                config.max_frame_rate,
+                peak_bitrate,
+                av1_caps.max_level,
+            )
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "no AV1 level up to the driver's maximum ({}) allows {}x{} at {} Hz and \
+                     {peak_bitrate} bit/s",
+                    av1_caps.max_level, picture.width, picture.height, config.frame_rate
+                ))
+            })?;
+            let sequence = av1::Sequence::new(picture, level, config.bit_depth);
+            Ok((picture, level, Sequence::Av1(sequence)))
+        }
+    }
+}
+
+/// Sequence-level syntax of the stream.
+enum Sequence {
+    H265(h265::Sequence),
+    Av1(av1::Sequence),
+}
+
+/// Per-frame syntax of one frame.
+enum Picture {
+    H265(Box<h265::Picture>),
+    Av1(Box<av1::Picture>),
+}
+
+impl Picture {
+    /// Points the syntax structures at each other. Call after the value has reached its final
+    /// place.
+    fn link(&mut self) {
+        match self {
+            Self::H265(picture) => picture.link(),
+            Self::Av1(picture) => picture.link(),
+        }
+    }
+}
+
+/// Checks that the AV1 encoder takes `frame` as it is. AV1 has no conformance window, so a
+/// frame the encoder would pad cannot be cropped back.
+fn av1_frame(
+    caps: &Capabilities,
+    av1: &vk::VideoEncodeAV1CapabilitiesKHR<'_>,
+    frame: vk::Extent2D,
+) -> Result<(), Error> {
+    let alignment = limits::av1_alignment(&caps.video, &caps.encode, av1);
+    if !frame.width.is_multiple_of(alignment.width)
+        || !frame.height.is_multiple_of(alignment.height)
+    {
+        return Err(Error::Unsupported(format!(
+            "the AV1 encoder pads pictures to a multiple of {}x{}, and AV1 cannot crop the \
+             padding; {}x{} is not such a multiple",
+            alignment.width, alignment.height, frame.width, frame.height
+        )));
+    }
+    let (min, max) = (caps.video.min_coded_extent, caps.video.max_coded_extent);
+    if frame.width < min.width
+        || frame.height < min.height
+        || frame.width > max.width
+        || frame.height > max.height
+    {
+        return Err(outside_range(&caps.video, frame));
+    }
+    Ok(())
+}
+
+fn outside_range(video: &vk::VideoCapabilitiesKHR<'_>, picture: vk::Extent2D) -> Error {
+    let (min, max) = (video.min_coded_extent, video.max_coded_extent);
+    Error::Unsupported(format!(
+        "the encoder supports pictures from {}x{} to {}x{}; {}x{} is outside that range",
+        min.width, min.height, max.width, max.height, picture.width, picture.height
+    ))
 }
 
 fn check_config(config: &Config) -> Result<(), Error> {
@@ -937,6 +1294,75 @@ fn check_config(config: &Config) -> Result<(), Error> {
         return Err(Error::InvalidInput(
             "frame rate and bitrate must be nonzero".into(),
         ));
+    }
+    if let Some(band) = config.alpha_band
+        && (!matches!(band.scale, 2 | 4)
+            || band.top < config.height + 4
+            || !band.top.is_multiple_of(2)
+            || band.rows == 0
+            || !band.rows.is_multiple_of(2))
+    {
+        return Err(Error::InvalidInput(format!(
+            "the alpha band {band:?} does not fit below a {}x{} picture",
+            config.width, config.height
+        )));
+    }
+    if config.rate_control.buffer_frames == 0 {
+        return Err(Error::InvalidInput(
+            "the rate control buffer must hold at least one frame".into(),
+        ));
+    }
+    if let RateControlMode::Vbr { peak_percent } = config.rate_control.mode
+        && peak_percent < 100
+    {
+        return Err(Error::InvalidInput(format!(
+            "the variable bitrate peak is {peak_percent}% of the average; it must be at least 100%"
+        )));
+    }
+    Ok(())
+}
+
+/// The level for `coded` pictures at the configured frame rates and `peak_bitrate`.
+fn stream_level(
+    limits: &Limits,
+    coded: vk::Extent2D,
+    config: &Config,
+    peak_bitrate: u64,
+) -> Result<native::StdVideoH265LevelIdc, Error> {
+    limits
+        .level_up_to(
+            coded,
+            config.frame_rate,
+            config.max_frame_rate,
+            peak_bitrate,
+        )
+        .ok_or_else(|| {
+            Error::Unsupported(format!(
+                "no H.265 level up to the driver's maximum ({}) allows {}x{} at {} Hz and {} bit/s",
+                limits.max_level_idc, coded.width, coded.height, config.frame_rate, peak_bitrate
+            ))
+        })
+}
+
+/// Checks the rate control mode and quality level against what the driver offers.
+fn check_driver_support(
+    config: &Config,
+    encode: &vk::VideoEncodeCapabilitiesKHR<'_>,
+) -> Result<(), Error> {
+    let (max_quality_levels, rate_control_modes) =
+        (encode.max_quality_levels, encode.rate_control_modes);
+    if config.quality_level >= max_quality_levels {
+        return Err(Error::Unsupported(format!(
+            "the driver offers encode quality levels 0 to {}; {} is not one of them",
+            max_quality_levels.saturating_sub(1),
+            config.quality_level
+        )));
+    }
+    let mode = config.rate_control.mode.flags();
+    if !rate_control_modes.contains(mode) {
+        return Err(Error::Unsupported(format!(
+            "the driver has no {mode:?} rate control (modes: {rate_control_modes:?})"
+        )));
     }
     Ok(())
 }
@@ -1044,9 +1470,10 @@ impl Resources {
         caps: &Capabilities,
         coded: vk::Extent2D,
         sequence: &Sequence,
+        quality_level: u32,
     ) -> Result<(), Error> {
         self.create_session(profile, caps, coded)?;
-        self.create_parameters(sequence)?;
+        self.create_parameters(sequence, quality_level)?;
         self.create_images(profile, caps, coded)?;
         self.create_bitstream(profile, caps, coded)?;
         self.create_queries(profile, caps)?;
@@ -1063,7 +1490,7 @@ impl Resources {
         let session_info = vk::VideoSessionCreateInfoKHR::default()
             .queue_family_index(self.encode_queue.family_index)
             .video_profile(profile.info())
-            .picture_format(PICTURE_FORMAT)
+            .picture_format(profile.depth().picture_format())
             .max_coded_extent(coded)
             .reference_picture_format(caps.dpb_format.format)
             .max_dpb_slots(self.dpb_slots)
@@ -1112,49 +1539,72 @@ impl Resources {
         .call("vkBindVideoSessionMemoryKHR")
     }
 
-    fn create_parameters(&mut self, sequence: &Sequence) -> Result<(), Error> {
+    fn create_parameters(&mut self, sequence: &Sequence, quality_level: u32) -> Result<(), Error> {
         let device = Arc::clone(&self.device);
-        let vps = sequence.vps();
-        let sps = sequence.sps();
-        let pps = h265::pps();
-        let add_info = vk::VideoEncodeH265SessionParametersAddInfoKHR::default()
-            .std_vp_ss(slice::from_ref(&vps))
-            .std_sp_ss(slice::from_ref(&sps))
-            .std_pp_ss(slice::from_ref(&pps));
-        let mut h265_info = vk::VideoEncodeH265SessionParametersCreateInfoKHR::default()
-            .max_std_vps_count(1)
-            .max_std_sps_count(1)
-            .max_std_pps_count(1)
-            .parameters_add_info(&add_info);
+        let mut quality_info =
+            vk::VideoEncodeQualityLevelInfoKHR::default().quality_level(quality_level);
         let info = vk::VideoSessionParametersCreateInfoKHR::default()
             .video_session(self.session)
-            .push(&mut h265_info);
-        // SAFETY: `info`, the parameter sets and the sequence they point into are valid.
-        self.parameters = unsafe {
-            device
-                .video_queue
-                .create_video_session_parameters(&info, None)
-        }
-        .call("vkCreateVideoSessionParametersKHR")?;
+            .push(&mut quality_info);
+        let create = |info: &vk::VideoSessionParametersCreateInfoKHR<'_>| {
+            // SAFETY: `info`, the syntax structures and the sequence they point into are valid.
+            unsafe {
+                device
+                    .video_queue
+                    .create_video_session_parameters(info, None)
+            }
+            .call("vkCreateVideoSessionParametersKHR")
+        };
+        self.parameters = match sequence {
+            Sequence::H265(sequence) => {
+                let vps = sequence.vps();
+                let sps = sequence.sps();
+                let pps = h265::pps();
+                let add_info = vk::VideoEncodeH265SessionParametersAddInfoKHR::default()
+                    .std_vp_ss(slice::from_ref(&vps))
+                    .std_sp_ss(slice::from_ref(&sps))
+                    .std_pp_ss(slice::from_ref(&pps));
+                let mut h265_info = vk::VideoEncodeH265SessionParametersCreateInfoKHR::default()
+                    .max_std_vps_count(1)
+                    .max_std_sps_count(1)
+                    .max_std_pps_count(1)
+                    .parameters_add_info(&add_info);
+                create(&info.push(&mut h265_info))?
+            }
+            Sequence::Av1(sequence) => {
+                let header = sequence.header();
+                let mut av1_info = vk::VideoEncodeAV1SessionParametersCreateInfoKHR::default()
+                    .std_sequence_header(&header)
+                    .std_operating_points(slice::from_ref(sequence.operating_point()));
+                create(&info.push(&mut av1_info))?
+            }
+        };
         Ok(())
     }
 
-    /// The driver's Annex B encoding of the session's VPS, SPS and PPS.
-    fn encoded_parameter_sets(&self) -> Result<Vec<u8>, Error> {
+    /// The driver's encoding of the session's parameters: Annex B VPS, SPS and PPS for H.265, or
+    /// the sequence header OBU for AV1.
+    fn encoded_parameter_sets(&self, codec: Codec) -> Result<Vec<u8>, Error> {
         let mut h265_info = vk::VideoEncodeH265SessionParametersGetInfoKHR::default()
             .write_std_vps(true)
             .write_std_sps(true)
             .write_std_pps(true);
         let info = vk::VideoEncodeSessionParametersGetInfoKHR::default()
-            .video_session_parameters(self.parameters)
-            .push(&mut h265_info);
+            .video_session_parameters(self.parameters);
+        let info = match codec {
+            Codec::H265 => info.push(&mut h265_info),
+            Codec::Av1 => info,
+        };
         let encode_queue = &self.device.video_encode_queue;
         // SAFETY: `info` names valid session parameters.
         let size = unsafe { encode_queue.get_encoded_video_session_parameters_len(&info, None) }
             .call("vkGetEncodedVideoSessionParametersKHR")?;
         let mut h265_feedback = vk::VideoEncodeH265SessionParametersFeedbackInfoKHR::default();
-        let mut feedback =
-            vk::VideoEncodeSessionParametersFeedbackInfoKHR::default().push(&mut h265_feedback);
+        let feedback = vk::VideoEncodeSessionParametersFeedbackInfoKHR::default();
+        let mut feedback = match codec {
+            Codec::H265 => feedback.push(&mut h265_feedback),
+            Codec::Av1 => feedback,
+        };
         let mut data = vec![0_u8; size];
         // SAFETY: `u8` and `MaybeUninit<u8>` have the same layout, and the driver only writes
         // bytes.
@@ -1165,12 +1615,15 @@ impl Resources {
         }
         .call("vkGetEncodedVideoSessionParametersKHR")?;
         if feedback.has_overrides == vk::TRUE {
-            debug!(
-                vps = h265_feedback.has_std_vps_overrides,
-                sps = h265_feedback.has_std_sps_overrides,
-                pps = h265_feedback.has_std_pps_overrides,
-                "driver overrode parameter set fields"
-            );
+            match codec {
+                Codec::H265 => debug!(
+                    vps = h265_feedback.has_std_vps_overrides,
+                    sps = h265_feedback.has_std_sps_overrides,
+                    pps = h265_feedback.has_std_pps_overrides,
+                    "driver overrode parameter set fields"
+                ),
+                Codec::Av1 => debug!("driver overrode sequence header fields"),
+            }
         }
         Ok(data)
     }
@@ -1191,13 +1644,15 @@ impl Resources {
             device.compute_queue().family_index,
             self.encode_queue.family_index,
         ];
-        let plane_formats = [PICTURE_FORMAT, vk::Format::R8_UNORM, vk::Format::R8G8_UNORM];
+        let picture_format = profile.depth().picture_format();
+        let [luma_format, chroma_format] = profile.depth().plane_formats();
+        let plane_formats = [picture_format, luma_format, chroma_format];
         let mut format_list = vk::ImageFormatListCreateInfo::default().view_formats(&plane_formats);
         let mut profiles = profile.list();
         let mut picture_info = vk::ImageCreateInfo::default()
             .flags(caps::input_image_flags())
             .image_type(vk::ImageType::TYPE_2D)
-            .format(PICTURE_FORMAT)
+            .format(picture_format)
             .extent(extent)
             .mip_levels(1)
             .array_layers(1)
@@ -1217,21 +1672,21 @@ impl Resources {
         self.picture = self.create_image(&picture_info)?;
         self.luma_view = self.create_view(
             self.picture.image,
-            vk::Format::R8_UNORM,
+            luma_format,
             vk::ImageAspectFlags::PLANE_0,
             0,
             vk::ImageUsageFlags::STORAGE,
         )?;
         self.chroma_view = self.create_view(
             self.picture.image,
-            vk::Format::R8G8_UNORM,
+            chroma_format,
             vk::ImageAspectFlags::PLANE_1,
             0,
             vk::ImageUsageFlags::STORAGE,
         )?;
         self.picture_view = self.create_view(
             self.picture.image,
-            PICTURE_FORMAT,
+            picture_format,
             vk::ImageAspectFlags::COLOR,
             0,
             vk::ImageUsageFlags::VIDEO_ENCODE_SRC_KHR,
@@ -1327,7 +1782,7 @@ impl Resources {
         coded: vk::Extent2D,
     ) -> Result<(), Error> {
         let device = Arc::clone(&self.device);
-        // An uncompressed NV12 picture; a CBR frame is far smaller.
+        // An uncompressed 8-bit picture; a CBR frame is far smaller, at either bit depth.
         let size = (u64::from(coded.width) * u64::from(coded.height) * 3 / 2)
             .next_multiple_of(caps.video.min_bitstream_buffer_size_alignment);
         let mut profiles = profile.list();
@@ -1607,11 +2062,131 @@ impl Drop for Resources {
 
 #[cfg(test)]
 mod tests {
-    use super::Encoder;
+    use super::*;
+
+    const CONFIG: Config = Config {
+        width: 2160,
+        height: 2160,
+        frame_rate: 90,
+        max_frame_rate: 90,
+        bitrate: 50_000_000,
+        rate_control: RateControl {
+            mode: RateControlMode::Cbr,
+            buffer_frames: 1,
+        },
+        quality_level: 0,
+        codec: Codec::H265,
+        bit_depth: BitDepth::Eight,
+        alpha_band: None,
+    };
+
+    const MAX_QUALITY_LEVELS: u32 = 4;
+
+    /// What RADV offers on an RX 9070 XT (Mesa 26.3.1).
+    fn radv() -> vk::VideoEncodeCapabilitiesKHR<'static> {
+        vk::VideoEncodeCapabilitiesKHR::default()
+            .max_quality_levels(MAX_QUALITY_LEVELS)
+            .rate_control_modes(
+                vk::VideoEncodeRateControlModeFlagsKHR::DISABLED
+                    | vk::VideoEncodeRateControlModeFlagsKHR::CBR
+                    | vk::VideoEncodeRateControlModeFlagsKHR::VBR,
+            )
+    }
+
+    fn with_rate_control(mode: RateControlMode, buffer_frames: u32) -> Config {
+        Config {
+            rate_control: RateControl {
+                mode,
+                buffer_frames,
+            },
+            ..CONFIG
+        }
+    }
 
     #[test]
     fn encoder_moves_between_threads() {
         fn assert_send<T: Send>() {}
         assert_send::<Encoder>();
+    }
+
+    #[test]
+    fn the_default_rate_control_is_cbr_over_one_frame() {
+        assert_eq!(RateControl::default(), CONFIG.rate_control);
+        assert_eq!(virtual_buffer_ms(1, 90), 12);
+        assert_eq!(virtual_buffer_ms(1, 120), 9);
+    }
+
+    #[test]
+    fn the_buffer_holds_whole_milliseconds_of_frames() {
+        assert_eq!(virtual_buffer_ms(2, 120), 17);
+        assert_eq!(virtual_buffer_ms(4, 90), 45);
+        assert_eq!(virtual_buffer_ms(u32::MAX, 1), u32::MAX);
+    }
+
+    #[test]
+    fn the_peak_is_a_share_of_the_average() {
+        assert_eq!(RateControlMode::Cbr.peak(50_000_000), 50_000_000);
+        let vbr = |peak_percent| RateControlMode::Vbr { peak_percent };
+        assert_eq!(vbr(150).peak(50_000_000), 75_000_000);
+        assert_eq!(vbr(200).peak(50_000_000), 100_000_000);
+        assert_eq!(vbr(200).peak(u64::MAX), u64::MAX / 100);
+    }
+
+    #[test]
+    fn accepts_cbr_and_vbr_with_larger_buffers() {
+        check_config(&CONFIG).unwrap();
+        for buffer_frames in [1, 2, 4] {
+            for mode in [
+                RateControlMode::Cbr,
+                RateControlMode::Vbr { peak_percent: 100 },
+                RateControlMode::Vbr { peak_percent: 200 },
+            ] {
+                let config = with_rate_control(mode, buffer_frames);
+                check_config(&config).unwrap();
+                check_driver_support(&config, &radv()).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_an_empty_buffer() {
+        let config = with_rate_control(RateControlMode::Cbr, 0);
+        assert!(matches!(check_config(&config), Err(Error::InvalidInput(_))));
+    }
+
+    #[test]
+    fn rejects_a_peak_below_the_average() {
+        let config = with_rate_control(RateControlMode::Vbr { peak_percent: 99 }, 2);
+        assert!(matches!(check_config(&config), Err(Error::InvalidInput(_))));
+    }
+
+    #[test]
+    fn takes_only_the_drivers_quality_levels() {
+        for quality_level in 0..MAX_QUALITY_LEVELS {
+            let config = Config {
+                quality_level,
+                ..CONFIG
+            };
+            check_driver_support(&config, &radv()).unwrap();
+        }
+        let config = Config {
+            quality_level: MAX_QUALITY_LEVELS,
+            ..CONFIG
+        };
+        assert!(matches!(
+            check_driver_support(&config, &radv()),
+            Err(Error::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn takes_only_the_drivers_rate_control_modes() {
+        let vbr = with_rate_control(RateControlMode::Vbr { peak_percent: 150 }, 2);
+        let cbr_only = radv().rate_control_modes(vk::VideoEncodeRateControlModeFlagsKHR::CBR);
+        assert!(matches!(
+            check_driver_support(&vbr, &cbr_only),
+            Err(Error::Unsupported(_))
+        ));
+        check_driver_support(&CONFIG, &cbr_only).unwrap();
     }
 }

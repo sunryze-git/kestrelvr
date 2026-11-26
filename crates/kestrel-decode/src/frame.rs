@@ -43,6 +43,8 @@ impl DecodedFrame {
 pub enum FrameStorage {
     /// NV12 planes in system memory.
     Cpu(Nv12Planes),
+    /// P010 planes in system memory, from a 10-bit stream.
+    CpuP010(P010Planes),
     /// Linux dmabuf, from V4L2.
     Dmabuf(Dmabuf),
     /// Android hardware buffer, from `MediaCodec`.
@@ -52,6 +54,20 @@ pub enum FrameStorage {
 /// 8-bit 4:2:0 picture in two planes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Nv12Planes {
+    /// Luma, `height` rows of `y_stride` bytes.
+    pub y: Vec<u8>,
+    /// Interleaved Cb and Cr, `height / 2` rows of `uv_stride` bytes.
+    pub uv: Vec<u8>,
+    /// Bytes per luma row.
+    pub y_stride: usize,
+    /// Bytes per chroma row.
+    pub uv_stride: usize,
+}
+
+/// 10-bit 4:2:0 picture in two planes, laid out as `DRM_FORMAT_P010`: each
+/// sample is a little-endian `u16` holding the value in its top 10 bits.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct P010Planes {
     /// Luma, `height` rows of `y_stride` bytes.
     pub y: Vec<u8>,
     /// Interleaved Cb and Cr, `height / 2` rows of `uv_stride` bytes.

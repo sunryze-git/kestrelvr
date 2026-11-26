@@ -5,16 +5,17 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use kestrel_client::display::{DrmPanels, PanelSource as _};
+use kestrel_client::settings;
 use kestrel_client::xr::{self, Headset, HeadsetOptions, XrSink};
-use kestrel_client::{DecoderFactory, EyeView, FrameSink, FrameTiming, SinkError};
-use kestrel_proto::control::{Capabilities, CodecSet, FecSet, Settings};
+use kestrel_client::{EyeView, FrameSink, FrameTiming, SinkError};
+use kestrel_proto::control::{BlendSet, Capabilities, FecSet, Settings};
 use kestrel_transport::{ClientKeys, Eye};
 
 use crate::console::{self, Snapshot};
 use crate::discover::Target;
 use crate::snapshot;
 use crate::telemetry::Telemetry;
-use crate::{Args, client_config, connect, play};
+use crate::{Args, Decoders, client_config, connect, play};
 
 /// Saves the images the sink drew into its swapchains.
 struct CapturingSink<'a> {
@@ -66,8 +67,7 @@ pub fn run(
     target: &Target,
     keys: ClientKeys,
     choices: &Settings,
-    codecs: CodecSet,
-    decoders: DecoderFactory,
+    decoders: Decoders,
     telemetry: Telemetry,
 ) -> anyhow::Result<()> {
     let mut headset = Headset::new(&HeadsetOptions {
@@ -75,13 +75,14 @@ pub fn run(
         panels: DrmPanels::system().eye_sizes(),
     })
     .context("cannot start the OpenXR session")?;
+    let choices = &settings::headset_defaults(*choices);
     let audio = args.audio();
     let mut config = client_config(
         args,
         target,
         keys,
         Capabilities {
-            codecs,
+            codecs: decoders.codecs(|memory| headset.draws_ten_bit(memory)),
             fec: FecSet::REED_SOLOMON_GF16,
             tracking: headset.tracking(),
             audio: args.audio_set(audio.as_ref()),
@@ -102,9 +103,12 @@ pub fn run(
         config.ipd_micrometers = views.ipd_micrometers;
     }
     config.device_name = Some(headset.system_name().to_owned());
+    if args.passthrough && headset.sink.has_passthrough() {
+        config.blend = BlendSet::ALPHA_BLEND;
+    }
     config.vendor_id = Some(headset.vendor_id());
     config.clock = headset.clock();
-    let mut client = connect(config, target, decoders)?;
+    let mut client = connect(config, target, decoders.factory)?;
     // Declared after `headset`, so the audio threads stop before the
     // instance their clock calls into is destroyed.
     let _playing = play(audio, &mut client, headset.clock());

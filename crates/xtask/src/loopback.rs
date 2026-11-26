@@ -64,7 +64,7 @@ struct Args {
     #[arg(long, default_value = "2160x2160")]
     size: String,
     /// Bitrate per eye in Mbit/s, for `--server test-server`.
-    /// `kestrel-session` streams at 50.
+    /// `kestrel-session` streams at its default, 60 at 90 Hz.
     #[arg(long, default_value_t = 50)]
     bitrate: u32,
     /// Start the session with `--pad-frames`, so that frames have the size
@@ -83,6 +83,12 @@ struct Args {
     /// The session's `--max-parity`.
     #[arg(long)]
     max_parity: Option<f32>,
+    /// The session's `--foveation`.
+    #[arg(long, value_name = "SHARE")]
+    foveation: Option<String>,
+    /// Make the client send a scripted eye gaze (`kestrel-client --gaze`).
+    #[arg(long)]
+    gaze: bool,
     /// Directory for the summaries and each run's logs and statistics.
     #[arg(long, default_value = "target/loopback")]
     out: PathBuf,
@@ -115,6 +121,9 @@ impl Args {
         }
         if let Some(mode) = &self.bitrate_mode {
             flags.extend(["--bitrate-mode".to_owned(), mode.clone()]);
+        }
+        if let Some(share) = &self.foveation {
+            flags.extend(["--foveation".to_owned(), share.clone()]);
         }
         for (flag, value) in [
             ("--pacing", self.pacing),
@@ -320,6 +329,9 @@ impl Run<'_> {
                 "--advertise-udp-port",
                 &udp.server_side().port().to_string(),
             ]);
+        if self.args.gaze {
+            client.arg("--gaze");
+        }
         let mut client = Process::spawn("client", client, &self.dir.join("client.log"), false)?;
         let mut app = match self.runtime_dir {
             Some(dir) => Some(self.start_app(dir, &mut client)?),

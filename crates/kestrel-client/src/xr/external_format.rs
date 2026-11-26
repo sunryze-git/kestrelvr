@@ -124,27 +124,19 @@ pub(crate) fn is_kept(last_used: u64, now: u64, sampling: &Sampling, sampled: &[
     !replaced && !foreign::is_idle(last_used, now)
 }
 
-/// The share of a `buffer`-sized image that a `picture`-sized crop at its
-/// top left covers, by which the eye shader scales its picture coordinates.
-/// The decoder's buffers can be larger than the picture, such as rounded up
-/// to whole coding blocks.
-pub(crate) fn crop_scale(picture: (u32, u32), buffer: (u32, u32)) -> Result<[f32; 2], Error> {
-    let fits = picture.0 > 0 && picture.1 > 0 && picture.0 <= buffer.0 && picture.1 <= buffer.1;
+/// Checks that a `picture`-sized crop at the top left of a `buffer`-sized
+/// image lies within it. The decoder's buffers can be larger than the
+/// picture, such as rounded up to whole coding blocks.
+pub(crate) fn check_crop(picture: [u32; 2], buffer: [u32; 2]) -> Result<(), Error> {
+    let fits =
+        picture[0] > 0 && picture[1] > 0 && picture[0] <= buffer[0] && picture[1] <= buffer[1];
     if !fits {
         return Err(Error::Unsupported(format!(
             "a decoded {}x{} picture does not fit its {}x{} hardware buffer",
-            picture.0, picture.1, buffer.0, buffer.1
+            picture[0], picture[1], buffer[0], buffer[1]
         )));
     }
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "picture sizes are far below f32's integer precision"
-    )]
-    let scale = [
-        picture.0 as f32 / buffer.0 as f32,
-        picture.1 as f32 / buffer.1 as f32,
-    ];
-    Ok(scale)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -248,16 +240,10 @@ mod tests {
     }
 
     #[test]
-    fn crops_scale_picture_coordinates() {
-        assert_eq!(
-            crop_scale((1680, 1760), (1680, 1760)).ok(),
-            Some([1.0, 1.0])
-        );
-        assert_eq!(
-            crop_scale((1920, 1080), (1920, 1088)).ok(),
-            Some([1.0, 1080.0 / 1088.0])
-        );
-        assert!(crop_scale((1688, 1760), (1680, 1760)).is_err());
-        assert!(crop_scale((0, 1760), (1680, 1760)).is_err());
+    fn crops_must_lie_within_the_buffer() {
+        assert!(check_crop([1680, 1760], [1680, 1760]).is_ok());
+        assert!(check_crop([1920, 1080], [1920, 1088]).is_ok());
+        assert!(check_crop([1688, 1760], [1680, 1760]).is_err());
+        assert!(check_crop([0, 1760], [1680, 1760]).is_err());
     }
 }

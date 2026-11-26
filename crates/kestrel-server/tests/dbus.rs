@@ -224,7 +224,7 @@ async fn settings_are_checked_stored_and_reset() {
         Error::InvalidSetting("The udp-port setting takes a port number from 0 to 65535.".into())
     );
     assert!(matches!(
-        proxy.set_setting("bitrate", "50").await,
+        proxy.set_setting("volume", "50").await,
         Err(Error::InvalidSetting(_))
     ));
     proxy
@@ -235,6 +235,74 @@ async fn settings_are_checked_stored_and_reset() {
         proxy.settings().await.expect("settings")["advertised-udp-port"],
         ""
     );
+    server.stop();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_bitrate_and_foveation_settings_reach_the_next_session() {
+    let bus = PrivateBus::start();
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let seen = dir.path().join("bitrate");
+    let script = dir.path().join("session");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s %s' \"${{KESTREL_BITRATE-unset}}\" \"$KESTREL_FOVEATION\" > '{seen}.tmp'\n\
+             mv '{seen}.tmp' '{seen}'\n\
+             exec sleep 60\n",
+            seen = seen.display(),
+        ),
+    )
+    .expect("script written");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("executable");
+    let server = Server::start(&bus, &script);
+    let connection = bus.connect().await;
+    let proxy = proxy(&connection).await;
+
+    assert_eq!(proxy.settings().await.expect("settings")["bitrate"], "auto");
+    assert_eq!(
+        proxy.set_setting("bitrate", "500").await.unwrap_err(),
+        Error::InvalidSetting(
+            "The bitrate setting takes auto or a bitrate in Mbit/s per eye from 10 to 200.".into()
+        )
+    );
+    proxy
+        .set_setting("bitrate", "70")
+        .await
+        .expect("setting changes");
+    assert_eq!(proxy.settings().await.expect("settings")["bitrate"], "70");
+    assert_eq!(
+        proxy.settings().await.expect("settings")["foveation"],
+        "medium"
+    );
+    assert_eq!(
+        proxy.set_setting("foveation", "heavy").await.unwrap_err(),
+        Error::InvalidSetting("The foveation setting takes off, light, medium or strong.".into())
+    );
+    proxy
+        .set_setting("foveation", "strong")
+        .await
+        .expect("setting changes");
+    let stored = fs::read_to_string(server.config.path().join("settings.json")).expect("file");
+    assert!(stored.contains("\"bitrate\": 70"), "{stored}");
+    assert!(stored.contains("\"foveation\": \"strong\""), "{stored}");
+
+    let address = proxy.address().await.expect("address");
+    let _headset = TcpStream::connect(&address).expect("the daemon listens");
+    wait_until("the session", || async { seen.exists() }).await;
+    assert_eq!(fs::read_to_string(&seen).expect("file"), "70 strong");
+
+    fs::remove_file(&seen).expect("file removed");
+    proxy
+        .reset_setting("bitrate")
+        .await
+        .expect("setting resets");
+    assert_eq!(proxy.settings().await.expect("settings")["bitrate"], "auto");
+    proxy.stop_session().await.expect("session stops");
+    let _headset = TcpStream::connect(&address).expect("the daemon listens");
+    wait_until("the next session", || async { seen.exists() }).await;
+    assert_eq!(fs::read_to_string(&seen).expect("file"), "unset strong");
     server.stop();
 }
 

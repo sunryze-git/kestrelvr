@@ -162,6 +162,11 @@ impl NdkDevice {
         let (mime, low_latency_component) = match codec {
             Codec::H264 => ("video/avc", "c2.qti.avc.decoder.low_latency"),
             Codec::H265 => ("video/hevc", "c2.qti.hevc.decoder.low_latency"),
+            Codec::H265Main10 | Codec::Av1 | Codec::Av1TenBit => {
+                return Err(DecodeError::Backend(format!(
+                    "the MediaCodec decoder takes H.264 and H.265 Main, not {codec:?}"
+                )));
+            }
         };
         let size_error = || {
             DecodeError::Backend(format!(

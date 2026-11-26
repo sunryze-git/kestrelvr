@@ -263,6 +263,9 @@ fn hello() -> ControlMessage {
         refresh_rates_millihertz: vec![90_000],
         vendor_id: None,
         display_refresh_millihertz: None,
+        foveation: None,
+        codec: None,
+        blend: kestrel_proto::control::BlendSet::empty(),
         eye_fovs: None,
         ipd_micrometers: None,
     })

@@ -22,6 +22,8 @@ use tracing_subscriber::EnvFilter;
 mod audio;
 pub mod controller;
 mod encode;
+mod foveation;
+mod gaze;
 mod microphone;
 mod pacing;
 pub mod pose;
@@ -128,6 +130,9 @@ mod ffi {
         eye_width: u32,
         eye_height: u32,
         refresh_millihertz: u32,
+        /// The headset shows the room behind alpha-blended frames, so apps
+        /// are offered `XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND`.
+        alpha_blend: bool,
     }
 
     /// What the headset's own runtime calls it, from `Hello`, so that apps
@@ -191,6 +196,9 @@ mod ffi {
         eyes: [EyeImage; 2],
         /// Predicted display time on Monado's monotonic clock.
         display_time_ns: i64,
+        /// The app ended the frame with `ALPHA_BLEND`, and the images'
+        /// alpha is the frame's.
+        alpha_blend: bool,
     }
 
     /// When Monado's compositor commits its next frame, on Monado's
@@ -324,12 +332,12 @@ fn start_session() -> Result<ffi::StreamConfig> {
         let microphone = MicrophoneSource::start()
             .inspect_err(|error| warn!("the microphone is off: {error:#}"))
             .ok();
-        let (listening, mut options) = stream::bind(
+        let vulkan = Vulkan::new()?;
+        let (listening, options) = stream::bind(
             AudioOutput::capabilities(audio.as_ref())
                 | MicrophoneSource::capabilities(microphone.as_ref()),
+            vulkan.encode_limits()?,
         )?;
-        let vulkan = Vulkan::new()?;
-        options.encoder_limits = Some(vulkan.encode_limits()?);
         let stream = Stream::start(listening, options, &START_CANCELLED, stop_monado)?;
         let config = stream.config();
         let stream = Arc::new(stream);

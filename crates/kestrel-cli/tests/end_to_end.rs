@@ -88,7 +88,12 @@ fn stand_in_session() {
                 height: 1920,
             }),
             refresh_millihertz: Some(90_000),
-            bitrate_bps: Some(10_000_000),
+            bitrate_bps: Some(
+                std::env::var("KESTREL_BITRATE")
+                    .ok()
+                    .and_then(|mbps| mbps.parse::<u64>().ok())
+                    .map_or(10_000_000, |mbps| mbps * 1_000_000),
+            ),
             bitrate_mode: Some(BitrateMode::Fixed),
             microphone: None,
             ..Default::default()
@@ -333,10 +338,20 @@ fn kestrel_pair_pairs_the_desktop_client_and_revoke_unpairs_it() {
     let (_bus, bus) = start_bus(bus_dir.path());
     let cli = Cli { bus };
     let (mut server, address) = start_server(&cli, server_dir.path(), bus_dir.path());
-    // The client asks for the stream settings saved on the headset.
+    let set = cli.run(&["config", "set", "bitrate", "5"]);
+    assert!(!set.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&set.stderr),
+        "kestrel: The bitrate setting takes auto or a bitrate in Mbit/s per eye from 10 to 200.\n"
+    );
+    let set = cli.run(&["config", "set", "bitrate", "20"]);
+    assert!(set.status.success(), "{set:?}");
+    assert_eq!(cli.run(&["config", "get", "bitrate"]).stdout, b"20\n");
+    // The client asks for the stream settings saved on the headset. The
+    // session holds its bitrate to the PC's setting.
     fs::write(
         client_dir.path().join("stream-settings.json"),
-        r#"{"bitrate-bps": 8000000, "pacing-thousandths": 500}"#,
+        r#"{"bitrate-bps": 30000000, "pacing-thousandths": 500}"#,
     )
     .expect("settings saved");
     let client = pair(&cli, address, client_dir.path());
@@ -358,13 +373,15 @@ fn kestrel_pair_pairs_the_desktop_client_and_revoke_unpairs_it() {
     let status = cli.wait_for_status("the headset's stream settings", |status| {
         status["stream_settings"]["pacing"] == "0.5"
     });
-    assert_eq!(status["stream_settings"]["bitrate"], "8");
+    assert_eq!(status["stream_settings"]["bitrate"], "20");
     assert_eq!(status["stream_settings"]["eye-size"], "1832x1920");
     assert_eq!(status["stream_settings"]["bitrate-mode"], "fixed");
     let text = cli.run(&["status"]);
     let text = String::from_utf8(text.stdout).expect("UTF-8");
     assert!(
-        text.contains("Bitrate:  fixed at 8 Mbit/s per eye\nPacing:   0.5 of the frame interval\n"),
+        text.contains(
+            "Bitrate:   fixed at 20 Mbit/s per eye\nPacing:    0.5 of the frame interval\n"
+        ),
         "{text}"
     );
     let mut watch = Running(

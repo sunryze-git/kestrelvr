@@ -227,10 +227,7 @@ impl FailureCopy {
             },
             Failure::Refused => Self {
                 title: format!("{} refused this headset", pc.name),
-                body: format!(
-                    "{} has no key for this headset.\nPair again to connect.",
-                    pc.name
-                ),
+                body: "It has no key for this headset.\nPair again to connect.".to_owned(),
                 checks: Vec::new(),
                 action: Some("Pair Again"),
             },
@@ -347,7 +344,7 @@ fn checked(parts: &[(&str, bool)]) -> LayoutJob {
 /// The space between inline code and its chip's edges.
 const CODE_PADDING: f32 = 10.0;
 
-/// Inline code: `DejaVu` Sans Mono at 92% of the text around it.
+/// Inline code: the monospace face at 92% of the text around it.
 fn code_font() -> FontId {
     font(27.6, Weight::Mono)
 }

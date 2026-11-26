@@ -20,6 +20,14 @@ const NETWORK: [(&str, &str); 3] = [
     ("udp-port", "UDP port"),
     ("advertised-udp-port", "Advertised UDP port"),
 ];
+const STREAM: [(&str, &str); 1] = [("bitrate", "Bitrate per eye (Mbit/s)")];
+/// The foveation setting's values, with their titles.
+const FOVEATION: [(&str, &str); 4] = [
+    ("off", "Off"),
+    ("light", "Light"),
+    ("medium", "Medium"),
+    ("strong", "Strong"),
+];
 /// The on and off settings, with their titles and subtitles.
 const PRIVACY: [(&str, &str, &str); 2] = [
     (
@@ -43,6 +51,7 @@ pub struct SettingsPage {
     other: adw::PreferencesGroup,
     rows: RefCell<BTreeMap<String, Rc<SettingRow>>>,
     switches: BTreeMap<String, SwitchSetting>,
+    foveation: ChoiceSetting,
     runtime: RuntimeRow,
 }
 
@@ -52,6 +61,18 @@ struct RuntimeRow {
     row: adw::ActionRow,
     make_default: gtk::Button,
     restore: gtk::Button,
+}
+
+/// A setting with a few named values.
+#[derive(Debug)]
+struct ChoiceSetting {
+    row: adw::ComboRow,
+    values: &'static [(&'static str, &'static str)],
+    /// The index of the daemon's value.
+    applied: Cell<u32>,
+    /// Set while the row shows the daemon's value, so that the change is
+    /// not sent back.
+    updating: Rc<Cell<bool>>,
 }
 
 /// A setting that is `on` or `off`.
@@ -86,6 +107,15 @@ impl SettingsPage {
                  port forwarding or a relay. Changes apply to the next session.",
             )
             .build();
+        let stream = adw::PreferencesGroup::builder()
+            .title("Stream")
+            .description(
+                "The bitrate each eye streams at, or the most in adaptive mode: 10 to 200 Mbit/s, \
+                 or auto for 60 Mbit/s at 90 Hz and 80 at 120 Hz. A headset can choose a lower \
+                 bitrate, its own foveated encoding or its own color depth. Changes apply to the \
+                 next session.",
+            )
+            .build();
         let privacy = adw::PreferencesGroup::builder()
             .title("Privacy")
             .description("Both are off by default. Changes take effect at once.")
@@ -106,10 +136,28 @@ impl SettingsPage {
         let page = adw::PreferencesPage::new();
         page.add(&name);
         page.add(&network);
+        page.add(&stream);
         page.add(&privacy);
         page.add(&runtime_group);
         page.add(&other);
-        let switches = PRIVACY
+        let foveation = ChoiceSetting::new(
+            context,
+            "foveation",
+            "Foveated Encoding",
+            "Encodes the edges of each eye at lower resolution, so the center gets more of the \
+             bitrate",
+            &FOVEATION,
+        );
+        stream.add(&foveation.row);
+        let ten_bit = SwitchSetting::new(
+            context,
+            "ten-bit",
+            "10-bit Color",
+            "Streams 10 bits per color where this PC's GPU and the headset support it, which \
+             lowers banding in the video's gradients",
+        );
+        stream.add(&ten_bit.row);
+        let mut switches: BTreeMap<_, _> = PRIVACY
             .iter()
             .map(|(key, title, subtitle)| {
                 let switch = SwitchSetting::new(context, key, title, subtitle);
@@ -117,15 +165,21 @@ impl SettingsPage {
                 ((*key).to_owned(), switch)
             })
             .collect();
+        switches.insert("ten-bit".to_owned(), ten_bit);
         let settings = Rc::new(Self {
             context: context.clone(),
             page,
             other,
             rows: RefCell::default(),
             switches,
+            foveation,
             runtime,
         });
-        for (group, known) in [(&name, &NAME[..]), (&network, &NETWORK[..])] {
+        for (group, known) in [
+            (&name, &NAME[..]),
+            (&network, &NETWORK[..]),
+            (&stream, &STREAM[..]),
+        ] {
             for (key, title) in known {
                 settings.add_row(group, key, title);
             }
@@ -144,6 +198,10 @@ impl SettingsPage {
                 switch.set_applied(value == "on");
                 continue;
             }
+            if key == "foveation" {
+                self.foveation.set_applied(value);
+                continue;
+            }
             let row = self.rows.borrow().get(key).cloned();
             let row = row.unwrap_or_else(|| {
                 self.other.set_visible(true);
@@ -160,6 +218,12 @@ impl SettingsPage {
         if let (Some(switch), Err(_)) = (self.switches.get(key), result) {
             // The daemon kept its value, so the switch goes back to it.
             switch.set_applied(!switch.row.is_active());
+            return;
+        }
+        if key == "foveation" {
+            if result.is_err() {
+                self.foveation.restore();
+            }
             return;
         }
         let Some(row) = self.rows.borrow().get(key).cloned() else {
@@ -326,6 +390,62 @@ impl SwitchSetting {
     fn set_applied(&self, on: bool) {
         self.updating.set(true);
         self.row.set_active(on);
+        self.updating.set(false);
+    }
+}
+
+impl ChoiceSetting {
+    fn new(
+        context: &Context,
+        key: &str,
+        title: &str,
+        subtitle: &str,
+        values: &'static [(&'static str, &'static str)],
+    ) -> Self {
+        let titles: Vec<&str> = values.iter().map(|(_, title)| *title).collect();
+        let row = adw::ComboRow::builder()
+            .title(title)
+            .subtitle(subtitle)
+            .model(&gtk::StringList::new(&titles))
+            .build();
+        let updating = Rc::new(Cell::new(false));
+        row.connect_selected_notify({
+            let context = context.clone();
+            let key = key.to_owned();
+            let updating = Rc::clone(&updating);
+            move |row| {
+                let value = usize::try_from(row.selected())
+                    .ok()
+                    .and_then(|index| values.get(index));
+                if let (false, Some((value, _))) = (updating.get(), value) {
+                    context.bridge.send(Command::SetSetting {
+                        key: key.clone(),
+                        value: (*value).to_owned(),
+                    });
+                }
+            }
+        });
+        Self {
+            row,
+            values,
+            applied: Cell::new(0),
+            updating,
+        }
+    }
+
+    /// Shows the daemon's `value`.
+    fn set_applied(&self, value: &str) {
+        let index = self.values.iter().position(|(name, _)| *name == value);
+        if let Some(index) = index.and_then(|index| u32::try_from(index).ok()) {
+            self.applied.set(index);
+            self.restore();
+        }
+    }
+
+    /// Shows the daemon's value again, after it refused another.
+    fn restore(&self) {
+        self.updating.set(true);
+        self.row.set_selected(self.applied.get());
         self.updating.set(false);
     }
 }

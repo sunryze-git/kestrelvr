@@ -17,6 +17,7 @@ use super::device::{
     CaptureFormat, Command, Dequeued, Device, DeviceError, DoneBuffer, Event, ExportedBuffer,
     Queue, Wait, fail,
 };
+use super::fourcc_name;
 
 /// The node a decoder was opened on, as `VIDIOC_QUERYCAP` names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -343,6 +344,24 @@ impl Device for IoctlDevice {
         Ok(control.value.cast_unsigned())
     }
 
+    fn lists_hevc_main_10(&mut self) -> Result<bool, DeviceError> {
+        let mut menu = sys::QueryMenu {
+            id: sys::CID_MPEG_VIDEO_HEVC_PROFILE,
+            index: sys::MPEG_VIDEO_HEVC_PROFILE_MAIN_10,
+            ..Default::default()
+        };
+        // SAFETY: `menu` matches `struct v4l2_querymenu`.
+        match retry(|| unsafe { sys::querymenu(self.fd(), &raw mut menu) }) {
+            Ok(_) => Ok(true),
+            // EINVAL: no such control, or the item is not in its menu.
+            Err(Errno::EINVAL) => Ok(false),
+            Err(errno) => Err(DeviceError {
+                operation: "VIDIOC_QUERYMENU",
+                errno,
+            }),
+        }
+    }
+
     fn request_capture_buffers(&mut self, count: u32) -> Result<Vec<ExportedBuffer>, DeviceError> {
         let count = self.request_buffers(sys::BUF_TYPE_CAPTURE_MPLANE, count)?;
         (0..count)
@@ -576,10 +595,6 @@ fn c_string(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
-fn fourcc_name(fourcc: u32) -> String {
-    String::from_utf8_lossy(&fourcc.to_le_bytes()).into_owned()
-}
-
 /// Layouts and request codes from `linux/videodev2.h`, for 64-bit targets.
 mod sys {
     use super::super::device::CaptureFormat;
@@ -608,6 +623,8 @@ mod sys {
     pub const CID_MIN_BUFFERS_FOR_CAPTURE: u32 = 0x0098_0927;
     pub const CID_DEC_DISPLAY_DELAY: u32 = 0x0099_0b8d;
     pub const CID_DEC_DISPLAY_DELAY_ENABLE: u32 = 0x0099_0b8e;
+    pub const CID_MPEG_VIDEO_HEVC_PROFILE: u32 = 0x0099_0b67;
+    pub const MPEG_VIDEO_HEVC_PROFILE_MAIN_10: u32 = 2;
 
     #[derive(Debug, Default)]
     #[repr(C)]
@@ -842,6 +859,16 @@ mod sys {
         pub value: i32,
     }
 
+    /// `v4l2_querymenu`, packed, with the name and value union as the name.
+    #[derive(Clone, Copy, Debug, Default)]
+    #[repr(C, packed)]
+    pub struct QueryMenu {
+        pub id: u32,
+        pub index: u32,
+        pub name: [u8; 32],
+        pub reserved: u32,
+    }
+
     #[derive(Debug, Default)]
     #[repr(C)]
     pub struct Selection {
@@ -880,6 +907,7 @@ mod sys {
         assert!(std::mem::offset_of!(Event, pending) == 72);
         assert!(size_of::<DecoderCmd>() == 72);
         assert!(size_of::<Control>() == 8);
+        assert!(size_of::<QueryMenu>() == 44);
         assert!(size_of::<Selection>() == 64);
     };
 
@@ -896,6 +924,7 @@ mod sys {
     nix::ioctl_write_ptr!(streamoff, b'V', 19, std::ffi::c_int);
     nix::ioctl_readwrite!(g_ctrl, b'V', 27, Control);
     nix::ioctl_readwrite!(s_ctrl, b'V', 28, Control);
+    nix::ioctl_readwrite!(querymenu, b'V', 37, QueryMenu);
     nix::ioctl_read!(dqevent, b'V', 89, Event);
     nix::ioctl_write_ptr!(subscribe_event, b'V', 90, EventSubscription);
     nix::ioctl_readwrite!(g_selection, b'V', 94, Selection);
@@ -938,6 +967,10 @@ mod tests {
             (
                 nix::request_code_readwrite!(b'V', 27, size_of::<sys::Control>()),
                 0xc008_561b,
+            ),
+            (
+                nix::request_code_readwrite!(b'V', 37, size_of::<sys::QueryMenu>()),
+                0xc02c_5625,
             ),
             (
                 nix::request_code_read!(b'V', 89, size_of::<sys::Event>()),

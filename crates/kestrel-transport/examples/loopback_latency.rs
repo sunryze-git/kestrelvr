@@ -85,6 +85,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     FrameFlags::empty()
                 },
                 reference: None,
+                foveation: None,
             };
             let sent = monotonic_ns();
             session.send_frame(Eye::Left, &metadata, &bitstream)?;

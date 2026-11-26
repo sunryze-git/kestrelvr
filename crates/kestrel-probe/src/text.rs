@@ -22,7 +22,7 @@ pub fn write(out: &mut impl Write, report: &Report) -> io::Result<()> {
     section(out, 0, "Vulkan", &report.vulkan, vulkan)?;
     writeln!(out)?;
     section(out, 0, "V4L2", &report.v4l2, v4l2)?;
-    if let Some(decode_report) = &report.decode {
+    for decode_report in report.decode.iter().flatten() {
         writeln!(out)?;
         section(out, 0, "decode test", decode_report, decode)?;
     }

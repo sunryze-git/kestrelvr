@@ -1,5 +1,7 @@
 //! OpenXR instance, Vulkan session, swapchains and actions.
 
+use std::ptr;
+
 use ash::vk::{self, Handle as _};
 use kestrel_proto::ViewSize;
 use kestrel_proto::control::TrackingSet;
@@ -10,6 +12,7 @@ use super::gpu::Gpu;
 use super::input::XrPoses;
 #[cfg(feature = "lobby")]
 use super::panel::{Panel, PanelOptions};
+use super::picture::{PictureFormat, PictureMemory};
 use super::renderer::{Renderer, TARGET_FORMATS, Target, color_range};
 use super::sink::{EyeSwapchain, SinkParts, VIEW_CONFIGURATION, XrSink};
 use super::{Call as _, Error};
@@ -74,6 +77,9 @@ pub struct Headset {
     vendor_id: u32,
     eye_base: EyeBase,
     refresh_rates_millihertz: Vec<u32>,
+    eye_gaze: bool,
+    /// Where the renderer reads 10-bit pictures from.
+    ten_bit_memory: Vec<PictureMemory>,
     /// Declared last: the session and everything drawn with the device must
     /// be gone before the device is destroyed.
     _gpu: Gpu,
@@ -127,6 +133,7 @@ impl Headset {
             u32::from(eye_base.size.height).min(views.max.1),
         );
         let blend_modes = blend_modes(&instance, system)?;
+        let eye_gaze = tracks_eye_gaze(&instance, system);
 
         let gpu = Gpu::through_openxr(&instance, system)?;
         // SAFETY: the handles are valid, and `Headset` keeps `gpu` until the session and
@@ -145,23 +152,7 @@ impl Headset {
             create_swapchain(&gpu, &session, format, usage, swapchain_size)?,
         ];
         let renderer = Renderer::new(&gpu, format)?;
-        let refresh_rates = if instance.exts().fb_display_refresh_rate.is_some() {
-            session
-                .enumerate_display_refresh_rates()
-                .call("xrEnumerateDisplayRefreshRatesFB")?
-        } else {
-            Vec::new()
-        };
-        tracing::info!("OpenXR display refresh rates {refresh_rates:?} Hz");
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "display refresh rates are small positive numbers"
-        )]
-        let refresh_rates_millihertz = refresh_rates
-            .iter()
-            .map(|hz| (hz * 1000.0).round() as u32)
-            .collect();
+        let refresh_rates_millihertz = refresh_rates_millihertz(&instance, &session)?;
 
         let space_type = reference_space_type(&session)?;
         let space = || {
@@ -169,8 +160,10 @@ impl Headset {
                 .create_reference_space(space_type, xr::Posef::IDENTITY)
                 .call("xrCreateReferenceSpace")
         };
-        let poses = XrPoses::new(&instance, &session, space()?)?;
+        let poses = XrPoses::new(&instance, &session, space()?, eye_gaze)?;
+        let eye_gaze = poses.has_eye_gaze();
         let sink_space = space()?;
+        let ten_bit_memory = ten_bit_memory(&renderer);
         let sink = XrSink::new(SinkParts {
             instance: instance.clone(),
             session,
@@ -191,8 +184,17 @@ impl Headset {
             vendor_id: properties.vendor_id,
             eye_base,
             refresh_rates_millihertz,
+            eye_gaze,
+            ten_bit_memory,
             _gpu: gpu,
         })
+    }
+
+    /// Whether the renderer draws 10-bit pictures that a decoder leaves in
+    /// `memory`.
+    #[must_use]
+    pub fn draws_ten_bit(&self, memory: PictureMemory) -> bool {
+        self.ten_bit_memory.contains(&memory)
     }
 
     /// The runtime's `XrTime`, through `XR_KHR_convert_timespec_time`.
@@ -235,11 +237,24 @@ impl Headset {
         &self.refresh_rates_millihertz
     }
 
+    /// Whether [`XrPoses`] reads the gaze: the runtime has
+    /// `XR_EXT_eye_gaze_interaction` and tracks the eyes of this headset.
+    #[must_use]
+    pub fn has_eye_tracking(&self) -> bool {
+        self.eye_gaze
+    }
+
     /// What [`XrPoses`] sends besides the head pose, and that it applies
     /// haptics.
     #[must_use]
     pub fn tracking(&self) -> TrackingSet {
-        TrackingSet::CONTROLLER_POSE | TrackingSet::CONTROLLER_INPUT | TrackingSet::HAPTICS
+        let tracking =
+            TrackingSet::CONTROLLER_POSE | TrackingSet::CONTROLLER_INPUT | TrackingSet::HAPTICS;
+        if self.eye_gaze {
+            tracking | TrackingSet::EYE_GAZE
+        } else {
+            tracking
+        }
     }
 }
 
@@ -332,6 +347,7 @@ fn create_instance(platform: &impl xr::PlatformInfo) -> Result<xr::Instance, Err
         enabled.khr_android_create_instance = true;
     }
     enabled.fb_display_refresh_rate = available.fb_display_refresh_rate;
+    enabled.ext_eye_gaze_interaction = available.ext_eye_gaze_interaction;
     let app_info = xr::ApplicationInfo {
         application_name: "KestrelVR",
         engine_name: "kestrel-client",
@@ -348,6 +364,32 @@ fn create_instance(platform: &impl xr::PlatformInfo) -> Result<xr::Instance, Err
         properties.runtime_version
     );
     Ok(instance)
+}
+
+/// Whether the runtime has `XR_EXT_eye_gaze_interaction` and says `system`
+/// supports it in `XrSystemEyeGazeInteractionPropertiesEXT`.
+fn tracks_eye_gaze(instance: &xr::Instance, system: xr::SystemId) -> bool {
+    if instance.exts().ext_eye_gaze_interaction.is_none() {
+        return false;
+    }
+    let mut eye_gaze = xr::sys::SystemEyeGazeInteractionPropertiesEXT {
+        ty: xr::sys::SystemEyeGazeInteractionPropertiesEXT::TYPE,
+        next: ptr::null_mut(),
+        supports_eye_gaze_interaction: false.into(),
+    };
+    let mut properties = xr::sys::SystemProperties::out(ptr::from_mut(&mut eye_gaze).cast());
+    // SAFETY: the instance has the extension, `system` is its system, and `properties` is an
+    // `XrSystemProperties` whose next chain holds `eye_gaze`, both alive for the call.
+    let result = unsafe {
+        (instance.fp().get_system_properties)(instance.as_raw(), system, properties.as_mut_ptr())
+    };
+    if result.into_raw() < 0 {
+        tracing::warn!("xrGetSystemProperties for eye gaze failed: {result:?}");
+        return false;
+    }
+    let supported = eye_gaze.supports_eye_gaze_interaction.into();
+    tracing::info!("the OpenXR system tracks the eyes: {supported}");
+    supported
 }
 
 /// The image sizes the runtime gives for the views.
@@ -471,4 +513,39 @@ fn create_swapchain(
         });
     }
     Ok(eye)
+}
+
+/// The rates the display can switch to, in millihertz, or none without
+/// `XR_FB_display_refresh_rate`.
+fn refresh_rates_millihertz(
+    instance: &xr::Instance,
+    session: &xr::Session<xr::Vulkan>,
+) -> Result<Vec<u32>, Error> {
+    let refresh_rates = if instance.exts().fb_display_refresh_rate.is_some() {
+        session
+            .enumerate_display_refresh_rates()
+            .call("xrEnumerateDisplayRefreshRatesFB")?
+    } else {
+        Vec::new()
+    };
+    tracing::info!("OpenXR display refresh rates {refresh_rates:?} Hz");
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "display refresh rates are small positive numbers"
+    )]
+    Ok(refresh_rates
+        .iter()
+        .map(|hz| (hz * 1000.0).round() as u32)
+        .collect())
+}
+
+/// Where `renderer` reads 10-bit pictures from.
+fn ten_bit_memory(renderer: &Renderer) -> Vec<PictureMemory> {
+    let memory: Vec<_> = [PictureMemory::System, PictureMemory::Dmabuf]
+        .into_iter()
+        .filter(|memory| renderer.samples(PictureFormat::P010, *memory))
+        .collect();
+    tracing::info!("the renderer draws 10-bit pictures from {memory:?}");
+    memory
 }

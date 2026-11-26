@@ -2,7 +2,7 @@
 
 This is the wire format between `kestrel-session` on the PC (server) and the headset client (client). The design behind it is in [architecture.md](architecture.md) section 6, and the threat model in [security.md](security.md).
 
-This document is version 1.6, which `kestrel-proto` and `kestrel-transport` implement. The TCP-only wired mode is not part of it.
+This document is version 1.9, which `kestrel-proto` and `kestrel-transport` implement. The TCP-only wired mode is not part of it.
 
 ## 1. Conventions
 
@@ -29,7 +29,10 @@ The protocol version is a major and a minor number, both `u16`.
 | 3 | the microphone: its bit in the audio set (section 4.5), the microphone setting (section 4.9), the microphone stream (section 5.4), the audio capture feedback record (section 7) |
 | 4 | settings from the headset: the least bitrate, pacing and parity fields of `Settings` and `SettingsRequest`, and the server's answer to `SettingsRequest` (section 4.9) |
 | 5 | the headset's display rate: the display refresh rate in `Hello` (section 4.5), and the server streaming at the headset's display rate (section 4.9) |
-| 6 | the headset's eyes: each eye's field of view and the IPD in `Hello` (section 4.5) |
+| 6 | foveation: the share the client asks for in `Hello` (section 4.5), the share in `Settings` (section 4.9) and the warp in frame metadata (section 5.3) |
+| 7 | eye gaze: its bit in the tracking set (section 4.5), the eye gaze record (section 6), and the band and fixed gaze fields of `Settings` (section 4.9) |
+| 8 | passthrough: the blend set in `Hello` (section 4.5), the alpha field of `Settings` (section 4.9), and the alpha-blend flag and alpha band in frames (section 5.3) |
+| 9 | the headset's eyes: each eye's field of view and the IPD in `Hello` (section 4.5) |
 
 These parts are frozen across all major versions, so any two builds can recognize a mismatch: the control framing (section 4.1), message types `0x0001` to `0x0003`, field 1 of `Hello` and `Welcome`, and fields 1 to 3 of `Close`.
 
@@ -79,6 +82,8 @@ A peer that receives a malformed frame, or a message it does not expect in the c
 | `view_size` | width `u16`, height `u16`, in pixels per eye |
 | `token` | 16 bytes |
 | `thousandths` | `u16`, a share from 0 to 1 in thousandths: 250 is 0.25 |
+| `gaze_offset` | right and up from straight ahead in the head's view space, each `i16` in tenths of a degree: -50 up is 5 degrees down |
+| `alpha_format` | the alpha band's scale, `u8`, 2 or 4, then the height of the picture above the band, `u16` |
 | `fov[2]` | two fov (section 5.3), the left eye's first: 32 bytes |
 
 ### 4.3 Message types
@@ -147,8 +152,11 @@ Before `AuthResponse`, only `Hello`, `Welcome`, `Close`, the pairing messages, `
 | 8 | headset vendor id | `u32` | no |
 | 9 | audio | `u32`, audio set | no |
 | 10 | display refresh rate the headset shows now, millihertz | `u32` | no |
-| 11 | field of view of each eye | `fov[2]` | no |
-| 12 | IPD, the distance between the eyes, micrometers | `u32` | no |
+| 11 | foveation share the client asks for (section 4.9) | `thousandths` | no |
+| 12 | codec the client asks for, from the table below | `u8` | no |
+| 13 | blend set: the blend modes the headset shows besides opaque | `u32` | no |
+| 14 | field of view of each eye | `fov[2]` | no |
+| 15 | IPD, the distance between the eyes, micrometers | `u32` | no |
 
 `Welcome`:
 
@@ -165,7 +173,13 @@ A client on an OpenXR runtime sends the runtime's `XrSystemProperties` `systemNa
 
 Field 10 is from version 1.5. The client sets it to the rate of the display period its runtime predicted for its latest frame (`XrFrameState` `predictedDisplayPeriod`), or before its first frame to the rate its runtime reports (`xrGetDisplayRefreshRateFB`). It leaves the field out if it knows neither. Field 7 lists the rates the client can switch its display to.
 
-Fields 11 and 12 are from version 1.6. An OpenXR client takes them from `xrLocateViews` for its primary stereo view configuration: field 11 from each view's `fov`, and field 12 from the distance between the two views' positions. It leaves out field 12 while the runtime does not report the positions as valid (`XR_VIEW_STATE_POSITION_VALID_BIT`). The server renders for these fields of view and places the eyes at this distance. Without them it chooses its own.
+Field 11 is from version 1.6. The client leaves it out to let the server choose. A server of version 1.6 or later encodes the session at the share field 11 names, held to its own least share, or at a share of its own without it.
+
+Field 13 is from version 1.8. Bit 0 means the headset shows the room behind frames that an app alpha-blends (`XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND`). Other bits are reserved. A client leaves the field out when the set is empty. A server of version 1.8 or later that streams alpha to such a headset sets `Settings` field 14.
+
+Field 12 has no protocol version of its own. The client leaves it out to let the server choose, and sets it to ask for a codec of the shared codec set, such as H.265 8-bit or 10-bit. A server whose own codec set holds a 10-bit codec streams the asked codec when both sides support it. Older servers skip the field as an unknown tag and have no 10-bit codec, so a client learns from `Welcome`'s codec set whether the server reads it, and from `Settings` field 1 which codec it streams.
+
+Fields 14 and 15 are from version 1.9. An OpenXR client takes them from `xrLocateViews` for its primary stereo view configuration: field 14 from each view's `fov`, and field 15 from the distance between the two views' positions. It leaves out field 15 while the runtime does not report the positions as valid (`XR_VIEW_STATE_POSITION_VALID_BIT`). The server renders for these fields of view and places the eyes at this distance. Without them it chooses its own.
 
 Fields 2 to 4 and 6 of `Welcome` hold the bitwise AND of both sides' sets; an absent audio field is an empty set. Unknown bits are kept, so a newer peer's bits pass through an older one unchanged.
 
@@ -192,8 +206,9 @@ Tracking set:
 | 0 | controller poses |
 | 1 | controller buttons and axes |
 | 2 | haptics |
+| 3 | eye gaze, from version 1.7 |
 
-Head pose is always supported and has no bit. Controller pose, controller buttons and axes, and haptics records (section 6) are sent only when their bit is in `Welcome`'s tracking set.
+Head pose is always supported and has no bit. Controller pose, controller buttons and axes, haptics and eye gaze records (section 6) are sent only when their bit is in `Welcome`'s tracking set. A client sets bit 3 when it can report where the eyes look; it may report that they are not tracked for a while, such as while the runtime does not give the session input focus.
 
 Audio set:
 
@@ -274,20 +289,26 @@ After `SessionAccept`, the server sends `Settings` with every field of the lower
 | 8 | pacing: share of the frame interval over which the server sends a frame of the bitrate's per-frame size. A smaller frame takes proportionally less time, a larger one the same time, and 0 sends each frame at once. | `thousandths` |
 | 9 | least parity shards per data shard | `thousandths` |
 | 10 | most parity shards per data shard | `thousandths` |
+| 11 | foveation: the share of each eye's width and height encoded through the warp of section 5.3. 1000 encodes the whole eye without a warp. | `thousandths` |
+| 12 | band: how far the full-resolution band of the warp reaches to each side of its center, as a share of the eye's width and height | `thousandths` |
+| 13 | fixed gaze: the direction the band's center follows while the server has no tracked gaze from the client | `gaze_offset` |
+| 14 | alpha: each picture carries an alpha band (section 5.3) | `alpha_format` |
 
-Fields 7 to 10 are from version 1.4. A side sends them only to a peer of version 1.4 or later, so a client learns from `Welcome`'s version which settings it can ask for.
+Fields 7 to 10 are from version 1.4, field 11 from version 1.6, fields 12 and 13 from version 1.7, and field 14 from version 1.8. A side sends them only to a peer of a version that has them, so a client learns from `Welcome`'s version which settings it can ask for.
 
 The server is authoritative. `Settings` states what is in effect; the codec is always one from the `Welcome` codec set. In adaptive mode the server sets each stream's bitrate between the least bitrate and the bound from the client's feedback (section 7) and sends no `Settings` for those changes. Each FEC block gets the parity that the loss the client reports calls for ([architecture.md](architecture.md) section 5), within the least and most parity; equal values fix it. The client sends `SettingsRequest` when the user changes a setting on the headset, and the server answers with `Settings` showing what it applied, which may differ from the request.
 
 A server of version 1.4 or later answers each `SettingsRequest` with a `Settings` that sets every field it would send after `SessionAccept`. It handles the request in this order:
 
-1. It ignores fields the client's version does not have, and field 6, which only the PC changes. A server of version 1.5 or later also ignores field 3.
-2. It lowers fields 8 to 10 to at most 1000 and holds fields 4 and 7 within the bitrates it supports, such as no more than its encoder was set up for.
+1. It ignores fields the client's version does not have, and fields 6 and 14, which only the PC changes. A server of version 1.5 or later also ignores field 3.
+2. It lowers fields 8 to 10 to at most 1000 and holds fields 4 and 7 within the bitrates it supports, such as no more than its encoder was set up for. It holds field 12 to 100 to 250 and to at most a quarter of field 11, the widest band a side's encoded half takes around the middle of the eye, and each angle of field 13 to 15 degrees either way.
 3. If the least bitrate is then above the bitrate, or the least parity above the most, it sets the one of the pair the request left out to the other's value. If the request set both, it lowers the least to the most.
-4. It applies fields 4, 5 and 7 to 10 from the next frame it sends.
-5. Fields 1 to 3 decide the encoder's setup and what apps render, so the server may keep them until the session ends. Its answer then holds the values in effect. A client that wants another eye size for its next session sends that size in `Hello` field 6. The server may stream a smaller size than field 6 asks for, such as when its encoder takes no larger size at the display rate, and field 2 names the size it streams.
+4. It applies fields 4, 5, 7 to 10, 12 and 13 from the next frame it sends.
+5. Fields 1 to 3 and 11 decide the encoder's setup and what apps render, so the server may keep them until the session ends. Its answer then holds the values in effect. A client that wants another eye size or foveation for its next session sends it in `Hello` field 6 or 11. The server may stream a smaller size than field 6 asks for, such as when its encoder takes no larger size at the display rate, and field 2 names the size it streams.
 
 From version 1.5, field 3 is the rate the headset's display refreshes at, and the server streams at that rate. The server takes it from `Hello` field 10. Without field 10, it takes the rate in `Hello` field 7 if that field holds exactly one, or else a rate of its own. During the session it follows the display period of the client's display timing records (section 7). When the period has shown another rate for several records in a row, the server sends `Settings` with that rate in field 3. A client of version 1.5 or later changes its display rate on its own runtime, and does not ask the server for it.
+
+The server sets field 14 in the `Settings` after `SessionAccept` when the client set bit 0 of `Hello` field 13 and the server encodes the alpha band, and leaves it out otherwise. It stays the same for the session.
 
 The server sets field 6 in the `Settings` after `SessionAccept` when bit 1 is in `Welcome`'s audio set, and leaves it out otherwise. The client opens its microphone and sends the microphone stream only while the last field 6 it received is true; absent counts as false. When field 6 changes to false, the client stops capturing at once, and the server drops microphone packets that arrive after it sent the change.
 
@@ -389,6 +410,8 @@ The server builds one frame payload per encoded frame and stream:
 | 7 | `M` | metadata: a field set |
 | `7 + M` | `F - 7 - M` | encoded bitstream |
 
+The encoded bitstream of an H.264 or H.265 frame is one access unit in Annex B form, with the parameter sets before a keyframe. An AV1 frame is one temporal unit of OBUs that carry their size fields: a temporal delimiter, the sequence header before a key frame, and the frame.
+
 The payload is cut into shards of one size `S` for the whole frame, zero-padding the last one. Consecutive data shards form blocks, numbered from 0; each block gets its own `k` and `m`, and parity is computed per block. Reassembly concatenates the data shards of all blocks in order and truncates to `F`. `S` is at least `7 + M`, so the first data shard of block 0 holds the prefix and metadata, and the receiver learns the block count from that shard.
 
 Metadata:
@@ -398,12 +421,27 @@ Metadata:
 | 1 | predicted display time the frame was rendered for | `XrTime` | yes |
 | 2 | eye pose the frame was rendered with | pose | yes |
 | 3 | field of view | fov | yes |
-| 4 | flags: bit 0 set for a keyframe | `u8` | yes |
+| 4 | flags: bit 0 set for a keyframe, bit 1 for an alpha-blended frame | `u8` | yes |
 | 5 | reference: index of the frame this frame is predicted from | `u32` | no |
+| 6 | foveation: the warp from the eye image to the encoded picture | foveation | no |
 
 A frame that is not a keyframe references one earlier frame of its stream. From version 1.2, the server sets field 5 on every such frame for a client of version 1.2 or later, and a frame without it references the frame before it. A client passes a frame that is not a keyframe to its decoder only if the frame it references is the last frame of the stream it passed there. The frames in between never reach the decoder, so it sees a stream in which every frame references the frame decoded before it and needs no more picture buffers than an unbroken stream.
 
 A server that paces to the client (section 7) sets the display time to a headset display time, and a client may hold the frame until then.
+
+From version 1.8, a server whose `Settings` field 14 is set sets flag bit 1 on each frame the app ended with `XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND`. The frame's colour is then premultiplied by its alpha, and its alpha band holds the alpha. The client shows such a frame alpha-blended with the room, and every other frame opaque.
+
+#### Alpha band
+
+With `Settings` field 14, each picture is taller than its colour: the colour fills rows 0 to `H - 1`, where `H` is the field's height, and an alpha band lies below it in the luma plane. For a picture `W` wide and the field's scale `n`:
+
+- The alpha image is `floor(W / n)` texels wide and `ceil(H / n)` tall. Each texel is the mean alpha of the `n` by `n` block of picture pixels it covers, in the picture's coordinates, so the foveation warp maps alpha as it maps colour.
+- The band starts at row `B`, `H + 4` rounded up to a multiple of 16, and has `R` rows: `ceil(ceil(H / n) / n)` rounded up to an even number. The picture is `B + R` rows tall.
+- The alpha image is cut into `n` strips of `R` rows, top to bottom. Strip `s` lies in columns `s * floor(W / n)` onward. Columns past the last strip repeat its last column.
+- Alpha 0 to 1 maps to luma codes 0 to the largest code. The band's chroma is the neutral value. Rows `H` to `B - 3` repeat the colour's last row. Rows `B - 2` and `B - 1` repeat the band's first row with neutral chroma, so a decoder's chroma filter at the band's first row does not reach the colour.
+- A frame without flag bit 1 has a band of alpha 1, which the client ignores.
+
+`kestrel-proto`'s `AlphaBand` computes the layout.
 
 Pose, 28 bytes, after `XrPosef`:
 
@@ -413,6 +451,30 @@ Pose, 28 bytes, after `XrPosef`:
 | 16 | 12 | position `x, y, z` in meters, `f32` each |
 
 Fov, 16 bytes, after `XrFovf`: `angle_left`, `angle_right`, `angle_up`, `angle_down` in radians, `f32` each.
+
+From version 1.6, a server whose `Settings` field 11 is below 1000 sets field 6 on every frame to a client of version 1.6 or later. A frame without it is the eye image itself, or the eye image scaled uniformly if the picture is smaller. The client draws a frame with field 6 by mapping each position of the eye image to the picture through the warp, so that the picture is shown at the eye's size.
+
+Foveation, 24 bytes or more, `f32` each:
+
+| Offset | Field |
+|---|---|
+| 0 | x center |
+| 4 | y center |
+| 8 | x scale |
+| 12 | y scale |
+| 16 | x band |
+| 20 | y band |
+
+A receiver ignores bytes after the first 24, which a later version may append, and rejects a record whose values are not finite or out of range. Positions are fractions of the image's width or height from its left or top edge, the same in the eye image and the picture. On each axis, the center lies above 0 and below 1. The scale is the picture's length over the eye image's, above 0 and at most 1. The band, 0 to 0.5, is how far the full-resolution band reaches to each side of the center in the eye image.
+
+The warp is separable. On each axis and each side of the center, with `L` the side's length (the center, or 1 minus it) and `s` the scale, the band is `r = min(band, s * L / 2)`, and `k = L * (1 - s) / ((s * L - r) * (L - r))`, or 0 when `s` is 1. A distance `d` from the center in the eye image lands at distance `e` from the center in the picture, on the same side:
+
+```text
+e = d / s                                for d <= r
+e = r / s + t / (s * (1 + k * t))        for d > r, t = d - r
+```
+
+Each side's edge lands on the picture's edge. The inverse is `d = s * e` for `e <= r / s`, and `d = r + s * u / (1 - s * k * u)` with `u = e - r / s` past it. `kestrel-foveation` implements both ([encode.md](encode.md#foveation)).
 
 ### 5.4 Audio
 
@@ -442,6 +504,7 @@ The input stream body is a record list. The client sends head and controller rec
 | 2 | controller pose | client to server | 90 |
 | 3 | controller buttons and axes | client to server | 29 |
 | 4 | haptics | server to client | 17 |
+| 5 | eye gaze, from version 1.7 | client to server | 21 |
 
 Velocity, 24 bytes, after `XrSpaceVelocity`: linear `x, y, z` in m/s, then angular `x, y, z` in rad/s, `f32` each. Both are at the sample time and in the tracking space; the angular velocity is the rotation axis scaled by the rate. A part whose valid flag is clear holds no information.
 
@@ -513,6 +576,16 @@ Haptics, after `XrHapticVibration`:
 | 13 | 4 | amplitude, `f32`; the client clamps it to 0 to 1 and treats a value that is not finite as 0 |
 
 A haptics record replaces any vibration running on that hand, as `xrApplyHapticFeedback` does.
+
+Eye gaze, one direction for both eyes:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 8 | sample time, `XrTime` |
+| 8 | 1 | pose flags |
+| 9 | 12 | direction `x, y, z`, `f32` each: a unit vector in the view space of the head, -Z straight ahead, +X right, +Y up |
+
+The direction is a tracked gaze when the orientation valid and orientation tracked flags are both set. An OpenXR client takes it from `XR_EXT_eye_gaze_interaction`'s gaze pose located in the `VIEW` reference space, with that pose's flags. The server moves the warp's band toward where a tracked gaze meets each eye's image and back to the fixed gaze of `Settings` field 13 when the gaze is not tracked or has not come for a while. The client sends the record with each head pose while the gaze action is active.
 
 ## 7. Feedback
 

@@ -30,11 +30,12 @@ pub struct Report {
     pub vulkan: Section<VulkanReport>,
     pub v4l2: Section<V4l2Report>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub decode: Option<Section<DecodeReport>>,
+    pub decode: Option<Vec<Section<DecodeReport>>>,
 }
 
 impl Report {
-    /// Probes everything, and with `decode` also runs the decode test.
+    /// Probes everything, and with `decode` also runs the decode test on
+    /// each bundled clip.
     pub fn collect(decode: bool) -> Self {
         Self {
             probe_version: env!("CARGO_PKG_VERSION"),
@@ -43,7 +44,12 @@ impl Report {
             openxr: crate::xr::probe().into(),
             vulkan: crate::vulkan::probe().into(),
             v4l2: crate::v4l2::probe().into(),
-            decode: decode.then(|| crate::decode::run().into()),
+            decode: decode.then(|| {
+                crate::decode::CLIPS
+                    .iter()
+                    .map(|clip| crate::decode::run(clip).into())
+                    .collect()
+            }),
         }
     }
 }

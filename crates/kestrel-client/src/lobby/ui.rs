@@ -1,6 +1,7 @@
 //! Runs the lobby's egui frames: routes controller input to the panel,
 //! draws the screen when something changed and places the panel and the
-//! aim ray.
+//! aim ray. The grip moves the panel, which then appears in the same place
+//! relative to the head's heading.
 
 use std::time::{Duration, Instant};
 
@@ -10,22 +11,45 @@ use egui::{
 use kestrel_proto::{Hand, Pose};
 
 use super::fonts::Fonts;
-use super::input::{ControllerState, PointerRouter, QuadPlacement, ray_quad};
+use super::input::{
+    ControllerState, PointerRouter, QuadPlacement, below_heading, place_by_heading, ray_quad,
+    relative_to_heading,
+};
 use super::kit::{Kit, PANEL, WELL};
 use super::model::{Lobby, Screen};
 use super::screens::{self, ScreenState};
 
-/// The panel's width in metres; its height follows its aspect.
-pub const PANEL_WIDTH_M: f32 = 1.0;
+/// The panel's width in metres; its height follows its aspect. At
+/// [`PANEL_DISTANCE_M`] it spans 53 by 35 degrees.
+pub const PANEL_WIDTH_M: f32 = 1.3;
 
 /// How far in front of the head the panel appears, in metres.
-pub const PANEL_DISTANCE_M: f32 = 1.2;
+pub const PANEL_DISTANCE_M: f32 = 1.3;
+
+/// Panel pixels per egui point. The panel's 1600 pixels across give 30 per
+/// degree, above the Steam Frame's average of about 21 (2160 pixels over
+/// about 105 degrees), so the compositor scales text down rather than up.
+const PIXELS_PER_POINT: f32 = 1.25;
+
+/// How far below the head's height the panel sits while the foveation
+/// calibration shows the band, in radians. Its top edge, about 26.8
+/// degrees down, then stays below the largest band Light foveated encoding
+/// allows, 40% of the view, which reaches 25.5 degrees below the center of
+/// Monado's 100-degree views (`server/monado/hmd.cpp`).
+const CALIBRATION_PITCH: f32 = 0.77;
 
 /// Where the panel stands before the head is tracked: 1.5 m up and
 /// [`PANEL_DISTANCE_M`] ahead in the reference space.
 const DEFAULT_PANEL: Pose = Pose {
     orientation: [0.0, 0.0, 0.0, 1.0],
     position: [0.0, 1.5, -PANEL_DISTANCE_M],
+};
+
+/// Where the panel appears relative to the head's heading until the grip
+/// moves it: [`PANEL_DISTANCE_M`] ahead at the head's height, facing it.
+const AHEAD: Pose = Pose {
+    orientation: [0.0, 0.0, 0.0, 1.0],
+    position: [0.0, 0.0, -PANEL_DISTANCE_M],
 };
 
 /// How often animations such as the searching rings are drawn.
@@ -38,6 +62,15 @@ const MAX_CLICK_DISTANCE: f32 = 24.0;
 /// The pointer dot's radius and the width of its dark ring.
 const POINTER_RADIUS: f32 = 13.0;
 const POINTER_RING: f32 = 4.0;
+
+/// Where the panel goes in front of the head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spot {
+    /// Where it appears outside the calibration, as the grip last left it.
+    AppearsAt,
+    /// Below the head, while the foveation calibration shows the band.
+    Calibration,
+}
 
 /// egui's output for the panel, tessellated.
 #[derive(Debug)]
@@ -69,9 +102,14 @@ pub struct LobbyUi {
     ctx: egui::Context,
     router: PointerRouter,
     placement: QuadPlacement,
-    /// Whether the panel was placed in front of a tracked head since it
-    /// last appeared.
-    placed: bool,
+    /// Where the panel was placed in front of a tracked head since it last
+    /// appeared, if it was.
+    placed: Option<Spot>,
+    /// Where the panel appears, relative to the head's heading. Letting go
+    /// of the grip sets it.
+    appears_at: Pose,
+    /// Whether the grip held the panel in the last frame.
+    held: bool,
     screens: ScreenState,
     started: Instant,
     last_frame: Option<Instant>,
@@ -107,8 +145,11 @@ impl LobbyUi {
                 pose: DEFAULT_PANEL,
                 size_m,
                 size_points: PANEL,
+                drawn: screens::surface(Screen::Hidden),
             },
-            placed: false,
+            placed: None,
+            appears_at: AHEAD,
+            held: false,
             screens: ScreenState::default(),
             started: now,
             last_frame: None,
@@ -127,8 +168,38 @@ impl LobbyUi {
             clippy::cast_sign_loss,
             reason = "the panel's size is a small whole number"
         )]
-        let size = [PANEL.x as u32, PANEL.y as u32];
+        let size = [PANEL.x * PIXELS_PER_POINT, PANEL.y * PIXELS_PER_POINT].map(|side| side as u32);
         size
+    }
+
+    /// Places the panel in front of `head` once it is tracked, each time the
+    /// panel appears, and when the calibration starts or stops showing the
+    /// band, which puts it below the head.
+    fn place(&mut self, spot: Spot, head: Option<Pose>) {
+        if self.placed == Some(spot) {
+            return;
+        }
+        let Some(head) = head else {
+            return;
+        };
+        let relative = match spot {
+            Spot::AppearsAt => self.appears_at,
+            Spot::Calibration => below_heading(PANEL_DISTANCE_M, CALIBRATION_PITCH),
+        };
+        self.placement.pose = place_by_heading(&head, &relative);
+        self.placed = Some(spot);
+    }
+
+    /// Sets the part of the panel the grip holds. The grip does not move the
+    /// panel off the calibration's spot, which keeps it clear of the band.
+    fn set_held_surface(&mut self, spot: Spot, screen: Screen) {
+        self.placement.drawn = match spot {
+            Spot::AppearsAt => screens::surface(screen),
+            Spot::Calibration => {
+                self.router.drop_grab();
+                Rect::NOTHING
+            }
+        };
     }
 
     /// Runs one frame at `now` with `input`, and draws the screen if it
@@ -140,27 +211,29 @@ impl LobbyUi {
         self.last_frame = Some(now);
         let mut frame = UiFrame::default();
 
-        let routed = self.router.update(&self.placement, input, elapsed);
+        let spot = if lobby.is_calibrating() {
+            Spot::Calibration
+        } else {
+            Spot::AppearsAt
+        };
+        self.set_held_surface(spot, lobby.screen());
+        let routed = self.router.update(&mut self.placement, input, elapsed);
         if routed.menu_pressed {
             lobby.menu_button();
         }
         let visible = lobby.screen() != Screen::Hidden;
         let appeared = visible && !self.visible;
         self.visible = visible;
+        let held = routed.grabbed && visible;
+        let held_changed = self.follow_hold(held, input.head);
         if !visible {
-            self.placed = false;
+            self.router.drop_grab();
+            self.placed = None;
             return frame;
         }
-        if !self.placed
-            && let Some(head) = input.head
-        {
-            self.placement = QuadPlacement::facing(
-                &head,
-                PANEL_DISTANCE_M,
-                self.placement.size_m,
-                self.placement.size_points,
-            );
-            self.placed = true;
+        self.place(spot, input.head);
+        if held_changed && held {
+            frame.tick = Some(self.router.owner());
         }
         frame.panel = Some(self.placement);
         frame.ray = routed.ray.map(|(aim, reach)| {
@@ -170,7 +243,13 @@ impl LobbyUi {
 
         let due = self.next_draw.is_some_and(|at| at <= now);
         let changed = lobby.take_changed();
-        if !(appeared || changed || due || !routed.events.is_empty() || routed.scroll != 0.0) {
+        if !(appeared
+            || changed
+            || due
+            || held_changed
+            || !routed.events.is_empty()
+            || routed.scroll != 0.0)
+        {
             return frame;
         }
         let mut raw = RawInput {
@@ -185,14 +264,14 @@ impl LobbyUi {
         raw.viewports
             .entry(ViewportId::ROOT)
             .or_default()
-            .native_pixels_per_point = Some(1.0);
+            .native_pixels_per_point = Some(PIXELS_PER_POINT);
         let time = now.saturating_duration_since(self.started).as_secs_f64();
         let mut hovered = None;
         let mut next_draw = None;
         let started = Instant::now();
         let output = self.ctx.run_ui(raw, |ui| {
             let mut kit = Kit::new(ui, time);
-            screens::draw(&mut kit, lobby, &mut self.screens, routed.scroll, now);
+            screens::draw(&mut kit, lobby, &mut self.screens, routed.scroll, held, now);
             hovered = kit.hovered;
             next_draw = match (kit.animating, kit.repaint_after) {
                 (true, after) => {
@@ -231,13 +310,29 @@ impl LobbyUi {
         });
         frame
     }
+
+    /// Notes whether the grip holds the panel, and where it then appears
+    /// once let go. Returns whether that changed.
+    fn follow_hold(&mut self, grabbed: bool, head: Option<Pose>) -> bool {
+        if self.held
+            && !grabbed
+            && let Some(head) = head
+        {
+            self.appears_at = relative_to_heading(&head, &self.placement.pose);
+        }
+        let changed = grabbed != self.held;
+        self.held = grabbed;
+        changed
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
+
     use egui::pos2;
 
-    use super::super::model::PAIRING_TIME;
+    use super::super::model::{PAIRING_TIME, Page};
 
     use super::super::scenes;
     use super::*;
@@ -357,5 +452,164 @@ mod tests {
             now += Duration::from_millis(100);
         }
         assert_eq!(scene.lobby.screen(), Screen::Pcs);
+    }
+
+    /// Runs one frame 100 ms after the last and drops its drawing.
+    fn step(
+        ui: &mut LobbyUi,
+        lobby: &mut Lobby,
+        input: &ControllerState,
+        now: &mut Instant,
+    ) -> UiFrame {
+        let mut frame = ui.frame(lobby, input, *now);
+        if let Some(drawn) = &mut frame.drawn {
+            drawn.textures.clear();
+        }
+        *now += Duration::from_millis(100);
+        frame
+    }
+
+    /// Holding the panel by the back button and letting go stays on the
+    /// screen.
+    #[test]
+    fn the_grip_on_a_button_does_not_click_it() {
+        let Some(fonts) = Fonts::for_test() else {
+            return;
+        };
+        let config = tempfile::tempdir().unwrap();
+        let mut now = Instant::now();
+        let mut scene = scenes::all(config.path(), now)
+            .into_iter()
+            .find(|scene| scene.name == "3a-connecting")
+            .expect("the connecting scene");
+        let mut ui = LobbyUi::new(&fonts, 8192, now);
+        let mut input = scenes::input(Some(pos2(80.0, 25.0)), false);
+        for squeeze in [0.0, 1.0, 1.0, 0.0, 0.0] {
+            input.hands[1].squeeze = squeeze;
+            step(&mut ui, &mut scene.lobby, &input, &mut now);
+        }
+        assert_eq!(scene.lobby.screen(), Screen::Connecting);
+    }
+
+    /// A head at 1.5 m turned by `yaw` about Y.
+    fn head(yaw: f32) -> Pose {
+        let (sin, cos) = (yaw / 2.0).sin_cos();
+        Pose {
+            orientation: [0.0, sin, 0.0, cos],
+            position: [0.0, 1.5, 0.0],
+        }
+    }
+
+    #[test]
+    fn a_moved_menu_comes_back_where_it_was_left_relative_to_the_heading() {
+        let Some(fonts) = Fonts::for_test() else {
+            return;
+        };
+        let config = tempfile::tempdir().unwrap();
+        let mut now = Instant::now();
+        let mut scene = scenes::all(config.path(), now)
+            .into_iter()
+            .find(|scene| scene.name == "5-in-stream")
+            .expect("the in-stream scene");
+        let lobby = &mut scene.lobby;
+        let mut ui = LobbyUi::new(&fonts, 8192, now);
+        let mut input = ControllerState {
+            head: Some(head(0.0)),
+            ..ControllerState::default()
+        };
+        let placed = step(&mut ui, lobby, &input, &mut now).panel.expect("shown");
+
+        // Hold the centre and swing the ray to the top left.
+        let from = pos2(900.0, 700.0);
+        input.hands[1].squeeze = 1.0;
+        for to in [pos2(640.0, 400.0), pos2(200.0, 300.0)] {
+            input.hands[1].aim = Some(placed.ray_between(from, 0.5, to));
+            step(&mut ui, lobby, &input, &mut now);
+        }
+        input.hands[1].squeeze = 0.0;
+        let moved = step(&mut ui, lobby, &input, &mut now).panel.expect("shown");
+        assert!(moved.pose.position[0] < placed.pose.position[0] - 0.1);
+
+        // Close the menu, turn a quarter left and open it again.
+        input.hands[1].aim = None;
+        for (yaw, menu) in [(0.0, true), (0.0, false), (FRAC_PI_2, true)] {
+            input.head = Some(head(yaw));
+            input.hands[0].menu = menu;
+            step(&mut ui, lobby, &input, &mut now);
+        }
+        input.hands[0].menu = false;
+        let back = step(&mut ui, lobby, &input, &mut now).panel.expect("shown");
+        let [x, y, z] = moved.pose.position;
+        let [back_x, back_y, back_z] = back.pose.position;
+        let error = (back_x - z).hypot(back_y - y).hypot(back_z + x);
+        assert!(error < 1e-4, "{back:?} is not {moved:?} turned");
+        // A quarter turn about Y, then the moved orientation.
+        let [qx, qy, qz, qw] = moved.pose.orientation.map(|c| c * FRAC_1_SQRT_2);
+        let turned = [qx + qz, qy + qw, qz - qx, qw - qy];
+        let alignment: f32 = back
+            .pose
+            .orientation
+            .iter()
+            .zip(turned)
+            .map(|(a, b)| a * b)
+            .sum();
+        assert!(
+            alignment.abs() > 0.99999,
+            "{back:?} is not {moved:?} turned"
+        );
+    }
+
+    #[test]
+    fn the_calibration_lowers_the_panel_and_gives_back_the_moved_place() {
+        let Some(fonts) = Fonts::for_test() else {
+            return;
+        };
+        let config = tempfile::tempdir().unwrap();
+        let mut now = Instant::now();
+        let mut scene = scenes::all(config.path(), now)
+            .into_iter()
+            .find(|scene| scene.name == "5-in-stream")
+            .expect("the in-stream scene");
+        let lobby = &mut scene.lobby;
+        let mut ui = LobbyUi::new(&fonts, 8192, now);
+        let mut input = ControllerState {
+            head: Some(head(0.0)),
+            ..ControllerState::default()
+        };
+        let placed = step(&mut ui, lobby, &input, &mut now).panel.expect("shown");
+
+        // Move the menu to the left.
+        let from = pos2(900.0, 700.0);
+        input.hands[1].squeeze = 1.0;
+        for to in [pos2(640.0, 400.0), pos2(200.0, 400.0)] {
+            input.hands[1].aim = Some(placed.ray_between(from, 0.5, to));
+            step(&mut ui, lobby, &input, &mut now);
+        }
+        input.hands[1].squeeze = 0.0;
+        input.hands[1].aim = None;
+        let moved = step(&mut ui, lobby, &input, &mut now).panel.expect("shown");
+
+        lobby.show_page(Page::Calibration);
+        let lowered = step(&mut ui, lobby, &input, &mut now).panel.expect("shown");
+        let below = place_by_heading(
+            &head(0.0),
+            &below_heading(PANEL_DISTANCE_M, CALIBRATION_PITCH),
+        );
+        assert_eq!(lowered.pose, below);
+
+        // The grip on the lowered panel does not move it.
+        input.hands[1].squeeze = 1.0;
+        for to in [pos2(640.0, 400.0), pos2(200.0, 300.0)] {
+            input.hands[1].aim = Some(lowered.ray_between(from, 0.5, to));
+            let frame = step(&mut ui, lobby, &input, &mut now);
+            assert_eq!(frame.panel.expect("shown").pose, below);
+        }
+        input.hands[1].squeeze = 0.0;
+        input.hands[1].aim = None;
+        step(&mut ui, lobby, &input, &mut now);
+
+        lobby.back();
+        let back = step(&mut ui, lobby, &input, &mut now).panel.expect("shown");
+        assert_eq!(back.pose, moved.pose);
     }
 }

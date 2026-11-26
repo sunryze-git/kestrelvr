@@ -5,6 +5,10 @@ use std::ptr;
 
 use ash::vk::{self, native};
 
+use crate::caps::BitDepth;
+use crate::encoder::FrameType;
+use crate::zeroed::{Zeroed, impl_zeroed};
+
 /// Marks an unused entry in a reference picture list.
 const NO_REFERENCE_PICTURE: u8 = 0xFF;
 
@@ -13,23 +17,6 @@ pub(crate) const MIN_CB_LOG2: u32 = 3;
 
 /// POC LSBs in slice headers: they wrap every 256 pictures.
 pub(crate) const POC_LSB_BITS: u8 = 8;
-
-/// Vulkan Video std structures, which have no `Default` in ash.
-trait Zeroed {
-    fn zeroed() -> Self;
-}
-
-macro_rules! impl_zeroed {
-    ($($ty:ty),* $(,)?) => {
-        $(impl Zeroed for $ty {
-            fn zeroed() -> Self {
-                // SAFETY: a C struct of integers, bitfields, arrays and raw pointers, for which
-                // all-zero bytes are a valid value.
-                unsafe { std::mem::zeroed() }
-            }
-        })*
-    };
-}
 
 impl_zeroed!(
     native::StdVideoH265ProfileTierLevel,
@@ -45,21 +32,10 @@ impl_zeroed!(
     native::StdVideoEncodeH265ReferenceInfo,
 );
 
-/// Picture type of an encoded frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FrameType {
-    /// Instantaneous decoder refresh: decodable on its own, preceded by VPS, SPS and PPS.
-    Idr,
-    /// Predicted from one earlier frame.
-    P,
-}
-
-impl FrameType {
-    fn picture_type(self) -> native::StdVideoH265PictureType {
-        match self {
-            Self::Idr => native::StdVideoH265PictureType_STD_VIDEO_H265_PICTURE_TYPE_IDR,
-            Self::P => native::StdVideoH265PictureType_STD_VIDEO_H265_PICTURE_TYPE_P,
-        }
+fn picture_type(frame_type: FrameType) -> native::StdVideoH265PictureType {
+    match frame_type {
+        FrameType::Idr => native::StdVideoH265PictureType_STD_VIDEO_H265_PICTURE_TYPE_IDR,
+        FrameType::P => native::StdVideoH265PictureType_STD_VIDEO_H265_PICTURE_TYPE_P,
     }
 }
 
@@ -152,7 +128,7 @@ pub(crate) fn level_idc(
             luma_ps <= *max_luma_ps
                 && max_side * max_side <= max_luma_ps * 8
                 && luma_sr <= *max_luma_sr
-                // CpbBrVclFactor is 1000 for the Main profile.
+                // CpbBrVclFactor is 1000 for the Main and Main 10 profiles.
                 && bitrate <= max_br_kbps * 1000
         })
         .map(|(level, ..)| *level)
@@ -167,6 +143,7 @@ pub(crate) struct Sequence {
     picture: vk::Extent2D,
     coded: vk::Extent2D,
     blocks: BlockSizes,
+    depth: BitDepth,
 }
 
 impl Sequence {
@@ -175,6 +152,7 @@ impl Sequence {
         coded: vk::Extent2D,
         level_idc: native::StdVideoH265LevelIdc,
         blocks: BlockSizes,
+        depth: BitDepth,
     ) -> Self {
         let mut profile_tier_level = native::StdVideoH265ProfileTierLevel::zeroed();
         profile_tier_level.flags.set_general_tier_flag(1);
@@ -184,8 +162,7 @@ impl Sequence {
         profile_tier_level
             .flags
             .set_general_frame_only_constraint_flag(1);
-        profile_tier_level.general_profile_idc =
-            native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN;
+        profile_tier_level.general_profile_idc = depth.profile_idc();
         profile_tier_level.general_level_idc = level_idc;
 
         // The current picture and the one it references. A P picture may reference an older
@@ -216,6 +193,7 @@ impl Sequence {
             picture,
             coded,
             blocks,
+            depth,
         }
     }
 
@@ -238,6 +216,8 @@ impl Sequence {
         sps.flags.set_strong_intra_smoothing_enabled_flag(1);
         sps.chroma_format_idc =
             native::StdVideoH265ChromaFormatIdc_STD_VIDEO_H265_CHROMA_FORMAT_IDC_420;
+        sps.bit_depth_luma_minus8 = self.depth.minus8();
+        sps.bit_depth_chroma_minus8 = self.depth.minus8();
         sps.pic_width_in_luma_samples = self.coded.width;
         sps.pic_height_in_luma_samples = self.coded.height;
         sps.log2_max_pic_order_cnt_lsb_minus4 = POC_LSB_BITS - 4;
@@ -318,7 +298,7 @@ impl Picture {
             info.flags.set_IrapPicFlag(1);
             info.flags.set_no_output_of_prior_pics_flag(1);
         }
-        info.pic_type = frame_type.picture_type();
+        info.pic_type = picture_type(frame_type);
         info.PicOrderCntVal = poc;
 
         Self {
@@ -333,7 +313,7 @@ impl Picture {
     /// Points the picture info at the reference structures. Call after the value has reached
     /// its final place.
     pub(crate) fn link(&mut self) {
-        if self.info.pic_type == FrameType::P.picture_type() {
+        if self.info.pic_type == picture_type(FrameType::P) {
             self.info.pRefLists = &raw const self.reference_lists;
             self.info.pShortTermRefPicSet = &raw const self.short_term_rps;
         } else {
@@ -390,7 +370,7 @@ pub(crate) fn reference_info(
     poc: i32,
 ) -> native::StdVideoEncodeH265ReferenceInfo {
     let mut reference = native::StdVideoEncodeH265ReferenceInfo::zeroed();
-    reference.pic_type = frame_type.picture_type();
+    reference.pic_type = picture_type(frame_type);
     reference.PicOrderCntVal = poc;
     reference
 }
@@ -482,7 +462,13 @@ mod tests {
             min_transform: 2,
             max_transform: 5,
         };
-        let sequence = Sequence::new(extent(1832, 1920), extent(1856, 1920), LEVELS[1].0, blocks);
+        let sequence = Sequence::new(
+            extent(1832, 1920),
+            extent(1856, 1920),
+            LEVELS[1].0,
+            blocks,
+            BitDepth::Eight,
+        );
         let sps = sequence.sps();
         assert_eq!(sps.flags.conformance_window_flag(), 1);
         assert_eq!(
@@ -491,7 +477,38 @@ mod tests {
         );
         assert_eq!(sps.max_transform_hierarchy_depth_inter, 4);
 
-        let uncropped = Sequence::new(extent(1856, 1920), extent(1856, 1920), LEVELS[1].0, blocks);
+        let uncropped = Sequence::new(
+            extent(1856, 1920),
+            extent(1856, 1920),
+            LEVELS[1].0,
+            blocks,
+            BitDepth::Eight,
+        );
         assert_eq!(uncropped.sps().flags.conformance_window_flag(), 0);
+    }
+
+    #[test]
+    fn main_10_signals_10_bit_samples() {
+        let blocks = BlockSizes {
+            ctb: 6,
+            min_transform: 2,
+            max_transform: 5,
+        };
+        let sequence = Sequence::new(
+            extent(2160, 2160),
+            extent(2176, 2160),
+            LEVELS[1].0,
+            blocks,
+            BitDepth::Ten,
+        );
+        let sps = sequence.sps();
+        assert_eq!(
+            (sps.bit_depth_luma_minus8, sps.bit_depth_chroma_minus8),
+            (2, 2)
+        );
+        assert_eq!(
+            sequence.profile_tier_level.general_profile_idc,
+            native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN_10
+        );
     }
 }

@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use clap::{ArgGroup, Parser};
+use kestrel_client::xr::PictureMemory;
 use kestrel_client::{Client, DecoderFactory, State, settings};
 #[cfg(feature = "ffmpeg")]
 use kestrel_decode::ffmpeg::FfmpegDecoder;
@@ -32,7 +33,9 @@ use kestrel_decode::v4l2::{V4l2Decoder, V4l2Options};
 #[cfg(any(feature = "ffmpeg", feature = "v4l2"))]
 use kestrel_decode::{Codec, DecodeError, Decoder};
 use kestrel_proto::ViewSize;
-use kestrel_proto::control::{AudioSet, Capabilities, CodecSet, FecSet, Settings, TrackingSet};
+use kestrel_proto::control::{
+    AudioSet, BlendSet, Capabilities, CodecSet, FecSet, Settings, TrackingSet,
+};
 use kestrel_transport::{ClientConfig, ClientKeys, XrClock, keys};
 use tracing_subscriber::EnvFilter;
 
@@ -76,6 +79,13 @@ struct Args {
     /// swapchains.
     #[arg(long, value_name = "DIR", requires = "frames")]
     snapshot: Option<PathBuf>,
+    /// With --headless or --openxr, ask the PC for each frame's alpha, so
+    /// that the room shows behind frames an app alpha-blends. With --openxr
+    /// it takes effect where the runtime shows the room. With --snapshot,
+    /// the headless client also saves each eye's alpha as left-alpha.pgm
+    /// and right-alpha.pgm.
+    #[arg(long, requires = "console")]
+    passthrough: bool,
     /// Write one JSON object per frame to FILE, with its stage times.
     #[arg(long, value_name = "FILE")]
     stats_json: Option<PathBuf>,
@@ -86,6 +96,11 @@ struct Args {
     /// one each second for half a second.
     #[arg(long, conflicts_with = "openxr")]
     press_buttons: bool,
+    /// Send a tracked eye gaze that circles 14 degrees around straight
+    /// ahead every 4 seconds, as eye tracking would, so the PC's foveation
+    /// follows it.
+    #[arg(long, conflicts_with = "openxr")]
+    gaze: bool,
     /// Eye size in pixels to ask the server for, such as 2160x2160. The
     /// default is the size in the saved stream settings, else the Quest 2's,
     /// 1832x1920.
@@ -181,19 +196,20 @@ fn main() -> anyhow::Result<()> {
         if args.frames.is_some() || args.pair {
             bail!("--frames and --pair need a SERVER; without one, pair and connect in the lobby");
         }
-        let (codecs, decoders) = decoders()?;
-        return lobby::run(lobby::Setup {
+        return lobby::run(&lobby::Setup {
             args: &args,
-            codecs,
-            decoders,
+            decoders: decoders()?,
         });
     };
     let target = Target::resolve(server, args.mdns_interface.as_deref(), &keys)?;
-    let (codecs, decoders) = decoders()?;
+    let decoders = decoders()?;
     let telemetry = Telemetry::new(args.stats_json.as_deref(), args.frames)?;
     if args.openxr {
-        return openxr::run(&args, &target, keys, &choices, codecs, decoders, telemetry);
+        return openxr::run(&args, &target, keys, &choices, decoders, telemetry);
     }
+    // The window converts pictures in system memory, and headless mode
+    // draws nothing.
+    let codecs = decoders.codecs(|memory| args.headless || memory == PictureMemory::System);
 
     let clock = XrClock::monotonic();
     let audio = args.audio();
@@ -204,7 +220,7 @@ fn main() -> anyhow::Result<()> {
         Capabilities {
             codecs,
             fec: FecSet::REED_SOLOMON_GF16,
-            tracking: TrackingSet::all(),
+            tracking: desktop_tracking(args.gaze),
             audio: args.audio_set(audio.as_ref()),
         },
         &choices,
@@ -220,8 +236,11 @@ fn main() -> anyhow::Result<()> {
             .unwrap_or(DESKTOP_REFRESH_MILLIHERTZ),
     );
     config.device_name = Some("Desktop client".into());
+    if args.passthrough {
+        config.blend = BlendSet::ALPHA_BLEND;
+    }
     config.clock = clock.clone();
-    let mut client = connect(config, &target, decoders)?;
+    let mut client = connect(config, &target, decoders.factory)?;
     let _playing = play(audio, &mut client, clock.clone());
     let _microphone = args.microphone(&client, clock.clone());
     if args.headless {
@@ -230,14 +249,28 @@ fn main() -> anyhow::Result<()> {
             Arc::default(),
             Arc::default(),
             args.press_buttons,
+            args.gaze,
         );
         headless::run(client, clock, poses, telemetry, args.snapshot)
     } else {
         let scripts = window::Scripts {
             motion: args.motion,
             press_buttons: args.press_buttons,
+            gaze: args.gaze,
         };
         window::run(client, clock, scripts, telemetry, target.entered)
+    }
+}
+
+/// The tracking the desktop modes send: controllers and haptics, and the
+/// eye gaze with `--gaze`.
+fn desktop_tracking(gaze: bool) -> TrackingSet {
+    let tracking =
+        TrackingSet::CONTROLLER_POSE | TrackingSet::CONTROLLER_INPUT | TrackingSet::HAPTICS;
+    if gaze {
+        tracking | TrackingSet::EYE_GAZE
+    } else {
+        tracking
     }
 }
 
@@ -326,23 +359,112 @@ fn connect(
     }
 }
 
-/// The codecs this build decodes and the factory that opens their decoders.
+/// What this build decodes and the factory that opens its decoders.
+#[derive(Clone)]
+struct Decoders {
+    /// The 8-bit codecs.
+    codecs: CodecSet,
+    /// Each 10-bit codec, with where its decoder leaves its pictures.
+    ten_bit: Vec<(CodecSet, PictureMemory)>,
+    factory: DecoderFactory,
+}
+
+impl Decoders {
+    /// The codecs to offer for a sink that `draws` pictures from a kind of
+    /// memory: a 10-bit codec only where the sink draws its decoder's
+    /// pictures.
+    fn codecs(&self, draws: impl Fn(PictureMemory) -> bool) -> CodecSet {
+        self.ten_bit
+            .iter()
+            .filter(|(_, memory)| draws(*memory))
+            .fold(self.codecs, |codecs, (codec, _)| codecs | *codec)
+    }
+}
+
 #[cfg(any(feature = "ffmpeg", feature = "v4l2"))]
 #[expect(
     clippy::unnecessary_wraps,
     reason = "a build without a decoder fails here instead"
 )]
-fn decoders() -> anyhow::Result<(CodecSet, DecoderFactory)> {
-    let factory: DecoderFactory = Arc::new(open_decoder);
-    Ok((CodecSet::H264 | CodecSet::H265, factory))
+fn decoders() -> anyhow::Result<Decoders> {
+    let main_10 = main_10_memory();
+    let (av1, av1_ten_bit) = av1();
+    tracing::info!(
+        "H.265 Main 10 decoding: {main_10:?}; AV1: {}; AV1 10-bit decoding: {av1_ten_bit:?}",
+        !av1.is_empty()
+    );
+    Ok(Decoders {
+        codecs: CodecSet::H264 | CodecSet::H265 | av1,
+        ten_bit: [
+            (CodecSet::H265_10BIT, main_10),
+            (CodecSet::AV1_10BIT, av1_ten_bit),
+        ]
+        .into_iter()
+        .filter_map(|(codec, memory)| Some((codec, memory?)))
+        .collect(),
+        factory: Arc::new(open_decoder),
+    })
 }
 
 #[cfg(not(any(feature = "ffmpeg", feature = "v4l2")))]
-fn decoders() -> anyhow::Result<(CodecSet, DecoderFactory)> {
+fn decoders() -> anyhow::Result<Decoders> {
     bail!(
         "this kestrel-client was built without a video decoder; build kestrel-client-linux with \
          the ffmpeg or v4l2 feature"
     )
+}
+
+#[cfg(feature = "v4l2")]
+fn v4l2_decodes(codec: Codec) -> Result<bool, DecodeError> {
+    V4l2Decoder::decodes(codec, &V4l2Options::default())
+        .inspect_err(|error| tracing::info!("no V4L2 {codec} check: {error}"))
+}
+
+#[cfg(feature = "v4l2")]
+fn v4l2_main_10() -> Result<bool, DecodeError> {
+    v4l2_decodes(Codec::H265Main10)
+}
+
+/// The 8-bit AV1 codec if this build decodes it, and where 10-bit AV1
+/// pictures are left if it decodes those. Only the V4L2 backend decodes
+/// AV1.
+#[cfg(feature = "v4l2")]
+fn av1() -> (CodecSet, Option<PictureMemory>) {
+    let decodes = |codec| v4l2_decodes(codec).is_ok_and(|decodes| decodes);
+    let eight_bit = if decodes(Codec::Av1) {
+        CodecSet::AV1
+    } else {
+        CodecSet::empty()
+    };
+    let ten_bit = decodes(Codec::Av1TenBit).then_some(PictureMemory::Dmabuf);
+    (eight_bit, ten_bit)
+}
+
+#[cfg(all(feature = "ffmpeg", not(feature = "v4l2")))]
+fn av1() -> (CodecSet, Option<PictureMemory>) {
+    (CodecSet::empty(), None)
+}
+
+#[cfg(all(feature = "v4l2", not(feature = "ffmpeg")))]
+fn main_10_memory() -> Option<PictureMemory> {
+    v4l2_main_10()
+        .is_ok_and(|main_10| main_10)
+        .then_some(PictureMemory::Dmabuf)
+}
+
+#[cfg(all(feature = "ffmpeg", not(feature = "v4l2")))]
+fn main_10_memory() -> Option<PictureMemory> {
+    FfmpegDecoder::decodes_main_10().then_some(PictureMemory::System)
+}
+
+/// The V4L2 decoder's answer where it has one, since [`open_decoder`] opens
+/// it first.
+#[cfg(all(feature = "ffmpeg", feature = "v4l2"))]
+fn main_10_memory() -> Option<PictureMemory> {
+    match v4l2_main_10() {
+        Ok(main_10) => main_10.then_some(PictureMemory::Dmabuf),
+        Err(_) => FfmpegDecoder::decodes_main_10().then_some(PictureMemory::System),
+    }
 }
 
 #[cfg(all(feature = "v4l2", not(feature = "ffmpeg")))]
@@ -392,4 +514,48 @@ fn parse_view_size(text: &str) -> Result<ViewSize, String> {
         width: width.parse().map_err(|_| invalid())?,
         height: height.parse().map_err(|_| invalid())?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decoders(ten_bit: Vec<(CodecSet, PictureMemory)>) -> Decoders {
+        Decoders {
+            codecs: CodecSet::H264 | CodecSet::H265,
+            ten_bit,
+            factory: Arc::new(|_| Err(DecodeError::Backend("no decoder in this test".to_owned()))),
+        }
+    }
+
+    #[test]
+    fn ten_bit_is_offered_only_where_the_sink_draws_the_decoders_pictures() {
+        let eight = CodecSet::H264 | CodecSet::H265;
+        let ten = eight | CodecSet::H265_10BIT;
+        for memory in [PictureMemory::System, PictureMemory::Dmabuf] {
+            let decoders = decoders(vec![(CodecSet::H265_10BIT, memory)]);
+            assert_eq!(decoders.codecs(|drawn| drawn == memory), ten);
+            assert_eq!(decoders.codecs(|_| false), eight);
+            // A sink that draws the other kind of memory cannot show them.
+            assert_eq!(decoders.codecs(|drawn| drawn != memory), eight);
+        }
+        assert_eq!(decoders(Vec::new()).codecs(|_| true), eight);
+    }
+
+    #[test]
+    fn each_ten_bit_codec_needs_its_own_decoders_memory_drawn() {
+        let decoders = decoders(vec![
+            (CodecSet::H265_10BIT, PictureMemory::System),
+            (CodecSet::AV1_10BIT, PictureMemory::Dmabuf),
+        ]);
+        let eight = CodecSet::H264 | CodecSet::H265;
+        assert_eq!(
+            decoders.codecs(|drawn| drawn == PictureMemory::Dmabuf),
+            eight | CodecSet::AV1_10BIT
+        );
+        assert_eq!(
+            decoders.codecs(|_| true),
+            eight | CodecSet::H265_10BIT | CodecSet::AV1_10BIT
+        );
+    }
 }

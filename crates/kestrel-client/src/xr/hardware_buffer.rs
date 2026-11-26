@@ -119,10 +119,8 @@ impl HardwareBufferImports {
             };
         let image = &mut self.images[index];
         image.last_used = self.draws;
-        let uv_scale = external_format::crop_scale(
-            (frame.width, frame.height),
-            (image.extent.width, image.extent.height),
-        )?;
+        let image_size = [image.extent.width, image.extent.height];
+        external_format::check_crop([frame.width, frame.height], image_size)?;
         let pipeline = self
             .pipelines
             .iter_mut()
@@ -132,7 +130,7 @@ impl HardwareBufferImports {
         pipeline
             .pipeline
             .write_descriptor(&self.device, eye, image.view);
-        Ok((index, pipeline.pipeline.binding(eye, uv_scale)))
+        Ok((index, pipeline.pipeline.binding(eye, image_size)))
     }
 
     /// Records taking image `index` over from the decoder.
@@ -207,9 +205,9 @@ impl HardwareBufferImports {
                     "destroyed the pipeline for external format {:#x}",
                     pipeline.sampling.external_format
                 );
-                // SAFETY: the GPU has finished every draw that used the pipeline, and its images,
-                // whose views use its conversion, were destroyed above.
-                unsafe { pipeline.pipeline.destroy(device) };
+                // The GPU has finished every draw that used the pipeline, and its images, whose
+                // views use its conversion, were destroyed above.
+                pipeline.pipeline.destroy(device);
             }
             keep
         });
@@ -271,7 +269,7 @@ impl HardwareBufferImports {
             .iter()
             .find(|pipeline| pipeline.sampling == sampling)
         {
-            return Ok(pipeline.pipeline.conversion);
+            return Ok(pipeline.pipeline.conversion.conversion);
         }
         let mut external_format =
             vk::ExternalFormatANDROID::default().external_format(sampling.external_format);
@@ -284,14 +282,14 @@ impl HardwareBufferImports {
             .y_chroma_offset(sampling.y_chroma_offset)
             .chroma_filter(sampling.filter)
             .push(&mut external_format);
-        let pipeline = PicturePipeline::new(
+        let pipeline = PicturePipeline::with_conversion(
             &self.device,
             self.target_format,
             &conversion_info,
             EXTERNAL_FORMAT_DESCRIPTORS,
         )?;
         tracing::info!("sampling decoded hardware buffers with {sampling:?}");
-        let conversion = pipeline.conversion;
+        let conversion = pipeline.conversion.conversion;
         self.pipelines.push(FormatPipeline {
             sampling,
             pipeline,
@@ -371,9 +369,9 @@ impl Drop for HardwareBufferImports {
             for image in &self.images {
                 image.destroy(&self.device);
             }
-            for pipeline in &self.pipelines {
-                pipeline.pipeline.destroy(&self.device);
-            }
+        }
+        for pipeline in &self.pipelines {
+            pipeline.pipeline.destroy(&self.device);
         }
     }
 }

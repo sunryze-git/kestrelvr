@@ -1,12 +1,16 @@
 #![allow(clippy::unwrap_used, reason = "tests fail by panicking")]
 
-use super::fake::{CORRUPT, FakeDevice, NO_PICTURE, OUTPUT_BUFFER_SIZE, nv12};
+use super::fake::{
+    CORRUPT, EXTRA_FAILED_PICTURE, FAILED_WITHOUT_TIMESTAMP, FakeDevice, NO_PICTURE,
+    OUTPUT_BUFFER_SIZE, nv12,
+};
 use super::*;
 use crate::{DRM_FORMAT_NV12, DRM_FORMAT_P010};
 
 const IDR: [u8; 7] = [0, 0, 0, 1, 19 << 1, 1, 0xaa];
 const TRAIL: [u8; 7] = [0, 0, 0, 1, 1 << 1, 1, 0xaa];
 const Q08C: u32 = u32::from_le_bytes(*b"Q08C");
+const Q10C: u32 = u32::from_le_bytes(*b"Q10C");
 const NOTHING: [u64; 0] = [];
 
 fn machine(device: FakeDevice) -> Machine<FakeDevice> {
@@ -396,6 +400,190 @@ fn p010_is_used_when_the_driver_picks_it() {
     let dmabuf = dmabuf(&output[0]);
     assert_eq!(dmabuf.fourcc, DRM_FORMAT_P010);
     assert_eq!(dmabuf.planes[1].offset, 3840 * 1920);
+}
+
+#[test]
+fn p010_is_used_when_the_driver_refuses_nv12() {
+    let mut machine = machine(FakeDevice {
+        format: CaptureFormat {
+            fourcc: Q10C,
+            bytes_per_line: 3840,
+            ..nv12(1832, 1920)
+        },
+        offered: vec![PIX_FMT_NV12, Q10C, PIX_FMT_P010],
+        refused: vec![PIX_FMT_NV12],
+        capture_length: 3840 * 1920 * 3 / 2,
+        ..FakeDevice::default()
+    });
+    let mut output = Vec::new();
+    machine.decode(&unit(1, &IDR), &mut output).unwrap();
+    assert_eq!(dmabuf(&output[0]).fourcc, DRM_FORMAT_P010);
+}
+
+fn main_10_machine(device: FakeDevice) -> Machine<FakeDevice> {
+    Machine::new(device, Codec::H265Main10, &V4l2Options::default()).unwrap()
+}
+
+#[test]
+fn main_10_asks_for_p010_where_the_driver_proposes_nv12() {
+    let mut machine = main_10_machine(FakeDevice {
+        offered: vec![PIX_FMT_NV12, PIX_FMT_P010],
+        capture_length: 3840 * 1920 * 3 / 2,
+        ..FakeDevice::default()
+    });
+    let mut output = Vec::new();
+    machine.decode(&unit(1, &IDR), &mut output).unwrap();
+    assert_eq!(dmabuf(&output[0]).fourcc, DRM_FORMAT_P010);
+}
+
+#[test]
+fn main_10_in_nv12_is_a_backend_error() {
+    for offered in [vec![PIX_FMT_NV12], vec![PIX_FMT_NV12, PIX_FMT_P010]] {
+        let mut machine = main_10_machine(FakeDevice {
+            offered,
+            refused: vec![PIX_FMT_P010],
+            ..FakeDevice::default()
+        });
+        let error = machine.decode(&unit(1, &IDR), &mut Vec::new()).unwrap_err();
+        assert!(
+            matches!(&error, DecodeError::Backend(reason) if reason.contains("NV12 pictures for H.265 Main 10")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn main_10_needs_the_profile_and_p010_output() {
+    let check = |lists_main_10, offered: &[u32]| {
+        let mut device = FakeDevice {
+            lists_main_10,
+            offered: offered.to_vec(),
+            ..FakeDevice::default()
+        };
+        let supported = decodes(&mut device, Codec::H265Main10, &V4l2Options::default()).unwrap();
+        assert_eq!(device.output_format, Some(PIX_FMT_HEVC));
+        supported
+    };
+    assert!(check(true, &[PIX_FMT_NV12, Q10C, PIX_FMT_P010]));
+    assert!(!check(false, &[PIX_FMT_NV12, PIX_FMT_P010]));
+    assert!(!check(true, &[PIX_FMT_NV12, Q10C]));
+}
+
+/// Temporal delimiter, sequence header and a shown key frame.
+const AV1_KEY: [u8; 10] = [0x12, 0x00, 0x0a, 0x02, 0x00, 0x00, 0x32, 0x02, 0x10, 0xaa];
+/// Temporal delimiter and a shown inter frame.
+const AV1_INTER: [u8; 6] = [0x12, 0x00, 0x32, 0x02, 0x30, 0xaa];
+
+fn av1_machine(codec: Codec, device: FakeDevice) -> Machine<FakeDevice> {
+    Machine::new(device, codec, &V4l2Options::default()).unwrap()
+}
+
+#[test]
+fn first_av1_keyframe_is_decoded_twice_and_shown_once() {
+    let mut machine = av1_machine(Codec::Av1, FakeDevice::default());
+    assert_eq!(machine.device.output_format, Some(PIX_FMT_AV1));
+    assert_eq!(decode(&mut machine, 0, &AV1_KEY), [0]);
+    assert_eq!(machine.next_sequence, 3);
+    let held = 1;
+    assert_eq!(
+        machine.device.queued_capture(),
+        machine.capture.as_ref().unwrap().buffers.len() - held
+    );
+    assert_eq!(decode(&mut machine, 1, &AV1_INTER), [1]);
+    assert_eq!(decode(&mut machine, 2, &AV1_KEY), [2]);
+    assert_eq!(machine.next_sequence, 5);
+}
+
+#[test]
+fn a_failed_priming_picture_is_not_an_error() {
+    let mut machine = av1_machine(
+        Codec::Av1,
+        FakeDevice {
+            fail_first_picture: true,
+            ..FakeDevice::default()
+        },
+    );
+    assert_eq!(decode(&mut machine, 0, &AV1_KEY), [0]);
+    assert_eq!(decode(&mut machine, 1, &AV1_INTER), [1]);
+}
+
+#[test]
+fn a_failed_picture_without_its_timestamp_asks_for_a_keyframe() {
+    let mut machine = machine(FakeDevice::default());
+    assert_eq!(decode(&mut machine, 1, &IDR), [1]);
+    let error = machine
+        .decode(
+            &unit(2, &with_marker(FAILED_WITHOUT_TIMESTAMP)),
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, DecodeError::NeedKeyframe { frame_id: 2, .. }),
+        "{error}"
+    );
+    assert_eq!(decode(&mut machine, 3, &TRAIL), NOTHING);
+    assert_eq!(decode(&mut machine, 4, &IDR), [4]);
+}
+
+#[test]
+fn an_extra_failed_picture_beside_the_restart_keyframe_is_ignored() {
+    let mut machine = machine(FakeDevice::default());
+    let mut restart = IDR.to_vec();
+    restart.push(EXTRA_FAILED_PICTURE);
+    assert_eq!(decode(&mut machine, 1, &restart), [1]);
+    assert_eq!(decode(&mut machine, 2, &TRAIL), [2]);
+    // A mid-stream keyframe is not a restart.
+    let error = machine
+        .decode(&unit(3, &restart), &mut Vec::new())
+        .unwrap_err();
+    assert!(
+        matches!(error, DecodeError::NeedKeyframe { frame_id: 3, .. }),
+        "{error}"
+    );
+}
+
+#[test]
+fn av1_input_before_a_sequence_header_is_discarded() {
+    let mut machine = av1_machine(Codec::Av1, FakeDevice::default());
+    assert_eq!(decode(&mut machine, 0, &AV1_INTER), NOTHING);
+    assert_eq!(decode(&mut machine, 1, &AV1_KEY), [1]);
+}
+
+#[test]
+fn av1_ten_bit_asks_for_p010_where_the_driver_proposes_q10c() {
+    let mut machine = av1_machine(
+        Codec::Av1TenBit,
+        FakeDevice {
+            format: CaptureFormat {
+                fourcc: Q10C,
+                bytes_per_line: 3840,
+                ..nv12(1832, 1920)
+            },
+            offered: vec![PIX_FMT_NV12, Q08C, PIX_FMT_P010, Q10C],
+            capture_length: 3840 * 1920 * 3 / 2,
+            ..FakeDevice::default()
+        },
+    );
+    let mut output = Vec::new();
+    machine.decode(&unit(0, &AV1_KEY), &mut output).unwrap();
+    assert_eq!(dmabuf(&output[0]).fourcc, DRM_FORMAT_P010);
+}
+
+#[test]
+fn av1_ten_bit_needs_p010_output_only() {
+    let check = |offered: &[u32]| {
+        let mut device = FakeDevice {
+            offered: offered.to_vec(),
+            ..FakeDevice::default()
+        };
+        let supported = decodes(&mut device, Codec::Av1TenBit, &V4l2Options::default()).unwrap();
+        assert_eq!(device.output_format, Some(PIX_FMT_AV1));
+        supported
+    };
+    assert!(check(&[PIX_FMT_NV12, Q10C, PIX_FMT_P010]));
+    assert!(!check(&[PIX_FMT_NV12, Q10C]));
+    let mut device = FakeDevice::default();
+    assert!(decodes(&mut device, Codec::Av1, &V4l2Options::default()).unwrap());
 }
 
 #[test]

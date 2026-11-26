@@ -20,7 +20,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use kestrel_proto::Hand;
-use kestrel_proto::control::{AudioSet, Capabilities, CodecSet, FecSet, Settings, TrackingSet};
+use kestrel_proto::control::{
+    AudioSet, BlendSet, Capabilities, CodecSet, FecSet, Settings, TrackingSet,
+};
 use kestrel_proto::input::{Buttons, ControllerInput, Haptics, InputRecord};
 use kestrel_transport::{ClientConfig, ClientKeys, XrClock};
 
@@ -138,12 +140,12 @@ struct Session<A: StreamAudio> {
 }
 
 impl<A: StreamAudio> Session<A> {
-    /// Notes the latency of each frame presented since the last call, and
-    /// returns the median over the last second.
+    /// Notes the time from first shard to display of each frame presented
+    /// since the last call, and returns the median over the last second.
     fn stats(&mut self, now: Instant) -> StreamStats {
         for record in self.client.take_records() {
             if record.outcome == FrameOutcome::Presented
-                && let Some(latency) = record.latency()
+                && let Some(latency) = record.client_time()
             {
                 self.latencies.push_back((now, latency));
             }
@@ -215,7 +217,6 @@ pub fn run<A: StreamAudio>(
     let connector = Connector {
         config_dir,
         keys,
-        codecs,
         decoders,
         audio,
         offer_microphone,
@@ -232,7 +233,7 @@ pub fn run<A: StreamAudio>(
     // OpenXR instance, so the session drops before this returns.
     let mut session: Option<Session<A>> = None;
     let records = RefCell::new(Vec::new());
-    let menu_open = Cell::new(false);
+    let (menu_open, sends_gaze) = (Cell::new(false), Cell::new(false));
     let poses = RefCell::new(&mut headset.poses);
     let result = loop {
         if poll_events(Duration::ZERO).is_break() {
@@ -241,9 +242,7 @@ pub fn run<A: StreamAudio>(
         follow_network(browser.as_ref(), &mut lobby);
         let now = Instant::now();
         if let Some(session) = &mut session {
-            lobby.client_state(session.client.state(), now);
-            let stats = session.stats(now);
-            lobby.stream_stats(stats);
+            follow_session(session, &mut lobby, now);
         }
         for command in lobby.take_commands() {
             connector.execute(command, &mut session, &mut lobby, &mut headset.sink);
@@ -254,6 +253,7 @@ pub fn run<A: StreamAudio>(
             poses: &poses,
             records: &records,
             menu_open: &menu_open,
+            sends_gaze: &sends_gaze,
             lobby: &mut lobby,
             ui: &mut ui,
             poll_events: &mut poll_events,
@@ -269,10 +269,12 @@ pub fn run<A: StreamAudio>(
                     poses: &poses,
                     records: &records,
                     menu_open: &menu_open,
+                    sends_gaze: &sends_gaze,
                 };
                 session.client.run_frame(&mut frames, &mut source).err()
             }
         };
+        follow_ten_bit_failure(session.as_ref(), &mut lobby);
         if let Some(error) = stopped
             && stream_stopped(error, &mut session, &mut lobby).is_break()
         {
@@ -305,6 +307,21 @@ fn stream_stopped<A: StreamAudio>(
     ControlFlow::Continue(())
 }
 
+/// Marks 10-bit as failed in the lobby once `session` has given it up. It
+/// runs after each frame, since a frame that gives up 10-bit video can also
+/// end the session.
+fn follow_ten_bit_failure<A: StreamAudio>(session: Option<&Session<A>>, lobby: &mut Lobby) {
+    if session.is_some_and(|session| session.client.ten_bit_failure().is_some()) {
+        lobby.ten_bit_failed();
+    }
+}
+
+/// Shows `session`'s state and numbers in the lobby.
+fn follow_session<A: StreamAudio>(session: &mut Session<A>, lobby: &mut Lobby, now: Instant) {
+    lobby.client_state(session.client.state(), now);
+    lobby.stream_stats(session.stats(now));
+}
+
 /// What the settings pages need to know about `headset`, which decodes
 /// `codecs`.
 fn headset_info(headset: &Headset, codecs: CodecSet) -> HeadsetInfo {
@@ -314,6 +331,8 @@ fn headset_info(headset: &Headset, codecs: CodecSet) -> HeadsetInfo {
         runtime_name: headset.runtime_name().to_owned(),
         codecs,
         passthrough: headset.sink.has_passthrough(),
+        eye_tracking: headset.has_eye_tracking(),
+        ten_bit_failed: false,
     }
 }
 
@@ -369,7 +388,6 @@ fn follow_network(browser: Option<&Browser>, lobby: &mut Lobby) {
 struct Connector<A> {
     config_dir: PathBuf,
     keys: ClientKeys,
-    codecs: CodecSet,
     decoders: DecoderFactory,
     audio: A,
     offer_microphone: bool,
@@ -450,7 +468,7 @@ impl<A: StreamAudio> Connector<A> {
         let mut config = ClientConfig::new(
             pc.address,
             Capabilities {
-                codecs: self.codecs,
+                codecs: headset.codecs,
                 fec: FecSet::REED_SOLOMON_GF16,
                 tracking: self.tracking,
                 audio,
@@ -468,6 +486,9 @@ impl<A: StreamAudio> Connector<A> {
         }
         config.advertised_udp_port = self.advertised_udp_port;
         config.device_name = Some(self.device_name.clone());
+        if prefs.passthrough && headset.passthrough {
+            config.blend = BlendSet::ALPHA_BLEND;
+        }
         config.vendor_id = Some(self.vendor_id);
         config.display_refresh_millihertz = hello_refresh_millihertz(sink, lobby);
         if let Some(views) = sink.eye_views() {
@@ -475,7 +496,7 @@ impl<A: StreamAudio> Connector<A> {
             config.ipd_micrometers = views.ipd_micrometers;
         }
         config.clock = self.clock.clone();
-        settings::configure(&mut config, lobby.choices());
+        settings::configure(&mut config, &settings::headset_defaults(*lobby.choices()));
         tracing::info!(
             "connecting to {} at {}{}",
             pc.name,
@@ -529,6 +550,8 @@ struct LobbyFrames<'a, 'p> {
     records: &'a RefCell<Vec<InputRecord>>,
     /// Whether the lobby shows over the stream after this frame's input.
     menu_open: &'a Cell<bool>,
+    /// Whether the PC gets the gaze after this frame's input.
+    sends_gaze: &'a Cell<bool>,
     lobby: &'a mut Lobby,
     ui: &'a mut LobbyUi,
     poll_events: &'a mut dyn FnMut(Duration) -> ControlFlow<()>,
@@ -550,6 +573,8 @@ impl LobbyFrames<'_, '_> {
         drop(records);
         let mut frame = self.ui.frame(self.lobby, &input, Instant::now());
         self.menu_open.set(self.lobby.screen() != Screen::Hidden);
+        self.sends_gaze.set(self.lobby.sends_gaze());
+        self.sink.show_foveation_band(self.lobby.is_calibrating());
         if let Some(tick) = frame.tick {
             self.poses
                 .borrow_mut()
@@ -609,25 +634,44 @@ impl FrameSink for LobbyFrames<'_, '_> {
 
 /// The pose source in the lobby: the records [`LobbyFrames`] sampled for
 /// this frame. The left menu button belongs to the lobby, and while the
-/// menu is open the PC sees the controllers at rest.
+/// menu is open the PC sees the controllers at rest. The PC gets the gaze
+/// only during a foveated stream, and not while the calibration shows the
+/// band, so the band holds the fixed gaze the user sets there.
 struct LobbyPoses<'a, 'p> {
     poses: &'a RefCell<&'p mut XrPoses>,
     records: &'a RefCell<Vec<InputRecord>>,
     menu_open: &'a Cell<bool>,
+    sends_gaze: &'a Cell<bool>,
 }
 
 impl PoseSource for LobbyPoses<'_, '_> {
     fn sample(&mut self, _time: i64, records: &mut Vec<InputRecord>) {
-        records.extend(self.records.borrow().iter().map(|record| match record {
-            InputRecord::ControllerInput(input) => {
-                InputRecord::ControllerInput(for_the_pc(*input, self.menu_open.get()))
-            }
-            other => *other,
-        }));
+        let (menu_open, sends_gaze) = (self.menu_open.get(), self.sends_gaze.get());
+        records.extend(
+            self.records
+                .borrow()
+                .iter()
+                .filter_map(|record| record_for_the_pc(*record, menu_open, sends_gaze)),
+        );
     }
 
     fn haptics(&mut self, haptics: &Haptics) {
         self.poses.borrow_mut().haptics(haptics);
+    }
+}
+
+/// `record` as the PC gets it, if it does.
+fn record_for_the_pc(
+    record: InputRecord,
+    menu_open: bool,
+    sends_gaze: bool,
+) -> Option<InputRecord> {
+    match record {
+        InputRecord::ControllerInput(input) => {
+            Some(InputRecord::ControllerInput(for_the_pc(input, menu_open)))
+        }
+        InputRecord::EyeGaze(_) if !sends_gaze => None,
+        other => Some(other),
     }
 }
 
@@ -671,8 +715,9 @@ mod tests {
     use std::sync::Arc;
 
     use kestrel_decode::{AccessUnit, DecodeError, DecodedFrame, Decoder};
-    use kestrel_proto::ViewSize;
     use kestrel_proto::control::{BitrateMode, CloseReason, Codec};
+    use kestrel_proto::input::EyeGaze;
+    use kestrel_proto::{PoseFlags, ViewSize};
     use kestrel_transport::{CloseCause, Server, ServerConfig, ServerEvent, ServerKeys};
 
     use super::*;
@@ -789,7 +834,6 @@ mod tests {
         let connector = Connector {
             config_dir: dirs[1].path().to_owned(),
             keys: keys.clone(),
-            codecs: CodecSet::H265,
             decoders: Arc::new(|_| Ok(Box::new(Blank) as Box<dyn Decoder>)),
             audio: NoAudio,
             offer_microphone: false,
@@ -809,6 +853,8 @@ mod tests {
             runtime_name: String::new(),
             codecs: CodecSet::H265,
             passthrough: false,
+            eye_tracking: false,
+            ten_bit_failed: false,
         };
         let mut lobby = Lobby::new(keys.clone(), info, Settings::default(), Prefs::default());
         lobby.show_page(Page::AddManually);
@@ -918,6 +964,8 @@ mod tests {
             runtime_name: String::new(),
             codecs: CodecSet::H265,
             passthrough: false,
+            eye_tracking: false,
+            ten_bit_failed: false,
         };
         let keys = ClientKeys::open(dir.path()).unwrap();
         let mut lobby = Lobby::new(keys, info, Settings::default(), Prefs::default());
@@ -950,6 +998,28 @@ mod tests {
         assert_eq!(left.buttons, Buttons::PRIMARY_CLICK);
         assert!((left.trigger - 0.8).abs() < f32::EPSILON);
         assert_eq!(for_the_pc(input(Hand::Right), false), input(Hand::Right));
+    }
+
+    #[test]
+    fn the_gaze_reaches_the_pc_only_when_it_is_sent() {
+        let gaze = InputRecord::EyeGaze(EyeGaze {
+            time: 1,
+            flags: PoseFlags::ORIENTATION_VALID | PoseFlags::ORIENTATION_TRACKED,
+            direction: [0.0, 0.0, -1.0],
+        });
+        assert_eq!(record_for_the_pc(gaze, true, true), Some(gaze));
+        assert_eq!(record_for_the_pc(gaze, true, false), None);
+        assert_eq!(
+            record_for_the_pc(
+                InputRecord::ControllerInput(input(Hand::Right)),
+                true,
+                false
+            ),
+            Some(InputRecord::ControllerInput(for_the_pc(
+                input(Hand::Right),
+                true
+            )))
+        );
     }
 
     #[test]

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::net::{Ipv4Addr, SocketAddr};
+use std::ops::RangeInclusive;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
@@ -17,19 +18,32 @@ pub const ADVERTISED_UDP_PORT: &str = "advertised-udp-port";
 pub const NAME: &str = "name";
 pub const ADVERTISE: &str = "advertise";
 pub const MICROPHONE: &str = "microphone";
+pub const BITRATE: &str = "bitrate";
+pub const FOVEATION: &str = "foveation";
+pub const TEN_BIT: &str = "ten-bit";
 
 /// Every setting, in the order `kestrel config get` lists them.
-pub const KEYS: [&str; 6] = [
+pub const KEYS: [&str; 9] = [
     LISTEN,
     UDP_PORT,
     ADVERTISED_UDP_PORT,
     NAME,
     ADVERTISE,
     MICROPHONE,
+    BITRATE,
+    FOVEATION,
+    TEN_BIT,
 ];
 
 /// Longest server name, in bytes.
 const MAX_NAME_BYTES: usize = 255;
+
+/// The bitrate setting's value for the session's default.
+const AUTO: &str = "auto";
+
+/// Bitrates the bitrate setting takes, in Mbit/s per eye: the range of the
+/// headset lobby's bitrate stepper.
+const BITRATES_MBPS: RangeInclusive<u32> = 10..=200;
 
 /// The values the user set. A missing value means the default.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +61,38 @@ pub struct Settings {
     advertise: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     microphone: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bitrate: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    foveation: Option<Foveation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ten_bit: Option<bool>,
+}
+
+/// The foveation setting's values: off, or a strength the session and the
+/// headset's lobby know by name (`kestrel_foveation::Level`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Foveation {
+    Off,
+    Light,
+    Medium,
+    Strong,
+}
+
+impl Foveation {
+    const ALL: [Self; 4] = [Self::Off, Self::Light, Self::Medium, Self::Strong];
+
+    /// The value as `kestrel config` and kestrel-session's `--foveation`
+    /// take it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Light => "light",
+            Self::Medium => "medium",
+            Self::Strong => "strong",
+        }
+    }
 }
 
 impl Settings {
@@ -91,6 +137,27 @@ impl Settings {
         self.microphone.unwrap_or(false)
     }
 
+    /// Each eye's bitrate in Mbit/s: fixed, or the most in adaptive mode.
+    /// `None` leaves the session's default, which scales with the display
+    /// rate. The session holds the bitrate a headset asks for to at most
+    /// this.
+    pub fn bitrate(&self) -> Option<u32> {
+        self.bitrate
+    }
+
+    /// The foveation a session uses for a headset that does not ask for
+    /// its own. Medium unless set (results/frame-worn.md).
+    pub fn foveation(&self) -> Foveation {
+        self.foveation.unwrap_or(Foveation::Medium)
+    }
+
+    /// Whether a session streams 10-bit to a headset that leaves the bit
+    /// depth to the PC, where both sides support it. On unless set
+    /// (results/ten-bit.md).
+    pub fn ten_bit(&self) -> bool {
+        self.ten_bit.unwrap_or(true)
+    }
+
     /// Every setting with its current value as text.
     pub fn values(&self) -> HashMap<String, String> {
         KEYS.iter()
@@ -108,6 +175,11 @@ impl Settings {
             NAME => self.name(),
             ADVERTISE => on_off(self.advertise()).into(),
             MICROPHONE => on_off(self.microphone()).into(),
+            BITRATE => self
+                .bitrate
+                .map_or_else(|| AUTO.to_owned(), |mbps| mbps.to_string()),
+            FOVEATION => self.foveation().name().to_owned(),
+            TEN_BIT => on_off(self.ten_bit()).into(),
             _ => return None,
         })
     }
@@ -150,6 +222,43 @@ impl Settings {
                     _ => return Err(format!("The {MICROPHONE} setting takes on or off.")),
                 });
             }
+            TEN_BIT => {
+                self.ten_bit = Some(match value {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(format!("The {TEN_BIT} setting takes on or off.")),
+                });
+            }
+            BITRATE => {
+                self.bitrate = if value == AUTO {
+                    None
+                } else {
+                    Some(
+                        value
+                            .parse()
+                            .ok()
+                            .filter(|mbps| BITRATES_MBPS.contains(mbps))
+                            .ok_or_else(|| {
+                                format!(
+                                    "The {BITRATE} setting takes {AUTO} or a bitrate in Mbit/s \
+                                     per eye from {} to {}.",
+                                    BITRATES_MBPS.start(),
+                                    BITRATES_MBPS.end()
+                                )
+                            })?,
+                    )
+                };
+            }
+            FOVEATION => {
+                self.foveation = Some(
+                    Foveation::ALL
+                        .into_iter()
+                        .find(|level| level.name() == value)
+                        .ok_or_else(|| {
+                            format!("The {FOVEATION} setting takes off, light, medium or strong.")
+                        })?,
+                );
+            }
             _ => return Err(unknown(key)),
         }
         Ok(())
@@ -164,6 +273,9 @@ impl Settings {
             NAME => self.name = None,
             ADVERTISE => self.advertise = None,
             MICROPHONE => self.microphone = None,
+            BITRATE => self.bitrate = None,
+            FOVEATION => self.foveation = None,
+            TEN_BIT => self.ten_bit = None,
             _ => return Err(unknown(key)),
         }
         Ok(())
@@ -244,6 +356,8 @@ mod tests {
         assert_eq!(values[NAME], host_name());
         assert_eq!(values[ADVERTISE], "off");
         assert_eq!(values[MICROPHONE], "off");
+        assert_eq!(values[BITRATE], "auto");
+        assert_eq!(values[FOVEATION], "medium");
         assert_eq!(values.len(), KEYS.len());
         assert_eq!(settings.fixed_udp_port(), None);
     }
@@ -281,7 +395,7 @@ mod tests {
         assert!(settings.set(NAME, "").is_err());
         assert!(
             settings
-                .set("bitrate", "1")
+                .set("volume", "1")
                 .unwrap_err()
                 .contains("listen, udp-port")
         );
@@ -299,7 +413,57 @@ mod tests {
 
         settings.reset(LISTEN).unwrap();
         assert_eq!(settings.listen().port(), 9770);
-        assert!(settings.reset("bitrate").is_err());
+        assert!(settings.reset("volume").is_err());
+    }
+
+    #[test]
+    fn ten_bit_is_on_unless_turned_off() {
+        let mut settings = Settings::default();
+        assert!(settings.ten_bit());
+        assert_eq!(settings.values()[TEN_BIT], "on");
+        settings.set(TEN_BIT, "off").unwrap();
+        assert!(!settings.ten_bit());
+        assert!(settings.set(TEN_BIT, "10").is_err());
+        settings.reset(TEN_BIT).unwrap();
+        assert!(settings.ten_bit());
+    }
+
+    #[test]
+    fn foveation_is_off_or_a_level_the_session_knows() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.foveation(), Foveation::Medium);
+        for level in kestrel_foveation::Level::ALL {
+            settings.set(FOVEATION, level.name()).unwrap();
+            assert_eq!(settings.values()[FOVEATION], level.name());
+        }
+        assert_eq!(settings.foveation(), Foveation::Strong);
+        let error = settings.set(FOVEATION, "70").unwrap_err();
+        assert!(error.contains("off, light, medium or strong"), "{error}");
+        settings.set(FOVEATION, " light ").unwrap();
+        assert_eq!(settings.foveation(), Foveation::Light);
+        settings.reset(FOVEATION).unwrap();
+        assert_eq!(settings, Settings::default());
+    }
+
+    #[test]
+    fn the_bitrate_is_auto_or_10_to_200_mbit() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.bitrate(), None);
+        settings.set(BITRATE, " 80 ").unwrap();
+        assert_eq!(settings.bitrate(), Some(80));
+        assert_eq!(settings.values()[BITRATE], "80");
+        for wrong in ["9", "201", "80.5", "-1", "fast", ""] {
+            let error = settings.set(BITRATE, wrong).unwrap_err();
+            assert!(error.contains("auto or a bitrate"), "{wrong}: {error}");
+        }
+        assert_eq!(settings.bitrate(), Some(80));
+        settings.set(BITRATE, "10").unwrap();
+        settings.set(BITRATE, "200").unwrap();
+        settings.set(BITRATE, "auto").unwrap();
+        assert_eq!(settings.bitrate(), None);
+        settings.set(BITRATE, "60").unwrap();
+        settings.reset(BITRATE).unwrap();
+        assert_eq!(settings, Settings::default());
     }
 
     #[test]
@@ -315,7 +479,7 @@ mod tests {
             "{\n  \"udp-port\": 9771\n}\n"
         );
         assert_eq!(load(&path).unwrap(), settings);
-        fs::write(&path, "{\"bitrate\": 1}").unwrap();
+        fs::write(&path, "{\"volume\": 1}").unwrap();
         assert!(load(&path).is_err());
     }
 }

@@ -21,6 +21,7 @@ mod input;
 mod memory;
 #[cfg(feature = "lobby")]
 pub mod panel;
+mod picture;
 mod renderer;
 mod sink;
 
@@ -31,6 +32,7 @@ use openxr as xr;
 pub use headset::AndroidActivity;
 pub use headset::{Headset, HeadsetOptions};
 pub use input::XrPoses;
+pub use picture::PictureMemory;
 pub use sink::{EyeImage, FrameCounts, XrSink};
 
 /// The library `openxr`'s `Entry::load` opens.
@@ -70,6 +72,9 @@ pub enum Error {
     /// The runtime, GPU or a frame lacks something the client needs.
     #[error("{0}")]
     Unsupported(String),
+    /// A decoded picture could not be imported or sampled.
+    #[error("cannot draw a decoded picture: {0}")]
+    Picture(Box<Error>),
     /// The runtime asked the client to exit, or lost the session.
     #[error("the OpenXR runtime ended the session")]
     SessionEnded,

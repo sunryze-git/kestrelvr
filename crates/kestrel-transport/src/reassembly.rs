@@ -627,6 +627,7 @@ mod tests {
                 FrameFlags::empty()
             },
             reference,
+            foveation: None,
         };
         let config = Config::new(200, 50).expect("valid");
         let mut payload_bytes = Vec::new();

@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use kestrel_proto::control::{
-    CloseReason, Codec, CodecSet, ProtocolVersion, Settings, Thousandths,
+    CloseReason, Codec, CodecSet, ProtocolVersion, Settings, Thousandths, TrackingSet,
 };
 use kestrel_proto::discovery::Fingerprint;
 use kestrel_proto::feedback;
@@ -21,7 +21,7 @@ use super::prefs::{AUDIO_BUFFER_MS, Prefs};
 use crate::State;
 use crate::discovery::{DiscoveredServer, MAX_SERVERS};
 use crate::display::EyeBase;
-use crate::settings::Setting;
+use crate::settings::{DEFAULT_FOVEATION, Setting};
 
 /// How long a pairing code stays valid on the PC (protocol.md section 9.3).
 pub const PAIRING_TIME: Duration = Duration::from_secs(120);
@@ -143,6 +143,24 @@ pub struct HeadsetInfo {
     pub codecs: CodecSet,
     /// Whether the runtime can show the room behind the panel.
     pub passthrough: bool,
+    /// Whether the runtime tracks the eyes (`XR_EXT_eye_gaze_interaction`).
+    pub eye_tracking: bool,
+    /// Whether 10-bit video failed on this headset during this run, after
+    /// which `codecs` offers 8-bit only.
+    pub ten_bit_failed: bool,
+}
+
+/// Whether the foveation band can follow the eyes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EyeTracking {
+    /// The runtime does not track this headset's eyes.
+    Unavailable,
+    /// The headset tracks the eyes, and no stream runs.
+    Available,
+    /// The stream's PC takes the gaze.
+    On,
+    /// The stream's PC, named here, is older than protocol 1.7.
+    NeedsNewerPc(String),
 }
 
 /// Why a connection failed, for the error screens.
@@ -200,6 +218,8 @@ pub enum Page {
     AddManually,
     Settings,
     Advanced,
+    /// The foveation band's size and fixed center, shown in the stream.
+    Calibration,
     Menu,
 }
 
@@ -213,6 +233,7 @@ pub enum Screen {
     Failed,
     Settings,
     Advanced,
+    Calibration,
     Menu,
     /// The stream plays without the panel.
     Hidden,
@@ -232,14 +253,32 @@ pub struct StreamStats {
 /// The value the settings pages show for a setting nobody chose yet:
 /// `kestrel-session`'s defaults.
 pub mod defaults {
-    use kestrel_proto::control::{BitrateMode, Thousandths};
+    use kestrel_proto::control::{BitrateMode, GazeOffset, Settings, Thousandths};
+    use kestrel_proto::feedback;
 
-    pub const BITRATE_BPS: u64 = 50_000_000;
+    /// The bitrate of a stream that starts at `refresh_millihertz`, or at
+    /// 90 Hz: two thirds of a megabit per frame.
+    #[must_use]
+    pub fn bitrate_bps(refresh_millihertz: Option<u32>) -> u64 {
+        let frame_rate = feedback::frame_rate(refresh_millihertz.unwrap_or(90_000));
+        u64::from(frame_rate) * 2_000_000 / 3
+    }
+
     pub const BITRATE_MODE: BitrateMode = BitrateMode::Adaptive;
     pub const MIN_BITRATE_BPS: u64 = 10_000_000;
     pub const PACING: Thousandths = Thousandths(250);
     pub const MIN_PARITY: Thousandths = Thousandths(100);
     pub const MAX_PARITY: Thousandths = Thousandths(100);
+
+    /// The foveation band's size and fixed gaze.
+    #[must_use]
+    pub fn foveation_region() -> Settings {
+        Settings {
+            fovea: Some(Thousandths(kestrel_foveation::DEFAULT_FOVEA)),
+            fixed_gaze: Some(GazeOffset::default()),
+            ..Settings::default()
+        }
+    }
 }
 
 /// Bitrate steps and bounds, per eye.
@@ -254,6 +293,29 @@ pub const AUDIO_BUFFER_STEP_MS: u16 = 10;
 /// Eye sizes offered, in percent of the base, and the step between them.
 pub const EYE_PERCENTS: std::ops::RangeInclusive<u16> = 50..=200;
 pub const EYE_PERCENT_STEP: u16 = 5;
+
+/// The foveation band moves by 1% of the eye to each side, so 2% of the
+/// view's width and height.
+pub const FOVEA_STEP: u16 = 10;
+/// The fixed gaze moves in steps of one degree.
+pub const GAZE_STEP_DECIDEGREES: i16 = 10;
+
+/// The protocol minor version from which the PC takes the gaze.
+const EYE_GAZE_MINOR: u16 = 7;
+
+/// The bit depth the next stream asks the PC for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TenBit {
+    On,
+    Off,
+}
+
+/// An axis of the fixed gaze.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GazeAxis {
+    Up,
+    Right,
+}
 
 /// Eye sizes are multiples of the smallest H.265 coding block.
 const EYE_ALIGNMENT: u32 = 8;
@@ -379,6 +441,7 @@ impl Lobby {
                 Page::AddManually => Screen::AddManually,
                 Page::Settings => Screen::Settings,
                 Page::Advanced => Screen::Advanced,
+                Page::Calibration => Screen::Calibration,
                 Page::Menu => Screen::Menu,
             },
         }
@@ -652,6 +715,18 @@ impl Lobby {
         self.runtime_has_controllers
     }
 
+    /// 10-bit video failed on this headset: it offers 8-bit only for the
+    /// rest of the run.
+    pub fn ten_bit_failed(&mut self) {
+        if !self.headset.ten_bit_failed {
+            self.headset
+                .codecs
+                .remove(CodecSet::H265_10BIT | CodecSet::AV1_10BIT);
+            self.headset.ten_bit_failed = true;
+            self.changed = true;
+        }
+    }
+
     /// New measurements for the in-stream menu.
     pub fn stream_stats(&mut self, stats: StreamStats) {
         if self.stats != stats {
@@ -686,6 +761,7 @@ impl Lobby {
     pub fn back(&mut self) {
         match (self.screen(), self.is_streaming()) {
             (Screen::Advanced, _) => self.page = Page::Settings,
+            (Screen::Calibration, _) => self.page = Page::Advanced,
             (Screen::Settings, true) => self.page = Page::Menu,
             (Screen::AddManually, _) => self.page = Page::Pcs,
             (Screen::Pairing | Screen::Connecting | Screen::Failed, _) => self.cancel(),
@@ -823,13 +899,16 @@ impl Lobby {
     #[must_use]
     pub fn effective(&self) -> Settings {
         let defaults = Settings {
-            bitrate_bps: Some(defaults::BITRATE_BPS),
+            bitrate_bps: Some(defaults::bitrate_bps(
+                self.display_refresh_millihertz()
+                    .or(self.choices.refresh_millihertz),
+            )),
             bitrate_mode: Some(defaults::BITRATE_MODE),
             min_bitrate_bps: Some(defaults::MIN_BITRATE_BPS),
             pacing: Some(defaults::PACING),
             min_parity: Some(defaults::MIN_PARITY),
             max_parity: Some(defaults::MAX_PARITY),
-            ..Settings::default()
+            ..defaults::foveation_region()
         };
         let chosen = defaults.merged(self.choices);
         match &self.connection {
@@ -840,12 +919,27 @@ impl Lobby {
                     view_size: None,
                     refresh_millihertz: None,
                     microphone: None,
+                    foveation: None,
                     ..info.settings
                 };
                 chosen.merged(live)
             }
             _ => chosen,
         }
+    }
+
+    /// The PC streaming and the bitrate it holds this headset to, when the
+    /// bitrate chosen here is above it. The PC's `bitrate` setting is the
+    /// most a headset can ask for.
+    #[must_use]
+    pub fn bitrate_limit(&self) -> Option<(&str, u64)> {
+        let (Connection::Streaming { pc, info } | Connection::Reconnecting { pc, info }) =
+            &self.connection
+        else {
+            return None;
+        };
+        let applied = info.settings.bitrate_bps?;
+        (self.choices.bitrate_bps? > applied).then_some((pc.name.as_str(), applied))
     }
 
     /// Refresh rates the headset can switch to, in millihertz. Empty when
@@ -875,6 +969,7 @@ impl Lobby {
                 view_size: None,
                 refresh_millihertz: None,
                 microphone: None,
+                foveation: None,
                 ..change
             };
             if !live.is_empty() {
@@ -884,8 +979,14 @@ impl Lobby {
         self.changed = true;
     }
 
-    /// Chooses the codec: `None` lets the PC choose.
+    /// Chooses the codec: `None` lets the PC choose. A codec with a 10-bit
+    /// form keeps the 10-bit choice.
     pub fn choose_codec(&mut self, codec: Option<Codec>) {
+        let codec = match (codec, self.ten_bit()) {
+            (Some(Codec::H265), TenBit::On) => Some(Codec::H265TenBit),
+            (Some(Codec::Av1), TenBit::On) => Some(Codec::Av1TenBit),
+            _ => codec,
+        };
         self.choices.codec = None;
         self.change(Settings {
             codec,
@@ -893,18 +994,174 @@ impl Lobby {
         });
     }
 
-    /// Turns 10-bit colour on or off for the chosen codec, or for H.265
-    /// when the PC chooses.
-    pub fn choose_ten_bit(&mut self, on: bool) {
-        let codec = match (self.choices.codec, on) {
-            (Some(Codec::Av1 | Codec::Av1TenBit), true) => Codec::Av1TenBit,
-            (_, true) => Codec::H265TenBit,
-            (Some(Codec::Av1 | Codec::Av1TenBit), false) => Codec::Av1,
-            (Some(Codec::H264), false) => Codec::H264,
-            (_, false) => Codec::H265,
-        };
+    /// The bit depth the next stream asks for, from the codec chosen.
+    #[must_use]
+    pub fn ten_bit(&self) -> TenBit {
+        match self.choices.codec {
+            None | Some(Codec::H265TenBit | Codec::Av1TenBit) => TenBit::On,
+            Some(_) => TenBit::Off,
+        }
+    }
+
+    /// The codec the PC streams with now.
+    #[must_use]
+    pub fn streamed_codec(&self) -> Option<Codec> {
+        match &self.connection {
+            Connection::Streaming { info, .. } | Connection::Reconnecting { info, .. } => {
+                info.settings.codec
+            }
+            _ => None,
+        }
+    }
+
+    /// The foveation share the PC streams with now, during a stream with a
+    /// PC of protocol 1.6 or later.
+    #[must_use]
+    pub fn streamed_foveation(&self) -> Option<Thousandths> {
+        match &self.connection {
+            Connection::Streaming { info, .. } | Connection::Reconnecting { info, .. } => {
+                info.settings.foveation
+            }
+            _ => None,
+        }
+    }
+
+    /// The foveation share of the stream, or else the one the next stream
+    /// asks for.
+    #[must_use]
+    pub fn foveation_share(&self) -> Thousandths {
+        self.streamed_foveation()
+            .or(self.choices.foveation)
+            .unwrap_or(DEFAULT_FOVEATION)
+    }
+
+    /// Whether the foveation band shows in the stream now: the calibration
+    /// is open over a stream.
+    #[must_use]
+    pub fn is_calibrating(&self) -> bool {
+        self.screen() == Screen::Calibration && self.is_streaming()
+    }
+
+    /// Whether the PC gets the headset's gaze: the stream is foveated, and
+    /// the calibration does not hold the band at the fixed gaze.
+    #[must_use]
+    pub fn sends_gaze(&self) -> bool {
+        self.streamed_foveation()
+            .is_some_and(|share| share < Thousandths::ONE)
+            && !self.is_calibrating()
+    }
+
+    /// Whether the band can follow the eyes in the stream.
+    #[must_use]
+    pub fn eye_tracking(&self) -> EyeTracking {
+        if !self.headset.eye_tracking {
+            return EyeTracking::Unavailable;
+        }
+        match &self.connection {
+            Connection::Streaming { pc, info } | Connection::Reconnecting { pc, info } => {
+                if info.server_version.minor < EYE_GAZE_MINOR {
+                    EyeTracking::NeedsNewerPc(pc.name.clone())
+                } else if info.capabilities.tracking.contains(TrackingSet::EYE_GAZE) {
+                    EyeTracking::On
+                } else {
+                    EyeTracking::Unavailable
+                }
+            }
+            _ => EyeTracking::Available,
+        }
+    }
+
+    /// The most the band can reach at the share in
+    /// [`foveation_share`](Self::foveation_share), if it is below one.
+    #[must_use]
+    pub fn fovea_limit(&self) -> Option<Thousandths> {
+        Some(self.foveation_share())
+            .filter(|share| *share < Thousandths::ONE)
+            .map(|share| Thousandths(kestrel_foveation::fovea_limit(share.0)))
+    }
+
+    /// Moves the band's reach by `steps` of [`FOVEA_STEP`] from the choice,
+    /// or else from the reach in effect, within
+    /// `kestrel_foveation::FOVEA_RANGE` and the share's limit. The choice
+    /// counts first, so steps taken before the PC answers add up.
+    pub fn step_fovea(&mut self, steps: i32) {
+        let range = kestrel_foveation::FOVEA_RANGE;
+        let high = self.fovea_limit().map_or(*range.end(), |limit| {
+            limit.0.clamp(*range.start(), *range.end())
+        });
+        let current = self
+            .choices
+            .fovea
+            .or(self.effective().fovea)
+            .map_or(kestrel_foveation::DEFAULT_FOVEA, |fovea| fovea.0)
+            .clamp(*range.start(), high);
+        let stepped = (i32::from(current) + steps * i32::from(FOVEA_STEP))
+            .clamp(i32::from(*range.start()), i32::from(high));
         self.change(Settings {
-            codec: Some(codec),
+            fovea: Some(Thousandths(u16::try_from(stepped).unwrap_or(high))),
+            ..Settings::default()
+        });
+    }
+
+    /// Moves the fixed gaze along `axis` by `steps` degrees from the
+    /// choice, or else from the gaze in effect, within
+    /// `kestrel_foveation::MAX_GAZE_OFFSET`.
+    pub fn step_fixed_gaze(&mut self, axis: GazeAxis, steps: i32) {
+        let mut gaze = self
+            .choices
+            .fixed_gaze
+            .or(self.effective().fixed_gaze)
+            .unwrap_or_default();
+        let angle = match axis {
+            GazeAxis::Up => &mut gaze.up,
+            GazeAxis::Right => &mut gaze.right,
+        };
+        let most = i32::from(kestrel_foveation::MAX_GAZE_OFFSET);
+        let stepped =
+            (i32::from(*angle) + steps * i32::from(GAZE_STEP_DECIDEGREES)).clamp(-most, most);
+        *angle = i16::try_from(stepped).unwrap_or_default();
+        self.change(Settings {
+            fixed_gaze: Some(gaze),
+            ..Settings::default()
+        });
+    }
+
+    /// Returns the band's size and fixed gaze to their defaults, and asks
+    /// the PC for them during a stream.
+    pub fn reset_foveation_region(&mut self) {
+        self.choices.fovea = None;
+        self.choices.fixed_gaze = None;
+        self.commands.push(Command::SaveChoices(self.choices));
+        if self.is_streaming() {
+            self.commands
+                .push(Command::RequestSettings(defaults::foveation_region()));
+        }
+        self.changed = true;
+    }
+
+    /// Chooses the share of each eye's width and height the next stream
+    /// encodes: one thousand turns foveation off.
+    pub fn choose_foveation(&mut self, share: Thousandths) {
+        self.choices.foveation = None;
+        self.change(Settings {
+            foveation: Some(share),
+            ..Settings::default()
+        });
+    }
+
+    /// Asks for 10-bit or 8-bit colour in the chosen codec, or in H.265
+    /// when the PC chooses the codec.
+    pub fn choose_ten_bit(&mut self, ten_bit: TenBit) {
+        let codec = match (self.choices.codec, ten_bit) {
+            (Some(Codec::Av1 | Codec::Av1TenBit), TenBit::On) => Some(Codec::Av1TenBit),
+            (_, TenBit::On) => Some(Codec::H265TenBit),
+            (Some(Codec::Av1 | Codec::Av1TenBit), TenBit::Off) => Some(Codec::Av1),
+            (Some(Codec::H264), TenBit::Off) => Some(Codec::H264),
+            (_, TenBit::Off) => Some(Codec::H265),
+        };
+        self.choices.codec = None;
+        self.change(Settings {
+            codec,
             ..Settings::default()
         });
     }
@@ -930,6 +1187,21 @@ impl Lobby {
             view_size: (percent != 100).then(|| eye_size_at(self.headset.eye_base.size, percent)),
             ..Settings::default()
         });
+    }
+
+    /// Clears the bitrate choice, so streams start at the PC's bitrate.
+    /// During a stream the PC is asked for the most, which it holds to the
+    /// bitrate its stream started with (protocol.md section 4.9).
+    pub fn use_pc_bitrate(&mut self) {
+        self.choices.bitrate_bps = None;
+        self.commands.push(Command::SaveChoices(self.choices));
+        if self.is_streaming() {
+            self.commands.push(Command::RequestSettings(Settings {
+                bitrate_bps: Some(u64::MAX),
+                ..Settings::default()
+            }));
+        }
+        self.changed = true;
     }
 
     /// The PC whose encoder streamed a smaller eye size than the headset
@@ -1008,7 +1280,15 @@ impl Lobby {
                 self.choose_eye_percent(u16::try_from(percent.max(0)).unwrap_or(u16::MAX));
                 return;
             }
-            Setting::Codec | Setting::RefreshRate | Setting::BitrateMode => {
+            Setting::Fovea => {
+                self.step_fovea(steps);
+                return;
+            }
+            Setting::Codec
+            | Setting::RefreshRate
+            | Setting::BitrateMode
+            | Setting::Foveation
+            | Setting::FixedGaze => {
                 return;
             }
         };
@@ -1039,13 +1319,17 @@ impl Lobby {
         self.changed = true;
     }
 
-    /// Reset Advanced Settings: the codec, eye size, bitrate mode, minimum
-    /// bitrate, pacing, error correction and audio buffer go back to their
-    /// defaults. During a stream the PC is asked for the defaults at once.
+    /// Reset Advanced Settings: the codec, eye size, foveation and its
+    /// region, bitrate mode, minimum bitrate, pacing, error correction and
+    /// audio buffer go back to their defaults. During a stream the PC is
+    /// asked for the defaults at once.
     pub fn reset_advanced(&mut self) {
         self.choices = Settings {
             codec: None,
             view_size: None,
+            foveation: None,
+            fovea: None,
+            fixed_gaze: None,
             bitrate_mode: None,
             min_bitrate_bps: None,
             pacing: None,
@@ -1063,7 +1347,7 @@ impl Lobby {
                 pacing: Some(defaults::PACING),
                 min_parity: Some(defaults::MIN_PARITY),
                 max_parity: Some(defaults::MAX_PARITY),
-                ..Settings::default()
+                ..defaults::foveation_region()
             }));
         }
         self.changed = true;
@@ -1173,7 +1457,7 @@ fn failure(name: &str, cause: &CloseCause) -> Failure {
 mod tests {
     use std::collections::VecDeque;
 
-    use kestrel_proto::control::{AudioSet, Capabilities, FecSet, TrackingSet};
+    use kestrel_proto::control::{AudioSet, Capabilities, FecSet, GazeOffset};
     use kestrel_proto::discovery::Advertisement;
 
     use super::*;
@@ -1195,6 +1479,8 @@ mod tests {
             runtime_name: "SteamVR/OpenXR".to_owned(),
             codecs: CodecSet::H264 | CodecSet::H265,
             passthrough: true,
+            eye_tracking: true,
+            ten_bit_failed: false,
         }
     }
 
@@ -1490,16 +1776,19 @@ mod tests {
         transport.step(&mut lobby, now);
         assert_eq!(
             transport.saved.last().unwrap().bitrate_bps,
-            Some(60_000_000)
+            Some(70_000_000)
         );
         assert_eq!(transport.requests, []);
+        assert_eq!(lobby.bitrate_limit(), None);
 
         transport.script = [State::Streaming(session(4))].into();
         lobby.connect(0);
         transport.step(&mut lobby, now);
-        // The PC streams at 50 Mbit/s whatever was saved.
+        // The PC holds the stream to its bitrate setting, 50 Mbit/s.
         assert_eq!(lobby.effective().bitrate_bps, Some(50_000_000));
+        assert_eq!(lobby.bitrate_limit(), Some(("desk-pc", 50_000_000)));
         lobby.step(Setting::Bitrate, -1);
+        assert_eq!(lobby.bitrate_limit(), None);
         lobby.change(Settings {
             codec: Some(Codec::H264),
             ..Settings::default()
@@ -1518,6 +1807,153 @@ mod tests {
         // The codec waits for the next stream, so the page shows the
         // choice.
         assert_eq!(lobby.effective().codec, Some(Codec::H264));
+    }
+
+    #[test]
+    fn the_foveation_region_fits_the_share_and_changes_during_a_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut lobby, mut transport) = lobby(dir.path());
+        let now = Instant::now();
+        assert_eq!(lobby.eye_tracking(), EyeTracking::Available);
+        // Before a stream, the default medium share holds the band.
+        lobby.step(Setting::Fovea, 20);
+        assert_eq!(lobby.effective().fovea, Some(Thousandths(187)));
+        lobby.choose_foveation(Thousandths(700));
+        assert_eq!(lobby.fovea_limit(), Some(Thousandths(175)));
+
+        let mut strong = session(7);
+        strong.settings.foveation = Some(Thousandths(700));
+        strong.settings.fovea = Some(Thousandths(175));
+        strong.settings.fixed_gaze = Some(GazeOffset::default());
+        transport.script = [State::Streaming(strong)].into();
+        lobby.connect(0);
+        transport.step(&mut lobby, now);
+        assert_eq!(lobby.eye_tracking(), EyeTracking::On);
+        lobby.menu_button();
+        assert!(lobby.sends_gaze());
+        lobby.show_page(Page::Calibration);
+        assert!(lobby.is_calibrating());
+        assert!(!lobby.sends_gaze());
+        transport.requests.clear();
+
+        lobby.step_fovea(1);
+        lobby.step_fovea(-2);
+        lobby.step_fixed_gaze(GazeAxis::Up, -3);
+        lobby.step_fixed_gaze(GazeAxis::Right, 40);
+        transport.step(&mut lobby, now);
+        assert_eq!(
+            transport.requests,
+            [
+                Settings {
+                    fovea: Some(Thousandths(175)),
+                    ..Settings::default()
+                },
+                Settings {
+                    fovea: Some(Thousandths(155)),
+                    ..Settings::default()
+                },
+                Settings {
+                    fixed_gaze: Some(GazeOffset { right: 0, up: -30 }),
+                    ..Settings::default()
+                },
+                Settings {
+                    fixed_gaze: Some(GazeOffset {
+                        right: 150,
+                        up: -30
+                    }),
+                    ..Settings::default()
+                },
+            ]
+        );
+        let saved = transport.saved.last().unwrap();
+        assert_eq!(saved.fovea, Some(Thousandths(155)));
+        assert_eq!(
+            saved.fixed_gaze,
+            Some(GazeOffset {
+                right: 150,
+                up: -30
+            })
+        );
+
+        lobby.reset_foveation_region();
+        transport.step(&mut lobby, now);
+        assert_eq!(
+            transport.requests.last(),
+            Some(&defaults::foveation_region())
+        );
+        assert_eq!(transport.saved.last().unwrap().fovea, None);
+        lobby.back();
+        assert_eq!(lobby.screen(), Screen::Advanced);
+        assert!(!lobby.is_calibrating());
+    }
+
+    #[test]
+    fn eye_tracking_needs_the_headset_and_a_pc_of_protocol_1_7() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut lobby, mut transport) = lobby(dir.path());
+        transport.script = [State::Streaming(session(6))].into();
+        lobby.connect(0);
+        transport.step(&mut lobby, Instant::now());
+        assert_eq!(
+            lobby.eye_tracking(),
+            EyeTracking::NeedsNewerPc("desk-pc".to_owned())
+        );
+        let keys = ClientKeys::open(dir.path()).unwrap();
+        let without = Lobby::new(
+            keys,
+            HeadsetInfo {
+                eye_tracking: false,
+                ten_bit_failed: false,
+                ..headset()
+            },
+            Settings::default(),
+            Prefs::default(),
+        );
+        assert_eq!(without.eye_tracking(), EyeTracking::Unavailable);
+    }
+
+    #[test]
+    fn pc_default_clears_the_bitrate_choice_and_asks_for_the_pcs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut lobby, mut transport) = lobby(dir.path());
+        let now = Instant::now();
+        assert_eq!(lobby.choices().bitrate_bps, None);
+
+        lobby.step(Setting::Bitrate, -1);
+        assert_eq!(lobby.choices().bitrate_bps, Some(50_000_000));
+        lobby.use_pc_bitrate();
+        transport.step(&mut lobby, now);
+        assert_eq!(lobby.choices().bitrate_bps, None);
+        assert_eq!(transport.saved.last().unwrap().bitrate_bps, None);
+        assert_eq!(transport.requests, []);
+        assert_eq!(lobby.effective().bitrate_bps, Some(60_000_000));
+
+        lobby.step(Setting::Bitrate, -2);
+        transport.script = [State::Streaming(session(4))].into();
+        lobby.connect(0);
+        transport.step(&mut lobby, now);
+        lobby.use_pc_bitrate();
+        transport.step(&mut lobby, now);
+        assert_eq!(transport.saved.last().unwrap().bitrate_bps, None);
+        assert_eq!(
+            transport.requests,
+            [Settings {
+                bitrate_bps: Some(u64::MAX),
+                ..Settings::default()
+            }]
+        );
+        assert_eq!(lobby.bitrate_limit(), None);
+    }
+
+    #[test]
+    fn the_default_bitrate_follows_the_display_rate() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut lobby, _) = lobby(dir.path());
+        assert_eq!(lobby.effective().bitrate_bps, Some(60_000_000));
+        lobby.display_period(8_333_333);
+        assert_eq!(lobby.effective().bitrate_bps, Some(80_000_000));
+        lobby.display_period(13_888_889);
+        assert_eq!(lobby.effective().bitrate_bps, Some(48_000_000));
     }
 
     #[test]

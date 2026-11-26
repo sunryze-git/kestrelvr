@@ -14,23 +14,21 @@ use kestrel_client::display::{DrmPanels, PanelSource as _};
 use kestrel_client::lobby::Fonts;
 use kestrel_client::lobby::driver::{self, StreamAudio};
 use kestrel_client::xr::{Headset, HeadsetOptions};
-use kestrel_client::{AudioLink, DecoderFactory, MicrophoneLink};
-use kestrel_proto::control::CodecSet;
+use kestrel_client::{AudioLink, MicrophoneLink};
 use kestrel_transport::{ClientKeys, XrClock, keys};
 
 use crate::audio::{Audio, Playing};
 use crate::microphone::Microphone;
-use crate::{Args, saved_choices};
+use crate::{Args, Decoders, saved_choices};
 
 /// What lobby mode needs from the command line and the build.
 pub struct Setup<'a> {
     pub args: &'a Args,
-    pub codecs: CodecSet,
-    pub decoders: DecoderFactory,
+    pub decoders: Decoders,
 }
 
 /// Runs the lobby until the OpenXR runtime ends the session.
-pub fn run(setup: Setup<'_>) -> anyhow::Result<()> {
+pub fn run(setup: &Setup<'_>) -> anyhow::Result<()> {
     let args = setup.args;
     let config_dir = keys::default_dir()?;
     let keys = ClientKeys::open(&config_dir)?;
@@ -41,6 +39,9 @@ pub fn run(setup: Setup<'_>) -> anyhow::Result<()> {
     })
     .context("cannot start the OpenXR session")?;
     let choices = saved_choices(&config_dir);
+    let codecs = setup
+        .decoders
+        .codecs(|memory| headset.draws_ten_bit(memory));
     driver::run(
         &mut headset,
         driver::Setup {
@@ -48,8 +49,8 @@ pub fn run(setup: Setup<'_>) -> anyhow::Result<()> {
             keys,
             fonts,
             choices,
-            codecs: setup.codecs,
-            decoders: setup.decoders,
+            codecs,
+            decoders: setup.decoders.factory.clone(),
             audio: PipeWire { args },
             offer_microphone: args.microphone,
             mdns_interface: args.mdns_interface.clone(),

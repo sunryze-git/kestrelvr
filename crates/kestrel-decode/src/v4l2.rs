@@ -3,7 +3,8 @@
 //!
 //! Bitstream goes into mmapped OUTPUT buffers. Decoded pictures come out of
 //! CAPTURE buffers exported with `VIDIOC_EXPBUF` and handed to the renderer as
-//! linear NV12 dmabufs, or P010 when the driver picks it for a 10-bit stream.
+//! linear NV12 dmabufs, or P010 for H.265 Main 10 and AV1 10-bit and where
+//! the driver picks it for a 10-bit stream.
 //! The behaviour follows WiVRn's `client/decoder/v4l2/v4l2_decoder.cpp`
 //! (GPL-3.0-or-later) and the kernel's stateful decoder interface
 //! (`Documentation/userspace-api/media/v4l/dev-decoder.rst`).
@@ -24,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use self::device::{
     CaptureFormat, Command, Dequeued, Device, DeviceError, DoneBuffer, Event, ExportedBuffer,
-    PIX_FMT_H264, PIX_FMT_HEVC, PIX_FMT_NV12, PIX_FMT_P010, Queue, Wait,
+    PIX_FMT_AV1, PIX_FMT_H264, PIX_FMT_HEVC, PIX_FMT_NV12, PIX_FMT_P010, Queue, Wait,
 };
 pub use self::ioctl::DeviceInfo;
 use self::ioctl::IoctlDevice;
@@ -83,7 +84,7 @@ impl Default for V4l2Options {
     }
 }
 
-/// Hardware H.264 and H.265 decoder on a V4L2 memory-to-memory device.
+/// Hardware H.264, H.265 and AV1 decoder on a V4L2 memory-to-memory device.
 ///
 /// Each [`Decoder::decode`] call waits up to 40 ms for the picture of its
 /// access unit, so a decoder that outputs pictures as soon as they are
@@ -123,6 +124,45 @@ impl V4l2Decoder {
     pub fn device(&self) -> &DeviceInfo {
         self.machine.device.info()
     }
+
+    /// Whether the device [`open`](Self::open) picks for `codec` decodes it,
+    /// into P010 dmabufs for a 10-bit codec.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError::Backend`] if no device takes `codec`'s input or
+    /// a query fails.
+    pub fn decodes(codec: Codec, options: &V4l2Options) -> Result<bool, DecodeError> {
+        let mut device = IoctlDevice::open(coded_fourcc(codec), options.device.as_deref())
+            .map_err(DecodeError::Backend)?;
+        decodes(&mut device, codec, options)
+    }
+}
+
+/// Whether `device` takes `codec`'s input and, for a 10-bit codec, offers
+/// P010 on its CAPTURE queue. H.265 Main 10 must also be in the profile menu.
+fn decodes<D: Device>(
+    device: &mut D,
+    codec: Codec,
+    options: &V4l2Options,
+) -> Result<bool, DecodeError> {
+    let fourcc = coded_fourcc(codec);
+    let accepted = device.set_output_format(
+        fourcc,
+        options.coded_width,
+        options.coded_height,
+        MIN_OUTPUT_BUFFER_SIZE,
+    )?;
+    if accepted != fourcc {
+        return Ok(false);
+    }
+    if !codec.is_ten_bit() {
+        return Ok(true);
+    }
+    let profile = codec != Codec::H265Main10 || device.lists_hevc_main_10()?;
+    let p010 = device.capture_pixel_formats()?.contains(&PIX_FMT_P010);
+    tracing::debug!("V4L2 {codec}: profile listed: {profile}; P010 output offered: {p010}");
+    Ok(profile && p010)
 }
 
 impl Decoder for V4l2Decoder {
@@ -162,8 +202,16 @@ impl From<DeviceError> for DecodeError {
 fn coded_fourcc(codec: Codec) -> u32 {
     match codec {
         Codec::H264 => PIX_FMT_H264,
-        Codec::H265 => PIX_FMT_HEVC,
+        Codec::H265 | Codec::H265Main10 => PIX_FMT_HEVC,
+        Codec::Av1 | Codec::Av1TenBit => PIX_FMT_AV1,
     }
+}
+
+/// How an access unit is queued; see [`Pending`].
+#[derive(Clone, Copy)]
+struct Queued {
+    discard: bool,
+    restart: bool,
 }
 
 /// The decoder state machine over any [`Device`].
@@ -248,6 +296,11 @@ struct Pending {
     frame_id: u64,
     timestamp_us: u64,
     started: Instant,
+    /// A copy decoded only to prime the decoder; its picture is dropped.
+    discard: bool,
+    /// The keyframe decoding restarts from, after opening or after a lost
+    /// picture.
+    restart: bool,
 }
 
 impl<D: Device> Machine<D> {
@@ -326,7 +379,8 @@ impl<D: Device> Machine<D> {
         let deadline = started + FRAME_WAIT;
         self.service(output)?;
         self.report_failure()?;
-        if self.awaiting_keyframe {
+        let restart = self.awaiting_keyframe;
+        if restart {
             if !contains_keyframe(self.codec, unit.data) {
                 return Ok(());
             }
@@ -335,7 +389,40 @@ impl<D: Device> Machine<D> {
         if unit.data.is_empty() {
             return Err(self.recover(unit.frame_id, "empty access unit".to_owned()));
         }
+        // Iris on SteamOS 0.5.10 (kernel 7.2) sometimes corrupts the first
+        // AV1 keyframe it decodes before the CAPTURE queue exists, and every
+        // picture predicted from it. A second decode of that keyframe once
+        // the queue runs comes out right (docs/results/frame-av1.md).
+        if self.codec.is_av1() && self.capture.is_none() {
+            let priming = Queued {
+                discard: true,
+                restart,
+            };
+            self.queue_and_wait(unit, started, priming, deadline, output)?;
+            let started = Instant::now();
+            let deadline = started + FRAME_WAIT;
+            let queued = Queued {
+                discard: false,
+                restart,
+            };
+            return self.queue_and_wait(unit, started, queued, deadline, output);
+        }
+        let queued = Queued {
+            discard: false,
+            restart,
+        };
+        self.queue_and_wait(unit, started, queued, deadline, output)
+    }
 
+    /// Queues `unit` and waits until `deadline` for its picture.
+    fn queue_and_wait(
+        &mut self,
+        unit: &AccessUnit<'_>,
+        started: Instant,
+        queued: Queued,
+        deadline: Instant,
+        output: &mut Vec<DecodedFrame>,
+    ) -> Result<(), DecodeError> {
         let index = self.free_output_buffer(deadline, output)?;
         let buffer = self.device.output_buffer(index);
         if unit.data.len() > buffer.len() {
@@ -358,6 +445,8 @@ impl<D: Device> Machine<D> {
             frame_id: unit.frame_id,
             timestamp_us: unit.timestamp_us,
             started,
+            discard: queued.discard,
+            restart: queued.restart,
         });
 
         while self.failure.is_none() && self.pending.len() > self.output_delay {
@@ -476,12 +565,25 @@ impl<D: Device> Machine<D> {
             )));
         }
         match self.take_pending(done.sequence) {
-            Some(pending) if !done.error && done.bytes_used > 0 => {
+            Some(pending) if !pending.discard && !done.error && done.bytes_used > 0 => {
                 self.output_delay = self.pending.len();
                 self.deliver(done.index, &pending, decode_end, output)?;
             }
             pending => {
-                if let Some(pending) = pending {
+                // Iris returns a picture it failed with timestamp 0, which
+                // matches no input, so it is charged to the oldest input
+                // still waiting. After a broken AV1 frame it fails every
+                // frame up to the next keyframe this way. It may also
+                // return one such picture beside a good one for the keyframe
+                // decoding restarts from, which is therefore not charged.
+                let failed = pending.or_else(|| {
+                    let charged = self.pending.front().is_some_and(|front| !front.restart);
+                    (done.error && charged)
+                        .then(|| self.pending.pop_front())
+                        .flatten()
+                });
+                // A discarded copy may come back empty and flagged.
+                if let Some(pending) = failed.filter(|pending| !pending.discard) {
                     let reason = if done.error {
                         "the decoder flagged the picture as corrupt"
                     } else {
@@ -512,7 +614,9 @@ impl<D: Device> Machine<D> {
             if front.sequence == sequence {
                 return Some(front);
             }
-            self.fail(front.frame_id, "the decoder returned no picture for it");
+            if !front.discard {
+                self.fail(front.frame_id, "the decoder returned no picture for it");
+            }
         }
         None
     }
@@ -664,32 +768,49 @@ impl<D: Device> Machine<D> {
         Ok(())
     }
 
-    /// The CAPTURE format, switched to NV12 if the driver proposed something
-    /// other than NV12 or P010.
+    /// The CAPTURE format. A 10-bit codec must come out as P010, which is
+    /// asked for if the driver proposes another format, as Iris proposes its
+    /// compressed Q10C for AV1 10-bit. For other codecs a format other than
+    /// NV12 or P010 is switched to NV12, or else P010, since a driver may
+    /// refuse NV12 for a 10-bit stream.
     fn capture_format(&mut self) -> Result<CaptureFormat, DecodeError> {
-        let format = self.device.capture_format()?;
-        if matches!(format.fourcc, PIX_FMT_NV12 | PIX_FMT_P010) {
-            return Ok(format);
+        let wanted: &[u32] = if self.codec.is_ten_bit() {
+            &[PIX_FMT_P010]
+        } else {
+            &[PIX_FMT_NV12, PIX_FMT_P010]
+        };
+        let proposed = self.device.capture_format()?;
+        if wanted.contains(&proposed.fourcc) {
+            return Ok(proposed);
         }
         let offered = self.device.capture_pixel_formats()?;
-        if !offered.contains(&PIX_FMT_NV12) {
-            let names: Vec<String> = offered
-                .iter()
-                .map(|fourcc| String::from_utf8_lossy(&fourcc.to_le_bytes()).into_owned())
-                .collect();
-            return Err(DecodeError::Backend(format!(
-                "the V4L2 decoder offers {} output, not NV12 or P010",
+        for &fourcc in wanted {
+            if offered.contains(&fourcc) {
+                let format = self.device.set_capture_pixel_format(fourcc)?;
+                if format.fourcc == fourcc {
+                    return Ok(format);
+                }
+            }
+        }
+        let names: Vec<String> = offered.iter().map(|fourcc| fourcc_name(*fourcc)).collect();
+        Err(DecodeError::Backend(if self.codec.is_ten_bit() {
+            let refusal = if offered.contains(&PIX_FMT_P010) {
+                "did not switch to P010"
+            } else {
+                "offers no P010 output"
+            };
+            format!(
+                "the V4L2 decoder gives {} pictures for {} and {refusal} (it offers {})",
+                fourcc_name(proposed.fourcc),
+                self.codec,
                 names.join(", ")
-            )));
-        }
-        let format = self.device.set_capture_pixel_format(PIX_FMT_NV12)?;
-        if format.fourcc == PIX_FMT_NV12 {
-            Ok(format)
+            )
         } else {
-            Err(DecodeError::Backend(
-                "the V4L2 decoder did not accept NV12 output".to_owned(),
-            ))
-        }
+            format!(
+                "the V4L2 decoder offers {} output and accepted neither NV12 nor P010",
+                names.join(", ")
+            )
+        }))
     }
 
     /// Returns a free OUTPUT buffer, waiting until `deadline` for the device
@@ -738,6 +859,11 @@ impl<D: Device> Machine<D> {
         self.awaiting_keyframe = true;
         DecodeError::NeedKeyframe { frame_id, reason }
     }
+}
+
+/// A pixel format's four characters, such as `NV12`.
+fn fourcc_name(fourcc: u32) -> String {
+    String::from_utf8_lossy(&fourcc.to_le_bytes()).into_owned()
 }
 
 /// `kestrel-client` tells dmabufs apart by inode, which a kernel that gives

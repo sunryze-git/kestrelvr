@@ -1,6 +1,6 @@
 //! The lobby's colours, type and controls, drawn with egui's painter at
-//! fixed positions. Sizes are panel pixels; the panel is 1280 by 800
-//! pixels at one pixel per point.
+//! fixed positions. Sizes are egui points, the design's pixels; the panel
+//! is 1280 by 800 points.
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::sync::Arc;
@@ -16,7 +16,7 @@ use super::fonts::BOLD_FAMILY;
 
 pub const PANEL: Vec2 = vec2(1280.0, 800.0);
 
-pub const SURFACE: Color32 = Color32::from_rgba_unmultiplied_const(36, 39, 43, 245);
+pub const SURFACE: Color32 = Color32::from_rgba_unmultiplied_const(36, 39, 43, 242);
 pub const ROW: Color32 = Color32::from_rgb(0x2f, 0x33, 0x38);
 pub const ROW_HOVER: Color32 = Color32::from_rgb(0x38, 0x3d, 0x43);
 pub const LINE: Color32 = Color32::from_rgb(0x41, 0x46, 0x4c);
@@ -25,15 +25,19 @@ pub const TEXT_2: Color32 = Color32::from_rgb(0xaa, 0xb1, 0xb6);
 pub const TEXT_3: Color32 = Color32::from_rgb(0x80, 0x87, 0x8d);
 pub const GROUP_TITLE: Color32 = Color32::from_rgb(0xc6, 0xcc, 0xd0);
 pub const ACCENT: Color32 = Color32::from_rgb(0x0a, 0x7f, 0x5c);
-pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0x0d, 0x91, 0x6a);
+/// Darker than [`ACCENT`], so white text keeps its contrast while hovered.
+pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0x07, 0x6a, 0x4b);
 pub const ACCENT_TEXT: Color32 = Color32::from_rgb(0x4c, 0xc8, 0x9b);
 pub const BUTTON: Color32 = Color32::from_rgb(0x3b, 0x40, 0x46);
 pub const BUTTON_HOVER: Color32 = Color32::from_rgb(0x4a, 0x50, 0x57);
+/// The edge of a button and of a text field, at least 3:1 against the rows
+/// and wells behind them (WCAG 1.4.11).
+pub const EDGE: Color32 = Color32::from_rgb(0x80, 0x87, 0x8d);
 pub const WELL: Color32 = Color32::from_rgb(0x1d, 0x1f, 0x22);
 pub const DISABLED: Color32 = Color32::from_rgb(0x33, 0x37, 0x3c);
 pub const DISABLED_TEXT: Color32 = Color32::from_rgb(0x6c, 0x73, 0x78);
 pub const SEGMENT_OFF: Color32 = Color32::from_rgb(0x5d, 0x63, 0x69);
-pub const SWITCH_OFF: Color32 = Color32::from_rgb(0x50, 0x56, 0x5c);
+pub const SWITCH_OFF: Color32 = Color32::from_rgb(0x7b, 0x82, 0x88);
 pub const KNOB_OFF: Color32 = Color32::from_rgb(0xe6, 0xe8, 0xea);
 pub const TAG_LINE: Color32 = Color32::from_rgb(0x5a, 0x60, 0x66);
 pub const TAG_TEXT: Color32 = Color32::from_rgb(0xdf, 0xe3, 0xe6);
@@ -43,12 +47,12 @@ pub const SCROLLBAR: Color32 = Color32::from_rgb(0x6a, 0x70, 0x76);
 pub const MARK: Color32 = Color32::from_rgb(0x05, 0x96, 0x69);
 const HOVER_OUTLINE: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 191);
 
-/// CSS `line-height: normal` for `DejaVu` Sans: its ascent and descent over
-/// its em.
-pub const NORMAL_LINE: f32 = 1.164;
+/// CSS `line-height: normal` for Adwaita Sans: its ascent and descent over
+/// its em. `DejaVu` Sans, the fallback, has 1.164.
+pub const NORMAL_LINE: f32 = 1.210;
 
-/// Controls a ray can hit are at least this tall: 56 mm, 2.7 degrees, on
-/// the panel 1 m wide at 1.2 m.
+/// Controls a ray can hit are at least this tall: 73 mm, 3.2 degrees, on
+/// the panel 1.3 m wide at 1.3 m.
 pub const CONTROL_HEIGHT: f32 = 72.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,6 +247,12 @@ impl<'a> Kit<'a> {
         );
     }
 
+    /// The thin edge that sets a button apart from the row behind it.
+    pub fn edge(&self, rect: Rect, radius: f32) {
+        self.painter
+            .rect_stroke(rect, radius, Stroke::new(1.5, EDGE), StrokeKind::Inside);
+    }
+
     /// The outline of a hovered control: 3 pixels wide, 3 pixels out.
     pub fn hover_outline(&self, rect: Rect, radius: f32) {
         self.painter.rect_stroke(
@@ -250,6 +260,17 @@ impl<'a> Kit<'a> {
             radius + 3.0,
             Stroke::new(3.0, HOVER_OUTLINE),
             StrokeKind::Outside,
+        );
+    }
+
+    /// The outline of a panel held with the grip: 3 pixels wide, inside
+    /// its edge.
+    pub fn held_outline(&self, rect: Rect, radius: f32) {
+        self.painter.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(3.0, HOVER_OUTLINE),
+            StrokeKind::Inside,
         );
     }
 
@@ -372,6 +393,9 @@ impl<'a> Kit<'a> {
             }
         };
         self.fill(rect, 16, fill);
+        if kind == ButtonKind::Normal && enabled {
+            self.edge(rect, 16.0);
+        }
         self.text(rect.center(), Align2::CENTER_CENTER, text);
         if hovered {
             self.hover_outline(rect, 16.0);
@@ -480,6 +504,9 @@ impl<'a> Kit<'a> {
             let fill = if hovered { BUTTON_HOVER } else { BUTTON };
             let color = if can { TEXT } else { DISABLED_TEXT };
             self.fill(rect, 16, dim(fill));
+            if enabled && can {
+                self.edge(rect, 16.0);
+            }
             self.icon(
                 Rect::from_center_size(rect.center(), vec2(32.0, 32.0)),
                 icon,

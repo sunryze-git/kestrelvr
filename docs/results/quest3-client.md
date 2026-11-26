@@ -46,7 +46,7 @@ Also on 2026-11-26, `kestrel-server` on the PC (RX 7800 XT, RADV) with `advertis
 
 - The session streamed 1680x1760 per eye at 72 Hz. The headset named 72 Hz in Hello, which the runtime had chosen, since the client had no saved rate.
 - `hello_xr` saw the system "Meta Quest 3" with vendor id 10291 (0x2833) and the `OPAQUE` blend mode. It bound its grab, pose, menu and haptic actions to the Oculus Touch controllers.
-- The picture looked right in the headset. The client sends the Quest's fields of view and IPD in Hello fields 11 and 12. The session's log does not show which values it used.
+- The picture looked right in the headset. The client sent the Quest's fields of view and IPD in Hello. The session's log does not show which values it used.
 - Audio played on the PC's "KestrelVR headset" sink was heard in the headset.
 
 The session's telemetry over 5 s windows, from the second window on, in ms at p50/p99:

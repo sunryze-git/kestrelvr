@@ -248,6 +248,15 @@ fn spawn(
         Some(port) => process.env("KESTREL_ADVERTISE_UDP_PORT", port.to_string()),
         None => process.env_remove("KESTREL_ADVERTISE_UDP_PORT"),
     };
+    match settings.bitrate() {
+        Some(mbps) => process.env("KESTREL_BITRATE", mbps.to_string()),
+        None => process.env_remove("KESTREL_BITRATE"),
+    };
+    process.env("KESTREL_FOVEATION", settings.foveation().name());
+    process.env(
+        "KESTREL_TEN_BIT",
+        crate::settings::on_off(settings.ten_bit()),
+    );
     process
         .fd_mappings(vec![
             FdMapping {

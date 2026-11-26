@@ -4,11 +4,11 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use egui::{Pos2, pos2};
+use egui::{Pos2, Rect, pos2};
 use kestrel_proto::ViewSize;
 use kestrel_proto::control::{
-    AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, ProtocolVersion, Settings,
-    TrackingSet,
+    AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, GazeOffset, ProtocolVersion,
+    Settings, Thousandths, TrackingSet,
 };
 use kestrel_proto::discovery::{Advertisement, Fingerprint};
 use kestrel_transport::{ClientKeys, PublicKey, SessionInfo};
@@ -17,25 +17,27 @@ use super::address::Key;
 use super::fonts::Fonts;
 use super::input::{ControllerState, HandInput, QuadPlacement};
 use super::kit::PANEL;
-use super::model::{HeadsetInfo, Lobby, Page, StreamStats};
+use super::model::{GazeAxis, HeadsetInfo, Lobby, Page, StreamStats};
 use super::prefs::Prefs;
-use super::ui::{Drawn, LobbyUi};
+use super::ui::{Drawn, LobbyUi, PANEL_DISTANCE_M, PANEL_WIDTH_M};
 use crate::State;
 use crate::discovery::DiscoveredServer;
 use crate::display::{EyeBase, EyeBaseSource};
 use crate::settings::Setting;
 
-/// The design's page is the panel's 1280 by 800 pixels at this offset.
+/// The design's page is the panel's 1280 by 800 points at this offset.
 const DESIGN_OFFSET: egui::Vec2 = egui::vec2(320.0, 200.0);
 
 /// A screen to draw: its design file's name, the lobby in that state, the
-/// pointer's position in the design's page and how far to scroll.
+/// pointer's position in the design's page, how far to scroll and whether
+/// the grip holds the panel.
 pub struct Scene {
     pub name: &'static str,
     pub lobby: Lobby,
     pub pointer: Option<Pos2>,
     /// Pixels to scroll down before drawing.
     pub scroll: f32,
+    pub held: bool,
 }
 
 /// The headset the designs assume: 2160 by 2160 per eye, decoding H.264
@@ -54,6 +56,8 @@ pub fn headset() -> HeadsetInfo {
         runtime_name: "Monado".to_owned(),
         codecs: CodecSet::H264 | CodecSet::H265,
         passthrough: true,
+        eye_tracking: true,
+        ten_bit_failed: false,
     }
 }
 
@@ -133,9 +137,13 @@ fn session(minor: u16, mode: BitrateMode) -> SessionInfo {
             bitrate_mode: Some(mode),
             microphone: Some(false),
             min_bitrate_bps: (minor >= 4).then_some(10_000_000),
-            pacing: (minor >= 4).then_some(kestrel_proto::control::Thousandths(250)),
-            min_parity: (minor >= 4).then_some(kestrel_proto::control::Thousandths(100)),
-            max_parity: (minor >= 4).then_some(kestrel_proto::control::Thousandths(100)),
+            pacing: (minor >= 4).then_some(Thousandths(250)),
+            min_parity: (minor >= 4).then_some(Thousandths(100)),
+            max_parity: (minor >= 4).then_some(Thousandths(100)),
+            foveation: (minor >= 6).then_some(Thousandths::ONE),
+            fovea: (minor >= 7).then_some(Thousandths(kestrel_foveation::DEFAULT_FOVEA)),
+            fixed_gaze: (minor >= 7).then(kestrel_proto::control::GazeOffset::default),
+            alpha: None,
         },
     }
 }
@@ -179,6 +187,7 @@ pub fn all(config: &Path, now: Instant) -> Vec<Scene> {
             lobby,
             pointer,
             scroll,
+            held: false,
         });
     };
 
@@ -322,6 +331,34 @@ pub fn all(config: &Path, now: Instant) -> Vec<Scene> {
         0.0,
     );
 
+    let mut bitrate_limit = lobby(config);
+    bitrate_limit.display_period(11_111_111);
+    bitrate_limit.change(Settings {
+        bitrate_bps: Some(90_000_000),
+        ..Settings::default()
+    });
+    bitrate_limit.connect(0);
+    bitrate_limit.client_state(&State::Streaming(session(5, BitrateMode::Adaptive)), now);
+    bitrate_limit.menu_button();
+    bitrate_limit.show_page(Page::Settings);
+    scene(
+        "4i-settings-bitrate-limit",
+        bitrate_limit,
+        Some(design(1538.0, 428.0)),
+        0.0,
+    );
+
+    let mut bitrate_chosen = lobby(config);
+    bitrate_chosen.display_period(11_111_111);
+    bitrate_chosen.step(Setting::Bitrate, -1);
+    bitrate_chosen.show_page(Page::Settings);
+    scene(
+        "4j-settings-bitrate-chosen",
+        bitrate_chosen,
+        Some(design(1048.0, 516.0)),
+        0.0,
+    );
+
     let mut stream = lobby(config);
     stream.display_period(11_111_111);
     stream.connect(0);
@@ -357,9 +394,54 @@ pub fn all(config: &Path, now: Instant) -> Vec<Scene> {
         0.0,
     );
 
+    let mut region = lobby_on(config, steam_frame());
+    region.choose_foveation(Thousandths(800));
+    region.connect(0);
+    let mut light = session(7, BitrateMode::Adaptive);
+    light.settings.foveation = Some(Thousandths(800));
+    region.client_state(&State::Streaming(light.clone()), now);
+    region.menu_button();
+    region.show_page(Page::Calibration);
+    region.step_fixed_gaze(GazeAxis::Up, -4);
+    // The PC's answer.
+    light.settings.fixed_gaze = Some(GazeOffset { right: 0, up: -40 });
+    region.client_state(&State::Streaming(light), now);
+    scene(
+        "8-foveation-region",
+        region,
+        Some(design(1490.0, 560.0)),
+        0.0,
+    );
+
+    let mut before_stream = lobby_on(
+        config,
+        HeadsetInfo {
+            eye_tracking: false,
+            ten_bit_failed: false,
+            ..headset()
+        },
+    );
+    before_stream.choose_foveation(Thousandths(700));
+    before_stream.step(Setting::Fovea, 10);
+    before_stream.show_page(Page::Calibration);
+    scene(
+        "8b-foveation-region-before-stream",
+        before_stream,
+        Some(design(1062.0, 560.0)),
+        0.0,
+    );
+
     let mut steamvr_menu = lobby_on(config, steam_frame());
     steamvr_menu.set_runtime_has_controllers(true);
     scene("7-steamvr-menu", steamvr_menu, None, 0.0);
+
+    scenes.push(Scene {
+        name: "8-pcs-held",
+        lobby: lobby(config),
+        pointer: Some(design(960.0, 940.0)),
+        scroll: 0.0,
+        held: true,
+    });
 
     for scene in &mut scenes {
         scene.lobby.take_commands();
@@ -367,16 +449,17 @@ pub fn all(config: &Path, now: Instant) -> Vec<Scene> {
     scenes
 }
 
-/// The panel where the scenes put it, 1.2 m ahead at 1.5 m.
+/// The panel where the scenes put it, [`PANEL_DISTANCE_M`] ahead at 1.5 m.
 #[must_use]
 pub fn placement() -> QuadPlacement {
     QuadPlacement {
         pose: kestrel_proto::Pose {
             orientation: [0.0, 0.0, 0.0, 1.0],
-            position: [0.0, 1.5, -1.2],
+            position: [0.0, 1.5, -PANEL_DISTANCE_M],
         },
-        size_m: [1.0, PANEL.y / PANEL.x],
+        size_m: [PANEL_WIDTH_M, PANEL_WIDTH_M * PANEL.y / PANEL.x],
         size_points: PANEL,
+        drawn: Rect::from_min_size(Pos2::ZERO, PANEL),
     }
 }
 
@@ -402,9 +485,10 @@ pub fn input(pointer: Option<Pos2>, scroll: bool) -> ControllerState {
 }
 
 /// Runs `scene` through the lobby's UI as a headset would, with the
-/// pointer moving onto its spot and scrolling first, and returns the
-/// output of every frame that drew. The last one shows the scene; the
-/// earlier ones hold texture changes a painter applies first.
+/// pointer moving onto its spot and scrolling first and, for a held scene,
+/// the grip pulled after the pointer arrives. Returns the output of every
+/// frame that drew. The last one shows the scene; the earlier ones hold
+/// texture changes a painter applies first.
 #[must_use]
 pub fn frames(scene: &mut Scene, fonts: &Fonts, started: Instant) -> Vec<Drawn> {
     let mut ui = LobbyUi::new(fonts, 8192, started);
@@ -429,8 +513,12 @@ pub fn frames(scene: &mut Scene, fonts: &Fonts, started: Instant) -> Vec<Drawn> 
     // Ending 0.6 s in puts the searching rings at 30% of their cycle, as
     // in the design.
     let last = (started + Duration::from_millis(400)).max(now);
+    let mut pointing = input(scene.pointer, false);
     for at in [last, last + step, last + 2 * step] {
-        run(&mut ui, &mut scene.lobby, &input(scene.pointer, false), at);
+        run(&mut ui, &mut scene.lobby, &pointing, at);
+        if scene.held {
+            pointing.hands[1].squeeze = 1.0;
+        }
     }
     drawn
 }

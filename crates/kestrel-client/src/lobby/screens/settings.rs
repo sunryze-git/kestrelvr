@@ -2,14 +2,19 @@
 //! "Next stream" tag, a line under it and a control on the right.
 
 use egui::{Align2, Color32, Id, Rect, pos2, vec2};
+use kestrel_foveation::{FOVEA_RANGE, Level, MAX_GAZE_OFFSET};
 use kestrel_proto::control::{BitrateMode, Codec, CodecSet, Settings, Thousandths};
 use kestrel_proto::feedback;
 
+use egui::text::{LayoutJob, TextFormat};
+
 use super::super::kit::{
     ButtonKind, Kit, NORMAL_LINE, PANEL, SCROLLBAR, SURFACE, Segments, TEXT, TEXT_2, TEXT_3, Text,
+    Weight, format,
 };
 use super::super::model::{
-    AUDIO_BUFFER_STEP_MS, BITRATES_BPS, EYE_PERCENTS, Lobby, MIN_BITRATES_BPS, Page,
+    AUDIO_BUFFER_STEP_MS, BITRATES_BPS, EYE_PERCENTS, EyeTracking, GazeAxis, Lobby,
+    MIN_BITRATES_BPS, Page, TenBit,
 };
 use super::super::prefs::AUDIO_BUFFER_MS;
 use super::{
@@ -17,7 +22,7 @@ use super::{
     row_text, tab_header,
 };
 use crate::display::EyeBaseSource;
-use crate::settings::Setting;
+use crate::settings::{DEFAULT_FOVEATION, Setting};
 
 /// A row of a settings page.
 struct Row {
@@ -41,12 +46,13 @@ enum Control {
         can_step: [bool; 2],
         step: Step,
     },
-    /// The eye size's stepper, with a button left of it that goes back to
-    /// 100%.
-    EyeSize {
+    /// A stepper with a button left of it that returns the setting to its
+    /// default. The button shows only while `can_reset`.
+    StepperWithDefault {
         value: String,
         can_step: [bool; 2],
-        reset: &'static str,
+        setting: Setting,
+        default: &'static str,
         can_reset: bool,
     },
     Switch {
@@ -55,6 +61,11 @@ enum Control {
     },
     /// A value the headset cannot change here.
     Value(String),
+    /// A button that opens a page.
+    Open {
+        label: &'static str,
+        page: Page,
+    },
 }
 
 /// What choosing a segment sets.
@@ -62,6 +73,8 @@ enum Control {
 enum Choice {
     Refresh(Vec<u32>),
     Codec,
+    TenBit,
+    Foveation,
     Mode,
 }
 
@@ -69,22 +82,27 @@ enum Choice {
 enum Step {
     Setting(Setting),
     AudioBuffer,
+    FixedGaze(GazeAxis),
 }
 
 #[derive(Clone, Copy)]
 enum Toggle {
     Microphone,
     Passthrough,
-    TenBit,
 }
+
+/// The 10-bit color row's options.
+const TEN_BIT: [(&str, TenBit); 2] = [("On", TenBit::On), ("Off", TenBit::Off)];
 
 /// What the user did on a settings page.
 enum Action {
     Choose(Choice, usize),
     Step(Step, i32),
     Toggle(Toggle, bool),
-    ResetEyeSize,
+    UseDefault(Setting),
+    Open(Page),
     Reset,
+    ResetRegion,
 }
 
 fn apply(lobby: &mut Lobby, action: Action) {
@@ -95,6 +113,8 @@ fn apply(lobby: &mut Lobby, action: Action) {
                 [None, Some(Codec::H264), Some(Codec::H265), Some(Codec::Av1)][index],
             );
         }
+        Action::Choose(Choice::TenBit, index) => lobby.choose_ten_bit(TEN_BIT[index].1),
+        Action::Choose(Choice::Foveation, index) => lobby.choose_foveation(FOVEATION[index].1),
         Action::Choose(Choice::Mode, index) => lobby.change(Settings {
             bitrate_mode: Some(if index == 0 {
                 BitrateMode::Adaptive
@@ -105,11 +125,16 @@ fn apply(lobby: &mut Lobby, action: Action) {
         }),
         Action::Step(Step::Setting(setting), steps) => lobby.step(setting, steps),
         Action::Step(Step::AudioBuffer, steps) => lobby.step_audio_buffer(steps),
+        Action::Step(Step::FixedGaze(axis), steps) => lobby.step_fixed_gaze(axis, steps),
         Action::Toggle(Toggle::Microphone, on) => lobby.set_microphone(on),
         Action::Toggle(Toggle::Passthrough, on) => lobby.set_passthrough(on),
-        Action::Toggle(Toggle::TenBit, on) => lobby.choose_ten_bit(on),
-        Action::ResetEyeSize => lobby.choose_eye_percent(100),
+
+        Action::UseDefault(Setting::Bitrate) => lobby.use_pc_bitrate(),
+        Action::UseDefault(Setting::EyeSize) => lobby.choose_eye_percent(100),
+        Action::UseDefault(_) => {}
+        Action::Open(page) => lobby.show_page(page),
         Action::Reset => lobby.reset_advanced(),
+        Action::ResetRegion => lobby.reset_foveation_region(),
     }
 }
 
@@ -161,6 +186,28 @@ fn draw_groups(
     (top, action)
 }
 
+/// The width of a row's control, for the controls that size to their text.
+fn control_width(kit: &Kit<'_>, control: &Control) -> f32 {
+    match control {
+        Control::StepperWithDefault {
+            value,
+            default,
+            can_reset,
+            ..
+        } => {
+            let reset = if *can_reset {
+                16.0 + kit.button_width(default, ButtonKind::Normal, 28.0)
+            } else {
+                0.0
+            };
+            kit.stepper_width(value) + reset
+        }
+        Control::Stepper { value, .. } => kit.stepper_width(value),
+        Control::Open { label, .. } => kit.button_width(label, ButtonKind::Normal, 28.0),
+        _ => 0.0,
+    }
+}
+
 fn draw_row(kit: &mut Kit<'_>, row: &Row, rect: Rect) -> Option<Action> {
     let control = rect.right() - 28.0;
     let y = rect.center().y;
@@ -168,12 +215,7 @@ fn draw_row(kit: &mut Kit<'_>, row: &Row, rect: Rect) -> Option<Action> {
     let tag = row.next_stream.then_some("Next stream");
     let sub = (!row.sub.is_empty()).then_some((row.sub.as_str(), TEXT_2));
     let left = rect.left() + 28.0;
-    let control_width = match &row.control {
-        Control::EyeSize { value, reset, .. } => {
-            kit.stepper_width(value) + 16.0 + kit.button_width(reset, ButtonKind::Normal, 28.0)
-        }
-        _ => 0.0,
-    };
+    let control_width = control_width(kit, &row.control);
     let name = Text::new(row.name, 30.0).color(name_color);
     let name = if control_width > 0.0 {
         name.max_width(control - control_width - 24.0 - left)
@@ -210,29 +252,31 @@ fn draw_row(kit: &mut Kit<'_>, row: &Row, rect: Rect) -> Option<Action> {
             let steps = kit.stepper(control, y, value, *can_step, !row.off, id)?;
             Some(Action::Step(*step, steps))
         }
-        Control::EyeSize {
+        Control::StepperWithDefault {
             value,
             can_step,
-            reset,
+            setting,
+            default,
             can_reset,
         } => {
             let steps = kit.stepper(control, y, value, *can_step, !row.off, id);
-            let width = kit.button_width(reset, ButtonKind::Normal, 28.0);
+            let width = kit.button_width(default, ButtonKind::Normal, 28.0);
             let button = Rect::from_min_size(
                 pos2(control - kit.stepper_width(value) - 16.0 - width, y - 36.0),
                 vec2(width, 72.0),
             );
-            let reset = kit.button(
-                button,
-                reset,
-                ButtonKind::Normal,
-                *can_reset && !row.off,
-                id.with("reset"),
-            );
+            let reset = *can_reset
+                && kit.button(
+                    button,
+                    default,
+                    ButtonKind::Normal,
+                    !row.off,
+                    id.with("default"),
+                );
             if reset {
-                Some(Action::ResetEyeSize)
+                Some(Action::UseDefault(*setting))
             } else {
-                steps.map(|steps| Action::Step(Step::Setting(Setting::EyeSize), steps))
+                steps.map(|steps| Action::Step(Step::Setting(*setting), steps))
             }
         }
         Control::Switch { on, toggle } => kit
@@ -245,6 +289,12 @@ fn draw_row(kit: &mut Kit<'_>, row: &Row, rect: Rect) -> Option<Action> {
                 Text::new(value, 28.0).color(TEXT),
             );
             None
+        }
+        Control::Open { label, page } => {
+            let width = kit.button_width(label, ButtonKind::Normal, 28.0);
+            let button = Rect::from_min_size(pos2(control - width, y - 36.0), vec2(width, 72.0));
+            kit.button(button, label, ButtonKind::Normal, !row.off, id)
+                .then_some(Action::Open(*page))
         }
     }
 }
@@ -332,32 +382,17 @@ fn runtime_label(lobby: &Lobby) -> &str {
 
 fn settings_rows(lobby: &Lobby) -> Vec<(&'static str, Vec<Row>)> {
     let prefs = lobby.prefs();
-    let bitrate = lobby.effective().bitrate_bps.unwrap_or(0);
     let passthrough = lobby.headset().passthrough;
     vec![
         (
             "Stream",
             vec![
                 refresh_row(lobby),
-                Row {
-                    name: "Bitrate",
-                    next_stream: false,
-                    sub: "For each eye. The upper limit in adaptive mode.".to_owned(),
-                    off: false,
-                    control: Control::Stepper {
-                        value: mbits(bitrate),
-                        can_step: [
-                            bitrate > *BITRATES_BPS.start(),
-                            bitrate < *BITRATES_BPS.end(),
-                        ],
-                        step: Step::Setting(Setting::Bitrate),
-                    },
-                },
+                bitrate_row(lobby),
                 Row {
                     name: "Microphone",
                     next_stream: true,
-                    sub: "Headset Microphone must also be on in the PC\u{2019}s settings"
-                        .to_owned(),
+                    sub: "Also turn on Headset Microphone in the PC\u{2019}s settings".to_owned(),
                     off: false,
                     control: Control::Switch {
                         on: prefs.microphone,
@@ -367,7 +402,7 @@ fn settings_rows(lobby: &Lobby) -> Vec<(&'static str, Vec<Row>)> {
             ],
         ),
         (
-            "Lobby",
+            "Headset",
             vec![Row {
                 name: "Passthrough",
                 next_stream: false,
@@ -385,6 +420,36 @@ fn settings_rows(lobby: &Lobby) -> Vec<(&'static str, Vec<Row>)> {
             }],
         ),
     ]
+}
+
+/// The bitrate: the PC's default until one is chosen here, held to the
+/// PC's limit during a stream.
+fn bitrate_row(lobby: &Lobby) -> Row {
+    let bitrate = lobby.effective().bitrate_bps.unwrap_or(0);
+    let chosen = lobby.choices().bitrate_bps.is_some();
+    let limit = lobby.bitrate_limit();
+    Row {
+        name: "Bitrate",
+        next_stream: false,
+        sub: match limit {
+            Some((pc, most)) => {
+                format!("{pc} allows at most {}.", mbits(most))
+            }
+            None if chosen => "For each eye. The most in adaptive mode.".to_owned(),
+            None => "For each eye. The PC\u{2019}s default.".to_owned(),
+        },
+        off: false,
+        control: Control::StepperWithDefault {
+            value: mbits(bitrate),
+            can_step: [
+                bitrate > *BITRATES_BPS.start(),
+                bitrate < *BITRATES_BPS.end() && limit.is_none(),
+            ],
+            setting: Setting::Bitrate,
+            default: "PC Default",
+            can_reset: chosen,
+        },
+    }
 }
 
 fn mbits(bps: u64) -> String {
@@ -494,13 +559,6 @@ fn video_rows(lobby: &Lobby) -> Vec<Row> {
         (None, list) => format!("This headset decodes {}", list.join(" and ")),
     };
     let codec = lobby.choices().codec;
-    let ten_bit = CodecSet::H265_10BIT | CodecSet::AV1_10BIT;
-    let ten_bit_reason = if headset.codecs.intersects(ten_bit) {
-        pc.filter(|(_, _, codecs)| !codecs.intersects(ten_bit))
-            .map(|(name, _, _)| format!("{name} has no 10-bit codec"))
-    } else {
-        Some("This headset has no 10-bit decoder".to_owned())
-    };
     vec![
         Row {
             name: "Codec",
@@ -524,18 +582,287 @@ fn video_rows(lobby: &Lobby) -> Vec<Row> {
                 choice: Choice::Codec,
             },
         },
+        ten_bit_row(lobby),
+        eye_size_row(lobby),
+        foveation_row(lobby),
+        region_row(lobby),
+    ]
+}
+
+/// The bit depth. The row is dimmed and shows Off where this headset or
+/// the PC has no 10-bit codec.
+fn ten_bit_row(lobby: &Lobby) -> Row {
+    let ten_bit = CodecSet::H265_10BIT | CodecSet::AV1_10BIT;
+    let reason = if lobby.headset().ten_bit_failed {
+        Some("10-bit failed on this headset, so it streams 8-bit".to_owned())
+    } else if lobby.headset().codecs.intersects(ten_bit) {
+        lobby
+            .settings_pc()
+            .filter(|(_, _, codecs)| !codecs.intersects(ten_bit))
+            .map(|(name, _, _)| format!("{name} streams 8-bit only"))
+    } else {
+        Some("This headset cannot play 10-bit video".to_owned())
+    };
+    let chosen = if reason.is_some() {
+        TenBit::Off
+    } else {
+        lobby.ten_bit()
+    };
+    Row {
+        name: "10-bit color",
+        next_stream: true,
+        off: reason.is_some(),
+        sub: reason.unwrap_or_else(|| "Less banding in the video\u{2019}s gradients".to_owned()),
+        control: Control::Segments {
+            options: TEN_BIT
+                .iter()
+                .map(|(label, _)| ((*label).to_owned(), true))
+                .collect(),
+            selected: TEN_BIT.iter().position(|(_, ten_bit)| *ten_bit == chosen),
+            small: true,
+            choice: Choice::TenBit,
+        },
+    }
+}
+
+/// The foveation region: its size and whether it follows the eyes, and
+/// the button to the calibration.
+fn region_row(lobby: &Lobby) -> Row {
+    let reason = lobby.unsupported_reason(Setting::Fovea);
+    Row {
+        name: "Foveation region",
+        next_stream: false,
+        off: reason.is_some(),
+        sub: reason.unwrap_or_else(|| {
+            format!(
+                "{} at full detail. {}",
+                region_percent(fovea(lobby)),
+                eye_tracking_text(&lobby.eye_tracking())
+            )
+        }),
+        control: Control::Open {
+            label: "Adjust",
+            page: Page::Calibration,
+        },
+    }
+}
+
+/// The band's reach in effect, in thousandths of the eye.
+fn fovea(lobby: &Lobby) -> u16 {
+    lobby
+        .effective()
+        .fovea
+        .map_or(kestrel_foveation::DEFAULT_FOVEA, |fovea| fovea.0)
+}
+
+/// A band reaching `fovea` thousandths to each side, as the share of the
+/// view's width and height it covers.
+fn region_percent(fovea: u16) -> String {
+    format!("{}%", 2 * fovea / 10)
+}
+
+fn eye_tracking_text(tracking: &EyeTracking) -> String {
+    match tracking {
+        EyeTracking::On => "Eye tracking: on".to_owned(),
+        EyeTracking::Available => "Eye tracking: available".to_owned(),
+        EyeTracking::Unavailable => "Eye tracking: not available on this headset".to_owned(),
+        EyeTracking::NeedsNewerPc(pc) => format!("Eye tracking needs a newer KestrelVR on {pc}"),
+    }
+}
+
+// Foveation region.
+
+/// The calibration: the band's size and the fixed gaze, while the headset
+/// shows the band in the stream.
+pub(super) fn foveation_region(kit: &mut Kit<'_>, lobby: &mut Lobby) {
+    if back_header(kit, "Advanced", "Foveation Region") {
+        lobby.back();
+        return;
+    }
+    let instruction_bottom = paragraph(
+        kit,
+        HEADER + 24.0,
+        "Look at the dot, then change the size until the shaded area covers what you see sharply.",
+        format(28.0, Weight::Regular, TEXT, 1.3),
+    );
+    let status_bottom = paragraph(
+        kit,
+        instruction_bottom + 8.0,
+        &region_status(lobby),
+        format(24.0, Weight::Regular, TEXT_2, 1.3),
+    );
+    let groups = [("Region", region_rows(lobby))];
+    let (bottom, action) = draw_groups(kit, &groups, status_bottom + 24.0, SIDE, RIGHT);
+    let label = "Reset";
+    let button_width = kit.button_width(label, ButtonKind::Normal, 36.0);
+    let reset = Rect::from_min_size(
+        pos2(RIGHT - button_width, bottom + 24.0),
+        vec2(button_width, 72.0),
+    );
+    let choices = lobby.choices();
+    let chosen = choices.fovea.is_some() || choices.fixed_gaze.is_some();
+    let reset = kit.button(
+        reset,
+        label,
+        ButtonKind::Normal,
+        chosen,
+        Id::unique("reset region"),
+    );
+    if let Some(action) = if reset {
+        Some(Action::ResetRegion)
+    } else {
+        action
+    } {
+        apply(lobby, action);
+    }
+}
+
+/// Draws `text` from `top` across the page, wrapped, and returns its
+/// bottom.
+fn paragraph(kit: &Kit<'_>, top: f32, text: &str, format: TextFormat) -> f32 {
+    let color = format.color;
+    let mut job = LayoutJob::default();
+    job.append(text, 0.0, format);
+    job.wrap.max_width = RIGHT - SIDE - 16.0;
+    let galley = kit.painter().layout_job(job);
+    let bottom = top + galley.size().y;
+    kit.painter().galley(pos2(SIDE + 8.0, top), galley, color);
+    bottom
+}
+
+/// What the calibration can show now, and where the band is.
+fn region_status(lobby: &Lobby) -> String {
+    let tracking = lobby.eye_tracking();
+    if !lobby.is_streaming() {
+        return format!(
+            "{}. Start a stream to see the region. Changes here apply to the next stream.",
+            eye_tracking_text(&tracking)
+        );
+    }
+    if lobby.fovea_limit().is_none() {
+        return "This stream has no foveated encoding. Choose Light, Medium or Strong under \
+                Foveated encoding, then start a new stream to see the region."
+            .to_owned();
+    }
+    match tracking {
+        EyeTracking::On => "Eye tracking: on. In the stream the region follows your eyes. While \
+                            this page is open, it stays at the fixed center set below."
+            .to_owned(),
+        EyeTracking::NeedsNewerPc(pc) => {
+            format!("{pc} needs a newer KestrelVR to follow your eyes or change the region.")
+        }
+        EyeTracking::Unavailable | EyeTracking::Available => {
+            "Eye tracking: not available on this headset. The region stays at the fixed center \
+             set below."
+                .to_owned()
+        }
+    }
+}
+
+fn region_rows(lobby: &Lobby) -> Vec<Row> {
+    let reason = lobby.unsupported_reason(Setting::Fovea);
+    let off = reason.is_some();
+    let fovea = fovea(lobby);
+    let limit = lobby
+        .fovea_limit()
+        .map(|limit| limit.0.clamp(*FOVEA_RANGE.start(), *FOVEA_RANGE.end()));
+    let high = limit.unwrap_or(*FOVEA_RANGE.end());
+    let chosen = lobby.choices().fovea.map(|fovea| fovea.0);
+    let size_sub = match (limit, lobby.foveation_share()) {
+        (Some(limit), share)
+            if limit < *FOVEA_RANGE.end() && (fovea >= limit || chosen > Some(limit)) =>
+        {
+            let name = FOVEATION
+                .iter()
+                .find(|(_, level)| *level == share)
+                .map_or_else(
+                    || format!("{}%", share.0 / 10),
+                    |(name, _)| (*name).to_owned(),
+                );
+            format!(
+                "{name} foveated encoding fits at most {} of the view",
+                region_percent(limit)
+            )
+        }
+        _ => "Of the view\u{2019}s width and height, at full detail".to_owned(),
+    };
+    let gaze = lobby.effective().fixed_gaze.unwrap_or_default();
+    let max = MAX_GAZE_OFFSET;
+    vec![
         Row {
-            name: "10-bit color",
-            next_stream: true,
-            off: ten_bit_reason.is_some(),
-            sub: ten_bit_reason.unwrap_or_default(),
-            control: Control::Switch {
-                on: matches!(codec, Some(Codec::H265TenBit | Codec::Av1TenBit)),
-                toggle: Toggle::TenBit,
+            name: "Size",
+            next_stream: false,
+            off,
+            sub: reason.clone().unwrap_or(size_sub),
+            control: Control::Stepper {
+                value: region_percent(fovea.min(high)),
+                can_step: [fovea > *FOVEA_RANGE.start(), fovea < high],
+                step: Step::Setting(Setting::Fovea),
             },
         },
-        eye_size_row(lobby),
+        Row {
+            name: "Up and down",
+            next_stream: false,
+            off,
+            sub: reason.unwrap_or_else(|| "Where the region sits without eye tracking".to_owned()),
+            control: Control::Stepper {
+                value: angle_text(gaze.up, "up", "down"),
+                can_step: [gaze.up > -max, gaze.up < max],
+                step: Step::FixedGaze(GazeAxis::Up),
+            },
+        },
+        Row {
+            name: "Left and right",
+            next_stream: false,
+            off,
+            sub: String::new(),
+            control: Control::Stepper {
+                value: angle_text(gaze.right, "right", "left"),
+                can_step: [gaze.right > -max, gaze.right < max],
+                step: Step::FixedGaze(GazeAxis::Right),
+            },
+        },
     ]
+}
+
+/// `decidegrees` from straight ahead in whole degrees, toward `positive`
+/// or `negative`.
+fn angle_text(decidegrees: i16, positive: &str, negative: &str) -> String {
+    let degrees = (decidegrees.unsigned_abs() + 5) / 10;
+    match decidegrees.signum() {
+        _ if degrees == 0 => "0\u{b0}".to_owned(),
+        1 => format!("{degrees}\u{b0} {positive}"),
+        _ => format!("{degrees}\u{b0} {negative}"),
+    }
+}
+
+/// The foveation choices: their names and the share each asks for.
+const FOVEATION: [(&str, Thousandths); 4] = [
+    ("Off", Thousandths::ONE),
+    ("Light", Thousandths(Level::Light.thousandths())),
+    ("Medium", Thousandths(Level::Medium.thousandths())),
+    ("Strong", Thousandths(Level::Strong.thousandths())),
+];
+
+/// Foveated encoding: which of [`FOVEATION`] the next stream asks for.
+fn foveation_row(lobby: &Lobby) -> Row {
+    let chosen = lobby.choices().foveation.unwrap_or(DEFAULT_FOVEATION);
+    let reason = lobby.unsupported_reason(Setting::Foveation);
+    Row {
+        name: "Foveated encoding",
+        next_stream: true,
+        off: reason.is_some(),
+        sub: reason.unwrap_or_else(|| "Encodes the edges at lower resolution".to_owned()),
+        control: Control::Segments {
+            options: FOVEATION
+                .iter()
+                .map(|(label, _)| ((*label).to_owned(), true))
+                .collect(),
+            selected: FOVEATION.iter().position(|(_, share)| *share == chosen),
+            small: true,
+            choice: Choice::Foveation,
+        },
+    }
 }
 
 /// The eye size: its pixels per eye, as a share of the base, and the PC's
@@ -543,7 +870,7 @@ fn video_rows(lobby: &Lobby) -> Vec<Row> {
 fn eye_size_row(lobby: &Lobby) -> Row {
     let eye = lobby.eye_size();
     let percent = lobby.eye_percent();
-    let (reset, at_base, of_base) = match lobby.headset().eye_base.source {
+    let (default, at_base, of_base) = match lobby.headset().eye_base.source {
         EyeBaseSource::Panel => (
             "Native",
             "The panel\u{2019}s native size".to_owned(),
@@ -568,13 +895,14 @@ fn eye_size_row(lobby: &Lobby) -> Row {
         next_stream: true,
         sub,
         off: false,
-        control: Control::EyeSize {
+        control: Control::StepperWithDefault {
             value: format!("{} \u{d7} {}", eye.width, eye.height),
             can_step: [
                 percent > *EYE_PERCENTS.start(),
                 percent < *EYE_PERCENTS.end(),
             ],
-            reset,
+            setting: Setting::EyeSize,
+            default,
             can_reset: lobby.choices().view_size.is_some(),
         },
     }
@@ -639,19 +967,19 @@ fn network_rows(lobby: &Lobby) -> Vec<Row> {
         row(
             "Pacing",
             Setting::Pacing,
-            "Share of the frame interval used to send each frame",
+            "Spreads each frame out so Wi-Fi drops fewer packets",
             effective.pacing,
         ),
         row(
             "Minimum error correction",
             Setting::MinParity,
-            "Parity per data shard, sent when there is no loss",
+            "Extra data that repairs lost packets on a clean network",
             effective.min_parity,
         ),
         row(
             "Maximum error correction",
             Setting::MaxParity,
-            "Parity per data shard, sent at high loss",
+            "The most repair data sent when packets go missing",
             effective.max_parity,
         ),
     ]
@@ -686,6 +1014,15 @@ mod tests {
     use crate::display::EyeBase;
 
     fn lobby(dir: &std::path::Path, rates: Vec<u32>, runtime: &str) -> Lobby {
+        lobby_decoding(dir, rates, runtime, CodecSet::H265)
+    }
+
+    fn lobby_decoding(
+        dir: &std::path::Path,
+        rates: Vec<u32>,
+        runtime: &str,
+        codecs: CodecSet,
+    ) -> Lobby {
         let headset = HeadsetInfo {
             eye_base: EyeBase {
                 size: ViewSize {
@@ -696,11 +1033,67 @@ mod tests {
             },
             refresh_rates_millihertz: rates,
             runtime_name: runtime.to_owned(),
-            codecs: CodecSet::H265,
+            codecs,
             passthrough: false,
+            eye_tracking: false,
+            ten_bit_failed: false,
         };
         let keys = ClientKeys::open(dir).unwrap();
         Lobby::new(keys, headset, Settings::default(), Prefs::default())
+    }
+
+    #[test]
+    fn ten_bit_that_failed_is_dimmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lobby = lobby_decoding(
+            dir.path(),
+            Vec::new(),
+            "",
+            CodecSet::H265 | CodecSet::H265_10BIT,
+        );
+        lobby.ten_bit_failed();
+        let row = ten_bit_row(&lobby);
+        assert!(row.off);
+        assert_eq!(
+            row.sub,
+            "10-bit failed on this headset, so it streams 8-bit"
+        );
+        assert_eq!(lobby.headset().codecs, CodecSet::H265);
+    }
+
+    #[test]
+    fn ten_bit_is_on_or_off_and_off_where_the_headset_cannot_play_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let selected = |lobby: &Lobby| {
+            let row = ten_bit_row(lobby);
+            let Control::Segments { selected, .. } = row.control else {
+                panic!("expected a choice");
+            };
+            (row.off, selected)
+        };
+        let eight = lobby(dir.path(), Vec::new(), "");
+        assert_eq!(selected(&eight), (true, Some(1)));
+        assert_eq!(
+            ten_bit_row(&eight).sub,
+            "This headset cannot play 10-bit video"
+        );
+
+        let mut ten = lobby_decoding(
+            dir.path(),
+            Vec::new(),
+            "",
+            CodecSet::H265 | CodecSet::H265_10BIT,
+        );
+        assert_eq!(selected(&ten), (false, Some(0)));
+        assert_eq!(ten.choices().codec, None);
+        apply(&mut ten, Action::Choose(Choice::TenBit, 0));
+        assert_eq!(ten.choices().codec, Some(Codec::H265TenBit));
+        // Choosing H.265 keeps 10-bit, and Off asks for 8-bit.
+        apply(&mut ten, Action::Choose(Choice::Codec, 2));
+        assert_eq!(ten.choices().codec, Some(Codec::H265TenBit));
+        apply(&mut ten, Action::Choose(Choice::TenBit, 1));
+        assert_eq!(ten.choices().codec, Some(Codec::H265));
+        assert_eq!(selected(&ten), (false, Some(1)));
     }
 
     #[test]
@@ -750,18 +1143,19 @@ mod tests {
         let mut panel = lobby(dir.path(), Vec::new(), "SteamVR/OpenXR");
         let row = eye_size_row(&panel);
         assert_eq!(row.sub, "The panel\u{2019}s native size");
-        let Control::EyeSize {
+        let Control::StepperWithDefault {
             value,
             can_step,
-            reset,
+            default,
             can_reset,
+            ..
         } = row.control
         else {
             panic!("expected the eye size stepper");
         };
         assert_eq!(value, "2160 \u{d7} 2160");
         assert_eq!(
-            (can_step, reset, can_reset),
+            (can_step, default, can_reset),
             ([true, true], "Native", false)
         );
 
@@ -769,9 +1163,9 @@ mod tests {
         let row = eye_size_row(&panel);
         assert_eq!(row.sub, "105% of the panel\u{2019}s native size");
         assert!(
-            matches!(&row.control, Control::EyeSize { value, can_reset: true, .. } if value == "2272 \u{d7} 2272")
+            matches!(&row.control, Control::StepperWithDefault { value, can_reset: true, .. } if value == "2272 \u{d7} 2272")
         );
-        apply(&mut panel, Action::ResetEyeSize);
+        apply(&mut panel, Action::UseDefault(Setting::EyeSize));
         assert_eq!(panel.choices().view_size, None);
 
         let mut headset = lobby(dir.path(), Vec::new(), "SteamVR/OpenXR")
@@ -789,11 +1183,43 @@ mod tests {
         assert_eq!(row.sub, "50% of the recommended size");
         assert!(matches!(
             row.control,
-            Control::EyeSize {
+            Control::StepperWithDefault {
                 can_step: [false, true],
-                reset: "Recommended",
+                default: "Recommended",
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn pc_default_returns_the_bitrate_to_the_pcs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lobby = lobby(dir.path(), Vec::new(), "SteamVR/OpenXR");
+        lobby.display_period(8_333_333);
+        let row = bitrate_row(&lobby);
+        assert_eq!(row.sub, "For each eye. The PC\u{2019}s default.");
+        assert!(matches!(
+            &row.control,
+            Control::StepperWithDefault { value, default: "PC Default", can_reset: false, .. }
+                if value == "80 Mbit/s"
+        ));
+
+        apply(
+            &mut lobby,
+            Action::Step(Step::Setting(Setting::Bitrate), -3),
+        );
+        let row = bitrate_row(&lobby);
+        assert_eq!(row.sub, "For each eye. The most in adaptive mode.");
+        assert!(matches!(
+            &row.control,
+            Control::StepperWithDefault { value, can_reset: true, .. } if value == "50 Mbit/s"
+        ));
+
+        apply(&mut lobby, Action::UseDefault(Setting::Bitrate));
+        assert_eq!(lobby.choices().bitrate_bps, None);
+        assert!(matches!(
+            &bitrate_row(&lobby).control,
+            Control::StepperWithDefault { value, can_reset: false, .. } if value == "80 Mbit/s"
         ));
     }
 }

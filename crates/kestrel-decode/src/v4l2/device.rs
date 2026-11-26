@@ -11,6 +11,8 @@ use nix::errno::Errno;
 pub const PIX_FMT_H264: u32 = u32::from_le_bytes(*b"H264");
 /// `V4L2_PIX_FMT_HEVC`.
 pub const PIX_FMT_HEVC: u32 = u32::from_le_bytes(*b"HEVC");
+/// `V4L2_PIX_FMT_AV1`, a stream of OBUs.
+pub const PIX_FMT_AV1: u32 = u32::from_le_bytes(*b"AV01");
 /// `V4L2_PIX_FMT_NV12`, one memory plane with chroma after luma.
 pub const PIX_FMT_NV12: u32 = u32::from_le_bytes(*b"NV12");
 /// `V4L2_PIX_FMT_P010`, the 10-bit counterpart of NV12.
@@ -168,6 +170,10 @@ pub trait Device {
 
     /// `V4L2_CID_MIN_BUFFERS_FOR_CAPTURE`.
     fn min_capture_buffers(&mut self) -> Result<u32, DeviceError>;
+
+    /// Whether `VIDIOC_QUERYMENU` lists `V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10`
+    /// in `V4L2_CID_MPEG_VIDEO_HEVC_PROFILE`, the profiles the decoder takes.
+    fn lists_hevc_main_10(&mut self) -> Result<bool, DeviceError>;
 
     /// `VIDIOC_REQBUFS` on CAPTURE, then `VIDIOC_QUERYBUF` and
     /// `VIDIOC_EXPBUF` for every buffer.

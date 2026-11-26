@@ -1,0 +1,513 @@
+//! The foveation warp between an eye image and the smaller picture it is encoded as.
+//!
+//! The warp is separable: each [`Axis`] keeps a band around its center at the eye image's
+//! resolution and compresses the rest more toward the edges. On each side of the center the
+//! encoded distance from the center `e` follows the eye image distance `d` as
+//!
+//! ```text
+//! e = d / scale                                      for d <= fovea
+//! e = fovea / scale + t / (scale * (1 + falloff * t))  for d > fovea, t = d - fovea
+//! ```
+//!
+//! where `falloff` makes the side end at the same position in both images ([`Side`]). Both
+//! directions and the slope have closed forms, so the server's conversion shader, the headset's
+//! renderer and the CPU paths compute the same warp. Positions are fractions of the image's
+//! width or height from its left or top edge, in both images. protocol.md section 5.3 carries
+//! the parameters with each frame.
+
+/// How far [`Axis::aligned`] moves the center to align the band, as a share of the eye image.
+pub const MAX_ALIGNMENT_SHIFT: f32 = 0.01;
+
+/// One eye's warp.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Foveation {
+    pub x: Axis,
+    pub y: Axis,
+}
+
+impl Foveation {
+    /// No warp: the encoded picture is the eye image, scaled uniformly if it is smaller.
+    pub const IDENTITY: Self = Self {
+        x: Axis::IDENTITY,
+        y: Axis::IDENTITY,
+    };
+
+    /// Whether both axes are valid ([`Axis::is_valid`]).
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.x.is_valid() && self.y.is_valid()
+    }
+
+    /// The encoded position of eye image position `source`.
+    #[must_use]
+    pub fn encoded_of(&self, source: [f32; 2]) -> [f32; 2] {
+        [self.x.encoded_of(source[0]), self.y.encoded_of(source[1])]
+    }
+
+    /// The eye image position of encoded position `encoded`.
+    #[must_use]
+    pub fn source_of(&self, encoded: [f32; 2]) -> [f32; 2] {
+        [self.x.source_of(encoded[0]), self.y.source_of(encoded[1])]
+    }
+
+    /// The warp as the shaders take it.
+    #[must_use]
+    pub fn shader_warp(&self) -> ShaderWarp {
+        let sides = |axis: &Axis| {
+            let [before, after] = axis.sides();
+            [before.fovea, before.falloff, after.fovea, after.falloff]
+        };
+        ShaderWarp {
+            sides: [sides(&self.x), sides(&self.y)],
+            center: [self.x.center, self.y.center],
+            scale: [self.x.scale, self.y.scale],
+        }
+    }
+}
+
+/// One axis of the warp.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Axis {
+    /// The center of the full-resolution band, above 0 and below 1. It is at the same position
+    /// in both images.
+    pub center: f32,
+    /// The encoded picture's length over the eye image's, above 0 and at most 1. At the center
+    /// one eye image pixel maps to one encoded pixel.
+    pub scale: f32,
+    /// How far the full-resolution band reaches on each side of the center, as a share of the
+    /// eye image, 0 to 0.5. A side keeps at most half of its encoded length for the band.
+    pub fovea: f32,
+}
+
+impl Axis {
+    pub const IDENTITY: Self = Self {
+        center: 0.5,
+        scale: 1.0,
+        fovea: 0.0,
+    };
+
+    /// The axis of an eye image `source` pixels long encoded into `encoded` pixels. `center`
+    /// is held within 0.25 and 0.75, then moved to the nearest position where the band's
+    /// pixels map one to one onto encoded pixels, so that the band is not resampled. Sizes
+    /// whose pixel grids meet too rarely to find that position within
+    /// [`MAX_ALIGNMENT_SHIFT`] keep the held center.
+    #[must_use]
+    pub fn aligned(source: u32, encoded: u32, center: f32, fovea: f32) -> Self {
+        // Both images have a pixel edge at multiples of 1 / gcd.
+        #[expect(clippy::cast_precision_loss, reason = "image sizes are far below 2^24")]
+        let grid = gcd(source, encoded).max(1) as f32;
+        #[expect(clippy::cast_precision_loss, reason = "image sizes are far below 2^24")]
+        let scale = encoded.min(source) as f32 / source.max(1) as f32;
+        let center = center.clamp(0.25, 0.75);
+        let snapped = (center * grid).round() / grid;
+        Self {
+            center: if (snapped - center).abs() <= MAX_ALIGNMENT_SHIFT {
+                snapped
+            } else {
+                center
+            },
+            scale,
+            fovea: fovea.clamp(0.0, 0.5),
+        }
+    }
+
+    /// Whether the axis takes an eye image `source` pixels long to a picture `encoded` pixels
+    /// long: its scale is their ratio, or 1 for a uniform scale.
+    #[must_use]
+    pub fn maps(&self, source: u32, encoded: u32) -> bool {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss,
+            reason = "image sizes are far below 2^24 and the scale is at most 1"
+        )]
+        let scaled = (source as f32 * self.scale).round() as u32;
+        self.scale >= 1.0 || scaled == encoded
+    }
+
+    /// Whether every field is finite and within its range.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.center > 0.0
+            && self.center < 1.0
+            && self.scale > 0.0
+            && self.scale <= 1.0
+            && (0.0..=0.5).contains(&self.fovea)
+    }
+
+    /// The side before the center (left or top) and the side after it.
+    #[must_use]
+    pub fn sides(&self) -> [Side; 2] {
+        [
+            Side::new(self.scale, self.fovea, self.center),
+            Side::new(self.scale, self.fovea, 1.0 - self.center),
+        ]
+    }
+
+    /// The encoded position of eye image position `source`, 0 to 1.
+    #[must_use]
+    pub fn encoded_of(&self, source: f32) -> f32 {
+        let (side, sign) = self.side_of(source);
+        self.center + sign * side.encoded_distance(self.scale, (source - self.center).abs())
+    }
+
+    /// The eye image position of encoded position `encoded`, 0 to 1.
+    #[must_use]
+    pub fn source_of(&self, encoded: f32) -> f32 {
+        let (side, sign) = self.side_of(encoded);
+        self.center + sign * side.source_distance(self.scale, (encoded - self.center).abs())
+    }
+
+    /// The eye image length one encoded length covers at encoded position `encoded`: `scale`
+    /// in the band, less toward the edges.
+    #[must_use]
+    pub fn source_span(&self, encoded: f32) -> f32 {
+        let (side, _) = self.side_of(encoded);
+        side.source_span(self.scale, (encoded - self.center).abs())
+    }
+
+    /// For each pixel of an eye image `source_len` pixels long, where its center falls in an
+    /// encoded picture `encoded_len` pixels long, in pixels from the picture's edge: encoded
+    /// pixel `i` covers `i` to `i + 1`.
+    #[must_use]
+    pub fn encoded_positions(&self, source_len: usize, encoded_len: usize) -> Vec<f32> {
+        #[expect(clippy::cast_precision_loss, reason = "image sizes are far below 2^24")]
+        let (source_len_f, encoded_len_f) = (source_len as f32, encoded_len as f32);
+        (0..source_len)
+            .map(|pixel| {
+                #[expect(clippy::cast_precision_loss, reason = "image sizes are far below 2^24")]
+                let source = (pixel as f32 + 0.5) / source_len_f;
+                self.encoded_of(source) * encoded_len_f
+            })
+            .collect()
+    }
+
+    fn side_of(&self, position: f32) -> (Side, f32) {
+        let [before, after] = self.sides();
+        if position < self.center {
+            (before, -1.0)
+        } else {
+            (after, 1.0)
+        }
+    }
+}
+
+/// One side of an axis's center, as both images see it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Side {
+    /// How far the full-resolution band reaches into this side, in eye image lengths.
+    pub fovea: f32,
+    /// How fast the compression grows past the band. It makes the side's edge map to the
+    /// encoded picture's edge.
+    pub falloff: f32,
+}
+
+impl Side {
+    /// The side of an axis with `scale` and `fovea` that is `length` long in both images.
+    fn new(scale: f32, fovea: f32, length: f32) -> Self {
+        if scale >= 1.0 || length <= 0.0 {
+            return Self {
+                fovea: 0.0,
+                falloff: 0.0,
+            };
+        }
+        let fovea = fovea.min(0.5 * scale * length);
+        // Solves fovea / scale + t / (scale * (1 + falloff * t)) = length at t = length - fovea.
+        let falloff = length * (1.0 - scale) / ((scale * length - fovea) * (length - fovea));
+        Self { fovea, falloff }
+    }
+
+    fn encoded_distance(self, scale: f32, source: f32) -> f32 {
+        if source <= self.fovea {
+            return source / scale;
+        }
+        let beyond = source - self.fovea;
+        self.fovea / scale + beyond / (scale * (1.0 + self.falloff * beyond))
+    }
+
+    fn source_distance(self, scale: f32, encoded: f32) -> f32 {
+        let band = self.fovea / scale;
+        if encoded <= band {
+            return encoded * scale;
+        }
+        let beyond = encoded - band;
+        self.fovea + scale * beyond / (1.0 - scale * self.falloff * beyond)
+    }
+
+    fn source_span(self, scale: f32, encoded: f32) -> f32 {
+        let beyond = (encoded - self.fovea / scale).max(0.0);
+        let denominator = 1.0 - scale * self.falloff * beyond;
+        scale / (denominator * denominator)
+    }
+}
+
+/// [`Foveation`] in the layout the conversion and defoveation shaders take: per axis, x then y,
+/// the band and falloff before the center and after it, then the centers and the scales.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShaderWarp {
+    pub sides: [[f32; 4]; 2],
+    pub center: [f32; 2],
+    pub scale: [f32; 2],
+}
+
+impl ShaderWarp {
+    /// Bytes of the std430 layout `vec4 sides[2]; vec2 center; vec2 scale;`.
+    pub const SIZE: usize = 48;
+
+    /// The std430 layout in native byte order, as push constants take it.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut bytes = [0; Self::SIZE];
+        let values = self
+            .sides
+            .iter()
+            .flatten()
+            .chain(&self.center)
+            .chain(&self.scale);
+        for (chunk, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+            chunk.copy_from_slice(&value.to_ne_bytes());
+        }
+        bytes
+    }
+}
+
+/// A strength the headset's lobby and `kestrel config` offer by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Level {
+    Light,
+    Medium,
+    Strong,
+}
+
+impl Level {
+    pub const ALL: [Self; 3] = [Self::Light, Self::Medium, Self::Strong];
+
+    /// The share of each eye's width and height encoded, in thousandths.
+    #[must_use]
+    pub const fn thousandths(self) -> u16 {
+        match self {
+            Self::Light => 800,
+            Self::Medium => 750,
+            Self::Strong => 700,
+        }
+    }
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Medium => "medium",
+            Self::Strong => "strong",
+        }
+    }
+
+    /// The level called `name`.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|level| level.name() == name)
+    }
+}
+
+/// How far the full-resolution band reaches to each side of its center unless the user chooses,
+/// in thousandths of the eye's width and height. results/foveation.md measured 150 against 100.
+pub const DEFAULT_FOVEA: u16 = 150;
+
+/// The reaches a user can choose, in thousandths of the eye's width and height.
+pub const FOVEA_RANGE: std::ops::RangeInclusive<u16> = 100..=250;
+
+/// The furthest the fixed center may look from straight ahead on each axis, in tenths of a
+/// degree.
+pub const MAX_GAZE_OFFSET: i16 = 150;
+
+/// The reach a band keeps whole around the middle of an eye encoded at `share` thousandths of
+/// its width and height: a side keeps at most half of its encoded length for the band
+/// ([`Axis`]).
+#[must_use]
+pub const fn fovea_limit(share: u16) -> u16 {
+    share / 4
+}
+
+/// `fovea` held to [`FOVEA_RANGE`] and to what `share` leaves for it ([`fovea_limit`]).
+#[must_use]
+pub fn fovea_within(fovea: u16, share: u16) -> u16 {
+    fovea
+        .min(fovea_limit(share))
+        .clamp(*FOVEA_RANGE.start(), *FOVEA_RANGE.end())
+}
+
+/// The encoded length of an eye image `source` pixels long at `share` of its length: even, and
+/// at least 2.
+#[must_use]
+pub fn encoded_len(source: u32, share: f32) -> u32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        reason = "image sizes are far below 2^24 and the share is at most 1"
+    )]
+    let half = (source as f32 * share.clamp(0.0, 1.0) / 2.0).round() as u32;
+    (half * 2).clamp(2, source.max(2))
+}
+
+fn gcd(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn axis() -> impl Strategy<Value = Axis> {
+        (0.05f32..0.95, 0.3f32..=1.0, 0.0f32..=0.5).prop_map(|(center, scale, fovea)| Axis {
+            center,
+            scale,
+            fovea,
+        })
+    }
+
+    #[test]
+    fn the_identity_changes_nothing() {
+        for position in [0.0, 0.1, 0.5, 0.77, 1.0] {
+            assert!((Axis::IDENTITY.encoded_of(position) - position).abs() < 1e-6);
+            assert!((Axis::IDENTITY.source_of(position) - position).abs() < 1e-6);
+            assert!((Axis::IDENTITY.source_span(position) - 1.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn the_band_keeps_full_resolution_and_the_edges_are_compressed() {
+        let axis = Axis::aligned(2160, 1404, 0.5, 0.1);
+        assert_eq!(axis.center, 0.5);
+        assert!((axis.scale - 0.65).abs() < 1e-6);
+        // One eye image pixel per encoded pixel in the band.
+        let band_edge = axis.encoded_of(0.6);
+        assert!((axis.source_span(0.5) / axis.scale - 1.0).abs() < 1e-6);
+        assert!((axis.source_span(band_edge - 1e-4) / axis.scale - 1.0).abs() < 1e-6);
+        // At the edge one encoded pixel covers ((L - r) / (sL - r))^2 eye image pixels.
+        let edge = axis.source_span(1.0) / axis.scale;
+        let expected = ((0.5f32 - 0.1) / (0.65 * 0.5 - 0.1)).powi(2);
+        assert!((edge - expected).abs() < 1e-3, "{edge} {expected}");
+    }
+
+    #[test]
+    fn an_aligned_band_maps_pixels_one_to_one() {
+        let axis = Axis::aligned(2160, 1404, 0.43, 0.1);
+        // gcd(2160, 1404) = 108, so the center lies on a multiple of 1/108.
+        assert!(((axis.center * 108.0).round() - axis.center * 108.0).abs() < 1e-4);
+        let positions = axis.encoded_positions(2160, 1404);
+        // The band's pixels sit on encoded pixel centers, one encoded pixel apart.
+        let center = positions.partition_point(|&position| position < axis.center * 1404.0);
+        for pair in positions[center - 150..center + 150].windows(2) {
+            assert!((pair[1] - pair[0] - 1.0).abs() < 2e-3, "{pair:?}");
+            assert!((pair[0].fract() - 0.5).abs() < 2e-3, "{pair:?}");
+        }
+    }
+
+    #[test]
+    fn an_axis_maps_the_sizes_it_was_made_for() {
+        let axis = Axis::aligned(1832, 1466, 0.5, 0.15);
+        assert!(axis.maps(1832, 1466));
+        assert!(!axis.maps(2160, 1466));
+        assert!(!axis.maps(1832, 1728));
+        assert!(Axis::IDENTITY.maps(2160, 1728));
+    }
+
+    #[test]
+    fn sizes_with_a_coarse_shared_grid_keep_the_center() {
+        // gcd(1832, 1466) = 2 puts the nearest aligned position at 1.0.
+        let axis = Axis::aligned(1832, 1466, 0.9, 0.15);
+        assert_eq!(axis.center, 0.75);
+        assert!(axis.is_valid());
+        // gcd(2064, 1444) = 4 puts it at 0.5.
+        assert_eq!(Axis::aligned(2064, 1444, 0.58, 0.15).center, 0.58);
+    }
+
+    #[test]
+    fn a_band_wider_than_a_side_allows_is_narrowed() {
+        let axis = Axis {
+            center: 0.3,
+            scale: 0.5,
+            fovea: 0.2,
+        };
+        let [before, after] = axis.sides();
+        assert!((before.fovea - 0.075).abs() < 1e-6);
+        assert!((after.fovea - 0.175).abs() < 1e-6);
+        assert!((axis.encoded_of(0.0)).abs() < 1e-6);
+        assert!((axis.encoded_of(1.0) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_encoded_length_is_even_and_at_most_the_source() {
+        assert_eq!(encoded_len(2160, 0.65), 1404);
+        assert_eq!(encoded_len(2160, 0.651), 1406);
+        assert_eq!(encoded_len(2160, 1.0), 2160);
+        assert_eq!(encoded_len(2160, 2.0), 2160);
+        assert_eq!(encoded_len(2160, 0.0), 2);
+    }
+
+    #[test]
+    fn the_band_fits_what_the_share_leaves() {
+        assert_eq!(fovea_within(DEFAULT_FOVEA, Level::Light.thousandths()), 150);
+        assert_eq!(fovea_within(250, Level::Light.thousandths()), 200);
+        assert_eq!(fovea_within(250, Level::Strong.thousandths()), 175);
+        assert_eq!(fovea_within(250, 1000), 250);
+        assert_eq!(fovea_within(20, 1000), 100);
+        // The largest band at the limit is not narrowed.
+        let limit = f32::from(fovea_limit(700)) / 1000.0;
+        let axis = Axis {
+            center: 0.5,
+            scale: 0.7,
+            fovea: limit,
+        };
+        assert!(
+            axis.sides()
+                .iter()
+                .all(|side| (side.fovea - limit).abs() < 1e-6)
+        );
+    }
+
+    #[test]
+    fn shader_layout_is_std430() {
+        let warp = ShaderWarp {
+            sides: [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]],
+            center: [9.0, 10.0],
+            scale: [11.0, 12.0],
+        };
+        let bytes = warp.to_bytes();
+        assert_eq!(bytes[16..20], 5.0f32.to_ne_bytes());
+        assert_eq!(bytes[32..36], 9.0f32.to_ne_bytes());
+        assert_eq!(bytes[44..48], 12.0f32.to_ne_bytes());
+    }
+
+    proptest! {
+        #[test]
+        fn the_inverse_undoes_the_warp(axis in axis(), source in 0.0f32..=1.0) {
+            let encoded = axis.encoded_of(source);
+            prop_assert!((0.0..=1.0 + 1e-6).contains(&encoded));
+            prop_assert!((axis.source_of(encoded) - source).abs() < 1e-5);
+        }
+
+        #[test]
+        fn the_warp_is_monotonic_and_keeps_the_edges(axis in axis(), a in 0.0f32..=1.0, b in 0.0f32..=1.0) {
+            let (low, high) = if a <= b { (a, b) } else { (b, a) };
+            prop_assert!(axis.encoded_of(low) <= axis.encoded_of(high) + 1e-6);
+            prop_assert!(axis.encoded_of(0.0).abs() < 1e-5);
+            prop_assert!((axis.encoded_of(1.0) - 1.0).abs() < 1e-5);
+            prop_assert!((axis.encoded_of(axis.center) - axis.center).abs() < 1e-6);
+        }
+
+        #[test]
+        fn the_span_is_the_slope_of_the_inverse(axis in axis(), encoded in 0.01f32..0.99) {
+            let step = 1e-3;
+            let slope = (axis.source_of(encoded + step) - axis.source_of(encoded - step)) / (2.0 * step);
+            let span = axis.source_span(encoded);
+            prop_assert!((slope - span).abs() < 2e-2 * span.max(1.0), "{slope} {span}");
+            prop_assert!(span >= axis.scale * (1.0 - 1e-5));
+        }
+    }
+}

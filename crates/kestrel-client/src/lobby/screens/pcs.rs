@@ -21,7 +21,8 @@ pub(super) fn pcs(kit: &mut Kit<'_>, lobby: &mut Lobby, state: &mut ScreenState)
     let searching_sub = lobby.search_error().map_or_else(
         || {
             empty.then_some(
-                "Turn on Advertise on the Network in the PC\u{2019}s KestrelVR settings.",
+                "Turn on Advertise on the Network in the PC\u{2019}s KestrelVR settings, or add the PC by its \
+                 address.",
             )
         },
         Some,
@@ -35,14 +36,7 @@ pub(super) fn pcs(kit: &mut Kit<'_>, lobby: &mut Lobby, state: &mut ScreenState)
     #[expect(clippy::cast_precision_loss, reason = "a few rows")]
     let list_height = heights.iter().sum::<f32>() + 2.0 * (heights.len() - 1) as f32;
 
-    // An empty list sits in the middle of the panel.
-    let head_top = if empty {
-        let block = 72.0 + 16.0 + list_height;
-        let (top, bottom) = (HEADER + 36.0, PANEL.y - 96.0);
-        top + (bottom - top - block) / 2.0
-    } else {
-        HEADER + 36.0
-    };
+    let head_top = HEADER + 36.0;
     let mut action = None;
     let add = if empty {
         ButtonKind::Primary
@@ -68,8 +62,14 @@ pub(super) fn pcs(kit: &mut Kit<'_>, lobby: &mut Lobby, state: &mut ScreenState)
             .color(GROUP_TITLE),
     );
 
-    let list_top = add_rect.bottom() + 16.0;
-    let view = Rect::from_x_y_ranges(0.0..=PANEL.x, list_top..=PANEL.y - 40.0);
+    let below_header = add_rect.bottom() + 16.0;
+    let view = Rect::from_x_y_ranges(0.0..=PANEL.x, below_header..=PANEL.y - 40.0);
+    // The searching row of an empty list sits in the middle of the space below the header.
+    let list_top = if empty {
+        below_header + (PANEL.y - 96.0 - below_header - list_height) / 2.0
+    } else {
+        below_header
+    };
     let max_scroll = (list_height - view.height()).max(0.0);
     state.scroll = state.scroll.clamp(0.0, max_scroll);
     let offset = state.scroll;
@@ -173,7 +173,7 @@ fn incompatible_note(pc: &Pc) -> String {
         pc.name.clone()
     };
     format!(
-        "Protocol {}.{}. Update KestrelVR on {side}.",
+        "Needs a newer KestrelVR on {side} (protocol {}.{})",
         version.major, version.minor
     )
 }

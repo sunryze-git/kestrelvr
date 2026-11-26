@@ -16,7 +16,10 @@ use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-use kestrel_proto::control::{BitrateMode, Codec, ProtocolVersion, Settings, Thousandths};
+use kestrel_foveation::Level;
+use kestrel_proto::control::{
+    BitrateMode, Codec, GazeOffset, ProtocolVersion, Settings, Thousandths,
+};
 use kestrel_proto::{PROTOCOL_MAJOR, ViewSize};
 use kestrel_transport::ClientConfig;
 use serde::{Deserialize, Serialize};
@@ -37,10 +40,15 @@ pub enum Setting {
     Pacing,
     MinParity,
     MaxParity,
+    Foveation,
+    /// How far the foveation band reaches to each side of its center.
+    Fovea,
+    /// Where the band looks without eye tracking.
+    FixedGaze,
 }
 
 impl Setting {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 12] = [
         Self::Codec,
         Self::EyeSize,
         Self::RefreshRate,
@@ -50,6 +58,9 @@ impl Setting {
         Self::Pacing,
         Self::MinParity,
         Self::MaxParity,
+        Self::Foveation,
+        Self::Fovea,
+        Self::FixedGaze,
     ];
 
     /// The protocol minor version that added it.
@@ -60,6 +71,8 @@ impl Setting {
                 0
             }
             Self::MinBitrate | Self::Pacing | Self::MinParity | Self::MaxParity => 4,
+            Self::Foveation => 6,
+            Self::Fovea | Self::FixedGaze => 7,
         }
     }
 
@@ -72,11 +85,14 @@ impl Setting {
     }
 
     /// Whether a server applies a change from the next frame. The codec,
-    /// eye size and refresh rate decide the encoder's setup and what apps
-    /// render, so a server may keep them until its session ends.
+    /// eye size, refresh rate and foveation decide the encoder's setup and
+    /// what apps render, so a server may keep them until its session ends.
     #[must_use]
     pub fn applies_during_stream(self) -> bool {
-        !matches!(self, Self::Codec | Self::EyeSize | Self::RefreshRate)
+        !matches!(
+            self,
+            Self::Codec | Self::EyeSize | Self::RefreshRate | Self::Foveation
+        )
     }
 }
 
@@ -90,9 +106,25 @@ pub fn offered_by(server: ProtocolVersion) -> Vec<Setting> {
         .collect()
 }
 
+/// The foveation a headset asks for unless the user chose another.
+pub const DEFAULT_FOVEATION: Thousandths = Thousandths(Level::Medium.thousandths());
+
+/// `choices` with the headset's defaults for what the user left open:
+/// 10-bit H.265 and [`DEFAULT_FOVEATION`]. The PC streams 8-bit where
+/// either side has no 10-bit codec.
+#[must_use]
+pub fn headset_defaults(choices: Settings) -> Settings {
+    Settings {
+        codec: choices.codec.or(Some(Codec::H265TenBit)),
+        foveation: choices.foveation.or(Some(DEFAULT_FOVEATION)),
+        ..choices
+    }
+}
+
 /// Makes a connection ask for `choices`: the eye size goes into `Hello`, so
 /// the PC can start its session at that size, and the rest is asked for at
-/// the start of each new session. The microphone is the PC's to turn on,
+/// the start of each new session. `Hello` also carries the foveation from
+/// the request. The microphone is the PC's to turn on,
 /// and the refresh rate is the headset's own, so both are left out.
 pub fn configure(config: &mut ClientConfig, choices: &Settings) {
     if let Some(view_size) = choices.view_size {
@@ -187,6 +219,19 @@ struct SettingsFile {
     min_parity_thousandths: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_parity_thousandths: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    foveation_thousandths: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fovea_thousandths: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fixed_gaze_decidegrees: Option<Angles>,
+}
+
+/// Right and up from straight ahead, in tenths of a degree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Angles {
+    right: i16,
+    up: i16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,6 +283,12 @@ impl From<Settings> for SettingsFile {
             pacing_thousandths: settings.pacing.map(|share| share.0),
             min_parity_thousandths: settings.min_parity.map(|share| share.0),
             max_parity_thousandths: settings.max_parity.map(|share| share.0),
+            foveation_thousandths: settings.foveation.map(|share| share.0),
+            fovea_thousandths: settings.fovea.map(|share| share.0),
+            fixed_gaze_decidegrees: settings.fixed_gaze.map(|gaze| Angles {
+                right: gaze.right,
+                up: gaze.up,
+            }),
         }
     }
 }
@@ -267,6 +318,13 @@ impl From<SettingsFile> for Settings {
             pacing: file.pacing_thousandths.map(Thousandths),
             min_parity: file.min_parity_thousandths.map(Thousandths),
             max_parity: file.max_parity_thousandths.map(Thousandths),
+            foveation: file.foveation_thousandths.map(Thousandths),
+            fovea: file.fovea_thousandths.map(Thousandths),
+            fixed_gaze: file.fixed_gaze_decidegrees.map(|gaze| GazeOffset {
+                right: gaze.right,
+                up: gaze.up,
+            }),
+            alpha: None,
         }
     }
 }
@@ -295,7 +353,19 @@ mod tests {
             pacing: Some(Thousandths(300)),
             min_parity: Some(Thousandths(50)),
             max_parity: Some(Thousandths(250)),
+            foveation: Some(Thousandths(700)),
+            fovea: Some(Thousandths(180)),
+            fixed_gaze: Some(GazeOffset { right: 0, up: -50 }),
+            alpha: None,
         }
+    }
+
+    #[test]
+    fn a_headset_asks_for_ten_bit_and_medium_foveation_unless_chosen() {
+        let open = headset_defaults(Settings::default());
+        assert_eq!(open.codec, Some(Codec::H265TenBit));
+        assert_eq!(open.foveation, Some(Thousandths(750)));
+        assert_eq!(headset_defaults(choices()), choices());
     }
 
     #[test]
@@ -337,6 +407,9 @@ mod tests {
                 "pacing-thousandths": 300,
                 "min-parity-thousandths": 50,
                 "max-parity-thousandths": 250,
+                "foveation-thousandths": 700,
+                "fovea-thousandths": 180,
+                "fixed-gaze-decidegrees": {"right": 0, "up": -50},
             })
         );
     }
@@ -372,7 +445,9 @@ mod tests {
                 Setting::BitrateMode
             ]
         );
-        assert_eq!(offered_by(version(4)), Setting::ALL);
+        assert_eq!(offered_by(version(5)).len(), Setting::ALL.len() - 3);
+        assert_eq!(offered_by(version(6)).len(), Setting::ALL.len() - 2);
+        assert_eq!(offered_by(version(7)), Setting::ALL);
         assert_eq!(offered_by(ProtocolVersion { major: 2, minor: 4 }), []);
     }
 

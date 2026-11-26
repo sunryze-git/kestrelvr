@@ -1,30 +1,125 @@
-// Converts an RGB eye image to NV12, BT.709 full range, into the planes of the encoder's input
-// picture. Rebuild rgb_to_nv12.spv after editing; the command is in src/convert.rs.
+// Converts an RGB eye image to NV12, or to P010 with TEN_BIT defined, BT.709 full range, into
+// the planes of the encoder's input picture, resampling it through the foveation warp when the
+// picture is smaller. Below the picture it writes the alpha band of protocol.md section 5.3. Rebuild rgb_to_nv12.spv and rgb_to_p010.spv after editing; the commands
+// are in src/convert.rs.
 
 #version 460
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform sampler2D source;
+#ifdef TEN_BIT
+layout(set = 0, binding = 1, r16) uniform writeonly restrict image2D luma;
+layout(set = 0, binding = 2, rg16) uniform writeonly restrict image2D chroma;
+// P010 keeps a 10-bit code in the top bits of each 16-bit sample.
+const float CODE_MAX = 1023.0;
+const float CODE_TO_SAMPLE = 64.0 / 65535.0;
+#else
 layout(set = 0, binding = 1, r8) uniform writeonly restrict image2D luma;
 layout(set = 0, binding = 2, rg8) uniform writeonly restrict image2D chroma;
+const float CODE_MAX = 255.0;
+const float CODE_TO_SAMPLE = 1.0 / 255.0;
+#endif
 
 layout(push_constant) uniform PushConstants {
-    // Last valid source texel. The coded picture can be larger than the source, and the padding
-    // repeats the edge so the encoder does not spend bits on a hard border.
+    // kestrel-foveation's ShaderWarp: for x and y, the band and falloff before the center and
+    // after it, then the centers and scales.
+    vec4 sides[2];
+    vec2 center;
+    vec2 scale;
+    vec2 source_size;
+    // Last texel of the picture. The coded picture can be larger, and the padding repeats the
+    // edge so the encoder does not spend bits on a hard border.
+    ivec2 picture_max;
+    // Last valid source texel.
     ivec2 source_max;
     // Nonzero when sampling decodes sRGB to linear, which has to be undone: video carries the
     // gamma-encoded values.
     uint srgb_source;
+    // Nonzero to resample through the warp. Zero reads the source texel for texel.
+    uint resample;
+    // The alpha band's top row, rows per strip, strip width and scale. The top is past every
+    // row without a band.
+    ivec4 alpha_band;
+    // Nonzero to write the source's alpha into the band. Zero writes an opaque band.
+    uint alpha_source;
 } pc;
 
 const vec3 BT709_LUMA = vec3(0.2126, 0.7152, 0.0722);
+
+// The most samples per axis that average one picture texel's footprint.
+const int MAX_TAPS = 8;
+
+// The stored UNORM value of full range code `value * CODE_MAX + offset` (ITU-T H.273), rounded.
+vec2 quantize(vec2 value, float offset) {
+    return clamp(round(value * CODE_MAX + offset), 0.0, CODE_MAX) * CODE_TO_SAMPLE;
+}
 
 vec3 linear_to_srgb(vec3 linear) {
     return mix(
         12.92 * linear,
         1.055 * pow(linear, vec3(1.0 / 2.4)) - 0.055,
         greaterThanEqual(linear, vec3(0.0031308)));
+}
+
+// kestrel-foveation's Axis::source_of and Axis::source_span on one axis: the source position of
+// encoded position `encoded` and the source length one encoded length covers there.
+vec2 unwarp(float encoded, float center, float scale, vec4 sides) {
+    bool after = encoded >= center;
+    vec2 side = after ? sides.zw : sides.xy;
+    float distance = abs(encoded - center);
+    float band = side.x / scale;
+    float beyond = max(distance - band, 0.0);
+    float denominator = 1.0 - scale * side.y * beyond;
+    float source_distance = distance <= band ? distance * scale : side.x + scale * beyond / denominator;
+    return vec2(center + (after ? source_distance : -source_distance), scale / (denominator * denominator));
+}
+
+// The average of the source over a square of `size` picture texels centered at `encoded`, a
+// position in picture texels, under the warp.
+vec4 picture_area(vec2 encoded, float size) {
+    vec2 picture_size = vec2(pc.picture_max + 1);
+    encoded /= picture_size;
+    vec2 x = unwarp(encoded.x, pc.center.x, pc.scale.x, pc.sides[0]);
+    vec2 y = unwarp(encoded.y, pc.center.y, pc.scale.y, pc.sides[1]);
+    vec2 position = vec2(x.x, y.x) * pc.source_size;
+    vec2 footprint = vec2(x.y, y.y) * pc.source_size * size / picture_size;
+    ivec2 taps = clamp(ivec2(ceil(footprint - 1e-3)), ivec2(1), ivec2(MAX_TAPS));
+    vec2 step = footprint / vec2(taps);
+    vec2 first = position - 0.5 * footprint + 0.5 * step;
+    vec4 sum = vec4(0.0);
+    for (int ty = 0; ty < taps.y; ++ty) {
+        for (int tx = 0; tx < taps.x; ++tx) {
+            sum += texture(source, (first + vec2(tx, ty) * step) / pc.source_size);
+        }
+    }
+    return sum / float(taps.x * taps.y);
+}
+
+// The picture texel at `luma_pos`: the source texel itself, or the average of the source over
+// the texel's footprint under the warp.
+vec3 picture_texel(ivec2 luma_pos) {
+    if (pc.resample == 0) {
+        return texelFetch(source, min(luma_pos, pc.source_max), 0).rgb;
+    }
+    return picture_area(vec2(min(luma_pos, pc.picture_max)) + 0.5, 1.0).rgb;
+}
+
+// The alpha band texel at `luma_pos`, a row at most two above the band's top: the mean alpha
+// of the picture block its alpha texel covers. The two rows above the band repeat its first.
+float band_texel(ivec2 luma_pos) {
+    if (pc.alpha_source == 0) {
+        return 1.0;
+    }
+    int rows = pc.alpha_band.y;
+    int strip_width = pc.alpha_band.z;
+    int scale = pc.alpha_band.w;
+    int strip = min(luma_pos.x / strip_width, scale - 1);
+    ivec2 texel = ivec2(
+        min(luma_pos.x - strip * strip_width, strip_width - 1),
+        strip * rows + clamp(luma_pos.y - pc.alpha_band.x, 0, rows - 1));
+    vec2 block_center = min((vec2(texel) + 0.5) * float(scale), vec2(pc.picture_max + 1));
+    return picture_area(block_center, float(scale)).a;
 }
 
 // One invocation per 2x2 luma block, which shares one chroma sample.
@@ -34,19 +129,29 @@ void main() {
         return;
     }
 
+    if (2 * chroma_pos.y + 2 >= pc.alpha_band.x) {
+        for (int dy = 0; dy < 2; ++dy) {
+            for (int dx = 0; dx < 2; ++dx) {
+                ivec2 luma_pos = 2 * chroma_pos + ivec2(dx, dy);
+                imageStore(luma, luma_pos, vec4(quantize(vec2(band_texel(luma_pos)), 0.0).x));
+            }
+        }
+        imageStore(chroma, chroma_pos, vec4(quantize(vec2(0.0), (CODE_MAX + 1.0) / 2.0), 0.0, 0.0));
+        return;
+    }
+
     vec2 chroma_sum = vec2(0.0);
     for (int dy = 0; dy < 2; ++dy) {
         for (int dx = 0; dx < 2; ++dx) {
             ivec2 luma_pos = 2 * chroma_pos + ivec2(dx, dy);
-            vec3 rgb = texelFetch(source, min(luma_pos, pc.source_max), 0).rgb;
+            vec3 rgb = picture_texel(luma_pos);
             if (pc.srgb_source != 0) {
                 rgb = linear_to_srgb(rgb);
             }
             float y = dot(rgb, BT709_LUMA);
-            imageStore(luma, luma_pos, vec4(y));
+            imageStore(luma, luma_pos, vec4(quantize(vec2(y), 0.0).x));
             chroma_sum += vec2((rgb.b - y) / 1.8556, (rgb.r - y) / 1.5748);
         }
     }
-    // Full range chroma is 255 * Pb + 128 (ITU-T H.273), stored as a UNORM fraction of 255.
-    imageStore(chroma, chroma_pos, vec4(chroma_sum / 4.0 + 128.0 / 255.0, 0.0, 0.0));
+    imageStore(chroma, chroma_pos, vec4(quantize(chroma_sum / 4.0, (CODE_MAX + 1.0) / 2.0), 0.0, 0.0));
 }

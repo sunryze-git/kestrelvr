@@ -171,15 +171,40 @@ pub fn stream_settings(values: &HashMap<String, String>) -> Vec<(&'static str, S
         };
         rows.push(("Parity", format!("{range}% of data shards")));
     }
+    if let Some(share) = number(stream_settings::FOVEATION) {
+        rows.push(("Foveation", foveation(share, values)));
+    }
     rows
+}
+
+/// The foveation row for a stream that encodes `share` of each eye: off, or
+/// where the full-detail band looks and how wide it is.
+fn foveation(share: f64, values: &HashMap<String, String>) -> String {
+    if share >= 1.0 {
+        return "Off".to_owned();
+    }
+    let center = match values
+        .get(stream_settings::FOVEATION_CENTER)
+        .map(String::as_str)
+    {
+        Some(stream_settings::EYE_TRACKED) => "Follows the eyes",
+        _ => "Fixed center",
+    };
+    let band = values
+        .get(stream_settings::FOVEA)
+        .and_then(|fovea| fovea.parse::<f64>().ok())
+        .map_or_else(String::new, |fovea| {
+            format!(", full detail over {}% of the view", percent(2.0 * fovea))
+        });
+    format!("{center}, {}% of each eye encoded{band}", percent(share))
 }
 
 fn codec_name(codec: &str) -> &str {
     match codec {
-        "h264" => "H.264",
-        "h265" => "H.265",
+        "h264" => "H.264 8-bit",
+        "h265" => "H.265 8-bit",
         "h265-10bit" => "H.265 10-bit",
-        "av1" => "AV1",
+        "av1" => "AV1 8-bit",
         "av1-10bit" => "AV1 10-bit",
         other => other,
     }
@@ -358,22 +383,30 @@ mod tests {
             ("codec", "h265"),
             ("eye-size", "2160x2160"),
             ("refresh-rate", "90"),
-            ("bitrate", "50"),
+            ("bitrate", "60"),
             ("bitrate-mode", "adaptive"),
             ("min-bitrate", "10"),
             ("pacing", "0.125"),
             ("min-parity", "0.1"),
             ("max-parity", "0.3"),
+            ("foveation", "0.7"),
+            ("fovea", "0.15"),
+            ("foveation-center", "eye-tracked"),
         ]);
         assert_eq!(
             stream_settings(&adaptive),
             [
-                ("Codec", "H.265".to_owned()),
+                ("Codec", "H.265 8-bit".to_owned()),
                 ("Eye size", "2160 × 2160 pixels".to_owned()),
                 ("Refresh rate", "90 Hz".to_owned()),
-                ("Bitrate", "Adaptive, 10 to 50 Mbit/s per eye".to_owned()),
+                ("Bitrate", "Adaptive, 10 to 60 Mbit/s per eye".to_owned()),
                 ("Pacing", "Over 12.5% of the frame interval".to_owned()),
                 ("Parity", "10 to 30% of data shards".to_owned()),
+                (
+                    "Foveation",
+                    "Follows the eyes, 70% of each eye encoded, full detail over 30% of the view"
+                        .to_owned()
+                ),
             ]
         );
         let fixed = values(&[
@@ -382,6 +415,7 @@ mod tests {
             ("pacing", "0"),
             ("min-parity", "0.1"),
             ("max-parity", "0.1"),
+            ("foveation", "1"),
         ]);
         assert_eq!(
             stream_settings(&fixed),
@@ -389,7 +423,21 @@ mod tests {
                 ("Bitrate", "Fixed at 30 Mbit/s per eye".to_owned()),
                 ("Pacing", "Off, each frame is sent at once".to_owned()),
                 ("Parity", "10% of data shards".to_owned()),
+                ("Foveation", "Off".to_owned()),
             ]
+        );
+        let fixed_center = values(&[
+            ("foveation", "0.8"),
+            ("fovea", "0.2"),
+            ("foveation-center", "fixed"),
+        ]);
+        assert_eq!(
+            stream_settings(&fixed_center),
+            [(
+                "Foveation",
+                "Fixed center, 80% of each eye encoded, full detail over 40% of the view"
+                    .to_owned()
+            )]
         );
         assert_eq!(stream_settings(&HashMap::new()), Vec::new());
     }

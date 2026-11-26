@@ -1,11 +1,19 @@
 use kestrel_decode::DecodedFrame;
 use kestrel_proto::Fov;
+use kestrel_proto::control::AlphaFormat;
 use kestrel_proto::feedback::FrameTimes;
 use kestrel_proto::frame::FrameMetadata;
 use kestrel_transport::Eye;
 
 /// A failure the sink reports, such as a lost window or OpenXR session.
 pub type SinkError = Box<dyn std::error::Error + Send + Sync>;
+
+/// The sink's failure to draw a decoded picture, such as a dmabuf it cannot
+/// import. A sink returns it as its [`SinkError`], so that the client can
+/// stop using 10-bit video when a 10-bit picture fails.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct PictureError(pub String);
 
 /// When the frame being composed will be shown, as `xrWaitFrame` reports
 /// it.
@@ -51,6 +59,10 @@ pub struct EyeView<'a> {
     /// A sink that keeps its own copy of the image only needs to update it
     /// when this is set.
     pub is_new: bool,
+    /// The alpha band below the picture's colour, from the session's
+    /// `Settings`. Frames with `FrameFlags::ALPHA_BLEND` hold their alpha
+    /// there.
+    pub alpha: Option<AlphaFormat>,
 }
 
 /// Where decoded eye images are shown: an OpenXR swapchain on a headset, a

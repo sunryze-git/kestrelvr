@@ -1,16 +1,11 @@
-use crate::Codec;
+/// Whether an H.264 access unit holds an IDR slice (NAL type 5).
+pub fn contains_h264_idr(data: &[u8]) -> bool {
+    nal_headers(data).any(|header| header & 0x1f == 5)
+}
 
-/// Reports whether an Annex B access unit holds a picture the decoder can
-/// start from.
-///
-/// For H.264 that is an IDR slice (NAL type 5). For H.265 it is any IRAP
-/// picture (NAL types 16 to 21: BLA, IDR and CRA).
-#[must_use]
-pub fn contains_keyframe(codec: Codec, data: &[u8]) -> bool {
-    nal_headers(data).any(|header| match codec {
-        Codec::H264 => header & 0x1f == 5,
-        Codec::H265 => (16..=21).contains(&((header >> 1) & 0x3f)),
-    })
+/// Whether an H.265 access unit holds an IRAP picture (NAL types 16 to 21).
+pub fn contains_h265_irap(data: &[u8]) -> bool {
+    nal_headers(data).any(|header| (16..=21).contains(&((header >> 1) & 0x3f)))
 }
 
 /// First header byte of every NAL unit, found by its `00 00 01` start code.
@@ -22,7 +17,7 @@ fn nal_headers(data: &[u8]) -> impl Iterator<Item = u8> + '_ {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::{Codec, contains_keyframe};
 
     #[test]
     fn h264_idr_slice_is_a_keyframe() {

@@ -143,6 +143,16 @@ pub mod stream_settings {
     pub const MIN_PARITY: &str = "min-parity";
     /// Most parity shards per data shard, 0 to 1.
     pub const MAX_PARITY: &str = "max-parity";
+    /// Share of each eye's width and height encoded through the foveation
+    /// warp, 0 to 1; 1 is off.
+    pub const FOVEATION: &str = "foveation";
+    /// How far the warp's full-resolution band reaches to each side of its
+    /// center, as a share of the eye's width and height.
+    pub const FOVEA: &str = "fovea";
+    /// [`EYE_TRACKED`] or [`FIXED`]: whether the band follows the
+    /// headset's gaze now or holds the fixed gaze the headset chose.
+    pub const FOVEATION_CENTER: &str = "foveation-center";
+    pub const EYE_TRACKED: &str = "eye-tracked";
 
     pub const ADAPTIVE: &str = "adaptive";
     pub const FIXED: &str = "fixed";

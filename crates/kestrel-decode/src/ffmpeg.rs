@@ -1,11 +1,13 @@
 //! Desktop decoder backed by libavcodec.
 //!
-//! Decodes in software and hands out NV12 planes in system memory. It is the
-//! development and CI backend; headsets use their own hardware decoders.
+//! Decodes in software and hands out NV12 planes in system memory, or P010
+//! planes for a 10-bit stream. It is the development and CI backend; headsets
+//! use their own hardware decoders.
 
 use std::collections::VecDeque;
 use std::time::Instant;
 
+use ffmpeg::codec::profile::{HEVC, Profile};
 use ffmpeg::codec::{Flags, Id, threading};
 use ffmpeg::format::Pixel;
 use ffmpeg::util::error::EAGAIN;
@@ -14,7 +16,7 @@ use ffmpeg::{Packet, codec};
 use ffmpeg_next as ffmpeg;
 
 use crate::{
-    AccessUnit, Codec, DecodeError, DecodedFrame, Decoder, FrameStorage, Nv12Planes,
+    AccessUnit, Codec, DecodeError, DecodedFrame, Decoder, FrameStorage, Nv12Planes, P010Planes,
     contains_keyframe,
 };
 
@@ -36,6 +38,7 @@ pub struct FfmpegDecoder {
     awaiting_keyframe: bool,
     scratch: VideoFrame,
     spare_planes: Vec<Nv12Planes>,
+    spare_p010_planes: Vec<P010Planes>,
 }
 
 /// Why [`FfmpegDecoder::drain`] stopped.
@@ -58,11 +61,17 @@ impl FfmpegDecoder {
     ///
     /// # Errors
     ///
-    /// Returns [`DecodeError::Backend`] if libavcodec lacks the decoder.
+    /// Returns [`DecodeError::Backend`] if libavcodec lacks the decoder, and
+    /// for AV1, which this backend does not decode.
     pub fn new(codec: Codec) -> Result<Self, DecodeError> {
         let id = match codec {
             Codec::H264 => Id::H264,
-            Codec::H265 => Id::HEVC,
+            Codec::H265 | Codec::H265Main10 => Id::HEVC,
+            Codec::Av1 | Codec::Av1TenBit => {
+                return Err(DecodeError::Backend(
+                    "the libavcodec backend does not decode AV1".to_owned(),
+                ));
+            }
         };
         let decoder = codec::decoder::find(id)
             .ok_or_else(|| DecodeError::Backend(format!("libavcodec has no {codec:?} decoder")))?;
@@ -87,7 +96,19 @@ impl FfmpegDecoder {
             awaiting_keyframe: true,
             scratch: VideoFrame::empty(),
             spare_planes: Vec::new(),
+            spare_p010_planes: Vec::new(),
         })
+    }
+
+    /// Whether libavcodec's H.265 decoder takes the Main 10 profile, which
+    /// it returns as P010 planes.
+    #[must_use]
+    pub fn decodes_main_10() -> bool {
+        codec::decoder::find(Id::HEVC)
+            .and_then(|decoder| decoder.profiles())
+            .is_some_and(|mut profiles| {
+                profiles.any(|profile| profile == Profile::HEVC(HEVC::Main10))
+            })
     }
 
     fn drain(&mut self, output: &mut Vec<DecodedFrame>) -> Result<(), DrainError> {
@@ -119,8 +140,15 @@ impl FfmpegDecoder {
                     "libavcodec returned a frame with unknown sequence {sequence}"
                 ))));
             };
-            let mut planes = self.spare_planes.pop().unwrap_or_default();
-            fill_nv12(&self.scratch, &mut planes).map_err(DrainError::Backend)?;
+            let storage = if is_ten_bit(self.scratch.format()) {
+                let mut planes = self.spare_p010_planes.pop().unwrap_or_default();
+                fill_p010(&self.scratch, &mut planes).map_err(DrainError::Backend)?;
+                FrameStorage::CpuP010(planes)
+            } else {
+                let mut planes = self.spare_planes.pop().unwrap_or_default();
+                fill_nv12(&self.scratch, &mut planes).map_err(DrainError::Backend)?;
+                FrameStorage::Cpu(planes)
+            };
             output.push(DecodedFrame {
                 frame_id: pending.frame_id,
                 timestamp_us: pending.timestamp_us,
@@ -128,7 +156,7 @@ impl FfmpegDecoder {
                 height: self.scratch.height(),
                 decode_start: pending.started,
                 decode_end: Instant::now(),
-                storage: FrameStorage::Cpu(planes),
+                storage,
             });
         }
     }
@@ -202,10 +230,14 @@ impl Decoder for FfmpegDecoder {
     }
 
     fn recycle(&mut self, frame: DecodedFrame) {
-        if let FrameStorage::Cpu(planes) = frame.storage
-            && self.spare_planes.len() < MAX_SPARE_PLANES
-        {
-            self.spare_planes.push(planes);
+        match frame.storage {
+            FrameStorage::Cpu(planes) if self.spare_planes.len() < MAX_SPARE_PLANES => {
+                self.spare_planes.push(planes);
+            }
+            FrameStorage::CpuP010(planes) if self.spare_p010_planes.len() < MAX_SPARE_PLANES => {
+                self.spare_p010_planes.push(planes);
+            }
+            _ => {}
         }
     }
 }
@@ -255,8 +287,76 @@ fn fill_nv12(frame: &VideoFrame, planes: &mut Nv12Planes) -> Result<(), DecodeEr
             }
             Ok(())
         }
-        other => Err(DecodeError::Backend(format!(
-            "unsupported pixel format {other:?}; only 8-bit 4:2:0 is handled"
-        ))),
+        other => Err(unsupported(other)),
+    }
+}
+
+fn is_ten_bit(format: Pixel) -> bool {
+    matches!(format, Pixel::YUV420P10LE | Pixel::P010LE)
+}
+
+fn unsupported(format: Pixel) -> DecodeError {
+    DecodeError::Backend(format!(
+        "unsupported pixel format {format:?}; only 8-bit and 10-bit 4:2:0 are handled"
+    ))
+}
+
+/// Copies a decoded 10-bit 4:2:0 frame into `planes` as P010, reusing their
+/// buffers: planar samples move to the top 10 bits and chroma is
+/// interleaved.
+fn fill_p010(frame: &VideoFrame, planes: &mut P010Planes) -> Result<(), DecodeError> {
+    let (width, height) = (frame.width() as usize, frame.height() as usize);
+    let chroma_height = height.div_ceil(2);
+    match frame.format() {
+        Pixel::P010LE => {
+            planes.y_stride = frame.stride(0);
+            planes.uv_stride = frame.stride(1);
+            planes.y.clear();
+            planes
+                .y
+                .extend_from_slice(&frame.data(0)[..planes.y_stride * height]);
+            planes.uv.clear();
+            planes
+                .uv
+                .extend_from_slice(&frame.data(1)[..planes.uv_stride * chroma_height]);
+            Ok(())
+        }
+        Pixel::YUV420P10LE => {
+            let to_p010 = |sample: &[u8; 2]| (u16::from_le_bytes(*sample) << 6).to_le_bytes();
+            planes.y_stride = width * 2;
+            planes.y.clear();
+            planes.y.resize(planes.y_stride * height, 0);
+            for (row, y_row) in planes.y.chunks_exact_mut(planes.y_stride).enumerate() {
+                let source = &frame.data(0)[row * frame.stride(0)..][..width * 2];
+                for (out, sample) in y_row
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(source.as_chunks::<2>().0)
+                {
+                    *out = to_p010(sample);
+                }
+            }
+            let chroma_width = frame.plane_width(1) as usize;
+            planes.uv_stride = chroma_width * 4;
+            planes.uv.clear();
+            planes.uv.resize(planes.uv_stride * chroma_height, 0);
+            for (row, uv_row) in planes.uv.chunks_exact_mut(planes.uv_stride).enumerate() {
+                let cb = &frame.data(1)[row * frame.stride(1)..][..chroma_width * 2];
+                let cr = &frame.data(2)[row * frame.stride(2)..][..chroma_width * 2];
+                for ((pair, cb), cr) in uv_row
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(cb.as_chunks::<2>().0)
+                    .zip(cr.as_chunks::<2>().0)
+                {
+                    let [cb, cr] = [to_p010(cb), to_p010(cr)];
+                    *pair = [cb[0], cb[1], cr[0], cr[1]];
+                }
+            }
+            Ok(())
+        }
+        other => Err(unsupported(other)),
     }
 }

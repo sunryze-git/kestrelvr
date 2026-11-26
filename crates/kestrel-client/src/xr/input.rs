@@ -1,9 +1,9 @@
-//! Head and controller tracking from OpenXR.
+//! Head, controller and eye tracking from OpenXR.
 
 use std::ptr;
 
 use kestrel_proto::input::{
-    Buttons, ControllerInput, ControllerPose, Haptics, HeadPose, InputRecord,
+    Buttons, ControllerInput, ControllerPose, EyeGaze, Haptics, HeadPose, InputRecord,
 };
 use kestrel_proto::{Hand, Pose, PoseFlags, Velocity};
 use openxr as xr;
@@ -73,16 +73,24 @@ const BUTTONS: [(&str, &str, Buttons, [Option<&str>; 2]); 9] = [
 
 const HAND_PATHS: [&str; 2] = ["/user/hand/left", "/user/hand/right"];
 
-/// Locates the head and controllers in the session's reference space.
+/// Locates the head and controllers in the session's reference space, and
+/// the gaze in the head's view space.
 pub struct XrPoses {
     session: xr::Session<xr::Vulkan>,
     space: xr::Space,
     view: xr::Space,
+    set: xr::ActionSet,
     controllers: Controllers,
+    eyes: Option<Eyes>,
+}
+
+/// The gaze pose of `XR_EXT_eye_gaze_interaction`.
+struct Eyes {
+    gaze: xr::Action<xr::Posef>,
+    space: xr::Space,
 }
 
 struct Controllers {
-    set: xr::ActionSet,
     grip: xr::Action<xr::Posef>,
     trigger: xr::Action<f32>,
     squeeze: xr::Action<f32>,
@@ -101,22 +109,45 @@ struct HandSpaces {
 
 impl XrPoses {
     /// Creates the controller actions, suggests bindings for the Oculus
-    /// Touch and Khronos simple controller profiles and attaches them to
-    /// `session`. `space` is the reference space poses are located in.
+    /// Touch and Khronos simple controller profiles and, with `eye_gaze`,
+    /// for the eye gaze profile, and attaches them to `session`. `space` is
+    /// the reference space poses are located in.
     pub(crate) fn new(
         instance: &xr::Instance,
         session: &xr::Session<xr::Vulkan>,
         space: xr::Space,
+        eye_gaze: bool,
     ) -> Result<Self, Error> {
         let view = session
             .create_reference_space(xr::ReferenceSpaceType::VIEW, xr::Posef::IDENTITY)
             .call("xrCreateReferenceSpace")?;
+        let set = instance
+            .create_action_set("kestrel", "KestrelVR", 0)
+            .call("xrCreateActionSet")?;
+        let controllers = Controllers::new(instance, session, &set)?;
+        let eyes = if eye_gaze {
+            Eyes::new(instance, session, &set)
+                .inspect_err(|error| tracing::warn!("eye tracking is off: {error}"))
+                .ok()
+        } else {
+            None
+        };
+        session
+            .attach_action_sets(&[&set])
+            .call("xrAttachSessionActionSets")?;
         Ok(Self {
             session: session.clone(),
             space,
             view,
-            controllers: Controllers::new(instance, session)?,
+            set,
+            controllers,
+            eyes,
         })
+    }
+
+    /// Whether the gaze is asked of the runtime.
+    pub(crate) fn has_eye_gaze(&self) -> bool {
+        self.eyes.is_some()
     }
 
     fn try_sample(&self, time: i64, records: &mut Vec<InputRecord>) -> Result<(), Error> {
@@ -131,8 +162,13 @@ impl XrPoses {
 
         let controllers = &self.controllers;
         self.session
-            .sync_actions(&[xr::ActiveActionSet::new(&controllers.set)])
+            .sync_actions(&[xr::ActiveActionSet::new(&self.set)])
             .call("xrSyncActions")?;
+        if let Some(eyes) = &self.eyes
+            && let Some(gaze) = eyes.sample(&self.session, &self.view, time)?
+        {
+            records.push(InputRecord::EyeGaze(gaze));
+        }
         for hand in &controllers.hands {
             if !controllers
                 .grip
@@ -181,13 +217,85 @@ impl PoseSource for XrPoses {
     }
 }
 
+impl Eyes {
+    /// Creates the gaze action in `set`, suggests its binding and creates
+    /// its space, which needs no subaction path.
+    fn new(
+        instance: &xr::Instance,
+        session: &xr::Session<xr::Vulkan>,
+        set: &xr::ActionSet,
+    ) -> Result<Self, Error> {
+        let path = |string: &str| instance.string_to_path(string).call("xrStringToPath");
+        let gaze = set
+            .create_action::<xr::Posef>("eye_gaze", "Eye gaze", &[])
+            .call("xrCreateAction")?;
+        instance
+            .suggest_interaction_profile_bindings(
+                path("/interaction_profiles/ext/eye_gaze_interaction")?,
+                &[xr::Binding::new(
+                    &gaze,
+                    path("/user/eyes_ext/input/gaze_ext/pose")?,
+                )],
+            )
+            .call("xrSuggestInteractionProfileBindings")?;
+        let space = gaze
+            .create_space(session, xr::Path::NULL, xr::Posef::IDENTITY)
+            .call("xrCreateActionSpace")?;
+        Ok(Self { gaze, space })
+    }
+
+    /// The gaze at `time` in `view`, or `None` while the action is not
+    /// active, such as without input focus.
+    fn sample(
+        &self,
+        session: &xr::Session<xr::Vulkan>,
+        view: &xr::Space,
+        time: i64,
+    ) -> Result<Option<EyeGaze>, Error> {
+        if !self
+            .gaze
+            .is_active(session, xr::Path::NULL)
+            .call("xrGetActionStatePose")?
+        {
+            return Ok(None);
+        }
+        let location = self
+            .space
+            .locate(view, xr::Time::from_nanos(time))
+            .call("xrLocateSpace")?;
+        Ok(Some(gaze_record(&location, time)))
+    }
+}
+
+/// The gaze record of `location`, the gaze pose in the view space. The
+/// pose looks along its -Z axis.
+fn gaze_record(location: &xr::SpaceLocation, time: i64) -> EyeGaze {
+    let orientation_bits = (xr::SpaceLocationFlags::ORIENTATION_VALID
+        | xr::SpaceLocationFlags::ORIENTATION_TRACKED)
+        .into_raw();
+    let bits = location.location_flags.into_raw() & orientation_bits;
+    let xr::Quaternionf { x, y, z, w } = location.pose.orientation;
+    EyeGaze {
+        time,
+        flags: PoseFlags::from_bits_truncate(u8::try_from(bits).unwrap_or_default()),
+        direction: [
+            -2.0 * (x * z + w * y),
+            -2.0 * (y * z - w * x),
+            -(1.0 - 2.0 * (x * x + y * y)),
+        ],
+    }
+}
+
 impl Controllers {
-    fn new(instance: &xr::Instance, session: &xr::Session<xr::Vulkan>) -> Result<Self, Error> {
+    /// Creates the controller actions in `set`, suggests their bindings and
+    /// creates the hands' spaces.
+    fn new(
+        instance: &xr::Instance,
+        session: &xr::Session<xr::Vulkan>,
+        set: &xr::ActionSet,
+    ) -> Result<Self, Error> {
         let path = |string: &str| instance.string_to_path(string).call("xrStringToPath");
         let hand_paths = [path(HAND_PATHS[0])?, path(HAND_PATHS[1])?];
-        let set = instance
-            .create_action_set("kestrel", "KestrelVR", 0)
-            .call("xrCreateActionSet")?;
         let grip = set
             .create_action::<xr::Posef>("grip_pose", "Grip pose", &hand_paths)
             .call("xrCreateAction")?;
@@ -257,9 +365,6 @@ impl Controllers {
                 .suggest_interaction_profile_bindings(path(profile)?, bindings)
                 .call("xrSuggestInteractionProfileBindings")?;
         }
-        session
-            .attach_action_sets(&[&set])
-            .call("xrAttachSessionActionSets")?;
 
         let hand_spaces = |index: usize| -> Result<HandSpaces, Error> {
             let path = hand_paths[index];
@@ -276,7 +381,6 @@ impl Controllers {
         };
         let hands = [hand_spaces(0)?, hand_spaces(1)?];
         Ok(Self {
-            set,
             grip,
             trigger,
             squeeze,
@@ -631,6 +735,29 @@ mod tests {
                 "a non-finite amplitude is silent"
             );
         }
+    }
+
+    #[test]
+    fn the_gaze_looks_along_its_poses_minus_z_with_its_orientation_flags() {
+        let all = xr::SpaceLocationFlags::ORIENTATION_VALID
+            | xr::SpaceLocationFlags::ORIENTATION_TRACKED
+            | xr::SpaceLocationFlags::POSITION_VALID;
+        let gaze = gaze_record(&location(all, 0.3, 0.0), 7);
+        assert_eq!(gaze.time, 7);
+        assert_eq!(
+            gaze.flags,
+            PoseFlags::ORIENTATION_VALID | PoseFlags::ORIENTATION_TRACKED
+        );
+        assert!(gaze.is_tracked());
+        let expected = [-0.3f32.sin(), 0.0, -0.3f32.cos()];
+        for (actual, expected) in gaze.direction.iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-6, "{:?}", gaze.direction);
+        }
+        let untracked = gaze_record(
+            &location(xr::SpaceLocationFlags::ORIENTATION_VALID, 0.0, 0.0),
+            7,
+        );
+        assert!(!untracked.is_tracked());
     }
 
     #[test]

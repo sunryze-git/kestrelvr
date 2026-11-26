@@ -10,6 +10,10 @@
 //! - Quad B, in local space: yellow at half alpha, unpremultiplied, blended
 //!   with the texture's alpha.
 //!
+//! With `--alpha-blend` the app ends its frames with
+//! `XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND`, and the projection's background is
+//! transparent, so only the cross and the quads cover the room.
+//!
 //! The app prints the views it located and the quads' poses, so their place
 //! in each eye can be computed. Run it against the session with
 //! `XR_RUNTIME_JSON` set to the session's runtime manifest.
@@ -35,6 +39,10 @@ struct Args {
     /// stopped.
     #[arg(long, value_name = "N")]
     frames: Option<u64>,
+    /// End frames with `XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND`, over a
+    /// transparent projection background.
+    #[arg(long)]
+    alpha_blend: bool,
 }
 
 const QUAD_SIZE: u32 = 256;
@@ -84,6 +92,7 @@ struct App {
     gpu: Gpu,
     instance: xr::Instance,
     view_size: vk::Extent2D,
+    blend_mode: xr::EnvironmentBlendMode,
 }
 
 impl App {
@@ -121,6 +130,7 @@ impl App {
             width: views[0].recommended_image_rect_width,
             height: views[0].recommended_image_rect_height,
         };
+        let blend_mode = blend_mode(&instance, system, args.alpha_blend)?;
         let gpu = Gpu::through_openxr(&instance, system)?;
 
         let (session, waiter, stream) = if args.overlay {
@@ -150,7 +160,12 @@ impl App {
         let eyes = if args.overlay {
             Vec::new()
         } else {
-            [[30, 30, 90, 255], [90, 30, 30, 255]]
+            let backgrounds = if args.alpha_blend {
+                [[0, 0, 0, 0]; 2]
+            } else {
+                [[30, 30, 90, 255], [90, 30, 30, 255]]
+            };
+            backgrounds
                 .into_iter()
                 .map(|background| {
                     Layer::new(&session, &gpu, format, view_size, |x, y| {
@@ -179,6 +194,7 @@ impl App {
             gpu,
             instance,
             view_size,
+            blend_mode,
         })
     }
 
@@ -224,11 +240,8 @@ impl App {
             let state = self.waiter.wait()?;
             self.stream.begin()?;
             if !state.should_render {
-                self.stream.end(
-                    state.predicted_display_time,
-                    xr::EnvironmentBlendMode::OPAQUE,
-                    &[],
-                )?;
+                self.stream
+                    .end(state.predicted_display_time, self.blend_mode, &[])?;
                 continue;
             }
             let (_, views) = self.session.locate_views(
@@ -279,7 +292,13 @@ impl App {
                     )
             })
             .collect();
+        let projection_flags = if self.blend_mode == xr::EnvironmentBlendMode::ALPHA_BLEND {
+            xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
+        } else {
+            xr::CompositionLayerFlags::EMPTY
+        };
         let projection = xr::CompositionLayerProjection::new()
+            .layer_flags(projection_flags)
             .space(&self.local_space)
             .views(&projection_views);
         let quad_a = xr::CompositionLayerQuad::new()
@@ -311,8 +330,7 @@ impl App {
             layers.push(&*projection);
         }
         layers.extend([&*quad_a, &*quad_b]);
-        self.stream
-            .end(display_time, xr::EnvironmentBlendMode::OPAQUE, &layers)?;
+        self.stream.end(display_time, self.blend_mode, &layers)?;
         Ok(())
     }
 
@@ -360,6 +378,26 @@ impl Drop for App {
             eprintln!("vkDeviceWaitIdle failed: {error}");
         }
     }
+}
+
+/// `ALPHA_BLEND` with `alpha_blend`, if the runtime offers it, or else `OPAQUE`.
+fn blend_mode(
+    instance: &xr::Instance,
+    system: xr::SystemId,
+    alpha_blend: bool,
+) -> Result<xr::EnvironmentBlendMode> {
+    if !alpha_blend {
+        return Ok(xr::EnvironmentBlendMode::OPAQUE);
+    }
+    let modes = instance
+        .enumerate_environment_blend_modes(system, xr::ViewConfigurationType::PRIMARY_STEREO)?;
+    if !modes.contains(&xr::EnvironmentBlendMode::ALPHA_BLEND) {
+        bail!(
+            "the runtime offers the blend modes {modes:?}, without ALPHA_BLEND; connect a \
+             headset that shows the room, such as the headless client with --passthrough"
+        );
+    }
+    Ok(xr::EnvironmentBlendMode::ALPHA_BLEND)
 }
 
 fn pose_text(pose: xr::Posef) -> String {

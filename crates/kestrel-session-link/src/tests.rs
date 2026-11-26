@@ -81,13 +81,17 @@ fn stream_settings_are_flat() {
         pacing: 0.25,
         min_parity: 0.1,
         max_parity: 0.3,
+        foveation: 0.8,
+        fovea: 0.15,
+        eye_tracked: true,
     });
     let line = encode(&settings);
     assert_eq!(
         line,
         b"{\"type\":\"settings\",\"codec\":\"h265\",\"eye_width\":2160,\"eye_height\":2160,\
           \"refresh_millihertz\":90000,\"bitrate_bps\":50000000,\"adaptive\":true,\
-          \"min_bitrate_bps\":10000000,\"pacing\":0.25,\"min_parity\":0.1,\"max_parity\":0.3}\n"
+          \"min_bitrate_bps\":10000000,\"pacing\":0.25,\"min_parity\":0.1,\"max_parity\":0.3,\
+          \"foveation\":0.8,\"fovea\":0.15,\"eye_tracked\":true}\n"
     );
     let text = std::str::from_utf8(&line).unwrap();
     assert_eq!(decode::<FromSession>(text.trim_end()).unwrap(), settings);

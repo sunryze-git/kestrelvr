@@ -15,13 +15,13 @@ use std::time::{Duration, Instant};
 use kestrel_fec::Encoder;
 use kestrel_proto::clock::ClockSync;
 use kestrel_proto::control::{
-    AudioSet, AuthMessage, BitrateMode, Capabilities, CloseReason, ControlMessage, FecSet, Hello,
-    PairStart, ProtocolVersion, SessionAccept, SessionRequest, SessionToken, Settings, Thousandths,
-    Welcome,
+    AudioSet, AuthMessage, BitrateMode, Capabilities, CloseReason, ControlMessage, FecSet,
+    GazeOffset, Hello, PairStart, ProtocolVersion, SessionAccept, SessionRequest, SessionToken,
+    Settings, Thousandths, Welcome,
 };
 use kestrel_proto::datagram::{Header, ShardHeader, StreamId, TAG_LEN};
 use kestrel_proto::feedback::{self, FeedbackRecord};
-use kestrel_proto::frame::{FrameFlags, FrameMetadata, FramePayload};
+use kestrel_proto::frame::{Foveation, FrameFlags, FrameMetadata, FramePayload};
 use kestrel_proto::input::{self, Haptics, InputRecord};
 use kestrel_proto::{Fov, PROTOCOL_MAJOR, PROTOCOL_MINOR, Pose};
 
@@ -147,6 +147,7 @@ impl ServerConfig {
                 fov: Fov::default(),
                 flags: FrameFlags::empty(),
                 reference: Some(0),
+                foveation: Some(Foveation::IDENTITY),
             },
             bitstream: &[],
         };
@@ -154,7 +155,7 @@ impl ServerConfig {
         // section 5.3).
         if !(smallest_frame.encoded_len()..=1400).contains(&self.shard_payload) {
             return Err(Error::Config(
-                "shard payload must be within 84 and 1400 bytes",
+                "shard payload must be within 112 and 1400 bytes",
             ));
         }
         if self.protocol_minor > PROTOCOL_MINOR {
@@ -506,11 +507,18 @@ impl ServerSession {
         self.core.capabilities
     }
 
+    /// The protocol minor version of the session: the lower of the
+    /// client's and the server's.
+    #[must_use]
+    pub fn protocol_minor(&self) -> u16 {
+        self.core.minor
+    }
+
     /// Sends one eye's encoded frame and returns its frame index, which
     /// feedback and recovery requests refer to. The frame is split into
     /// shards with parity as configured. The metadata's reference is left
-    /// out for a client older than protocol 1.2. While the link is lost the
-    /// frame is dropped.
+    /// out for a client older than protocol 1.2, and its foveation for one
+    /// older than 1.6. While the link is lost the frame is dropped.
     ///
     /// # Errors
     ///
@@ -535,6 +543,9 @@ impl ServerSession {
         };
         if session.minor < 2 {
             payload.metadata.reference = None;
+        }
+        if session.minor < 6 {
+            payload.metadata.foveation = None;
         }
         let model = session.rate_model();
         let len = payload.encoded_len();
@@ -1394,6 +1405,12 @@ fn check_settings(settings: &Settings, capabilities: &Capabilities) -> Result<()
     if settings.bitrate_bps == Some(0) || settings.min_bitrate_bps == Some(0) {
         return Err(Error::Settings("bitrates must be above 0"));
     }
+    if settings
+        .alpha
+        .is_some_and(|alpha| !matches!(alpha.scale, 2 | 4))
+    {
+        return Err(Error::Settings("the alpha scale must be 2 or 4"));
+    }
     Ok(())
 }
 
@@ -1423,6 +1440,15 @@ fn apply_request(current: Settings, request: Settings, max_bitrate_bps: u64) -> 
         )
     };
     let share = |share: Thousandths| share.min(Thousandths::ONE);
+    let foveation = current.foveation.unwrap_or(Thousandths::ONE).0;
+    let fovea =
+        |fovea: Thousandths| Thousandths(kestrel_foveation::fovea_within(fovea.0, foveation));
+    let angle = |tenths: i16| {
+        tenths.clamp(
+            -kestrel_foveation::MAX_GAZE_OFFSET,
+            kestrel_foveation::MAX_GAZE_OFFSET,
+        )
+    };
     let mut next = current.merged(Settings {
         bitrate_bps: request.bitrate_bps.map(bitrate),
         bitrate_mode: request.bitrate_mode,
@@ -1430,6 +1456,11 @@ fn apply_request(current: Settings, request: Settings, max_bitrate_bps: u64) -> 
         pacing: request.pacing.map(share),
         min_parity: request.min_parity.map(share),
         max_parity: request.max_parity.map(share),
+        fovea: request.fovea.map(fovea),
+        fixed_gaze: request.fixed_gaze.map(|gaze| GazeOffset {
+            right: angle(gaze.right),
+            up: angle(gaze.up),
+        }),
         ..Settings::default()
     });
     put_in_order(
@@ -1974,6 +2005,43 @@ mod tests {
         assert_eq!(next.min_bitrate_bps, Some(LEAST_REQUESTED_BITRATE_BPS));
         assert_eq!(next.pacing, Some(Thousandths::ONE));
         assert_eq!(next.max_parity, Some(Thousandths::ONE));
+    }
+
+    #[test]
+    fn the_fovea_fits_the_share_and_the_fixed_gaze_stays_near_ahead() {
+        let strong = Settings {
+            foveation: Some(Thousandths(700)),
+            ..current()
+        };
+        let next = apply_request(
+            strong,
+            Settings {
+                fovea: Some(Thousandths(250)),
+                fixed_gaze: Some(GazeOffset {
+                    right: 40,
+                    up: -400,
+                }),
+                ..Settings::default()
+            },
+            50_000_000,
+        );
+        assert_eq!(next.fovea, Some(Thousandths(175)));
+        assert_eq!(
+            next.fixed_gaze,
+            Some(GazeOffset {
+                right: 40,
+                up: -kestrel_foveation::MAX_GAZE_OFFSET
+            })
+        );
+        let unwarped = apply_request(
+            current(),
+            Settings {
+                fovea: Some(Thousandths(50)),
+                ..Settings::default()
+            },
+            50_000_000,
+        );
+        assert_eq!(unwarped.fovea, Some(Thousandths(100)));
     }
 
     #[test]

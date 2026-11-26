@@ -7,7 +7,7 @@ use std::fmt;
 use std::thread;
 use std::time::Duration;
 
-use kestrel_proto::frame::FrameMetadata;
+use kestrel_proto::frame::{FrameFlags, FrameMetadata};
 use kestrel_proto::{Fov, feedback};
 use openxr as xr;
 
@@ -16,7 +16,7 @@ use super::input::to_posef;
 use super::panel::Panel;
 use super::renderer::{Picture, Renderer, Target};
 use super::{Call as _, Error};
-use crate::sink::{EyeView, EyeViews, FrameSink, FrameTiming, SinkError};
+use crate::sink::{EyeView, EyeViews, FrameSink, FrameTiming, PictureError, SinkError};
 
 pub(crate) const VIEW_CONFIGURATION: xr::ViewConfigurationType =
     xr::ViewConfigurationType::PRIMARY_STEREO;
@@ -158,7 +158,7 @@ impl XrSink {
 
     /// Shows the room behind frames without a projection layer, such as
     /// the lobby's, where the runtime can. Frames with a projection layer
-    /// are always opaque.
+    /// show it where the app on the PC alpha-blended the frame.
     pub fn set_passthrough(&mut self, on: bool) {
         self.passthrough = on;
     }
@@ -175,6 +175,12 @@ impl XrSink {
     #[must_use]
     pub fn should_render(&self) -> bool {
         self.should_render
+    }
+
+    /// Tints the full-resolution band of each foveated frame shown from now
+    /// on, with a dot at its center, or stops.
+    pub fn show_foveation_band(&mut self, on: bool) {
+        self.renderer.show_band(on);
     }
 
     /// Copies both swapchain images back after the next frame that is
@@ -281,9 +287,15 @@ impl XrSink {
     }
 
     /// The blend mode for a frame with or without the stream's projection
-    /// layer: the room shows behind the lobby only.
-    fn blend_mode(&self, projected: bool) -> xr::EnvironmentBlendMode {
-        if !projected && self.passthrough && self.has_passthrough() {
+    /// layer, which may be alpha-blended: the room shows behind the lobby
+    /// and behind the stream's alpha-blended frames.
+    fn blend_mode(&self, projected: bool, alpha_blended: bool) -> xr::EnvironmentBlendMode {
+        let shows_room = if projected {
+            alpha_blended
+        } else {
+            self.passthrough
+        };
+        if shows_room && self.has_passthrough() {
             return xr::EnvironmentBlendMode::ALPHA_BLEND;
         }
         if self.blend_modes.contains(&xr::EnvironmentBlendMode::OPAQUE) {
@@ -299,8 +311,10 @@ impl XrSink {
         display_time: xr::Time,
         eyes: Option<[EyeView<'_>; 2]>,
     ) -> Result<i64, Error> {
+        let alpha_blended =
+            self.has_passthrough() && eyes.is_some_and(|eyes| eyes.iter().all(is_alpha_blended));
         let targets = match eyes {
-            Some(eyes) => Some(self.draw_eyes(eyes)?),
+            Some(eyes) => Some(self.draw_eyes(eyes, alpha_blended)?),
             None => None,
         };
         let composited = super::now(&self.instance);
@@ -330,7 +344,13 @@ impl XrSink {
             })
         });
         let projection = views.as_ref().map(|views| {
+            let flags = if alpha_blended {
+                xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
+            } else {
+                xr::CompositionLayerFlags::EMPTY
+            };
             xr::CompositionLayerProjection::new()
+                .layer_flags(flags)
                 .space(&self.space)
                 .views(views)
         });
@@ -346,7 +366,7 @@ impl XrSink {
             .collect();
         #[cfg(feature = "lobby")]
         layers.extend(quads.iter().map(|quad| &**quad));
-        let blend_mode = self.blend_mode(projection.is_some());
+        let blend_mode = self.blend_mode(projection.is_some(), alpha_blended);
         self.stream
             .end(display_time, blend_mode, &layers)
             .call("xrEndFrame")?;
@@ -358,13 +378,21 @@ impl XrSink {
         Ok(composited)
     }
 
-    fn draw_eyes(&mut self, eyes: [EyeView<'_>; 2]) -> Result<[Target; 2], Error> {
+    /// Draws both eyes, with their alpha where the frame is `alpha_blended`.
+    fn draw_eyes(
+        &mut self,
+        eyes: [EyeView<'_>; 2],
+        alpha_blended: bool,
+    ) -> Result<[Target; 2], Error> {
         let [left, right] = &mut self.swapchains;
         let targets = [left.acquire()?, right.acquire()?];
         let pictures = eyes.map(|view| {
             Some(Picture {
                 frame: &view.frame.decoded,
                 is_new: view.is_new,
+                foveation: view.frame.metadata.foveation,
+                alpha: view.alpha,
+                alpha_blended,
             })
         });
         let read_back = matches!(self.capture, Capture::Requested);
@@ -400,6 +428,12 @@ impl XrSink {
     pub(crate) fn session(&self) -> &xr::Session<xr::Vulkan> {
         &self.session
     }
+}
+
+/// Whether the server alpha-blended the eye's frame and its picture carries
+/// the alpha.
+fn is_alpha_blended(eye: &EyeView<'_>) -> bool {
+    eye.alpha.is_some() && eye.frame.metadata.flags.contains(FrameFlags::ALPHA_BLEND)
 }
 
 /// Whether the runtime accepts the pose and field of view the server sent
@@ -606,7 +640,10 @@ impl FrameSink for XrSink {
             }
             _ => None,
         };
-        Ok(self.end(display_time, eyes)?)
+        self.end(display_time, eyes).map_err(|error| match error {
+            Error::Picture(_) => Box::new(PictureError(error.to_string())) as SinkError,
+            other => Box::new(other),
+        })
     }
 }
 
@@ -673,6 +710,7 @@ mod tests {
             },
             flags: FrameFlags::empty(),
             reference: None,
+            foveation: None,
         }
     }
 

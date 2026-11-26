@@ -1,12 +1,13 @@
 //! Client-side video decoding.
 //!
-//! A [`Decoder`] takes one Annex B access unit at a time and returns decoded
+//! A [`Decoder`] takes one encoded frame at a time and returns decoded
 //! frames. Backends differ in where the pixels end up, so [`FrameStorage`]
 //! names the memory a frame lives in: CPU planes from the `ffmpeg` backend,
 //! dmabufs from V4L2 and `AHardwareBuffer`s from `MediaCodec`.
 
 mod annexb;
 mod frame;
+mod obu;
 
 #[cfg(feature = "ffmpeg")]
 pub mod ffmpeg;
@@ -15,10 +16,9 @@ pub mod mediacodec;
 #[cfg(all(feature = "v4l2", target_os = "linux"))]
 pub mod v4l2;
 
-pub use annexb::contains_keyframe;
 pub use frame::{
     DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_NV12, DRM_FORMAT_P010, DecodedFrame, Dmabuf, DmabufPlane,
-    FrameStorage, HardwareBuffer, Nv12Planes,
+    FrameStorage, HardwareBuffer, Nv12Planes, P010Planes,
 };
 
 /// Video codecs the decoders accept.
@@ -28,9 +28,43 @@ pub enum Codec {
     H264,
     /// H.265, 8-bit.
     H265,
+    /// H.265 Main 10, decoded to P010.
+    H265Main10,
+    /// AV1 Main profile, 8-bit.
+    Av1,
+    /// AV1 Main profile, 10-bit, decoded to P010.
+    Av1TenBit,
 }
 
-/// One encoded frame in Annex B form, with parameter sets inline before a
+impl Codec {
+    /// Whether pictures come out as P010.
+    #[must_use]
+    pub fn is_ten_bit(self) -> bool {
+        matches!(self, Self::H265Main10 | Self::Av1TenBit)
+    }
+
+    /// Whether the codec is AV1, which takes OBUs instead of Annex B.
+    #[must_use]
+    pub fn is_av1(self) -> bool {
+        matches!(self, Self::Av1 | Self::Av1TenBit)
+    }
+}
+
+impl std::fmt::Display for Codec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::H264 => "H.264",
+            Self::H265 => "H.265",
+            Self::H265Main10 => "H.265 Main 10",
+            Self::Av1 => "AV1",
+            Self::Av1TenBit => "AV1 10-bit",
+        })
+    }
+}
+
+/// One encoded frame. For H.264 and H.265 it is an Annex B access unit with
+/// parameter sets inline before a keyframe. For AV1 it is a temporal unit of
+/// OBUs that carry their size fields, with a sequence header before a
 /// keyframe.
 #[derive(Clone, Copy, Debug)]
 pub struct AccessUnit<'a> {
@@ -38,8 +72,23 @@ pub struct AccessUnit<'a> {
     pub frame_id: u64,
     /// Server capture time in microseconds, copied to the decoded frame.
     pub timestamp_us: u64,
-    /// Annex B bytes of the whole access unit.
+    /// The bytes of the whole access unit or temporal unit.
     pub data: &'a [u8],
+}
+
+/// Reports whether an access unit holds a picture the decoder can start
+/// from.
+///
+/// For H.264 that is an IDR slice. For H.265 it is any IRAP picture: BLA,
+/// IDR or CRA. For AV1 it is a sequence header followed by a shown key
+/// frame.
+#[must_use]
+pub fn contains_keyframe(codec: Codec, data: &[u8]) -> bool {
+    match codec {
+        Codec::H264 => annexb::contains_h264_idr(data),
+        Codec::H265 | Codec::H265Main10 => annexb::contains_h265_irap(data),
+        Codec::Av1 | Codec::Av1TenBit => obu::starts_sequence(data),
+    }
 }
 
 /// Decodes access units into frames.

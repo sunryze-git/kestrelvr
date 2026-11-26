@@ -1,7 +1,7 @@
 //! Encodes synthetic moving content on the GPU, decodes the stream with ffmpeg and compares it
 //! with a CPU reference conversion of the same content.
 //!
-//! These tests need a GPU with Vulkan Video H.265 encode and the ffmpeg CLI, so they are
+//! These tests need a GPU with Vulkan Video H.265 and AV1 encode and the ffmpeg CLI, so they are
 //! ignored by default. Run them with
 //! `cargo nextest run -p kestrel-encode --run-ignored only --no-capture --test-threads 1`.
 
@@ -9,7 +9,6 @@ use std::{
     io::Write as _,
     path::Path,
     process::{Command, Stdio},
-    slice,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicUsize, Ordering},
@@ -18,11 +17,15 @@ use std::{
     time::Duration,
 };
 
+mod support;
+
 use ash::vk;
 use kestrel_encode::{
-    Config, Device, EncodedFrame, Encoder, Error, FrameType, InputImage, Limits, Queue, QueueLock,
-    RawDevice,
+    AlphaBand, BitDepth, Codec, Config, Device, EncodedFrame, Encoder, Error, FrameType,
+    InputImage, Limits, Queue, QueueLock, RateControl, RateControlMode, RawDevice,
 };
+use kestrel_foveation::{Axis, Foveation};
+use support::{Upload, raw_pix_fmt, to_bytes, yuv420_codes};
 
 const FRAME_RATE: u32 = 90;
 /// A per-eye bitrate for streaming. The test content needs far less, so the encoder runs
@@ -57,6 +60,114 @@ fn encodes_steam_frame_eye() {
 
 #[test]
 #[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
+fn encodes_steam_frame_eye_at_the_session_defaults() {
+    // kestrel-session's defaults at 90 Hz.
+    run(Case {
+        width: 2160,
+        height: 2160,
+        format: vk::Format::R8G8B8A8_UNORM,
+        frames: 3 * FRAME_RATE as usize,
+        bitrate: 60_000_000,
+        rate_control: RateControl {
+            mode: RateControlMode::Cbr,
+            buffer_frames: 2,
+        },
+        quality_level: 1,
+        ..Case::STREAMING
+    });
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
+fn encodes_steam_frame_eye_in_main_10() {
+    run(Case {
+        width: 2160,
+        height: 2160,
+        format: vk::Format::R8G8B8A8_UNORM,
+        frames: 3 * FRAME_RATE as usize,
+        bit_depth: BitDepth::Ten,
+        ..Case::STREAMING
+    });
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
+fn keeps_the_foveated_band_in_main_10() {
+    foveated_band(BitDepth::Ten);
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video AV1 encode and ffmpeg; run with --run-ignored only"]
+fn encodes_quest2_eye_in_av1() {
+    run(Case {
+        width: 1832,
+        height: 1920,
+        format: vk::Format::R8G8B8A8_UNORM,
+        frames: 3 * FRAME_RATE as usize,
+        codec: Codec::Av1,
+        ..Case::STREAMING
+    });
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video AV1 encode and ffmpeg; run with --run-ignored only"]
+fn encodes_steam_frame_eye_in_av1_at_the_session_defaults() {
+    run(Case {
+        width: 2160,
+        height: 2160,
+        format: vk::Format::R8G8B8A8_UNORM,
+        frames: 3 * FRAME_RATE as usize,
+        bitrate: 60_000_000,
+        rate_control: RateControl {
+            mode: RateControlMode::Cbr,
+            buffer_frames: 2,
+        },
+        quality_level: 1,
+        codec: Codec::Av1,
+        ..Case::STREAMING
+    });
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video AV1 encode and ffmpeg; run with --run-ignored only"]
+fn encodes_steam_frame_eye_in_av1_ten_bit() {
+    run(Case {
+        width: 2160,
+        height: 2160,
+        format: vk::Format::R8G8B8A8_UNORM,
+        frames: 3 * FRAME_RATE as usize,
+        codec: Codec::Av1,
+        bit_depth: BitDepth::Ten,
+        ..Case::STREAMING
+    });
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video AV1 encode; run with --run-ignored only"]
+fn av1_takes_only_aligned_pictures() {
+    let device = Device::new().expect("a Vulkan device with AV1 encode");
+    let config = |width| Config {
+        width,
+        height: 2160,
+        frame_rate: FRAME_RATE,
+        max_frame_rate: FRAME_RATE,
+        bitrate: STREAMING_BITRATE.into(),
+        rate_control: RateControl::default(),
+        quality_level: 0,
+        codec: Codec::Av1,
+        bit_depth: BitDepth::Eight,
+        alpha_band: None,
+    };
+    assert!(Encoder::new(Arc::clone(&device), 0, config(2160)).is_ok());
+    // 2164 pixels would be coded as 2168, which AV1 cannot crop.
+    assert!(matches!(
+        Encoder::new(Arc::clone(&device), 0, config(2164)),
+        Err(Error::Unsupported(_))
+    ));
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
 fn encodes_srgb_bgra_input() {
     run(Case {
         width: 1832,
@@ -65,6 +176,249 @@ fn encodes_srgb_bgra_input() {
         frames: FRAME_RATE as usize / 3,
         ..Case::STREAMING
     });
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
+fn keeps_the_foveated_band_at_full_resolution() {
+    foveated_band(BitDepth::Eight);
+}
+
+fn foveated_band(bit_depth: BitDepth) {
+    // A 2160-pixel eye at 0.65 of its size, with the band 216 pixels to each side of the
+    // center: source pixels 864 to 1295 land on picture pixels 486 to 917.
+    let case = Case {
+        width: 2160,
+        height: 2160,
+        format: vk::Format::R8G8B8A8_UNORM,
+        frames: FRAME_RATE as usize,
+        bit_depth,
+        ..Case::STREAMING
+    };
+    let picture = 1404;
+    let axis = Axis::aligned(case.width, picture, 0.5, 0.1);
+    let foveation = Foveation { x: axis, y: axis };
+    let device = Device::new().expect("a Vulkan device with H.265 encode");
+    let mut encoder = Encoder::new(
+        Arc::clone(&device),
+        0,
+        Config {
+            width: picture,
+            height: picture,
+            frame_rate: FRAME_RATE,
+            max_frame_rate: FRAME_RATE,
+            bitrate: case.bitrate.into(),
+            rate_control: case.rate_control,
+            quality_level: case.quality_level,
+            codec: case.codec,
+            bit_depth: case.bit_depth,
+            alpha_band: None,
+        },
+    )
+    .expect("the encoder supports this configuration");
+    let canvas = Canvas::new(case);
+    let mut upload = Upload::new(&device, case.width, case.height, case.format);
+    let mut stream = Vec::new();
+    for index in 0..case.frames {
+        canvas.upload(&mut upload, index);
+        let input = InputImage {
+            foveation: Some(foveation),
+            ..upload.input()
+        };
+        // SAFETY: the upload image is live, in SHADER_READ_ONLY_OPTIMAL with the case's format
+        // and size, owned by the compute family, and written by a copy that has completed.
+        let frame = unsafe { encoder.encode(&input) }.expect("encoding a frame succeeds");
+        stream.extend_from_slice(&frame.data);
+    }
+    let path = std::env::temp_dir().join(format!(
+        "kestrel-encode-foveated-{}.h265",
+        std::process::id()
+    ));
+    std::fs::write(&path, &stream).expect("the stream can be written to a temporary file");
+    check_decode(
+        &path,
+        Case {
+            width: picture,
+            height: picture,
+            ..case
+        },
+        case.frames,
+    );
+    let band = psnr(
+        &path,
+        &canvas,
+        case,
+        0..case.frames,
+        [",crop=432:432:486:486", ",crop=432:432:864:864"],
+    );
+    std::fs::remove_file(&path).expect("the temporary stream can be removed");
+    println!("foveated band: {}", band.planes);
+    assert!(
+        band.mean >= case.min_mean_psnr_db,
+        "the band's mean PSNR {:.2} dB is below {} dB",
+        band.mean,
+        case.min_mean_psnr_db
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
+fn writes_the_alpha_band_at_half_resolution() {
+    alpha_band(2, true);
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
+fn writes_the_alpha_band_at_quarter_resolution() {
+    alpha_band(4, true);
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
+fn writes_an_opaque_alpha_band_for_an_opaque_frame() {
+    alpha_band(2, false);
+}
+
+/// Encodes a square of alpha 1 and a horizontal ramp of alpha over alpha 0, with colour
+/// premultiplied by alpha, and compares the decoded band with each block's mean alpha.
+fn alpha_band(scale: u32, from_source: bool) {
+    const SIZE: u32 = 1024;
+    const FRAMES: usize = 10;
+    let alpha_of = |x: u32, y: u32| -> u8 {
+        if y < 128 {
+            u8::try_from(x / 4).expect("x is below 1024")
+        } else if (256..768).contains(&x) && (256..768).contains(&y) {
+            255
+        } else {
+            0
+        }
+    };
+    let rows = SIZE.div_ceil(scale).div_ceil(scale).next_multiple_of(2);
+    let band = AlphaBand {
+        scale,
+        top: (SIZE + 4).next_multiple_of(16),
+        rows,
+    };
+    let device = Device::new().expect("a Vulkan device with H.265 encode");
+    let mut encoder = Encoder::new(
+        Arc::clone(&device),
+        0,
+        Config {
+            width: SIZE,
+            height: SIZE,
+            frame_rate: FRAME_RATE,
+            max_frame_rate: FRAME_RATE,
+            bitrate: STREAMING_BITRATE.into(),
+            rate_control: RateControl::default(),
+            quality_level: 0,
+            codec: Codec::H265,
+            bit_depth: BitDepth::Eight,
+            alpha_band: Some(band),
+        },
+    )
+    .expect("the encoder supports this configuration");
+    let mut upload = Upload::new(&device, SIZE, SIZE, vk::Format::R8G8B8A8_UNORM);
+    for (index, pixel) in upload
+        .pixels()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let index = u32::try_from(index).expect("the image has fewer than 2^32 pixels");
+        let alpha = alpha_of(index % SIZE, index / SIZE);
+        *pixel = [alpha, alpha, alpha, alpha];
+    }
+    upload.copy();
+    let mut stream = Vec::new();
+    for _ in 0..FRAMES {
+        let input = InputImage {
+            alpha: from_source,
+            ..upload.input()
+        };
+        // SAFETY: the upload image is live, in SHADER_READ_ONLY_OPTIMAL with its format and
+        // size, owned by the compute family, and written by a copy that has completed.
+        let frame = unsafe { encoder.encode(&input) }.expect("encoding a frame succeeds");
+        stream.extend_from_slice(&frame.data);
+    }
+    let path = std::env::temp_dir().join(format!(
+        "kestrel-encode-alpha-{scale}-{from_source}-{}.h265",
+        std::process::id(),
+    ));
+    std::fs::write(&path, &stream).expect("the stream can be written to a temporary file");
+    let width = SIZE as usize;
+    let last = last_luma(&path, width, (band.top + band.rows) as usize, FRAMES);
+    std::fs::remove_file(&path).expect("the temporary stream can be removed");
+
+    let expected = |texel_x: u32, texel_y: u32| {
+        if !from_source {
+            return 255;
+        }
+        let block = (0..scale).flat_map(|dy| (0..scale).map(move |dx| (dx, dy)));
+        let sum: u32 = block
+            .map(|(dx, dy)| u32::from(alpha_of(texel_x * scale + dx, texel_y * scale + dy)))
+            .sum();
+        (sum + scale * scale / 2) / (scale * scale)
+    };
+    let (mean_error, largest_error) = band_error(&last, width, band, SIZE, expected);
+    println!("alpha band at 1/{scale}: mean error {mean_error:.2}, largest {largest_error}");
+    assert!(
+        mean_error < 1.5,
+        "the band's mean error is {mean_error:.2} codes"
+    );
+    assert!(
+        largest_error <= 24,
+        "a band texel is off by {largest_error} codes"
+    );
+}
+
+/// The mean and largest difference between the alpha band in `luma` and `expected` alpha
+/// texels, for a picture `size` pixels square in rows `width` wide.
+fn band_error(
+    luma: &[u8],
+    width: usize,
+    band: AlphaBand,
+    size: u32,
+    expected: impl Fn(u32, u32) -> u32,
+) -> (f64, u32) {
+    let strip_width = size / band.scale;
+    let mut largest_error = 0;
+    let mut error_sum = 0;
+    let mut texels = 0;
+    for row in 0..band.rows {
+        for column in 0..strip_width * band.scale {
+            let strip = column / strip_width;
+            let (texel_x, texel_y) = (column % strip_width, strip * band.rows + row);
+            if texel_y >= size.div_ceil(band.scale) {
+                continue;
+            }
+            let decoded = u32::from(luma[(band.top + row) as usize * width + column as usize]);
+            let error = decoded.abs_diff(expected(texel_x, texel_y));
+            largest_error = largest_error.max(error);
+            error_sum += error;
+            texels += 1;
+        }
+    }
+    (f64::from(error_sum) / f64::from(texels), largest_error)
+}
+
+/// The luma plane of the last of `frames` 8-bit pictures of `width` by `height` in the H.265
+/// stream at `path`.
+fn last_luma(path: &Path, width: usize, height: usize, frames: usize) -> Vec<u8> {
+    let output = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
+        .output()
+        .expect("ffmpeg runs; it is in the Nix dev shell");
+    assert!(output.status.success(), "ffmpeg failed: {output:?}");
+    let frame_len = width * height * 3 / 2;
+    assert_eq!(
+        output.stdout.len(),
+        frame_len * frames,
+        "decoded picture size"
+    );
+    output.stdout[frame_len * (frames - 1)..][..width * height].to_vec()
 }
 
 #[test]
@@ -79,17 +433,29 @@ fn holds_a_constrained_bitrate() {
         min_bitrate_fraction: 0.9,
         min_mean_psnr_db: 30.0,
         min_frame_psnr_db: 25.0,
+        ..Case::STREAMING
     });
 }
 
 #[test]
 #[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
 fn recovers_from_an_older_frame() {
+    recovers_from_an_older_frame_in(Codec::H265);
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video AV1 encode and ffmpeg; run with --run-ignored only"]
+fn recovers_from_an_older_frame_in_av1() {
+    recovers_from_an_older_frame_in(Codec::Av1);
+}
+
+fn recovers_from_an_older_frame_in(codec: Codec) {
     let case = Case {
         width: 2160,
         height: 2160,
         format: vk::Format::R8G8B8A8_UNORM,
         frames: FRAME_RATE as usize,
+        codec,
         ..Case::STREAMING
     };
     // Frames 18 and 19 are lost, and the client asks to recover from 17. Later it asks for
@@ -106,14 +472,19 @@ fn recovers_from_an_older_frame() {
             frame_rate: FRAME_RATE,
             max_frame_rate: FRAME_RATE,
             bitrate: case.bitrate.into(),
+            rate_control: case.rate_control,
+            quality_level: case.quality_level,
+            codec: case.codec,
+            bit_depth: case.bit_depth,
+            alpha_band: None,
         },
     )
     .expect("the encoder supports this configuration");
     let canvas = Canvas::new(case);
-    let mut upload = Upload::new(&device, case);
+    let mut upload = Upload::new(&device, case.width, case.height, case.format);
     let mut frames = Vec::with_capacity(case.frames);
     for index in 0..case.frames {
-        upload.frame(&canvas, index);
+        canvas.upload(&mut upload, index);
         if index == recovery {
             assert!(encoder.holds(17));
             encoder.request_recovery(17);
@@ -123,8 +494,7 @@ fn recovers_from_an_older_frame() {
             encoder.request_recovery(2);
         }
         // SAFETY: as in `encode_stream`.
-        let frame =
-            unsafe { encoder.encode(&upload.input(case)) }.expect("encoding a frame succeeds");
+        let frame = unsafe { encoder.encode(&upload.input()) }.expect("encoding a frame succeeds");
         assert_eq!(frame.number, index as u64);
         frames.push(frame);
     }
@@ -150,8 +520,9 @@ fn recovers_from_an_older_frame() {
         .filter(|index| !lost.contains(index))
         .collect();
     let path = std::env::temp_dir().join(format!(
-        "kestrel-encode-recovery-{}.h265",
-        std::process::id()
+        "kestrel-encode-recovery-{}.{}",
+        std::process::id(),
+        case.extension()
     ));
     let stream: Vec<u8> = decoded
         .iter()
@@ -159,7 +530,7 @@ fn recovers_from_an_older_frame() {
         .collect();
     std::fs::write(&path, &stream).expect("the stream can be written to a temporary file");
     check_decode(&path, case, decoded.len());
-    let psnr = psnr(&path, &canvas, case, decoded.into_iter());
+    let psnr = psnr(&path, &canvas, case, decoded.into_iter(), WHOLE);
     std::fs::remove_file(&path).expect("the temporary stream can be removed");
     println!(
         "recovery frame {} B, the frame it references {} B, the next two {} and {} B, \
@@ -202,14 +573,19 @@ fn follows_a_bitrate_change_without_a_keyframe() {
             frame_rate: FRAME_RATE,
             max_frame_rate: FRAME_RATE,
             bitrate: high.into(),
+            codec: Codec::H265,
+            bit_depth: BitDepth::Eight,
+            rate_control: RateControl::default(),
+            quality_level: 0,
+            alpha_band: None,
         },
     )
     .expect("the encoder supports this configuration");
     let canvas = Canvas::new(case);
-    let mut upload = Upload::new(&device, case);
+    let mut upload = Upload::new(&device, case.width, case.height, case.format);
     let mut frames = Vec::with_capacity(case.frames);
     for index in 0..case.frames {
-        upload.frame(&canvas, index);
+        canvas.upload(&mut upload, index);
         if index == lower_at {
             encoder.set_bitrate(low.into());
         }
@@ -218,8 +594,7 @@ fn follows_a_bitrate_change_without_a_keyframe() {
             assert_eq!(encoder.config().bitrate, u64::from(high));
         }
         // SAFETY: as in `encode_stream`.
-        let frame =
-            unsafe { encoder.encode(&upload.input(case)) }.expect("encoding a frame succeeds");
+        let frame = unsafe { encoder.encode(&upload.input()) }.expect("encoding a frame succeeds");
         frames.push(frame);
     }
 
@@ -260,7 +635,7 @@ fn follows_a_bitrate_change_without_a_keyframe() {
         .collect();
     std::fs::write(&path, &stream).expect("the stream can be written to a temporary file");
     check_decode(&path, case, case.frames);
-    let psnr = psnr(&path, &canvas, case, 0..case.frames);
+    let psnr = psnr(&path, &canvas, case, 0..case.frames, WHOLE);
     std::fs::remove_file(&path).expect("the temporary stream can be removed");
     println!("  {}", psnr.planes);
     assert!(
@@ -268,6 +643,114 @@ fn follows_a_bitrate_change_without_a_keyframe() {
         "lowest frame PSNR {:.2} dB",
         psnr.min_frame
     );
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
+fn keeps_the_quality_level_and_vbr_through_a_bitrate_change() {
+    let case = Case {
+        width: 1832,
+        height: 1920,
+        format: vk::Format::R8G8B8A8_UNORM,
+        frames: 3 * FRAME_RATE as usize,
+        ..Case::STREAMING
+    };
+    let (high, low): (u32, u32) = (case.bitrate, 10_000_000);
+    let (lower_at, raise_at) = (FRAME_RATE as usize, 2 * FRAME_RATE as usize);
+    let device = Device::new().expect("a Vulkan device with H.265 encode");
+    let vbr = RateControl {
+        mode: RateControlMode::Vbr { peak_percent: 200 },
+        buffer_frames: 2,
+    };
+    let encode = |rate_control, quality_level| {
+        encode_noise(
+            &device,
+            case,
+            Config {
+                width: case.width,
+                height: case.height,
+                frame_rate: FRAME_RATE,
+                max_frame_rate: FRAME_RATE,
+                bitrate: high.into(),
+                codec: Codec::H265,
+                bit_depth: BitDepth::Eight,
+                rate_control,
+                quality_level,
+                alpha_band: None,
+            },
+            |index| {
+                if index == lower_at {
+                    Some(low.into())
+                } else if index == raise_at {
+                    Some(high.into())
+                } else {
+                    None
+                }
+            },
+        )
+    };
+    let default = encode(RateControl::default(), 0);
+    let high_quality = encode(RateControl::default(), 3);
+    let variable = encode(vbr, 0);
+
+    let lowered = lower_at + 10..raise_at;
+    let mean_gpu_ms = |frames: &[EncodedFrame]| {
+        let total: f64 = frames[lowered.clone()]
+            .iter()
+            .map(|frame| {
+                frame
+                    .timing
+                    .gpu_encode
+                    .expect("the encode queue writes timestamps")
+                    .as_secs_f64()
+            })
+            .sum();
+        total * 1000.0 / as_f64(lowered.len())
+    };
+    let largest = |frames: &[EncodedFrame]| {
+        frames[lowered.clone()]
+            .iter()
+            .map(|frame| frame.data.len())
+            .max()
+            .unwrap_or(0)
+    };
+    let (default_ms, high_quality_ms) = (mean_gpu_ms(&default), mean_gpu_ms(&high_quality));
+    let (default_largest, variable_largest) = (largest(&default), largest(&variable));
+    println!(
+        "at {} Mbit/s after lowering it: GPU encode {high_quality_ms:.2} ms at quality level \
+         3, {default_ms:.2} ms at 0; largest frame {variable_largest} B with VBR, \
+         {default_largest} B with CBR",
+        low / 1_000_000
+    );
+    // RADV's high quality preset takes several times as long as its speed preset, and VBR lets
+    // single frames exceed the per-frame share that CBR holds them near.
+    assert!(
+        high_quality_ms > 2.0 * default_ms,
+        "quality level 3 took {high_quality_ms:.2} ms per frame, level 0 {default_ms:.2} ms"
+    );
+    assert!(
+        as_f64(variable_largest) > 1.5 * as_f64(default_largest),
+        "the largest VBR frame is {variable_largest} B, the largest CBR frame {default_largest} B"
+    );
+
+    for (name, frames) in [("quality-level", &high_quality), ("vbr", &variable)] {
+        assert!(
+            frames[1..]
+                .iter()
+                .all(|frame| frame.frame_type == FrameType::P)
+        );
+        let path = std::env::temp_dir().join(format!(
+            "kestrel-encode-{name}-bitrate-change-{}.h265",
+            std::process::id()
+        ));
+        let stream: Vec<u8> = frames
+            .iter()
+            .flat_map(|frame| frame.data.iter().copied())
+            .collect();
+        std::fs::write(&path, &stream).expect("the stream can be written to a temporary file");
+        check_decode(&path, case, case.frames);
+        std::fs::remove_file(&path).expect("the temporary stream can be removed");
+    }
 }
 
 #[test]
@@ -294,20 +777,24 @@ fn follows_a_frame_rate_change_without_a_keyframe() {
             frame_rate: FRAME_RATE,
             max_frame_rate: faster,
             bitrate: bitrate.into(),
+            codec: Codec::H265,
+            bit_depth: BitDepth::Eight,
+            rate_control: RateControl::default(),
+            quality_level: 0,
+            alpha_band: None,
         },
     )
     .expect("the encoder supports this configuration");
     let canvas = Canvas::new(case);
-    let mut upload = Upload::new(&device, case);
+    let mut upload = Upload::new(&device, case.width, case.height, case.format);
     let mut frames = Vec::with_capacity(case.frames);
     for index in 0..case.frames {
-        upload.frame(&canvas, index);
+        canvas.upload(&mut upload, index);
         if index == change_at {
             encoder.set_frame_rate(faster);
         }
         // SAFETY: as in `encode_stream`.
-        let frame =
-            unsafe { encoder.encode(&upload.input(case)) }.expect("encoding a frame succeeds");
+        let frame = unsafe { encoder.encode(&upload.input()) }.expect("encoding a frame succeeds");
         frames.push(frame);
     }
     assert!(
@@ -391,7 +878,7 @@ fn encodes_both_eyes_at_once() {
             .collect()
     });
     for frames in &eyes {
-        check_frames(frames, case.frames / 2);
+        check_frames(frames, case.frames / 2, case.codec);
     }
     assert_eq!(lock.count.load(Ordering::Relaxed), 2 * 3 * case.frames);
 }
@@ -410,6 +897,11 @@ fn rejects_what_the_device_cannot_use() {
         frame_rate: FRAME_RATE,
         max_frame_rate: FRAME_RATE,
         bitrate: STREAMING_BITRATE.into(),
+        codec: Codec::H265,
+        bit_depth: BitDepth::Eight,
+        rate_control: RateControl::default(),
+        quality_level: 0,
+        alpha_band: None,
     };
     assert!(matches!(
         Encoder::new(Arc::clone(&owner), 0, config),
@@ -438,6 +930,9 @@ fn the_limits_say_which_sizes_an_encoder_takes() {
     // SAFETY: the instance and physical device are the live device's.
     let limits = unsafe { Limits::probe(&entry, device.instance(), device.physical_device()) }
         .expect("the device encodes H.265");
+    // RADV on the RX 9070 XT encodes Main 10, and AV1 at both bit depths.
+    assert!(limits.ten_bit());
+    assert!(limits.av1() && limits.av1_ten_bit());
     let bitrate = u64::from(STREAMING_BITRATE);
     let largest = |rate| {
         limits
@@ -454,6 +949,11 @@ fn the_limits_say_which_sizes_an_encoder_takes() {
                 frame_rate,
                 max_frame_rate: frame_rate,
                 bitrate,
+                codec: Codec::H265,
+                bit_depth: BitDepth::Eight,
+                rate_control: RateControl::default(),
+                quality_level: 0,
+                alpha_band: None,
             },
         )
     };
@@ -467,6 +967,31 @@ fn the_limits_say_which_sizes_an_encoder_takes() {
                 Err(Error::Unsupported(_))
             ));
         }
+    }
+    // kestrel-session's defaults for the Steam Frame's panel at 144 Hz, and the most the
+    // bitrate setting takes.
+    for bitrate in [96_000_000, 200_000_000] {
+        assert!(limits.allows(2160, 2160, 144, bitrate), "{bitrate}");
+        Encoder::new(
+            Arc::clone(&device),
+            0,
+            Config {
+                width: 2160,
+                height: 2160,
+                frame_rate: 144,
+                max_frame_rate: 144,
+                bitrate,
+                rate_control: RateControl {
+                    mode: RateControlMode::Cbr,
+                    buffer_frames: 2,
+                },
+                quality_level: 1,
+                codec: Codec::H265,
+                bit_depth: BitDepth::Eight,
+                alpha_band: None,
+            },
+        )
+        .expect("the session's defaults encode");
     }
 }
 
@@ -511,6 +1036,7 @@ fn wrap_in_raw_device_with(
         device: owner.device().handle(),
         compute_queue: with_lock(owner.compute_queue()),
         encode_queues: owner.encode_queues().iter().map(with_lock).collect(),
+        av1: owner.av1(),
     };
     // SAFETY: the handles belong to `owner`, which outlives the returned device in the tests,
     // and every submission to them goes through `lock`.
@@ -533,6 +1059,10 @@ struct Case {
     /// drops both well below.
     min_mean_psnr_db: f64,
     min_frame_psnr_db: f64,
+    rate_control: RateControl,
+    quality_level: u32,
+    codec: Codec,
+    bit_depth: BitDepth,
 }
 
 impl Case {
@@ -545,10 +1075,33 @@ impl Case {
         min_bitrate_fraction: 0.0,
         min_mean_psnr_db: 40.0,
         min_frame_psnr_db: 35.0,
+        rate_control: RateControl {
+            mode: RateControlMode::Cbr,
+            buffer_frames: 1,
+        },
+        quality_level: 0,
+        codec: Codec::H265,
+        bit_depth: BitDepth::Eight,
     };
 
     fn size(self) -> (usize, usize) {
         (self.width as usize, self.height as usize)
+    }
+
+    /// The file extension from which ffmpeg picks the demuxer.
+    fn extension(self) -> &'static str {
+        match self.codec {
+            Codec::H265 => "h265",
+            Codec::Av1 => "obu",
+        }
+    }
+
+    /// ffmpeg's options for the decoder. Its own AV1 decoder needs a hardware decoder.
+    fn decoder(self) -> &'static [&'static str] {
+        match self.codec {
+            Codec::H265 => &[],
+            Codec::Av1 => &["-c:v", "libdav1d"],
+        }
     }
 
     /// Bytes per frame at the target bitrate.
@@ -581,21 +1134,25 @@ fn encode_stream(
             frame_rate: FRAME_RATE,
             max_frame_rate: FRAME_RATE,
             bitrate: case.bitrate.into(),
+            rate_control: case.rate_control,
+            quality_level: case.quality_level,
+            codec: case.codec,
+            bit_depth: case.bit_depth,
+            alpha_band: None,
         },
     )
     .expect("the encoder supports this configuration");
-    let mut upload = Upload::new(device, case);
+    let mut upload = Upload::new(device, case.width, case.height, case.format);
 
     let mut frames = Vec::with_capacity(case.frames);
     for index in 0..case.frames {
-        upload.frame(canvas, index);
+        canvas.upload(&mut upload, index);
         if index == case.frames / 2 {
             encoder.request_idr();
         }
         // SAFETY: the upload image is live, in SHADER_READ_ONLY_OPTIMAL with the case's format
         // and size, owned by the compute family, and written by a copy that has completed.
-        let frame =
-            unsafe { encoder.encode(&upload.input(case)) }.expect("encoding a frame succeeds");
+        let frame = unsafe { encoder.encode(&upload.input()) }.expect("encoding a frame succeeds");
         frames.push(frame);
     }
     frames
@@ -606,14 +1163,17 @@ fn run_on(device: &Arc<Device>, case: Case) {
     let idr_frame = case.frames / 2;
     let frames = encode_stream(device, 0, case, &canvas);
 
-    check_frames(&frames, idr_frame);
+    check_frames(&frames, idr_frame, case.codec);
 
     let path = std::env::temp_dir().join(format!(
-        "kestrel-encode-{}x{}-{:?}-{}.h265",
+        "kestrel-encode-{}x{}-{:?}-{:?}-{:?}-{}.{}",
         case.width,
         case.height,
         case.format,
-        std::process::id()
+        case.codec,
+        case.bit_depth,
+        std::process::id(),
+        case.extension()
     ));
     let stream: Vec<u8> = frames
         .iter()
@@ -622,7 +1182,7 @@ fn run_on(device: &Arc<Device>, case: Case) {
     std::fs::write(&path, &stream).expect("the stream can be written to a temporary file");
 
     check_decode(&path, case, case.frames);
-    let psnr = psnr(&path, &canvas, case, 0..case.frames);
+    let psnr = psnr(&path, &canvas, case, 0..case.frames, WHOLE);
     report(case, &frames, &psnr);
     std::fs::remove_file(&path).expect("the temporary stream can be removed");
 
@@ -652,7 +1212,7 @@ fn run_on(device: &Arc<Device>, case: Case) {
 }
 
 /// Checks that frames are IDR at the start and at `idr_frame` and P otherwise.
-fn check_frames(frames: &[EncodedFrame], idr_frame: usize) {
+fn check_frames(frames: &[EncodedFrame], idr_frame: usize, codec: Codec) {
     for (index, frame) in frames.iter().enumerate() {
         let expected = if index == 0 || index == idr_frame {
             FrameType::Idr
@@ -660,8 +1220,28 @@ fn check_frames(frames: &[EncodedFrame], idr_frame: usize) {
             FrameType::P
         };
         assert_eq!(frame.frame_type, expected, "frame {index}");
-        check_nal_units(&frame.data, expected, index);
+        match codec {
+            Codec::H265 => check_nal_units(&frame.data, expected, index),
+            Codec::Av1 => check_obus(&frame.data, expected, index),
+        }
     }
+}
+
+/// Checks that a temporal unit starts with a temporal delimiter, followed by the sequence
+/// header (OBU type 1) in a key frame and by the frame (OBU type 6) in a P frame.
+fn check_obus(data: &[u8], frame_type: FrameType, index: usize) {
+    let [0x12, 0x00, header, ..] = data else {
+        panic!("frame {index} does not start with a temporal delimiter");
+    };
+    let obu_type = (header >> 3) & 0x0f;
+    let expected = match frame_type {
+        FrameType::Idr => 1,
+        FrameType::P => 6,
+    };
+    assert_eq!(
+        obu_type, expected,
+        "frame {index} starts with OBU {obu_type}"
+    );
 }
 
 /// Checks Annex B framing and the first NAL unit type: VPS (32) on IDR frames, a slice
@@ -680,7 +1260,9 @@ fn check_nal_units(data: &[u8], frame_type: FrameType, index: usize) {
 
 fn check_decode(path: &Path, case: Case, frames: usize) {
     let output = Command::new("ffmpeg")
-        .args(["-v", "error", "-xerror", "-i"])
+        .args(["-v", "error", "-xerror"])
+        .args(case.decoder())
+        .arg("-i")
         .arg(path)
         .args(["-f", "null", "-"])
         .output()
@@ -692,7 +1274,9 @@ fn check_decode(path: &Path, case: Case, frames: usize) {
     );
 
     let output = Command::new("ffprobe")
-        .args(["-v", "error", "-count_frames", "-select_streams", "v:0"])
+        .args(["-v", "error"])
+        .args(case.decoder())
+        .args(["-count_frames", "-select_streams", "v:0"])
         .args([
             "-show_entries",
             "stream=codec_name,profile,width,height,color_range,nb_read_frames",
@@ -711,8 +1295,13 @@ fn check_decode(path: &Path, case: Case, frames: usize) {
             .unwrap_or_else(|| panic!("ffprobe reported no {name}: {fields}"))
             .to_owned()
     };
-    assert_eq!(field("codec_name"), "hevc");
-    assert_eq!(field("profile"), "Main");
+    let (codec_name, profile) = match (case.codec, case.bit_depth) {
+        (Codec::H265, BitDepth::Eight) => ("hevc", "Main"),
+        (Codec::H265, BitDepth::Ten) => ("hevc", "Main 10"),
+        (Codec::Av1, _) => ("av1", "Main"),
+    };
+    assert_eq!(field("codec_name"), codec_name);
+    assert_eq!(field("profile"), profile);
     assert_eq!(field("width"), case.width.to_string());
     assert_eq!(field("height"), case.height.to_string());
     assert_eq!(field("color_range"), "pc");
@@ -725,13 +1314,18 @@ struct Psnr {
     planes: String,
 }
 
+/// Filters that [`psnr`] applies to the decoded and the reference frames before comparing
+/// them, such as crops. Empty strings compare whole frames.
+const WHOLE: [&str; 2] = ["", ""];
+
 /// Runs ffmpeg's psnr filter between the decoded stream and the reference frames at
-/// `indices`, which are streamed to it on stdin.
+/// `indices`, which are streamed to it on stdin, after the filters in `crops`.
 fn psnr(
     path: &Path,
     canvas: &Canvas,
     case: Case,
     indices: impl ExactSizeIterator<Item = usize> + Send,
+    crops: [&str; 2],
 ) -> Psnr {
     let frames = indices.len();
     let stats = path.with_extension("psnr");
@@ -742,15 +1336,26 @@ fn psnr(
     // reference. setparams gives both the stream's range and matrix, so ffmpeg compares the
     // planes as they are instead of converting the reference through RGB.
     let filter = format!(
-        "[0:v]settb=1/{FRAME_RATE},setpts=N,setparams=range=pc:colorspace=bt709[decoded];\
-         [1:v]settb=1/{FRAME_RATE},setpts=N,setparams=range=pc:colorspace=bt709[reference];\
+        "[0:v]settb=1/{FRAME_RATE},setpts=N,setparams=range=pc:colorspace=bt709{}[decoded];\
+         [1:v]settb=1/{FRAME_RATE},setpts=N,setparams=range=pc:colorspace=bt709{}[reference];\
          [decoded][reference]psnr=stats_file={}",
+        crops[0],
+        crops[1],
         stats.display()
     );
     let mut child = Command::new("ffmpeg")
-        .args(["-v", "info", "-nostats", "-framerate", &rate, "-i"])
+        .args(["-v", "info", "-nostats", "-framerate", &rate])
+        .args(case.decoder())
+        .arg("-i")
         .arg(path)
-        .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", &size])
+        .args([
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            raw_pix_fmt(case.bit_depth),
+            "-s",
+            &size,
+        ])
         .args(["-framerate", &rate, "-i", "pipe:0"])
         .args(["-lavfi", &filter, "-f", "null", "-"])
         .stdin(Stdio::piped())
@@ -841,13 +1446,14 @@ fn report(case: Case, frames: &[EncodedFrame], psnr: &Psnr) {
         .map(|frame| frame.data.len())
         .collect();
     println!(
-        "{}x{} {:?}, {} frames at {FRAME_RATE} Hz, target {} bit/s\n  \
+        "{}x{} {:?} {:?}, {} frames at {FRAME_RATE} Hz, target {} bit/s\n  \
          encode call:  {}\n  gpu convert:  {}\n  gpu encode:   {}\n  \
          achieved {:.0} bit/s; IDR sizes {idr_sizes:?} B; largest P {} B \
          (budget {:.0} B per frame)\n  {}",
         case.width,
         case.height,
         case.format,
+        case.bit_depth,
         case.frames,
         case.bitrate,
         stats(|frame| Some(frame.timing.total)),
@@ -866,9 +1472,8 @@ struct Canvas {
     width: usize,
     /// Pixels in the channel order of the input format.
     pixels: Vec<u8>,
-    luma: Vec<u8>,
-    /// Interleaved Cb and Cr at half resolution.
-    chroma: Vec<[u8; 2]>,
+    /// The whole canvas as planar YUV 4:2:0 codes at the case's bit depth.
+    yuv: Vec<u16>,
     case: Case,
 }
 
@@ -884,25 +1489,7 @@ impl Canvas {
             }
         }
 
-        let luma = rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|pixel| to_u8(bt709(pixel).0))
-            .collect();
-        let mut chroma = Vec::with_capacity(width * height / 4);
-        for y in (0..height).step_by(2) {
-            for x in (0..width).step_by(2) {
-                let (mut cb, mut cr) = (0.0, 0.0);
-                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                    let offset = ((y + dy) * width + x + dx) * 4;
-                    let (_, pb, pr) = bt709(&rgba[offset..offset + 4]);
-                    cb += pb / 4.0;
-                    cr += pr / 4.0;
-                }
-                chroma.push([to_u8(cb + 128.0 / 255.0), to_u8(cr + 128.0 / 255.0)]);
-            }
-        }
+        let yuv = yuv420_codes(&rgba, width, height, case.bit_depth);
         if matches!(
             case.format,
             vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
@@ -914,8 +1501,7 @@ impl Canvas {
         Self {
             width,
             pixels: rgba,
-            luma,
-            chroma,
+            yuv,
             case,
         }
     }
@@ -924,36 +1510,76 @@ impl Canvas {
         (PAN.0 * index, PAN.1 * index)
     }
 
-    /// The frame's pixel rows, tightly packed.
-    fn write_pixels(&self, index: usize, out: &mut [u8]) {
+    /// Fills `upload` with frame `index`.
+    fn upload(&self, upload: &mut Upload, index: usize) {
         let (x0, y0) = Self::origin(index);
         let row_bytes = self.case.size().0 * 4;
-        for (row, out_row) in out.chunks_exact_mut(row_bytes).enumerate() {
+        for (row, out_row) in upload.pixels().chunks_exact_mut(row_bytes).enumerate() {
             let start = ((y0 + row) * self.width + x0) * 4;
             out_row.copy_from_slice(&self.pixels[start..start + row_bytes]);
         }
+        upload.copy();
     }
 
-    /// The frame as planar YUV 4:2:0, BT.709 full range.
+    /// The frame as raw planar YUV 4:2:0, BT.709 full range, at the case's bit depth.
     fn reference_yuv(&self, index: usize) -> Vec<u8> {
         let (x0, y0) = Self::origin(index);
         let (width, height) = self.case.size();
         let mut yuv = Vec::with_capacity(width * height * 3 / 2);
         for row in 0..height {
             let start = (y0 + row) * self.width + x0;
-            yuv.extend_from_slice(&self.luma[start..start + width]);
+            yuv.extend_from_slice(&self.yuv[start..start + width]);
         }
-        for component in 0..2 {
+        let luma_size = self.yuv.len() * 2 / 3;
+        for plane in [luma_size, luma_size * 5 / 4] {
             for row in 0..height / 2 {
-                let start = (y0 / 2 + row) * (self.width / 2) + x0 / 2;
-                yuv.extend(
-                    self.chroma[start..start + width / 2]
-                        .iter()
-                        .map(|sample| sample[component]),
-                );
+                let start = plane + (y0 / 2 + row) * (self.width / 2) + x0 / 2;
+                yuv.extend_from_slice(&self.yuv[start..start + width / 2]);
             }
         }
-        yuv
+        to_bytes(&yuv, self.case.bit_depth)
+    }
+}
+
+/// Encodes `case.frames` frames of [`fill_with_noise`], setting the bitrate `bitrate_at` names
+/// before a frame.
+fn encode_noise(
+    device: &Arc<Device>,
+    case: Case,
+    config: Config,
+    bitrate_at: impl Fn(usize) -> Option<u64>,
+) -> Vec<EncodedFrame> {
+    let mut encoder = Encoder::new(Arc::clone(device), 0, config)
+        .expect("the encoder supports this configuration");
+    let mut upload = Upload::new(device, case.width, case.height, case.format);
+    let mut frames = Vec::with_capacity(case.frames);
+    for index in 0..case.frames {
+        fill_with_noise(upload.pixels(), case.width as usize, index);
+        upload.copy();
+        if let Some(bitrate) = bitrate_at(index) {
+            encoder.set_bitrate(bitrate);
+        }
+        // SAFETY: as in `encode_stream`.
+        let frame = unsafe { encoder.encode(&upload.input()) }.expect("encoding a frame succeeds");
+        frames.push(frame);
+    }
+    frames
+}
+
+/// Fills RGBA rows `width` pixels wide with hashed noise over moving bars, which changes every
+/// frame and needs more than any streaming bitrate, so rate control alone sets frame sizes.
+fn fill_with_noise(pixels: &mut [u8], width: usize, index: usize) {
+    for (offset, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = (offset % width, offset / width);
+        let hash = (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503) ^ (index * 977))
+            .wrapping_mul(2_246_822_519);
+        let noise = hash.to_le_bytes()[2];
+        let bar = if ((x + 3 * index) / 9 + y / 11).is_multiple_of(2) {
+            200
+        } else {
+            0
+        };
+        *pixel = [noise, bar, noise / 2 + bar / 3, 255];
     }
 }
 
@@ -968,13 +1594,6 @@ fn pattern(x: u32, y: u32) -> [u8; 4] {
     [to_u8(red), to_u8(green), to_u8(blue), 255]
 }
 
-/// BT.709 Y', Pb and Pr of an 8-bit RGB pixel, each component in 0..1 or -0.5..0.5.
-fn bt709(pixel: &[u8]) -> (f64, f64, f64) {
-    let [r, g, b] = [pixel[0], pixel[1], pixel[2]].map(|value| f64::from(value) / 255.0);
-    let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    (y, (b - y) / 1.8556, (r - y) / 1.5748)
-}
-
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -982,251 +1601,4 @@ fn bt709(pixel: &[u8]) -> (f64, f64, f64) {
 )]
 fn to_u8(value: f64) -> u8 {
     (value.clamp(0.0, 1.0) * 255.0).round() as u8
-}
-
-/// A sampled RGBA image on the device and the staging buffer that fills it.
-struct Upload {
-    device: Arc<Device>,
-    image: vk::Image,
-    image_memory: vk::DeviceMemory,
-    staging: vk::Buffer,
-    staging_memory: vk::DeviceMemory,
-    mapping: *mut u8,
-    pool: vk::CommandPool,
-    command_buffer: vk::CommandBuffer,
-    fence: vk::Fence,
-    format: vk::Format,
-    size: usize,
-}
-
-impl Upload {
-    fn new(device: &Arc<Device>, case: Case) -> Self {
-        let vk_device = device.device();
-        let size = case.size().0 * case.size().1 * 4;
-        let extent = vk::Extent3D {
-            width: case.width,
-            height: case.height,
-            depth: 1,
-        };
-        let image_info = vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(case.format)
-            .extent(extent)
-            .mip_levels(1)
-            .array_layers(1)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST);
-        let buffer_info = vk::BufferCreateInfo::default()
-            .size(size as u64)
-            .usage(vk::BufferUsageFlags::TRANSFER_SRC);
-        // SAFETY: valid create infos on a live device; the objects are destroyed in `drop`.
-        unsafe {
-            let image = vk_device
-                .create_image(&image_info, None)
-                .expect("create image");
-            let requirements = vk_device.get_image_memory_requirements(image);
-            let image_memory =
-                allocate(device, requirements, vk::MemoryPropertyFlags::DEVICE_LOCAL);
-            vk_device
-                .bind_image_memory(image, image_memory, 0)
-                .expect("bind image memory");
-
-            let staging = vk_device
-                .create_buffer(&buffer_info, None)
-                .expect("create buffer");
-            let requirements = vk_device.get_buffer_memory_requirements(staging);
-            let staging_memory = allocate(
-                device,
-                requirements,
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            );
-            vk_device
-                .bind_buffer_memory(staging, staging_memory, 0)
-                .expect("bind buffer memory");
-            let mapping = vk_device
-                .map_memory(
-                    staging_memory,
-                    0,
-                    vk::WHOLE_SIZE,
-                    vk::MemoryMapFlags::empty(),
-                )
-                .expect("map staging memory")
-                .cast::<u8>();
-
-            let pool = vk_device
-                .create_command_pool(
-                    &vk::CommandPoolCreateInfo::default()
-                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
-                        .queue_family_index(device.compute_queue().family_index),
-                    None,
-                )
-                .expect("create command pool");
-            let command_buffer = vk_device
-                .allocate_command_buffers(
-                    &vk::CommandBufferAllocateInfo::default()
-                        .command_pool(pool)
-                        .command_buffer_count(1),
-                )
-                .expect("allocate command buffer")[0];
-            let fence = vk_device
-                .create_fence(&vk::FenceCreateInfo::default(), None)
-                .expect("create fence");
-            Self {
-                device: Arc::clone(device),
-                image,
-                image_memory,
-                staging,
-                staging_memory,
-                mapping,
-                pool,
-                command_buffer,
-                fence,
-                format: case.format,
-                size,
-            }
-        }
-    }
-
-    /// Fills the image with frame `index` and waits for the copy.
-    fn frame(&mut self, canvas: &Canvas, index: usize) {
-        // SAFETY: the mapping covers `size` bytes and the previous copy has completed.
-        let staging = unsafe { slice::from_raw_parts_mut(self.mapping, self.size) };
-        canvas.write_pixels(index, staging);
-
-        let device = self.device.device();
-        let range = vk::ImageSubresourceRange {
-            aspect_mask: vk::ImageAspectFlags::COLOR,
-            base_mip_level: 0,
-            level_count: 1,
-            base_array_layer: 0,
-            layer_count: 1,
-        };
-        let to_transfer = vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .dst_stage_mask(vk::PipelineStageFlags2::COPY)
-            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            .old_layout(vk::ImageLayout::UNDEFINED)
-            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-            .image(self.image)
-            .subresource_range(range);
-        let to_shader = vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::COPY)
-            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-            .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
-            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-            .image(self.image)
-            .subresource_range(range);
-        let (width, height) = (canvas.case.width, canvas.case.height);
-        let region = vk::BufferImageCopy::default()
-            .image_subresource(vk::ImageSubresourceLayers {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                mip_level: 0,
-                base_array_layer: 0,
-                layer_count: 1,
-            })
-            .image_extent(vk::Extent3D {
-                width,
-                height,
-                depth: 1,
-            });
-        // SAFETY: the command buffer is idle; the objects are live.
-        unsafe {
-            device
-                .begin_command_buffer(self.command_buffer, &vk::CommandBufferBeginInfo::default())
-                .expect("begin command buffer");
-            device.cmd_pipeline_barrier2(
-                self.command_buffer,
-                &vk::DependencyInfo::default().image_memory_barriers(slice::from_ref(&to_transfer)),
-            );
-            device.cmd_copy_buffer_to_image(
-                self.command_buffer,
-                self.staging,
-                self.image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &[region],
-            );
-            device.cmd_pipeline_barrier2(
-                self.command_buffer,
-                &vk::DependencyInfo::default().image_memory_barriers(slice::from_ref(&to_shader)),
-            );
-            device
-                .end_command_buffer(self.command_buffer)
-                .expect("end command buffer");
-        }
-        let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(self.command_buffer)];
-        let submit = vk::SubmitInfo2::default().command_buffer_infos(&commands);
-        let queue = self.device.compute_queue();
-        let mut result = Ok(());
-        queue.lock.with_queue(&mut || {
-            // SAFETY: the lock is held and the submission's objects are live.
-            result =
-                unsafe { device.queue_submit2(queue.handle, slice::from_ref(&submit), self.fence) };
-        });
-        result.expect("submit upload");
-        // SAFETY: the fence belongs to this device.
-        unsafe {
-            device
-                .wait_for_fences(&[self.fence], true, u64::MAX)
-                .expect("wait for upload");
-            device.reset_fences(&[self.fence]).expect("reset fence");
-        }
-    }
-
-    fn input(&self, case: Case) -> InputImage {
-        InputImage {
-            image: self.image,
-            format: self.format,
-            extent: vk::Extent2D {
-                width: case.width,
-                height: case.height,
-            },
-            array_layer: 0,
-            layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            wait: None,
-        }
-    }
-}
-
-impl Drop for Upload {
-    fn drop(&mut self) {
-        let device = self.device.device();
-        // SAFETY: the last copy was waited for and the encoder has finished reading the image.
-        unsafe {
-            device.destroy_fence(self.fence, None);
-            device.destroy_command_pool(self.pool, None);
-            device.destroy_buffer(self.staging, None);
-            device.free_memory(self.staging_memory, None);
-            device.destroy_image(self.image, None);
-            device.free_memory(self.image_memory, None);
-        }
-    }
-}
-
-fn allocate(
-    device: &Device,
-    requirements: vk::MemoryRequirements,
-    flags: vk::MemoryPropertyFlags,
-) -> vk::DeviceMemory {
-    // SAFETY: the physical device belongs to the instance.
-    let properties = unsafe {
-        device
-            .instance()
-            .get_physical_device_memory_properties(device.physical_device())
-    };
-    let memory_type = (0..properties.memory_type_count)
-        .find(|&index| {
-            requirements.memory_type_bits & (1 << index) != 0
-                && properties.memory_types[index as usize]
-                    .property_flags
-                    .contains(flags)
-        })
-        .expect("a memory type with the requested flags");
-    let info = vk::MemoryAllocateInfo::default()
-        .allocation_size(requirements.size)
-        .memory_type_index(memory_type);
-    // SAFETY: `info` names a memory type of this device.
-    unsafe { device.device().allocate_memory(&info, None) }.expect("allocate memory")
 }

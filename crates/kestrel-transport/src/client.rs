@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use kestrel_proto::clock::ClockSync;
 use kestrel_proto::control::{
-    AudioSet, AuthMessage, Capabilities, Close, CloseReason, ControlMessage, Hello,
-    ProtocolVersion, RecoveryRequest, SessionAccept, SessionRequest, SessionToken, Settings,
+    AudioSet, AuthMessage, BlendSet, Capabilities, Close, CloseReason, CodecSet, ControlMessage,
+    Hello, ProtocolVersion, RecoveryRequest, SessionAccept, SessionRequest, SessionToken, Settings,
     Welcome,
 };
 use kestrel_proto::datagram::{Header, StreamId};
@@ -91,6 +91,8 @@ pub struct ClientConfig {
     /// loop reports its display period with
     /// [`Client::send_display_timing`]. `Hello` carries the latest.
     pub display_refresh_millihertz: Option<u32>,
+    /// The blend modes the headset shows besides opaque.
+    pub blend: BlendSet,
     /// Each eye's field of view, left first, as `xrLocateViews` reports
     /// it.
     pub eye_fovs: Option<[Fov; 2]>,
@@ -150,6 +152,7 @@ impl ClientConfig {
             view_size,
             refresh_rates_millihertz,
             display_refresh_millihertz: None,
+            blend: BlendSet::empty(),
             eye_fovs: None,
             ipd_micrometers: None,
             frame_deadline: Duration::from_millis(100),
@@ -266,6 +269,8 @@ impl Client {
         let (right, right_receiver) = mpsc::sync_channel(FRAME_QUEUE);
         let (audio, audio_receiver) = mpsc::sync_channel(AUDIO_QUEUE);
         let core = Arc::new(ClientCore {
+            codecs: Mutex::new(config.capabilities.codecs),
+            new_session: AtomicBool::new(false),
             settings_request: Mutex::new(config.settings_request),
             display_refresh_millihertz: AtomicU32::new(
                 config.display_refresh_millihertz.unwrap_or(0),
@@ -448,6 +453,32 @@ impl Client {
         Ok(())
     }
 
+    /// Leaves the current session to the server's grace period and starts
+    /// a new one that offers `codecs` and asks for `settings` from then on,
+    /// as a headset that takes over from one that lost its link. The
+    /// connection closes without `Close`, so the server keeps the old
+    /// session until the new one replaces it. The app gets
+    /// [`ClientEvent::LinkLost`], then [`ClientEvent::Connected`] for the
+    /// new session.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the client has stopped.
+    pub fn start_new_session(&self, codecs: CodecSet, settings: Settings) -> Result<(), Error> {
+        let core = &self.core;
+        if core.closed.load(Ordering::Relaxed) {
+            return Err(Error::SessionClosed);
+        }
+        *lock(&core.codecs) = codecs;
+        {
+            let mut wanted = lock(&core.settings_request);
+            *wanted = wanted.merged(settings);
+        }
+        core.new_session.store(true, Ordering::Relaxed);
+        let _ = self.wake.send(());
+        Ok(())
+    }
+
     /// Converts headset `XrTime` to server monotonic time, or `None` before
     /// the first clock query of this connection.
     ///
@@ -516,6 +547,11 @@ struct ClientCore {
     keyframe_requested: [AtomicBool; 2],
     /// The microphone is agreed and the server's settings turn it on.
     microphone: AtomicBool,
+    /// The codecs `Hello` offers.
+    codecs: Mutex<CodecSet>,
+    /// [`Client::start_new_session`] was called and the current session
+    /// has not been left yet.
+    new_session: AtomicBool,
     /// What to ask for at the start of each new session.
     settings_request: Mutex<Settings>,
     /// The display refresh rate for `Hello`, in millihertz; 0 if unknown.
@@ -573,12 +609,16 @@ impl ClientCore {
     /// The `Hello` that opens each connection.
     fn hello(&self) -> Hello {
         let config = &self.config;
+        let request = *lock(&self.settings_request);
         Hello {
             version: ProtocolVersion {
                 major: PROTOCOL_MAJOR,
                 minor: self.minor(),
             },
-            capabilities: config.capabilities,
+            capabilities: Capabilities {
+                codecs: *lock(&self.codecs),
+                ..config.capabilities
+            },
             device_name: config.device_name.clone(),
             view_size: config.view_size,
             refresh_rates_millihertz: config.refresh_rates_millihertz.clone(),
@@ -587,6 +627,13 @@ impl ClientCore {
                 self.display_refresh_millihertz.load(Ordering::Relaxed),
             )
             .filter(|millihertz| *millihertz != 0),
+            foveation: request.foveation,
+            codec: request.codec,
+            blend: if self.minor() >= 8 {
+                config.blend
+            } else {
+                BlendSet::empty()
+            },
             eye_fovs: config.eye_fovs,
             ipd_micrometers: config.ipd_micrometers,
         }
@@ -647,6 +694,16 @@ impl ClientCore {
         udp::send_audio(&self.udp, to, &sealer, stream, sequence, timestamp, opus)
     }
 
+    /// Whether the session is to be left for a new one, which
+    /// [`supervise`](Self::supervise) starts without a resume token.
+    fn leaves_for_a_new_session(&self) -> bool {
+        let leaves = self.new_session.load(Ordering::Relaxed);
+        if leaves {
+            tracing::info!("leaving the session to start a new one");
+        }
+        leaves
+    }
+
     /// Follows the microphone field of the server's settings.
     fn apply_microphone(&self, agreed: bool, setting: Option<bool>) {
         if let Some(on) = setting {
@@ -663,6 +720,9 @@ impl ClientCore {
         let cause = loop {
             if self.stopping() {
                 break None;
+            }
+            if self.new_session.swap(false, Ordering::Relaxed) {
+                token = None;
             }
             let served = self.establish(token).and_then(|established| {
                 token = Some(established.accept.token);
@@ -935,6 +995,9 @@ impl ClientCore {
             }
         }
         let end = loop {
+            if self.leaves_for_a_new_session() {
+                break SessionEnd::Lost;
+            }
             let event = match link_events.recv_timeout(POLL) {
                 Ok(event) => event,
                 Err(RecvTimeoutError::Timeout) => {

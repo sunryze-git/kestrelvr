@@ -1,6 +1,6 @@
 //! Head and controller poses for the desktop: a stationary or slowly turning
-//! head with mouse look on top, and two controllers that follow the head
-//! with the buttons the keyboard or a script holds.
+//! head with mouse look on top, two controllers that follow the head with
+//! the buttons the keyboard or a script holds, and a scripted gaze.
 
 use std::f32::consts::TAU;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use glam::{Quat, Vec3};
 use kestrel_client::PoseSource;
-use kestrel_proto::input::{ControllerPose, Haptics, HeadPose, InputRecord};
+use kestrel_proto::input::{ControllerPose, EyeGaze, Haptics, HeadPose, InputRecord};
 use kestrel_proto::{Hand, Pose, PoseFlags, Velocity};
 
 use crate::controls::{self, Held, Names};
@@ -21,6 +21,13 @@ const MOTION_AMPLITUDE: f32 = 0.35;
 
 /// One full swing of the scripted turn takes this long, in seconds.
 const MOTION_PERIOD: f32 = 8.0;
+
+/// The scripted gaze circles this far from straight ahead, in radians:
+/// about 14 degrees.
+const GAZE_RADIUS: f32 = 0.25;
+
+/// One circle of the scripted gaze takes this long, in seconds.
+const GAZE_PERIOD: f32 = 4.0;
 
 /// Grip of the left controller relative to the head, in meters: in front of
 /// the body at waist height. The right one is mirrored.
@@ -48,6 +55,8 @@ pub struct DesktopPoses {
     keys: Arc<Mutex<Held>>,
     /// Press controls from [`controls::scripted`] as well.
     script: bool,
+    /// Send a gaze that circles straight ahead.
+    gaze: bool,
     start: Option<i64>,
     /// Held controls at the last sample, to log changes.
     held: Held,
@@ -57,12 +66,19 @@ pub struct DesktopPoses {
 }
 
 impl DesktopPoses {
-    pub fn new(motion: bool, look: Arc<Mutex<Look>>, keys: Arc<Mutex<Held>>, script: bool) -> Self {
+    pub fn new(
+        motion: bool,
+        look: Arc<Mutex<Look>>,
+        keys: Arc<Mutex<Held>>,
+        script: bool,
+        gaze: bool,
+    ) -> Self {
         Self {
             motion,
             look,
             keys,
             script,
+            gaze,
             start: None,
             held: Held::new(),
             vibrating_until: [None; 2],
@@ -93,6 +109,18 @@ impl DesktopPoses {
                 linear: [0.0; 3],
                 angular: [0.0, yaw_rate, 0.0],
             },
+        }
+    }
+
+    /// A tracked gaze [`GAZE_RADIUS`] from straight ahead, going round once
+    /// every [`GAZE_PERIOD`], starting to the right.
+    fn gaze(&mut self, time: i64) -> EyeGaze {
+        let phase = TAU * self.seconds(time) / GAZE_PERIOD;
+        let (right, up) = (GAZE_RADIUS * phase.cos(), GAZE_RADIUS * phase.sin());
+        EyeGaze {
+            time,
+            flags: PoseFlags::ORIENTATION_VALID | PoseFlags::ORIENTATION_TRACKED,
+            direction: [right.sin() * up.cos(), up.sin(), -right.cos() * up.cos()],
         }
     }
 
@@ -128,6 +156,9 @@ impl PoseSource for DesktopPoses {
         let head = self.head(time);
         let controls = self.held(time);
         records.push(InputRecord::HeadPose(head));
+        if self.gaze {
+            records.push(InputRecord::EyeGaze(self.gaze(time)));
+        }
         for hand in [Hand::Left, Hand::Right] {
             let (grip, aim) = controller_poses(&head.pose, hand);
             records.push(InputRecord::ControllerPose(ControllerPose {
@@ -222,6 +253,7 @@ mod tests {
             Arc::new(Mutex::new(look)),
             Arc::new(Mutex::new(keys)),
             false,
+            false,
         )
     }
 
@@ -229,6 +261,39 @@ mod tests {
         let mut records = Vec::new();
         poses.sample(time, &mut records);
         records
+    }
+
+    #[test]
+    fn the_scripted_gaze_circles_straight_ahead() {
+        let mut poses = DesktopPoses::new(false, Arc::default(), Arc::default(), false, true);
+        let gazes: Vec<EyeGaze> = [0, 1_000_000_000, 2_000_000_000]
+            .into_iter()
+            .map(|time| {
+                sample(&mut poses, time)
+                    .into_iter()
+                    .find_map(|record| match record {
+                        InputRecord::EyeGaze(gaze) => Some(gaze),
+                        _ => None,
+                    })
+                    .expect("a gaze")
+            })
+            .collect();
+        // Right, then up, then left, each 0.25 rad from straight ahead.
+        let [right, up, left] = [gazes[0], gazes[1], gazes[2]].map(|gaze| gaze.direction);
+        assert!(gazes.iter().all(EyeGaze::is_tracked));
+        assert!((right[0] - GAZE_RADIUS.sin()).abs() < 1e-5);
+        assert!((up[1] - GAZE_RADIUS.sin()).abs() < 1e-5 && up[0].abs() < 1e-5);
+        assert!((left[0] + GAZE_RADIUS.sin()).abs() < 1e-5);
+        let without = sample(&mut poses_without_gaze(), 0);
+        assert!(
+            !without
+                .iter()
+                .any(|record| matches!(record, InputRecord::EyeGaze(_)))
+        );
+    }
+
+    fn poses_without_gaze() -> DesktopPoses {
+        poses(false, Look::default(), Held::new())
     }
 
     fn head(poses: &mut DesktopPoses, time: i64) -> HeadPose {
@@ -321,7 +386,7 @@ mod tests {
     #[test]
     fn script_presses_on_top_of_the_keys() {
         let keys = Arc::new(Mutex::new(Held::from([(Hand::Right, Control::Primary)])));
-        let mut poses = DesktopPoses::new(false, Arc::default(), keys, true);
+        let mut poses = DesktopPoses::new(false, Arc::default(), keys, true, false);
         let buttons: Vec<_> = sample(&mut poses, 0)
             .into_iter()
             .filter_map(|record| match record {

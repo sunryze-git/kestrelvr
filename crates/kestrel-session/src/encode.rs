@@ -8,12 +8,12 @@ use std::thread::{self, JoinHandle};
 
 use anyhow::{Context, Result, bail};
 use ash::vk::{self, Handle as _};
-use kestrel_encode::{Device, Encoder, FrameType, InputImage};
+use kestrel_encode::{BitDepth, Codec, Device, Encoder, FrameType, InputImage};
 use kestrel_proto::feedback;
-use kestrel_proto::frame::{FrameFlags, FrameMetadata};
+use kestrel_proto::frame::{Foveation, FrameFlags, FrameMetadata};
 use kestrel_proto::{Fov, Pose};
 use kestrel_transport::{Eye, ServerSession, monotonic_ns};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::ffi;
 use crate::recovery::{Answer, Recovery};
@@ -27,6 +27,8 @@ struct Job {
     fov: Fov,
     display_time_ns: u64,
     commit_ns: u64,
+    /// The app ended the frame with `ALPHA_BLEND`.
+    alpha_blend: bool,
 }
 
 /// The encoder threads of both eyes.
@@ -48,26 +50,31 @@ struct EyeThread {
 
 impl EyeEncoders {
     /// Creates an encoder per eye on `device`, each on its own encode queue
-    /// where the device has two, and starts their threads.
+    /// where the device has two, and starts their threads. A thread creates
+    /// its encoder again for a headset that takes over in another codec.
     ///
     /// # Errors
     ///
     /// Fails if an encoder cannot be created for the stream's settings.
     pub fn start(device: &Arc<Device>, stream: &Arc<Stream>) -> Result<Self> {
-        let encoder_config = stream.encoder_config();
+        let encoder_config = stream.encoder_config(&stream.session());
         let queues = device.encode_queues().len();
         let mut threads = Vec::new();
         for eye in Eye::BOTH {
-            let encoder = Encoder::new(Arc::clone(device), eye as usize % queues, encoder_config)
+            let queue = eye as usize % queues;
+            let encoder = Encoder::new(Arc::clone(device), queue, encoder_config)
                 .with_context(|| format!("cannot create the {eye:?} eye encoder"))?;
             let (jobs, job_receiver) = mpsc::sync_channel(1);
             let (gpu_done_sender, gpu_done) = mpsc::sync_channel(1);
             let worker = Worker {
                 eye,
+                device: Arc::clone(device),
+                queue,
                 encoder,
                 stream: Arc::clone(stream),
                 sent_to: Weak::new(),
                 recovery: Recovery::default(),
+                skips_session: false,
                 gpu_done: gpu_done_sender,
             };
             let handle = thread::Builder::new()
@@ -117,6 +124,7 @@ impl EyeEncoders {
                     },
                     display_time_ns,
                     commit_ns,
+                    alpha_blend: frame.alpha_blend,
                 };
                 thread.jobs.send(job).is_ok()
             })
@@ -158,17 +166,35 @@ fn input_image(eye: &ffi::EyeImage) -> InputImage {
         // Monado's waiter thread has waited for the app's rendering before
         // the frame reaches the compositor.
         wait: None,
+        foveation: None,
+        alpha: false,
     }
+}
+
+/// What a frame was encoded with, for its metadata and telemetry.
+#[derive(Clone, Copy)]
+struct Sent {
+    foveation: Option<Foveation>,
+    /// The picture's alpha band holds the frame's alpha.
+    alpha_blend: bool,
+    encode_start_ns: u64,
+    encode_end_ns: u64,
 }
 
 struct Worker {
     eye: Eye,
+    device: Arc<Device>,
+    /// The encoder's index in [`Device::encode_queues`].
+    queue: usize,
     encoder: Encoder,
     stream: Arc<Stream>,
     /// The session of the last frame. A new session starts with a keyframe.
     sent_to: Weak<ServerSession>,
     /// The frames sent to `sent_to`, for answering recovery requests.
     recovery: Recovery,
+    /// Whether the encoder could not take `sent_to`'s bit depth, so this eye
+    /// sends that session nothing.
+    skips_session: bool,
     gpu_done: SyncSender<()>,
 }
 
@@ -179,6 +205,22 @@ impl Worker {
             let new_session = !Weak::ptr_eq(&self.sent_to, &Arc::downgrade(&session));
             if new_session {
                 self.recovery = Recovery::default();
+                self.skips_session = self
+                    .follow_codec(&session)
+                    .inspect_err(|error| {
+                        error!(
+                            "{error:#}; the {:?} eye sends this headset nothing",
+                            self.eye
+                        );
+                    })
+                    .is_err();
+            }
+            // A 10-bit headset that gets no pictures reconnects for 8-bit,
+            // which the encoder kept.
+            if self.skips_session {
+                self.sent_to = Arc::downgrade(&session);
+                let _ = self.gpu_done.send(());
+                continue;
             }
             let wanted = self.stream.take_wanted(self.eye);
             let encoder = &self.encoder;
@@ -197,6 +239,15 @@ impl Worker {
             self.sent_to = Arc::downgrade(&session);
             self.follow_bitrate(&session);
             self.follow_frame_rate(&session);
+            let (warp, sent_warp) =
+                self.stream
+                    .foveation(&session, self.eye, &job.fov, job.display_time_ns);
+            let alpha_blend = job.alpha_blend && self.encoder.config().alpha_band.is_some();
+            let input = InputImage {
+                foveation: warp,
+                alpha: alpha_blend,
+                ..job.input
+            };
             let encode_start_ns = monotonic_ns();
             // SAFETY: the compositor passes a live image of the session's
             // device, created with SAMPLED usage, in the layout it names and
@@ -205,14 +256,57 @@ impl Worker {
             // submitted its own to that queue before the frame.
             // `EyeEncoders::encode` keeps the image unmodified until this
             // thread reports below that the encode has returned.
-            let result = unsafe { self.encoder.encode(&job.input) };
+            let result = unsafe { self.encoder.encode(&input) };
             let encode_end_ns = monotonic_ns();
             let _ = self.gpu_done.send(());
             match result {
-                Ok(frame) => self.send(&session, &job, &frame, encode_start_ns, encode_end_ns),
+                Ok(frame) => self.send(
+                    &session,
+                    &job,
+                    &frame,
+                    &Sent {
+                        foveation: sent_warp,
+                        alpha_blend,
+                        encode_start_ns,
+                        encode_end_ns,
+                    },
+                ),
                 Err(error) => warn!("cannot encode the {:?} eye: {error}", self.eye),
             }
         }
+    }
+
+    /// Creates the encoder again if `session` streams another codec or bit
+    /// depth than it encodes, or wants an alpha band where it has none or the
+    /// other way round.
+    fn follow_codec(&mut self, session: &ServerSession) -> Result<()> {
+        let wanted = self.stream.encoder_config(session);
+        let current = self.encoder.config();
+        if (wanted.codec, wanted.bit_depth, wanted.alpha_band)
+            == (current.codec, current.bit_depth, current.alpha_band)
+        {
+            return Ok(());
+        }
+        let codec = match wanted.codec {
+            Codec::H265 => "H.265",
+            Codec::Av1 => "AV1",
+        };
+        let bits = match wanted.bit_depth {
+            BitDepth::Eight => 8,
+            BitDepth::Ten => 10,
+        };
+        let alpha = if wanted.alpha_band.is_some() {
+            "with"
+        } else {
+            "without"
+        };
+        info!(
+            "{:?} eye encodes {bits}-bit {codec} {alpha} an alpha band for the new headset",
+            self.eye
+        );
+        self.encoder = Encoder::new(Arc::clone(&self.device), self.queue, wanted)
+            .with_context(|| format!("cannot create the {:?} eye encoder again", self.eye))?;
+        Ok(())
     }
 
     /// Sets the encoder to the session's bitrate, unless it is within 1/32
@@ -221,7 +315,7 @@ impl Worker {
     fn follow_bitrate(&mut self, session: &ServerSession) {
         let wanted = session.video_bitrate();
         let current = self.encoder.config().bitrate;
-        let most = self.stream.encoder_config().bitrate;
+        let most = self.stream.encoder_config(session).bitrate;
         if wanted != current && (wanted.abs_diff(current) > current / 32 || wanted == most) {
             self.encoder.set_bitrate(wanted);
         }
@@ -244,9 +338,17 @@ impl Worker {
         session: &ServerSession,
         job: &Job,
         frame: &kestrel_encode::EncodedFrame,
-        encode_start_ns: u64,
-        encode_end_ns: u64,
+        sent: &Sent,
     ) {
+        let Sent {
+            foveation,
+            alpha_blend,
+            encode_start_ns,
+            encode_end_ns,
+        } = *sent;
+        let mut flags = FrameFlags::empty();
+        flags.set(FrameFlags::KEYFRAME, frame.frame_type == FrameType::Idr);
+        flags.set(FrameFlags::ALPHA_BLEND, alpha_blend);
         let metadata = FrameMetadata {
             display_time: session
                 .clock_offset()
@@ -255,14 +357,11 @@ impl Worker {
                 }),
             view_pose: job.pose,
             fov: job.fov,
-            flags: if frame.frame_type == FrameType::Idr {
-                FrameFlags::KEYFRAME
-            } else {
-                FrameFlags::empty()
-            },
+            flags,
             reference: frame
                 .reference
                 .and_then(|number| self.recovery.frame_index(number)),
+            foveation,
         };
         let padded;
         let kestrel_encode::Config {

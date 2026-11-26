@@ -39,6 +39,7 @@ kestrel-decode = { path = "crates/kestrel-decode" }
 kestrel-doctor = { path = "crates/kestrel-doctor" }
 kestrel-encode = { path = "crates/kestrel-encode" }
 kestrel-fec = { path = "crates/kestrel-fec" }
+kestrel-foveation = { path = "crates/kestrel-foveation" }
 kestrel-netsim = { path = "crates/kestrel-netsim" }
 kestrel-proto = { path = "crates/kestrel-proto" }
 kestrel-runtime = { path = "crates/kestrel-runtime" }

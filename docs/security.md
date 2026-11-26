@@ -65,7 +65,7 @@ This is the threat model for pairing and encryption, and the reasons behind the 
 
 ## Cost
 
-On a Ryzen 7 7800X3D, release build, sealing the 458 datagrams of a 500 KB frame (1200-byte shards, 10% parity) takes 0.86 ms at p50 and opening them 0.85 ms, about 600 MB/s each way; `openssl speed` reaches 2.5 GB/s for ChaCha20-Poly1305 on 1200-byte messages on the same machine. In `kestrel-transport`'s `loopback_latency` example, a 500 KB frame takes 2.7 to 2.8 ms at p50 from `send_frame` until the client has reassembled it, against 1.9 to 2.0 ms without encryption, and a 100 KB frame 0.47 to 0.58 ms against 0.32 to 0.35 ms. At the session's 50 Mbit/s per eye and 90 Hz a frame averages about 70 KB.
+On a Ryzen 7 7800X3D, release build, sealing the 458 datagrams of a 500 KB frame (1200-byte shards, 10% parity) takes 0.86 ms at p50 and opening them 0.85 ms, about 600 MB/s each way; `openssl speed` reaches 2.5 GB/s for ChaCha20-Poly1305 on 1200-byte messages on the same machine. In `kestrel-transport`'s `loopback_latency` example, a 500 KB frame takes 2.7 to 2.8 ms at p50 from `send_frame` until the client has reassembled it, against 1.9 to 2.0 ms without encryption, and a 100 KB frame 0.47 to 0.58 ms against 0.32 to 0.35 ms. At the session's default of 60 Mbit/s per eye at 90 Hz, a frame of the bitrate's per-frame size is about 83 KB.
 
 ## Keys on disk
 

@@ -32,11 +32,12 @@ const LOOK_PER_PIXEL: f32 = 0.004;
 /// How far mouse look tilts the head up or down, in radians.
 const MAX_PITCH: f32 = 1.4;
 
-/// What the head and controllers do on their own.
+/// What the head, the controllers and the eyes do on their own.
 #[derive(Debug, Clone, Copy)]
 pub struct Scripts {
     pub motion: bool,
     pub press_buttons: bool,
+    pub gaze: bool,
 }
 
 /// What the render thread needs, handed over when the window exists.
@@ -122,6 +123,7 @@ impl ApplicationHandler for App {
                 Arc::clone(&self.look),
                 Arc::clone(&self.keys),
                 renderer.scripts.press_buttons,
+                renderer.scripts.gaze,
             );
             let closing = Arc::clone(&self.closing);
             move || render(&window, renderer, poses, &closing)
