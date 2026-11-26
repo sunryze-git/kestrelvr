@@ -23,9 +23,8 @@ pub struct Limits {
 
 impl Limits {
     /// Asks the driver what `physical_device` encodes with the encoder's 8-bit H.265 profile,
-    /// and whether it also takes the encoder's Main 10 profile and input pictures. The 10-bit
-    /// limits are taken to be the 8-bit ones; [`Encoder::new`](crate::Encoder::new) checks
-    /// them again.
+    /// and whether it also takes the encoder's Main 10 profile and input pictures with the same
+    /// limits.
     ///
     /// # Errors
     ///
@@ -44,14 +43,20 @@ impl Limits {
         let profile = Profile::new(BitDepth::Eight);
         let (video, encode, h265) =
             caps::video_capabilities(&video_queue, physical_device, &profile)?;
+        let limits = Self::from_parts(&video, &encode, &h265, false);
         let ten_bit_profile = Profile::new(BitDepth::Ten);
         let ten_bit = caps::video_capabilities(&video_queue, physical_device, &ten_bit_profile)
-            .and_then(|_| {
+            .and_then(|(video, encode, h265)| {
+                if Self::from_parts(&video, &encode, &h265, false) != limits {
+                    return Err(Error::Unsupported(
+                        "Main 10 has other limits than Main".into(),
+                    ));
+                }
                 caps::check_input(&video_queue, instance, physical_device, &ten_bit_profile)
             })
             .inspect_err(|error| tracing::debug!("no 10-bit encoding: {error}"))
             .is_ok();
-        Ok(Self::from_parts(&video, &encode, &h265, ten_bit))
+        Ok(Self { ten_bit, ..limits })
     }
 
     pub(crate) fn from_capabilities(caps: &Capabilities) -> Self {
