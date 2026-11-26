@@ -1,4 +1,5 @@
 use kestrel_decode::DecodedFrame;
+use kestrel_proto::Fov;
 use kestrel_proto::feedback::FrameTimes;
 use kestrel_proto::frame::FrameMetadata;
 use kestrel_transport::Eye;
@@ -14,6 +15,17 @@ pub struct FrameTiming {
     pub predicted_display_time: i64,
     /// Time between display refreshes in nanoseconds.
     pub predicted_display_period_ns: i64,
+}
+
+/// How the headset's display shows each eye, for `Hello`. The server
+/// renders the stream for these views.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EyeViews {
+    /// Each eye's field of view, left first.
+    pub fovs: [Fov; 2],
+    /// The distance between the eyes in micrometers, if the runtime knows
+    /// where the eyes are.
+    pub ipd_micrometers: Option<u32>,
 }
 
 /// One eye's decoded frame and what the server said about it.
@@ -46,6 +58,12 @@ pub struct EyeView<'a> {
 pub trait FrameSink {
     /// Called when the session's display refresh rate is known or changes.
     fn set_refresh_rate(&mut self, _millihertz: u32) {}
+
+    /// The eyes' views as the display shows them now, or `None` if the sink
+    /// does not know them.
+    fn eye_views(&self) -> Option<EyeViews> {
+        None
+    }
 
     /// Blocks until the next frame should be composed, like `xrWaitFrame`.
     ///

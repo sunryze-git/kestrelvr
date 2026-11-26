@@ -7,8 +7,8 @@ use std::fmt;
 use std::thread;
 use std::time::Duration;
 
-use kestrel_proto::feedback;
 use kestrel_proto::frame::FrameMetadata;
+use kestrel_proto::{Fov, feedback};
 use openxr as xr;
 
 use super::input::to_posef;
@@ -16,7 +16,7 @@ use super::input::to_posef;
 use super::panel::Panel;
 use super::renderer::{Picture, Renderer, Target};
 use super::{Call as _, Error};
-use crate::sink::{EyeView, FrameSink, FrameTiming, SinkError};
+use crate::sink::{EyeView, EyeViews, FrameSink, FrameTiming, SinkError};
 
 pub(crate) const VIEW_CONFIGURATION: xr::ViewConfigurationType =
     xr::ViewConfigurationType::PRIMARY_STEREO;
@@ -451,6 +451,41 @@ impl FrameSink for XrSink {
         }
     }
 
+    /// The views `xrLocateViews` reports for now. The IPD is the distance
+    /// between the two eye positions, known once the runtime tracks them.
+    fn eye_views(&self) -> Option<EyeViews> {
+        let now = xr::Time::from_nanos(super::now(&self.instance));
+        let (flags, views) = self
+            .session
+            .locate_views(VIEW_CONFIGURATION, now, &self.space)
+            .inspect_err(|error| tracing::warn!("xrLocateViews failed: {error}"))
+            .ok()?;
+        let [left, right] = views.as_slice() else {
+            return None;
+        };
+        let fov = |view: &xr::View| Fov {
+            angle_left: view.fov.angle_left,
+            angle_right: view.fov.angle_right,
+            angle_up: view.fov.angle_up,
+            angle_down: view.fov.angle_down,
+        };
+        let ipd_micrometers = flags.contains(xr::ViewStateFlags::POSITION_VALID).then(|| {
+            let (a, b) = (left.pose.position, right.pose.position);
+            let meters = ((a.x - b.x).powi(2) + (a.y - b.y).powi(2) + (a.z - b.z).powi(2)).sqrt();
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "a distance between eyes is a small positive number"
+            )]
+            let micrometers = (meters * 1_000_000.0).round() as u32;
+            micrometers
+        });
+        Some(EyeViews {
+            fovs: [fov(left), fov(right)],
+            ipd_micrometers,
+        })
+    }
+
     fn wait_frame(&mut self) -> Result<FrameTiming, SinkError> {
         while !self.poll_events()? {
             thread::sleep(IDLE_POLL_INTERVAL);
@@ -524,7 +559,6 @@ impl Drop for EyeSwapchain {
 
 #[cfg(test)]
 mod tests {
-    use kestrel_proto::Fov;
     use kestrel_proto::Pose;
     use kestrel_proto::frame::FrameFlags;
 

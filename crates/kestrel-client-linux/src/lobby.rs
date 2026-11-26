@@ -271,7 +271,7 @@ impl Connector<'_> {
             Command::Connect { pc, pair } => {
                 // The old connection goes before the new one binds its socket.
                 *session = None;
-                match self.connect(&pc, pair, lobby) {
+                match self.connect(&pc, pair, lobby, sink) {
                     Ok(new) => *session = Some(new),
                     Err(error) => lobby.connection_failed(&format!("{error:#}")),
                 }
@@ -298,9 +298,15 @@ impl Connector<'_> {
         }
     }
 
-    /// Starts connecting to `pc` with the lobby's choices, pairing first if
-    /// `pair` is set.
-    fn connect(&self, pc: &Pc, pair: bool, lobby: &Lobby) -> anyhow::Result<Session> {
+    /// Starts connecting to `pc` with the lobby's choices and the eye views
+    /// `sink` reports, pairing first if `pair` is set.
+    fn connect(
+        &self,
+        pc: &Pc,
+        pair: bool,
+        lobby: &Lobby,
+        sink: &dyn FrameSink,
+    ) -> anyhow::Result<Session> {
         let args = self.setup.args;
         let prefs = lobby.prefs();
         let audio = if args.no_audio {
@@ -341,6 +347,10 @@ impl Connector<'_> {
         config.device_name = Some(self.device_name.clone());
         config.vendor_id = Some(self.vendor_id);
         config.display_refresh_millihertz = lobby.display_refresh_millihertz();
+        if let Some(views) = sink.eye_views() {
+            config.eye_fovs = Some(views.fovs);
+            config.ipd_micrometers = views.ipd_micrometers;
+        }
         config.clock = self.clock.clone();
         settings::configure(&mut config, lobby.choices());
         tracing::info!(
