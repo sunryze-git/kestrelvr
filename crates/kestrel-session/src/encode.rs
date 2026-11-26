@@ -72,6 +72,7 @@ impl EyeEncoders {
                 stream: Arc::clone(stream),
                 sent_to: Weak::new(),
                 recovery: Recovery::default(),
+                skips_session: false,
                 gpu_done: gpu_done_sender,
             };
             let handle = thread::Builder::new()
@@ -177,6 +178,9 @@ struct Worker {
     sent_to: Weak<ServerSession>,
     /// The frames sent to `sent_to`, for answering recovery requests.
     recovery: Recovery,
+    /// Whether the encoder could not take `sent_to`'s bit depth, so this eye
+    /// sends that session nothing.
+    skips_session: bool,
     gpu_done: SyncSender<()>,
 }
 
@@ -187,10 +191,22 @@ impl Worker {
             let new_session = !Weak::ptr_eq(&self.sent_to, &Arc::downgrade(&session));
             if new_session {
                 self.recovery = Recovery::default();
-                if let Err(error) = self.follow_codec(&session) {
-                    error!("{error:#}; stopping the {:?} eye's encoder", self.eye);
-                    return;
-                }
+                self.skips_session = self
+                    .follow_codec(&session)
+                    .inspect_err(|error| {
+                        error!(
+                            "{error:#}; the {:?} eye sends this headset nothing",
+                            self.eye
+                        );
+                    })
+                    .is_err();
+            }
+            // A 10-bit headset that gets no pictures reconnects for 8-bit,
+            // which the encoder kept.
+            if self.skips_session {
+                self.sent_to = Arc::downgrade(&session);
+                let _ = self.gpu_done.send(());
+                continue;
             }
             let wanted = self.stream.take_wanted(self.eye);
             let encoder = &self.encoder;
