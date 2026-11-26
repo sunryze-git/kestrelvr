@@ -3,7 +3,7 @@
 use std::{slice, sync::Arc};
 
 use ash::vk;
-use kestrel_encode::{Device, InputImage};
+use kestrel_encode::{BitDepth, Device, InputImage};
 
 /// BT.709 Y', Pb and Pr of an 8-bit RGB pixel, each component in 0..1 or -0.5..0.5.
 pub fn bt709(pixel: &[u8]) -> (f64, f64, f64) {
@@ -12,25 +12,36 @@ pub fn bt709(pixel: &[u8]) -> (f64, f64, f64) {
     (y, (b - y) / 1.8556, (r - y) / 1.5748)
 }
 
+/// The largest code at `depth`.
+pub fn code_max(depth: BitDepth) -> f64 {
+    match depth {
+        BitDepth::Eight => 255.0,
+        BitDepth::Ten => 1023.0,
+    }
+}
+
+/// The full range code of `value * max + offset` (ITU-T H.273), clamped to the code range.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    reason = "the value is clamped to 0..=255 first"
+    reason = "the value is clamped to 0..=1023 first"
 )]
-pub fn to_u8(value: f64) -> u8 {
-    (value.clamp(0.0, 1.0) * 255.0).round() as u8
+fn code(value: f64, offset: f64, max: f64) -> u16 {
+    (value * max + offset).round().clamp(0.0, max) as u16
 }
 
-/// Planar YUV 4:2:0, BT.709 full range, of `width` by `height` RGBA pixels, as the encoder's
-/// conversion shader computes it: each chroma sample is the mean of a 2x2 block's. Both sides
-/// must be even.
-pub fn yuv420(rgba: &[u8], width: usize, height: usize) -> Vec<u8> {
+/// Planar YUV 4:2:0 codes, BT.709 full range at `depth`, of `width` by `height` RGBA pixels, as
+/// the encoder's conversion shader computes them: each chroma sample is the mean of a 2x2
+/// block's. Both sides must be even.
+pub fn yuv420_codes(rgba: &[u8], width: usize, height: usize, depth: BitDepth) -> Vec<u16> {
+    let max = code_max(depth);
+    let chroma_offset = f64::midpoint(max, 1.0);
     let mut yuv = Vec::with_capacity(width * height * 3 / 2);
     yuv.extend(
         rgba.as_chunks::<4>()
             .0
             .iter()
-            .map(|pixel| to_u8(bt709(pixel).0)),
+            .map(|pixel| code(bt709(pixel).0, 0.0, max)),
     );
     let mut cr = Vec::with_capacity(width * height / 4);
     for y in (0..height).step_by(2) {
@@ -42,12 +53,31 @@ pub fn yuv420(rgba: &[u8], width: usize, height: usize) -> Vec<u8> {
                 blue += pb / 4.0;
                 red += pr / 4.0;
             }
-            yuv.push(to_u8(blue + 128.0 / 255.0));
-            cr.push(to_u8(red + 128.0 / 255.0));
+            yuv.push(code(blue, chroma_offset, max));
+            cr.push(code(red, chroma_offset, max));
         }
     }
     yuv.extend_from_slice(&cr);
     yuv
+}
+
+/// Codes as ffmpeg's raw `yuv420p` at 8 bits or `yuv420p10le` at 10.
+pub fn to_bytes(codes: &[u16], depth: BitDepth) -> Vec<u8> {
+    match depth {
+        BitDepth::Eight => codes
+            .iter()
+            .map(|&code| u8::try_from(code).expect("8-bit codes fit in a byte"))
+            .collect(),
+        BitDepth::Ten => codes.iter().flat_map(|code| code.to_le_bytes()).collect(),
+    }
+}
+
+/// ffmpeg's name of the raw planar format [`to_bytes`] writes.
+pub fn raw_pix_fmt(depth: BitDepth) -> &'static str {
+    match depth {
+        BitDepth::Eight => "yuv420p",
+        BitDepth::Ten => "yuv420p10le",
+    }
 }
 
 /// A sampled RGBA image on the device and the staging buffer that fills it.

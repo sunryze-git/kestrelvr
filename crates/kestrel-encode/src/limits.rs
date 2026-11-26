@@ -3,12 +3,13 @@
 use ash::khr;
 use ash::vk::{self, native};
 
-use crate::caps::{self, Capabilities, Profile};
+use crate::caps::{self, BitDepth, Capabilities, Profile};
 use crate::error::Error;
 use crate::h265;
 
 /// What the device's H.265 encoder takes: the coded sizes, the alignment a picture is rounded up
-/// to, the highest level, the most bitrate and the number of quality levels.
+/// to, the highest level, the most bitrate, the number of quality levels and whether it encodes
+/// Main 10.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub(crate) min_coded: vk::Extent2D,
@@ -17,10 +18,14 @@ pub struct Limits {
     pub(crate) max_level_idc: native::StdVideoH265LevelIdc,
     pub(crate) max_bitrate: u64,
     pub(crate) max_quality_levels: u32,
+    pub(crate) ten_bit: bool,
 }
 
 impl Limits {
-    /// Asks the driver what `physical_device` encodes with the encoder's H.265 profile.
+    /// Asks the driver what `physical_device` encodes with the encoder's 8-bit H.265 profile,
+    /// and whether it also takes the encoder's Main 10 profile and input pictures. The 10-bit
+    /// limits are taken to be the 8-bit ones; [`Encoder::new`](crate::Encoder::new) checks
+    /// them again.
     ///
     /// # Errors
     ///
@@ -36,20 +41,28 @@ impl Limits {
         physical_device: vk::PhysicalDevice,
     ) -> Result<Self, Error> {
         let video_queue = khr::video_queue::Instance::load(entry, instance);
-        let profile = Profile::new();
+        let profile = Profile::new(BitDepth::Eight);
         let (video, encode, h265) =
             caps::video_capabilities(&video_queue, physical_device, &profile)?;
-        Ok(Self::from_parts(&video, &encode, &h265))
+        let ten_bit_profile = Profile::new(BitDepth::Ten);
+        let ten_bit = caps::video_capabilities(&video_queue, physical_device, &ten_bit_profile)
+            .and_then(|_| {
+                caps::check_input(&video_queue, instance, physical_device, &ten_bit_profile)
+            })
+            .inspect_err(|error| tracing::debug!("no 10-bit encoding: {error}"))
+            .is_ok();
+        Ok(Self::from_parts(&video, &encode, &h265, ten_bit))
     }
 
     pub(crate) fn from_capabilities(caps: &Capabilities) -> Self {
-        Self::from_parts(&caps.video, &caps.encode, &caps.h265)
+        Self::from_parts(&caps.video, &caps.encode, &caps.h265, false)
     }
 
     fn from_parts(
         video: &vk::VideoCapabilitiesKHR<'_>,
         encode: &vk::VideoEncodeCapabilitiesKHR<'_>,
         h265: &vk::VideoEncodeH265CapabilitiesKHR<'_>,
+        ten_bit: bool,
     ) -> Self {
         let min_cb_size = 1 << h265::MIN_CB_LOG2;
         Self {
@@ -66,7 +79,14 @@ impl Limits {
             max_level_idc: h265.max_level_idc,
             max_bitrate: encode.max_bitrate,
             max_quality_levels: encode.max_quality_levels,
+            ten_bit,
         }
+    }
+
+    /// Whether the encoder takes [`BitDepth::Ten`].
+    #[must_use]
+    pub fn ten_bit(&self) -> bool {
+        self.ten_bit
     }
 
     /// The highest encode quality level the driver offers.
@@ -173,6 +193,7 @@ mod tests {
         max_level_idc: native::StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_6_1,
         max_bitrate: 1_000_000_000,
         max_quality_levels: 4,
+        ten_bit: true,
     };
 
     const BITRATE: u64 = 50_000_000;

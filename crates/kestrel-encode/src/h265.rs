@@ -5,6 +5,8 @@ use std::ptr;
 
 use ash::vk::{self, native};
 
+use crate::caps::BitDepth;
+
 /// Marks an unused entry in a reference picture list.
 const NO_REFERENCE_PICTURE: u8 = 0xFF;
 
@@ -152,7 +154,7 @@ pub(crate) fn level_idc(
             luma_ps <= *max_luma_ps
                 && max_side * max_side <= max_luma_ps * 8
                 && luma_sr <= *max_luma_sr
-                // CpbBrVclFactor is 1000 for the Main profile.
+                // CpbBrVclFactor is 1000 for the Main and Main 10 profiles.
                 && bitrate <= max_br_kbps * 1000
         })
         .map(|(level, ..)| *level)
@@ -167,6 +169,7 @@ pub(crate) struct Sequence {
     picture: vk::Extent2D,
     coded: vk::Extent2D,
     blocks: BlockSizes,
+    depth: BitDepth,
 }
 
 impl Sequence {
@@ -175,6 +178,7 @@ impl Sequence {
         coded: vk::Extent2D,
         level_idc: native::StdVideoH265LevelIdc,
         blocks: BlockSizes,
+        depth: BitDepth,
     ) -> Self {
         let mut profile_tier_level = native::StdVideoH265ProfileTierLevel::zeroed();
         profile_tier_level.flags.set_general_tier_flag(1);
@@ -184,8 +188,7 @@ impl Sequence {
         profile_tier_level
             .flags
             .set_general_frame_only_constraint_flag(1);
-        profile_tier_level.general_profile_idc =
-            native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN;
+        profile_tier_level.general_profile_idc = depth.profile_idc();
         profile_tier_level.general_level_idc = level_idc;
 
         // The current picture and the one it references. A P picture may reference an older
@@ -216,6 +219,7 @@ impl Sequence {
             picture,
             coded,
             blocks,
+            depth,
         }
     }
 
@@ -238,6 +242,8 @@ impl Sequence {
         sps.flags.set_strong_intra_smoothing_enabled_flag(1);
         sps.chroma_format_idc =
             native::StdVideoH265ChromaFormatIdc_STD_VIDEO_H265_CHROMA_FORMAT_IDC_420;
+        sps.bit_depth_luma_minus8 = self.depth.minus8();
+        sps.bit_depth_chroma_minus8 = self.depth.minus8();
         sps.pic_width_in_luma_samples = self.coded.width;
         sps.pic_height_in_luma_samples = self.coded.height;
         sps.log2_max_pic_order_cnt_lsb_minus4 = POC_LSB_BITS - 4;
@@ -482,7 +488,13 @@ mod tests {
             min_transform: 2,
             max_transform: 5,
         };
-        let sequence = Sequence::new(extent(1832, 1920), extent(1856, 1920), LEVELS[1].0, blocks);
+        let sequence = Sequence::new(
+            extent(1832, 1920),
+            extent(1856, 1920),
+            LEVELS[1].0,
+            blocks,
+            BitDepth::Eight,
+        );
         let sps = sequence.sps();
         assert_eq!(sps.flags.conformance_window_flag(), 1);
         assert_eq!(
@@ -491,7 +503,38 @@ mod tests {
         );
         assert_eq!(sps.max_transform_hierarchy_depth_inter, 4);
 
-        let uncropped = Sequence::new(extent(1856, 1920), extent(1856, 1920), LEVELS[1].0, blocks);
+        let uncropped = Sequence::new(
+            extent(1856, 1920),
+            extent(1856, 1920),
+            LEVELS[1].0,
+            blocks,
+            BitDepth::Eight,
+        );
         assert_eq!(uncropped.sps().flags.conformance_window_flag(), 0);
+    }
+
+    #[test]
+    fn main_10_signals_10_bit_samples() {
+        let blocks = BlockSizes {
+            ctb: 6,
+            min_transform: 2,
+            max_transform: 5,
+        };
+        let sequence = Sequence::new(
+            extent(2160, 2160),
+            extent(2176, 2160),
+            LEVELS[1].0,
+            blocks,
+            BitDepth::Ten,
+        );
+        let sps = sequence.sps();
+        assert_eq!(
+            (sps.bit_depth_luma_minus8, sps.bit_depth_chroma_minus8),
+            (2, 2)
+        );
+        assert_eq!(
+            sequence.profile_tier_level.general_profile_idc,
+            native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN_10
+        );
     }
 }

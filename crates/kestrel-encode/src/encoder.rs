@@ -13,7 +13,7 @@ use kestrel_foveation::Foveation;
 use tracing::{debug, info, warn};
 
 use crate::{
-    caps::{self, Capabilities, PICTURE_FORMAT, Profile},
+    caps::{self, BitDepth, Capabilities, Profile},
     convert::{self, Converter},
     device::{Device, Queue},
     error::{Error, VkResultExt as _},
@@ -56,6 +56,8 @@ pub struct Config {
     /// the RX 9070 XT, levels 0 to 3 select VCN's speed, balanced, quality and high quality
     /// presets.
     pub quality_level: u32,
+    /// The bit depth of the stream: H.265 Main or Main 10.
+    pub bit_depth: BitDepth,
 }
 
 /// Rate control settings. The default is constant bitrate with a virtual buffer of one frame
@@ -297,8 +299,8 @@ impl Encoder {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Unsupported`] if the device cannot encode H.265 Main 8-bit 4:2:0 at
-    /// this size with the configured rate control and quality level, and
+    /// Returns [`Error::Unsupported`] if the device cannot encode H.265 4:2:0 at the configured
+    /// bit depth, size, rate control and quality level, and
     /// [`Error::InvalidInput`] for an invalid `config` or an `encode_queue` the device does not
     /// have.
     pub fn new(device: Arc<Device>, encode_queue: usize, config: Config) -> Result<Self, Error> {
@@ -313,7 +315,7 @@ impl Encoder {
                     device.encode_queues().len()
                 ))
             })?;
-        let profile = Profile::new();
+        let profile = Profile::new(config.bit_depth);
         let caps = Capabilities::probe(&device, queue.family_index, &profile)?;
         caps.check()?;
         check_driver_support(&config, &caps.encode)?;
@@ -350,15 +352,19 @@ impl Encoder {
         let blocks = BlockSizes::from_capabilities(&caps.h265).ok_or_else(|| {
             Error::Unsupported("the driver lists no H.265 CTB or transform sizes".into())
         })?;
-        let sequence = Sequence::new(picture, coded, level, blocks);
+        let sequence = Sequence::new(picture, coded, level, blocks, config.bit_depth);
 
         let dpb_slots = caps.video.max_dpb_slots.min(MAX_DPB_SLOTS);
         let mut resources = Resources::new(device, queue, dpb_slots);
         resources.create(&profile, &caps, coded, &sequence, config.quality_level)?;
         let parameter_sets = resources.encoded_parameter_sets()?;
         let device = &resources.device;
-        let converter =
-            Converter::new(device.device(), resources.luma_view, resources.chroma_view)?;
+        let converter = Converter::new(
+            device.device(),
+            resources.luma_view,
+            resources.chroma_view,
+            config.bit_depth,
+        )?;
 
         let timestamp_period = caps.timestamps.then(|| {
             // SAFETY: the physical device belongs to the instance.
@@ -380,6 +386,7 @@ impl Encoder {
             rate_control = ?config.rate_control,
             quality_level = config.quality_level,
             level,
+            bit_depth = ?config.bit_depth,
             "created H.265 encoder"
         );
         Ok(Self {
@@ -1246,7 +1253,7 @@ impl Resources {
         let session_info = vk::VideoSessionCreateInfoKHR::default()
             .queue_family_index(self.encode_queue.family_index)
             .video_profile(profile.info())
-            .picture_format(PICTURE_FORMAT)
+            .picture_format(profile.depth().picture_format())
             .max_coded_extent(coded)
             .reference_picture_format(caps.dpb_format.format)
             .max_dpb_slots(self.dpb_slots)
@@ -1377,13 +1384,15 @@ impl Resources {
             device.compute_queue().family_index,
             self.encode_queue.family_index,
         ];
-        let plane_formats = [PICTURE_FORMAT, vk::Format::R8_UNORM, vk::Format::R8G8_UNORM];
+        let picture_format = profile.depth().picture_format();
+        let [luma_format, chroma_format] = profile.depth().plane_formats();
+        let plane_formats = [picture_format, luma_format, chroma_format];
         let mut format_list = vk::ImageFormatListCreateInfo::default().view_formats(&plane_formats);
         let mut profiles = profile.list();
         let mut picture_info = vk::ImageCreateInfo::default()
             .flags(caps::input_image_flags())
             .image_type(vk::ImageType::TYPE_2D)
-            .format(PICTURE_FORMAT)
+            .format(picture_format)
             .extent(extent)
             .mip_levels(1)
             .array_layers(1)
@@ -1403,21 +1412,21 @@ impl Resources {
         self.picture = self.create_image(&picture_info)?;
         self.luma_view = self.create_view(
             self.picture.image,
-            vk::Format::R8_UNORM,
+            luma_format,
             vk::ImageAspectFlags::PLANE_0,
             0,
             vk::ImageUsageFlags::STORAGE,
         )?;
         self.chroma_view = self.create_view(
             self.picture.image,
-            vk::Format::R8G8_UNORM,
+            chroma_format,
             vk::ImageAspectFlags::PLANE_1,
             0,
             vk::ImageUsageFlags::STORAGE,
         )?;
         self.picture_view = self.create_view(
             self.picture.image,
-            PICTURE_FORMAT,
+            picture_format,
             vk::ImageAspectFlags::COLOR,
             0,
             vk::ImageUsageFlags::VIDEO_ENCODE_SRC_KHR,
@@ -1513,7 +1522,7 @@ impl Resources {
         coded: vk::Extent2D,
     ) -> Result<(), Error> {
         let device = Arc::clone(&self.device);
-        // An uncompressed NV12 picture; a CBR frame is far smaller.
+        // An uncompressed 8-bit picture; a CBR frame is far smaller, at either bit depth.
         let size = (u64::from(coded.width) * u64::from(coded.height) * 3 / 2)
             .next_multiple_of(caps.video.min_bitstream_buffer_size_alignment);
         let mut profiles = profile.list();
@@ -1806,6 +1815,7 @@ mod tests {
             buffer_frames: 1,
         },
         quality_level: 0,
+        bit_depth: BitDepth::Eight,
     };
 
     const MAX_QUALITY_LEVELS: u32 = 4;

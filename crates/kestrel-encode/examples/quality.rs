@@ -1,12 +1,17 @@
 //! Encodes a clip as the session does and scores the decoded stream against it.
 //!
-//! ffmpeg decodes each frame of `--source` to RGBA. The frame is uploaded, converted to NV12 by
-//! the encoder's compute pass and encoded with Vulkan Video, as in `kestrel-session`. The tool
+//! ffmpeg decodes each frame of `--source` to RGBA. The frame is uploaded, converted to NV12, or
+//! P010 with `--ten-bit`, by the encoder's compute pass and encoded with Vulkan Video, as in
+//! `kestrel-session`. The tool
 //! writes the H.265 stream and each frame's size and GPU times, decodes the stream with ffmpeg
 //! and scores it with libvmaf against the source converted to YUV 4:2:0 as the conversion
 //! shader does, so the scores measure compression alone. libvmaf runs the 4K model
 //! (`vmaf_4k_v0.6.1`), the default model (`vmaf_v0.6.1`), PSNR and SSIM on every frame, once on
 //! the whole frame and once on its central third in each dimension.
+//!
+//! The reference has the stream's bit depth. `--ten-bit-reference` makes it 10-bit for an 8-bit
+//! stream too, and ffmpeg converts the decoded 8-bit frames to 10 bits before scoring, so that
+//! 8-bit and 10-bit streams of one clip are scored against the same reference.
 //!
 //! With `--foveation`, the encoder warps each frame into a smaller picture as the session does
 //! for a headset with foveation, and the tool undoes the warp on the CPU after decoding, as the
@@ -42,11 +47,11 @@ use anyhow::{Context, Result, bail, ensure};
 use ash::vk;
 use clap::{Parser, ValueEnum};
 use kestrel_encode::{
-    Config, Device, Encoder, FrameType, InputImage, RateControl, RateControlMode,
+    BitDepth, Config, Device, Encoder, FrameType, InputImage, RateControl, RateControlMode,
 };
 use kestrel_foveation::{Axis, Foveation, encoded_len};
 use serde_json::json;
-use support::Upload;
+use support::{Upload, raw_pix_fmt, to_bytes, yuv420_codes};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -91,9 +96,32 @@ struct Args {
     /// as a share of the frame's width and height.
     #[arg(long, default_value_t = 0.1)]
     fovea: f32,
+    /// Encode H.265 Main 10 from P010 pictures.
+    #[arg(long)]
+    ten_bit: bool,
+    /// Score an 8-bit stream against a 10-bit reference, as a 10-bit stream is.
+    #[arg(long)]
+    ten_bit_reference: bool,
 }
 
 impl Args {
+    fn bit_depth(&self) -> BitDepth {
+        if self.ten_bit {
+            BitDepth::Ten
+        } else {
+            BitDepth::Eight
+        }
+    }
+
+    /// The bit depth of the reference the stream is scored against.
+    fn reference_depth(&self) -> BitDepth {
+        if self.ten_bit || self.ten_bit_reference {
+            BitDepth::Ten
+        } else {
+            BitDepth::Eight
+        }
+    }
+
     /// The warp and the encoded picture size for a frame of `width` by `height`.
     fn foveation(&self, width: u32, height: u32) -> Option<(Foveation, u32, u32)> {
         let share = self.foveation?;
@@ -129,6 +157,10 @@ fn main() -> Result<()> {
         .with_env_filter(EnvFilter::from_default_env())
         .init();
     let args = Args::parse();
+    ensure!(
+        args.foveation.is_none() || args.reference_depth() == BitDepth::Eight,
+        "--foveation scores 8-bit streams against an 8-bit reference only"
+    );
     fs::create_dir_all(&args.out)
         .with_context(|| format!("cannot create {}", args.out.display()))?;
     let (width, height) = probe_size(&args)?;
@@ -234,6 +266,7 @@ fn encode(args: &Args, width: u32, height: u32) -> Result<Vec<FrameRecord>> {
                 buffer_frames: args.rate_buffer,
             },
             quality_level: args.quality_level,
+            bit_depth: args.bit_depth(),
         },
     )?;
     let mut upload = Upload::new(&device, width, height, vk::Format::R8G8B8A8_UNORM);
@@ -322,9 +355,13 @@ fn score(args: &Args, width: u32, height: u32, frames: usize) -> Result<()> {
         ((height - center_height) / 2) & !1
     );
     // Frame-index timestamps in one time base make libvmaf pair frame n with frame n. setparams
-    // gives both inputs the stream's range and matrix, so no conversion happens on the way.
+    // gives both inputs the stream's range and matrix, so the only conversion on the way is an
+    // 8-bit stream's to a 10-bit reference's depth.
+    let depth = args.reference_depth();
+    let pix_fmt = raw_pix_fmt(depth);
     let filter = format!(
-        "[0:v]settb=1/{rate},setpts=N,setparams=range=pc:colorspace=bt709,split[decoded][d];\
+        "[0:v]settb=1/{rate},setpts=N,setparams=range=pc:colorspace=bt709,format={pix_fmt},\
+         split[decoded][d];\
          [1:v]settb=1/{rate},setpts=N,setparams=range=pc:colorspace=bt709,split[reference][r];\
          [d]{crop}[decoded_center];[r]{crop}[reference_center];\
          [decoded][reference]{}[whole];[decoded_center][reference_center]{}[center]",
@@ -349,7 +386,7 @@ fn score(args: &Args, width: u32, height: u32, frames: usize) -> Result<()> {
         scorer.arg("-i").arg(args.out.join("stream.h265"));
     }
     let mut scorer = scorer
-        .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", &size])
+        .args(["-f", "rawvideo", "-pix_fmt", pix_fmt, "-s", &size])
         .args(["-framerate", &rate.to_string(), "-i", "pipe:0"])
         .args(["-filter_complex", &filter])
         .args([
@@ -378,7 +415,7 @@ fn score(args: &Args, width: u32, height: u32, frames: usize) -> Result<()> {
             read_frame(&mut source, &mut rgba)?,
             "the source ended early"
         );
-        reference.write_all(&support::yuv420(&rgba, width, height))?;
+        reference.write_all(&to_bytes(&yuv420_codes(&rgba, width, height, depth), depth))?;
     }
     drop(reference);
     drop(source);
@@ -593,6 +630,8 @@ fn summarize(
         "vbr_peak": (args.rate_control == Mode::Vbr).then_some(args.vbr_peak),
         "rate_buffer_frames": args.rate_buffer,
         "quality_level": args.quality_level,
+        "bit_depth": if args.ten_bit { 10 } else { 8 },
+        "reference_bit_depth": if args.reference_depth() == BitDepth::Ten { 10 } else { 8 },
         "achieved_mbps": total_bytes as f64 * 8.0 / seconds / 1e6,
         "foveation": args.foveation,
         "fovea": args.foveation.map(|_| args.fovea),

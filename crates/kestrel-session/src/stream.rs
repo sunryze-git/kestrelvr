@@ -596,6 +596,7 @@ impl Stream {
             bitrate: self.state.options.bitrate_at(frame_rate),
             rate_control: self.state.options.rate_control,
             quality_level: self.state.options.quality_level(width, height, frame_rate),
+            bit_depth: kestrel_encode::BitDepth::Eight,
         }
     }
 

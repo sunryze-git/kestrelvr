@@ -10,32 +10,96 @@ use crate::{
     error::{Error, VkResultExt as _},
 };
 
-/// The only encoder input format: 8-bit NV12.
-pub(crate) const PICTURE_FORMAT: vk::Format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
+/// The bit depth of the encoded stream's samples.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BitDepth {
+    /// H.265 Main from NV12 input pictures.
+    #[default]
+    Eight,
+    /// H.265 Main 10 from P010 input pictures: 10-bit samples in the top bits of 16.
+    Ten,
+}
 
-/// The H.265 Main, 8-bit 4:2:0 encode profile, tuned for low-latency streaming of rendered
-/// content.
+impl BitDepth {
+    /// The format of the encoder's input picture.
+    pub(crate) fn picture_format(self) -> vk::Format {
+        match self {
+            Self::Eight => vk::Format::G8_B8R8_2PLANE_420_UNORM,
+            Self::Ten => vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
+        }
+    }
+
+    /// The formats of the luma and chroma plane views the conversion shader writes. The
+    /// 10-bit planes are written through 16-bit UNORM views, which have storage support where
+    /// the `X6` formats may not, and the shader keeps the low 6 bits zero.
+    pub(crate) fn plane_formats(self) -> [vk::Format; 2] {
+        match self {
+            Self::Eight => [vk::Format::R8_UNORM, vk::Format::R8G8_UNORM],
+            Self::Ten => [vk::Format::R16_UNORM, vk::Format::R16G16_UNORM],
+        }
+    }
+
+    fn component_depth(self) -> vk::VideoComponentBitDepthFlagsKHR {
+        match self {
+            Self::Eight => vk::VideoComponentBitDepthFlagsKHR::TYPE_8,
+            Self::Ten => vk::VideoComponentBitDepthFlagsKHR::TYPE_10,
+        }
+    }
+
+    pub(crate) fn profile_idc(self) -> native::StdVideoH265ProfileIdc {
+        match self {
+            Self::Eight => native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN,
+            Self::Ten => native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN_10,
+        }
+    }
+
+    /// `bit_depth_luma_minus8` and `bit_depth_chroma_minus8` of the SPS.
+    pub(crate) fn minus8(self) -> u8 {
+        match self {
+            Self::Eight => 0,
+            Self::Ten => 2,
+        }
+    }
+
+    pub(crate) fn profile_name(self) -> &'static str {
+        match self {
+            Self::Eight => "H.265 Main 8-bit 4:2:0",
+            Self::Ten => "H.265 Main 10 10-bit 4:2:0",
+        }
+    }
+
+    pub(crate) fn input_name(self) -> &'static str {
+        match self {
+            Self::Eight => "NV12",
+            Self::Ten => "P010",
+        }
+    }
+}
+
+/// The H.265 4:2:0 encode profile at one bit depth, tuned for low-latency streaming of
+/// rendered content.
 pub(crate) struct Profile {
     // Boxed so the pNext pointers between the parts stay valid when the profile moves.
     chain: Box<ProfileChain>,
 }
 
 struct ProfileChain {
+    depth: BitDepth,
     info: vk::VideoProfileInfoKHR<'static>,
     h265: vk::VideoEncodeH265ProfileInfoKHR<'static>,
     usage: vk::VideoEncodeUsageInfoKHR<'static>,
 }
 
 impl Profile {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(depth: BitDepth) -> Self {
         let mut chain = Box::new(ProfileChain {
+            depth,
             info: vk::VideoProfileInfoKHR::default()
                 .video_codec_operation(vk::VideoCodecOperationFlagsKHR::ENCODE_H265)
                 .chroma_subsampling(vk::VideoChromaSubsamplingFlagsKHR::TYPE_420)
-                .luma_bit_depth(vk::VideoComponentBitDepthFlagsKHR::TYPE_8)
-                .chroma_bit_depth(vk::VideoComponentBitDepthFlagsKHR::TYPE_8),
-            h265: vk::VideoEncodeH265ProfileInfoKHR::default()
-                .std_profile_idc(native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN),
+                .luma_bit_depth(depth.component_depth())
+                .chroma_bit_depth(depth.component_depth()),
+            h265: vk::VideoEncodeH265ProfileInfoKHR::default().std_profile_idc(depth.profile_idc()),
             usage: vk::VideoEncodeUsageInfoKHR::default()
                 .video_usage_hints(vk::VideoEncodeUsageFlagsKHR::STREAMING)
                 .video_content_hints(vk::VideoEncodeContentFlagsKHR::RENDERED)
@@ -44,6 +108,10 @@ impl Profile {
         chain.h265.p_next = ptr::from_ref(&chain.usage).cast::<c_void>();
         chain.info.p_next = ptr::from_ref(&chain.h265).cast::<c_void>();
         Self { chain }
+    }
+
+    pub(crate) fn depth(&self) -> BitDepth {
+        self.chain.depth
     }
 
     pub(crate) fn info(&self) -> &vk::VideoProfileInfoKHR<'_> {
@@ -79,24 +147,20 @@ impl Capabilities {
             profile,
         )?;
 
-        let input_formats: Vec<_> =
-            video_format_properties(device, profile, vk::ImageUsageFlags::VIDEO_ENCODE_SRC_KHR)?
-                .iter()
-                .map(|properties| properties.format)
-                .collect();
-        if !input_formats.contains(&PICTURE_FORMAT) {
-            return Err(Error::Unsupported(format!(
-                "the encoder does not accept NV12 input pictures (offers {input_formats:?})"
-            )));
-        }
-        check_input_image(device, profile)?;
-        let dpb_format =
-            video_format_properties(device, profile, vk::ImageUsageFlags::VIDEO_ENCODE_DPB_KHR)?
-                .into_iter()
-                .next()
-                .ok_or_else(|| {
-                    Error::Unsupported("the encoder offers no reference picture format".into())
-                })?;
+        let (video_queue, physical_device) =
+            (&device.video_queue_instance, device.physical_device());
+        check_input(video_queue, device.instance(), physical_device, profile)?;
+        let dpb_format = video_format_properties(
+            video_queue,
+            physical_device,
+            profile,
+            vk::ImageUsageFlags::VIDEO_ENCODE_DPB_KHR,
+        )?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            Error::Unsupported("the encoder offers no reference picture format".into())
+        })?;
 
         let families = device::queue_families(device.instance(), device.physical_device());
         let compute_family = &families[device.compute_queue().family_index as usize];
@@ -187,8 +251,8 @@ pub(crate) fn video_capabilities(
     encode.p_next = ptr::null_mut();
     result.map_err(|result| {
         Error::Unsupported(format!(
-            "the GPU cannot encode H.265 Main 8-bit 4:2:0 \
-             (vkGetPhysicalDeviceVideoCapabilitiesKHR returned {result})"
+            "the GPU cannot encode {} (vkGetPhysicalDeviceVideoCapabilitiesKHR returned {result})",
+            profile.depth().profile_name()
         ))
     })?;
     Ok((video, encode, h265))
@@ -239,8 +303,36 @@ pub(crate) fn log_quality_level(
     Ok(())
 }
 
+/// Checks that the encoder takes input pictures of `profile`'s format and that the conversion
+/// shader can write them.
+pub(crate) fn check_input(
+    video_queue: &khr::video_queue::Instance,
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    profile: &Profile,
+) -> Result<(), Error> {
+    let input_formats: Vec<_> = video_format_properties(
+        video_queue,
+        physical_device,
+        profile,
+        vk::ImageUsageFlags::VIDEO_ENCODE_SRC_KHR,
+    )?
+    .iter()
+    .map(|properties| properties.format)
+    .collect();
+    let depth = profile.depth();
+    if !input_formats.contains(&depth.picture_format()) {
+        return Err(Error::Unsupported(format!(
+            "the encoder does not accept {} input pictures (offers {input_formats:?})",
+            depth.input_name()
+        )));
+    }
+    check_input_image(instance, physical_device, profile)
+}
+
 fn video_format_properties(
-    device: &Device,
+    video_queue: &khr::video_queue::Instance,
+    physical_device: vk::PhysicalDevice,
     profile: &Profile,
     usage: vk::ImageUsageFlags,
 ) -> Result<Vec<vk::VideoFormatPropertiesKHR<'static>>, Error> {
@@ -248,17 +340,16 @@ fn video_format_properties(
     let info = vk::PhysicalDeviceVideoFormatInfoKHR::default()
         .image_usage(usage)
         .push(&mut profiles);
-    let instance = &device.video_queue_instance;
     // SAFETY: `info` and the profile it points to are valid.
     let count = unsafe {
-        instance.get_physical_device_video_format_properties_len(device.physical_device(), &info)
+        video_queue.get_physical_device_video_format_properties_len(physical_device, &info)
     }
     .call("vkGetPhysicalDeviceVideoFormatPropertiesKHR")?;
     let mut properties = vec![vk::VideoFormatPropertiesKHR::default(); count];
     // SAFETY: as above, with `count` output elements.
     unsafe {
-        instance.get_physical_device_video_format_properties(
-            device.physical_device(),
+        video_queue.get_physical_device_video_format_properties(
+            physical_device,
             &info,
             &mut properties,
         )
@@ -270,10 +361,15 @@ fn video_format_properties(
 /// Checks that the input picture can be written by the conversion shader through per-plane
 /// storage views. RADV allows this. WiVRn converts into an intermediate image and copies it on
 /// NVIDIA, which does not; that path is not implemented.
-fn check_input_image(device: &Device, profile: &Profile) -> Result<(), Error> {
+fn check_input_image(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    profile: &Profile,
+) -> Result<(), Error> {
+    let depth = profile.depth();
     let mut profiles = profile.list();
     let info = vk::PhysicalDeviceImageFormatInfo2::default()
-        .format(PICTURE_FORMAT)
+        .format(depth.picture_format())
         .ty(vk::ImageType::TYPE_2D)
         .tiling(vk::ImageTiling::OPTIMAL)
         .usage(input_image_usage())
@@ -282,18 +378,17 @@ fn check_input_image(device: &Device, profile: &Profile) -> Result<(), Error> {
     let mut properties = vk::ImageFormatProperties2::default();
     // SAFETY: `info` and `properties` are valid structures.
     unsafe {
-        device
-            .instance()
-            .get_physical_device_image_format_properties2(
-                device.physical_device(),
-                &info,
-                &mut properties,
-            )
+        instance.get_physical_device_image_format_properties2(
+            physical_device,
+            &info,
+            &mut properties,
+        )
     }
     .map_err(|result| {
         Error::Unsupported(format!(
-            "the GPU cannot write the encoder's NV12 input picture from a compute shader \
-             ({result}); only GPUs that allow this, such as AMD on RADV, are supported"
+            "the GPU cannot write the encoder's {} input picture from a compute shader \
+             ({result}); only GPUs that allow this, such as AMD on RADV, are supported",
+            depth.input_name()
         ))
     })
 }

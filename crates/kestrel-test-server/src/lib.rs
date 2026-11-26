@@ -19,7 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ash::vk;
-use kestrel_encode::{Device, Encoder, FrameType, RateControl};
+use kestrel_encode::{BitDepth, Device, Encoder, FrameType, RateControl};
 use kestrel_proto::control::{
     AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, Settings, TrackingSet,
 };
@@ -241,6 +241,7 @@ impl TestServer {
             bitrate: config.bitrate_bps,
             rate_control: RateControl::default(),
             quality_level: 0,
+            bit_depth: BitDepth::Eight,
         };
         let queues = self.device.encode_queues().len();
         let encoders = [
