@@ -1012,6 +1012,9 @@ mod tests {
             pacing: 0.25,
             min_parity: 0.1,
             max_parity: 0.3,
+            foveation: 0.8,
+            fovea: 0.15,
+            eye_tracked: true,
         });
         let value = |key: &str| values[key].as_str();
         assert_eq!(value(stream_settings::EYE_SIZE), "2160x2160");

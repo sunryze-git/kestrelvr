@@ -198,7 +198,9 @@ impl Worker {
             self.sent_to = Arc::downgrade(&session);
             self.follow_bitrate(&session);
             self.follow_frame_rate(&session);
-            let (warp, sent_warp) = self.stream.foveation(&session, &job.fov);
+            let (warp, sent_warp) =
+                self.stream
+                    .foveation(&session, self.eye, &job.fov, job.display_time_ns);
             let input = InputImage {
                 foveation: warp,
                 ..job.input
