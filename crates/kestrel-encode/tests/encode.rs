@@ -676,6 +676,8 @@ fn the_limits_say_which_sizes_an_encoder_takes() {
     // SAFETY: the instance and physical device are the live device's.
     let limits = unsafe { Limits::probe(&entry, device.instance(), device.physical_device()) }
         .expect("the device encodes H.265");
+    // RADV on the RX 9070 XT encodes Main 10.
+    assert!(limits.ten_bit());
     let bitrate = u64::from(STREAMING_BITRATE);
     let largest = |rate| {
         limits
