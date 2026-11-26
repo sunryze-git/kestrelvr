@@ -35,6 +35,9 @@ pub struct GazeFilter {
     /// one, 0 to 1, at `weight_at_ns`.
     weight: f32,
     weight_at_ns: i64,
+    /// The latest frame's display time and gaze. Each eye's encoder asks
+    /// separately, and a sample can arrive between the two.
+    frame: Option<(i64, FrameGaze)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -85,9 +88,15 @@ impl GazeFilter {
     }
 
     /// Where the band of a frame displayed at server time `at_ns` looks,
-    /// with `fixed` the fixed gaze. Frames for the same or an earlier time
-    /// leave the blend between the two where it is.
+    /// with `fixed` the fixed gaze. A frame for the same time as the last
+    /// gets the same gaze, and one for an earlier time leaves the blend
+    /// between the two where it is.
     pub fn at(&mut self, at_ns: i64, fixed: [f32; 2]) -> FrameGaze {
+        if let Some((frame_ns, gaze)) = self.frame
+            && frame_ns == at_ns
+        {
+            return gaze;
+        }
         let fresh = self
             .tracked
             .filter(|tracked| at_ns - tracked.at_ns <= STALE_NS);
@@ -101,10 +110,12 @@ impl GazeFilter {
         let tracked = self
             .tracked
             .map_or(fixed, |tracked| tracked.predicted(at_ns));
-        FrameGaze {
+        let gaze = FrameGaze {
             angles: [0, 1].map(|axis| fixed[axis] + self.weight * (tracked[axis] - fixed[axis])),
             follows_eyes: self.weight > 0.5,
-        }
+        };
+        self.frame = Some((at_ns, gaze));
+        gaze
     }
 }
 
@@ -226,6 +237,7 @@ mod tests {
         let mut filter = GazeFilter::default();
         filter.push(0, direction_of([0.1, 0.0]));
         let left = filter.at(30 * MS, [0.0; 2]);
+        filter.push(11 * MS, direction_of([0.2, 0.0]));
         let right = filter.at(30 * MS, [0.0; 2]);
         assert_eq!(left, right);
     }
