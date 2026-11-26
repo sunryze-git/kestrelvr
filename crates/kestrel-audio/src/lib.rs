@@ -15,6 +15,9 @@
 //! [`pipewire::VirtualSource`], the "KestrelVR headset microphone" source
 //! they record from, and on the headset [`pipewire::Playback`] and
 //! [`pipewire::Capture`].
+//!
+//! On Android, the `aaudio` feature adds the headset's devices through
+//! AAudio: `aaudio::Playback` and `aaudio::Capture`.
 
 mod packetizer;
 mod playout;
@@ -22,6 +25,8 @@ mod queue;
 mod resample;
 mod store;
 
+#[cfg(any(all(feature = "aaudio", target_os = "android"), test))]
+pub mod aaudio;
 #[cfg(feature = "pipewire")]
 pub mod pipewire;
 
@@ -54,6 +59,17 @@ pub enum Error {
     #[cfg(feature = "pipewire")]
     #[error("PipeWire failed: {0}")]
     PipeWire(String),
+    #[cfg(all(feature = "aaudio", target_os = "android"))]
+    #[error("AAudio failed: {0}")]
+    AAudio(String),
+    /// The app lacks `android.permission.RECORD_AUDIO`, which the Android
+    /// client requests at run time.
+    #[cfg(all(feature = "aaudio", target_os = "android"))]
+    #[error(
+        "cannot open the microphone: KestrelVR does not have the microphone permission; \
+         allow it when the headset asks, or under the app's permissions in the headset's settings"
+    )]
+    MicrophonePermission,
 }
 
 /// Duration of `frames` samples per channel in nanoseconds.
