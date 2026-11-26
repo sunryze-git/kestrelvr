@@ -13,6 +13,7 @@ crate-type = ["cdylib"]
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { workspace = true, features = ["native-activity"] }
 anyhow.workspace = true
+jni.workspace = true
 kestrel-client = { workspace = true, features = ["lobby", "openxr"] }
 kestrel-proto.workspace = true
 kestrel-transport.workspace = true

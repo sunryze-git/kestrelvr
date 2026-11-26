@@ -31,6 +31,7 @@ glam = "0.34"
 gtk = { package = "gtk4", version = "0.11", features = ["v4_16"] }
 hkdf = "0.13"
 hmac = "0.13"
+jni = "0.22"
 kestrel-audio = { path = "crates/kestrel-audio" }
 kestrel-client = { path = "crates/kestrel-client" }
 kestrel-dbus = { path = "crates/kestrel-dbus" }

@@ -18,7 +18,7 @@ Android-only parts:
 - **OpenXR start-up.** On Android, `HeadsetOptions::activity` holds an `xr::AndroidActivity` built from the activity's `JavaVM` and `Activity`. `Headset::new` passes it as the `openxr` crate's `AndroidPlatformInfo` to `Entry::load` and `create_instance`, and requires `XR_KHR_android_create_instance` ([client.md](client.md#openxr)).
 - **The `mediacodec` backend in `kestrel-decode`.** It decodes into an `AImageReader` with format `PRIVATE` and usage `GPU_SAMPLED_IMAGE`, and hands out `FrameStorage::HardwareBuffer` frames ([decode.md](decode.md#mediacodec-backend)).
 - **A hardware buffer import in the renderer.** The renderer imports each buffer through `VK_ANDROID_external_memory_android_hardware_buffer` with an external format, and samples it through a YCbCr conversion built from that format, with a pipeline per format ([client.md](client.md#openxr)). The import lives in `crates/kestrel-client/src/xr/hardware_buffer.rs`, behind `cfg(target_os = "android")`. Its choices of conversion, rebuild and crop are plain functions in `external_format.rs` beside it, tested on the host.
-- **The `aaudio` backend in `kestrel-audio`.** `aaudio::Playback` and `aaudio::Capture` have the shape of the PipeWire ones, with low-latency 48 kHz stereo `f32` streams that reopen after a device disconnects ([audio.md](audio.md#aaudio)). The client has to ask the user for `RECORD_AUDIO` through JNI before it starts a `Capture`. Without the permission, `Capture::start` fails with `Error::MicrophonePermission`.
+- **The `aaudio` backend in `kestrel-audio`.** `aaudio::Playback` and `aaudio::Capture` have the shape of the PipeWire ones, with low-latency 48 kHz stereo `f32` streams that reopen after a device disconnects ([audio.md](audio.md#aaudio)). The client asks the user for `RECORD_AUDIO` at start-up ([Client behaviour on the Quest](#client-behaviour-on-the-quest)). Without the permission, `Capture::start` fails with `Error::MicrophonePermission`.
 - **An APK build in `cargo xtask android-build`.** `cargo-ndk` compiles the Rust library, and the xtask packages, aligns and signs the APK with `aapt2`, `zipalign` and `apksigner` from the SDK's build tools, without Gradle.
 
 ## Build environment
@@ -87,6 +87,7 @@ These entries come from WiVRn's manifest and Meta's documentation. The probe APK
 - **Config directory.** Keys and `stream-settings.json` live in `config/` in the app's internal data directory. Android creates that directory with mode 0771, and the key store accepts only a directory no other user can write, so `ClientKeys::open` creates `config/` with mode 0700.
 - **`android-activity`.** The workspace uses 0.6.1, which `winit` already brings in. ALVR pins `=0.6.0` because 0.6.1 froze with one of its dependencies ([research.md](research.md#rust-tooling)). If the Quest client freezes, pinning `=0.6.0` is compatible with `winit`'s requirement of 0.6.0.
 - **Event polling.** The NativeActivity glue in `android-activity` holds the activity's lifecycle callbacks until `android_main` polls for events (`set_activity_state` in `native_activity/glue.rs`), so the frame loop polls them each frame. While the session is not running, the client polls them through `XrSink::wait_frame_with` in place of the sink's 50 ms sleep.
+- **Microphone permission.** At start-up, `permissions::request_microphone` in `kestrel-client-android` calls `Activity.checkSelfPermission` for `android.permission.RECORD_AUDIO` through JNI, and if the app does not hold it, posts `Activity.requestPermissions` to the activity's main thread. `NativeActivity` does not override `onRequestPermissionsResult`, so the answer never reaches the client. The client polls `permissions::microphone_granted` instead, and logs its result each time the activity resumes. On phones, Android pauses the activity while the dialog shows, so the resume after it should carry the answer. This is not verified on the Quest. `Capture::start` checks the permission too ([audio.md](audio.md#aaudio)).
 
 ## Order of work
 
@@ -124,7 +125,8 @@ Each step is its own pull request. Each keeps the default build, clippy and test
 10. **Audio and microphone through AAudio.**
     - The `aaudio` feature of `kestrel-audio` holds `Playback` and `Capture` on AAudio ([audio.md](audio.md#aaudio)).
     - Their delay arithmetic and stereo conversion are tested on the host with plain `cargo test`.
-    - `kestrel-client-android` asks for `RECORD_AUDIO` at run time and plays and records through them. The streams are not tested on a headset.
+    - `kestrel-client-android` asks for `RECORD_AUDIO` at start-up through JNI and checks it again each time the activity resumes.
+    - It plays and records through them. The streams are not tested on a headset.
 11. **The lobby on the Quest.**
     - The lobby driver moves from `kestrel-client-linux` into `kestrel-client`. The panel source, audio backend, fonts and config directory become parameters.
     - Text entry goes through an in-headset keyboard, since NativeActivity has no input method.
@@ -150,3 +152,4 @@ Each step is its own pull request. Each keeps the default build, clippy and test
 - The Qualcomm decoder's picture-order and software-fence keys. The codec service logs that "early notify" needs them.
 - Decoder threads not attached to the JVM log "Failed to get JNIEnv". Decoding works anyway.
 - The hardware buffer import on a headset: drawing a picture, full-range colours, and the rebuild on an 8-bit to 10-bit switch.
+- The microphone permission request: whether the dialog shows over the immersive session, and whether the activity resumes after the user answers it.
