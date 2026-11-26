@@ -324,7 +324,7 @@ impl Client {
             Ok(composited) => composited,
             Err(error) => match error.downcast::<PictureError>() {
                 Ok(failure) if self.decodes_ten_bit() => {
-                    return self.give_up_ten_bit(format!("cannot draw a picture: {failure}"));
+                    return self.give_up_ten_bit(failure.to_string());
                 }
                 Ok(failure) => return Err(Error::Sink(failure)),
                 Err(error) => return Err(Error::Sink(error)),
