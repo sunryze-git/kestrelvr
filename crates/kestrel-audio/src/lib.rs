@@ -62,12 +62,11 @@ pub enum Error {
     #[cfg(all(feature = "aaudio", target_os = "android"))]
     #[error("AAudio failed: {0}")]
     AAudio(String),
-    /// The app lacks `android.permission.RECORD_AUDIO`, which the Android
-    /// client requests at run time.
+    /// The app lacks `android.permission.RECORD_AUDIO`.
     #[cfg(all(feature = "aaudio", target_os = "android"))]
     #[error(
         "cannot open the microphone: KestrelVR does not have the microphone permission; \
-         allow it when the headset asks, or under the app's permissions in the headset's settings"
+         allow it under the app's permissions in the headset's settings"
     )]
     MicrophonePermission,
 }
