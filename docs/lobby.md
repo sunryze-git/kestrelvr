@@ -65,24 +65,26 @@ Unknown keys are ignored and missing ones take the default.
 | egui frames: when to draw, the pointer dot, the hover tick | `lobby/ui.rs` |
 | Address entry, `lobby.json`, fonts | `lobby/address.rs`, `lobby/prefs.rs`, `lobby/fonts.rs` |
 | Painter and quad layers | `crates/kestrel-client/src/xr/panel/` |
-| Lobby mode of the binary: discovery, connections, the menu button | `crates/kestrel-client-linux/src/lobby.rs` |
+| Driver: discovery, connections, audio and the microphone, the menu button, saving choices | `lobby/driver.rs` |
+| Lobby mode of the binary: the DRM panel sizes, PipeWire audio, the command line's options | `crates/kestrel-client-linux/src/lobby.rs` |
 | The lobby on the Quest, without discovery or streaming | `crates/kestrel-client-android/src/lobby.rs` |
 
-The lobby is the `lobby` feature of `kestrel-client`, not a crate of its own. The painter uses the renderer's Vulkan device, buffers and read backs, which are private to `kestrel-client`. The state drives `kestrel_client::Client`, `discovery` and `settings`, so a separate crate would depend on `kestrel-client` while `kestrel-client`'s headset test needs the screens. Builds without the feature have no egui. `kestrel-client-linux` and `kestrel-client-android` turn it on.
+The platform creates the `Headset`, with the eye sizes its panel source reads, and passes the rest in `driver::Setup`: the config directory, keys, fonts, saved stream settings, codecs and decoder factory, and the network options. Audio goes through the `driver::StreamAudio` trait, which opens the output, plays a connection's audio and follows the PC's microphone setting. `kestrel-client-linux` implements it with PipeWire. `driver::run` also takes a function that polls the platform's events: before each frame, and in place of the sink's sleep while the session is not running. It stops the lobby when it breaks. Linux sleeps there. Android polls the activity, whose lifecycle callbacks wait until they are polled ([quest.md](quest.md#client-behaviour-on-the-quest)).
+
+The lobby is the `lobby` feature of `kestrel-client`, not a crate of its own. The painter uses the renderer's Vulkan device, buffers and read backs, which are private to `kestrel-client`. The state drives `kestrel_client::Client`, `discovery` and `settings`, so a separate crate would depend on `kestrel-client` while `kestrel-client`'s headset test needs the screens. Builds without the feature have no egui. The driver also needs the `openxr` feature. `kestrel-client-linux` and `kestrel-client-android` turn both on.
 
 The painter is the spike's ([spikes/headset-lobby.md](spikes/headset-lobby.md)). It shares `xr/memory.rs` with the eye renderer: mapped buffers, read backs and the conversion of swapchain pixels to sRGB.
 
 ## Tests
 
 ```sh
-nix develop --command cargo nextest run -p kestrel-client --features lobby lobby
-nix develop --command cargo nextest run -p kestrel-client-linux lobby
+nix develop --command cargo nextest run -p kestrel-client --features lobby,openxr lobby
 ```
 
 - The state machine runs against a stand-in transport that carries out the lobby's commands and reports scripted connection states: pairing to streaming to Disconnect, a PC that does not answer, one that refuses the headset, a lost link that resumes, settings changed during a stream, and an older PC.
 - `every_screen_renders_to_a_png` runs each screen of the design through the egui frames with a scripted controller ray, draws the output with a CPU rasterizer that blends as the painter does, and checks the panel's fill and its clear corners. With `KESTREL_LOBBY_SHOTS=DIR` it keeps the PNGs.
-- The ray tests cover hits, misses, turned panels, the panel facing the head, trigger hysteresis, the owner hand, scrolling and the ray's quad. Address, `lobby.json` and binary tests cover the rest.
-- In `kestrel-client-linux`, the lobby's commands go through lobby mode's connector to a transport server on loopback: an address typed on the pad pairs with the code the lobby shows, the session starts, and Disconnect ends it on the PC.
+- The ray tests cover hits, misses, turned panels, the panel facing the head, trigger hysteresis, the owner hand, scrolling and the ray's quad. Address, `lobby.json` and driver tests cover the rest.
+- The driver's connector carries the lobby's commands to a transport server on loopback: an address typed on the pad pairs with the code the lobby shows, the session starts, and Disconnect ends it on the PC.
 
 `lobby_screens_on_the_headset` is ignored by default: it needs an OpenXR runtime. It draws every screen with the Vulkan painter into the panel's swapchain, submits the quad, reads the image back, compares it with the CPU render and, with `KESTREL_LOBBY_SHOTS`, saves it. Then it times 300 frames each of a still settings page, the searching list and a pointer sweeping the panel. On the desktop, run it with `monado-service` as `crates/kestrel-client-linux/tests/openxr.rs` does, and on the Frame from `cargo xtask frame-tests` ([frame.md](frame.md#test-the-renderer-on-the-frame)):
 

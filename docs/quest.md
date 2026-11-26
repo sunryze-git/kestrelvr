@@ -126,7 +126,7 @@ Each step is its own pull request. Each keeps the default build, clippy and test
     - Their delay arithmetic and stereo conversion are tested on the host with plain `cargo test`.
     - `kestrel-client-android` asks for `RECORD_AUDIO` at run time and plays and records through them. The streams are not tested on a headset.
 11. **The lobby on the Quest.**
-    - The lobby driver moves from `kestrel-client-linux` into `kestrel-client`. The panel source, audio backend, fonts and config directory become parameters.
+    - The lobby driver is in `kestrel-client` as `lobby::driver`. The headset with its panel source, the audio backend, fonts, config directory and a function that polls the platform's events are parameters. `kestrel-client-android` does not use it yet.
     - Text entry goes through an in-headset keyboard, since NativeActivity has no input method.
     - Discovery uses `mdns-sd`, which found a PC on the Quest 3 without a Wi-Fi multicast lock.
 

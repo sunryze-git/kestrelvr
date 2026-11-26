@@ -7,11 +7,15 @@
 //! stands. It does no I/O; the application carries out its [`Command`]s.
 //! [`LobbyUi`] runs egui over it with controller input and hands back the
 //! panel's tessellated image when it changed, which the OpenXR panel
-//! ([`xr::panel`](crate::xr::panel)) shows as a quad layer.
+//! ([`xr::panel`](crate::xr::panel)) shows as a quad layer. With the
+//! `openxr` feature, `driver` runs both in the headset and carries out the
+//! commands.
 //!
 //! [docs/lobby.md]: ../../../../docs/lobby.md
 
 pub mod address;
+#[cfg(feature = "openxr")]
+pub mod driver;
 mod fonts;
 mod input;
 mod kit;
