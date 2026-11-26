@@ -86,6 +86,11 @@ struct Args {
     /// one each second for half a second.
     #[arg(long, conflicts_with = "openxr")]
     press_buttons: bool,
+    /// Send a tracked eye gaze that circles 14 degrees around straight
+    /// ahead every 4 seconds, as eye tracking would, so the PC's foveation
+    /// follows it.
+    #[arg(long, conflicts_with = "openxr")]
+    gaze: bool,
     /// Eye size in pixels to ask the server for, such as 2160x2160. The
     /// default is the size in the saved stream settings, else the Quest 2's,
     /// 1832x1920.
@@ -204,7 +209,7 @@ fn main() -> anyhow::Result<()> {
         Capabilities {
             codecs,
             fec: FecSet::REED_SOLOMON_GF16,
-            tracking: TrackingSet::all(),
+            tracking: desktop_tracking(args.gaze),
             audio: args.audio_set(audio.as_ref()),
         },
         &choices,
@@ -230,14 +235,28 @@ fn main() -> anyhow::Result<()> {
             Arc::default(),
             Arc::default(),
             args.press_buttons,
+            args.gaze,
         );
         headless::run(client, clock, poses, telemetry, args.snapshot)
     } else {
         let scripts = window::Scripts {
             motion: args.motion,
             press_buttons: args.press_buttons,
+            gaze: args.gaze,
         };
         window::run(client, clock, scripts, telemetry, target.entered)
+    }
+}
+
+/// The tracking the desktop modes send: controllers and haptics, and the
+/// eye gaze with `--gaze`.
+fn desktop_tracking(gaze: bool) -> TrackingSet {
+    let tracking =
+        TrackingSet::CONTROLLER_POSE | TrackingSet::CONTROLLER_INPUT | TrackingSet::HAPTICS;
+    if gaze {
+        tracking | TrackingSet::EYE_GAZE
+    } else {
+        tracking
     }
 }
 
