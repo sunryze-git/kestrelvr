@@ -1,6 +1,6 @@
 # Decoding
 
-`kestrel-decode` defines the client `Decoder` trait ([architecture.md](architecture.md) section 7), the desktop backend and the Steam Frame backend. The `mediacodec` backend is not written yet.
+`kestrel-decode` defines the client `Decoder` trait ([architecture.md](architecture.md) section 7), the desktop backend, the Steam Frame backend and the Android backend.
 
 ## Trait and frame storage
 
@@ -14,11 +14,11 @@
 | `Dmabuf` | `v4l2` | fd, DRM fourcc, modifier, plane layout |
 | `HardwareBuffer` | `mediacodec` | `AHardwareBuffer*` and a release guard |
 
-`kestrel-client` passes a decoder a frame that is not a keyframe only if the frame it references is the last one it passed ([client.md](client.md)). After a loss, the server may answer with a frame that references an older one ([protocol.md](protocol.md) section 4.11). The frames in between never reach the decoder, so it sees an unbroken stream whose reference picture set names a picture further back in picture order count, and it needs no more picture buffers than the SPS declares. Both backends number their input themselves, so a gap in frame ids is not a missing picture. libavcodec decodes such a stream without error ([encode.md](encode.md)). Whether Iris on the Frame does is not tested.
+`kestrel-client` passes a decoder a frame that is not a keyframe only if the frame it references is the last one it passed ([client.md](client.md)). After a loss, the server may answer with a frame that references an older one ([protocol.md](protocol.md) section 4.11). The frames in between never reach the decoder, so it sees an unbroken stream whose reference picture set names a picture further back in picture order count, and it needs no more picture buffers than the SPS declares. Every backend numbers its input itself, so a gap in frame ids is not a missing picture. libavcodec decodes such a stream without error ([encode.md](encode.md)). Whether Iris on the Frame or MediaCodec on the Quest does is not tested.
 
 `DecodeError::NeedKeyframe` means the client should ask the server for an IDR, once. After it, a decoder discards input without error until an access unit with an IDR arrives (`contains_keyframe` checks this on the NAL headers). `Decoder::recycle` takes a finished frame back so the backend can reuse its buffers. `DecodeError::Backend` is for failures a new IDR does not fix.
 
-A decoder does not write into a `Dmabuf` again until the frame holding it is recycled or dropped. `kestrel-decode` exports `DRM_FORMAT_NV12`, `DRM_FORMAT_P010` and `DRM_FORMAT_MOD_LINEAR` for the fourcc and modifier fields.
+A decoder does not write into a `Dmabuf` or `HardwareBuffer` again until the frame holding it is recycled or dropped. `kestrel-decode` exports `DRM_FORMAT_NV12`, `DRM_FORMAT_P010` and `DRM_FORMAT_MOD_LINEAR` for the fourcc and modifier fields.
 
 ## ffmpeg backend
 
@@ -46,6 +46,23 @@ Enabled with the `v4l2` cargo feature, on Linux only. `V4l2Decoder` drives a sta
 - A source change in mid-stream is handled when the buffer marked last arrives: CAPTURE is stopped, its buffers freed and allocated again for the new format. Frames the renderer still holds keep their dmabufs, since the kernel orphans buffers that are still mapped or exported.
 - An access unit larger than the OUTPUT buffer, a missing or unusable CAPTURE format, and ioctl failures are `Backend` errors.
 
+## mediacodec backend
+
+Enabled with the `mediacodec` cargo feature, on Android only. `MediaCodecDecoder` drives an `AMediaCodec` decoder in synchronous mode that renders into an `AImageReader`, the path the Quest 3 probe measured ([results/quest3-probe.md](results/quest3-probe.md)).
+
+- Binding: `ndk` 0.9 with the `media` and `nativewindow` features and API level 28, the version `android-activity` already brings in. ALVR decodes through the same crate.
+- Component: `c2.qti.avc.decoder.low_latency` or `c2.qti.hevc.decoder.low_latency` when the device has it, otherwise the platform's choice for `video/avc` or `video/hevc`. The decoder logs the component it got.
+- Format: the MIME type, the size in `MediaCodecOptions` (default 1680x1760, the Quest 3 runtime's recommended eye size), `max-input-size` of at least 4 MiB, and `vendor.qti-ext-dec-low-latency.enable` = 1. It sets no `operating-rate` or `priority`, which made decoding about 1.4 ms slower on the Quest 3.
+- Reader: format `PRIVATE`, usage `GPU_SAMPLED_IMAGE | CPU_READ_NEVER | CPU_WRITE_NEVER`, up to 8 images acquired at once, the same budget for frames the renderer holds as the `v4l2` backend's 8 extra buffers. While the renderer holds 8, pictures wait in the reader.
+- Input before the first keyframe is dropped without error. Each access unit is copied into a free input buffer with its own presentation time, a counter starting at 1 microsecond.
+- Each output buffer whose presentation time matches a queued access unit is released with `render` set, so its picture reaches the reader with that time in nanoseconds. The decoder matches acquired images to access units by it. Other output buffers are released without rendering, and images that match nothing go back to the reader at once.
+- Frames are `FrameStorage::HardwareBuffer` with the image's `AHardwareBuffer`. Width and height come from the image's crop rectangle. The frame's guard holds the `AImage` and a reference to the reader. Dropping the frame deletes the image, which returns its buffer to the reader, and the reader is deleted only after the decoder and every frame are gone.
+- `decode` waits up to 40 ms for the picture of its access unit, checking the reader at least every 0.5 ms because a picture reaching it does not wake a blocked `AMediaCodec_dequeueOutputBuffer`. A decoder that holds pictures back is handled as in the `v4l2` backend.
+- `NeedKeyframe` is returned when the decoder outputs an empty buffer for an access unit, outputs a later access unit before an earlier one (the earlier one was dropped), when an earlier rendered picture never reaches the reader, or for an empty access unit. Frames returned by the same call are dropped, and pictures of input already queued go back to the reader unseen.
+- `flush` queues an empty input buffer marked end of stream, returns every picture before it, then calls `AMediaCodec_flush` and waits for a keyframe. It fails after 500 ms without the end of stream. With nothing queued it only calls `AMediaCodec_flush`.
+- An access unit larger than the input buffer is a `Backend` error. The `ndk` crate does not expose a dequeued input buffer's index, so the buffer goes back to the decoder empty instead of being kept for the next access unit. Failing `MediaCodec` and `AImageReader` calls are `Backend` errors.
+- Not tested on a headset: the backend as a whole, the server's reference-recovery frames, a size change in mid-stream, and how often a crop rectangle with a nonzero origin occurs (the frame keeps only its size).
+
 ## Tests
 
 Tests that need the `ffmpeg` CLI with `libx264` and `libx265` are `#[ignore]`d. Run them with:
@@ -63,3 +80,5 @@ The `v4l2` backend's state machine runs against a simulated device in `v4l2/fake
 `kestrel-probe --decode` on a Frame ([results/frame-probe.md](results/frame-probe.md)) confirmed the backend against the Iris driver: 60 of 60 pictures, identical to libavcodec, NV12 linear with chroma at stride times the coded height (2176 for 2160), 1.8 ms median decode, flagged corrupt input, and flush and resume.
 
 The Frame client decodes with this backend ([results/frame-client.md](results/frame-client.md)). Streaming 1728x1728 from `kestrel-session`, Iris reported a coded size of 1792x1728 with stride 1792, the driver's minimum plus 8 gave 12 CAPTURE buffers, both eyes decoded every frame at 1.2 ms median, and Iris rejected the display delay controls with `EINVAL`. Its dmabufs import into Vulkan on Turnip and sample the same as a CPU copy ([client.md](client.md#openxr)). Not yet tested: H.264, 10-bit and AV1 input, and whether Iris lets CAPTURE buffers be freed while frames still hold their dmabufs.
+
+The `mediacodec` backend's state machine runs against a simulated codec and image reader in `mediacodec/fake.rs`. The state machine and its tests build on every platform, so plain `cargo test` runs them without the feature. The fake takes input only into free input buffers, drops input until a keyframe after start and after a flush, sends rendered pictures to the reader with their presentation time in nanoseconds, and hands out a limited number of images at once. Marker bytes in the input make it output no buffer, an empty buffer, or a picture that never reaches the reader, and it can hold pictures back. The tests cover dropping input before the first keyframe, the hardware buffer frame, one frame per call, the decoder's own presentation times across a gap in frame ids, images going back when their frames are dropped, pictures waiting while the renderer holds every image, `NeedKeyframe` for missing, empty and lost pictures and empty access units, images of discarded input going back to the reader, held pictures, flush with and without pending input, oversized access units and a decoder that keeps its input buffers.

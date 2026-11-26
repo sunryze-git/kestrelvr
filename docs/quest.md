@@ -10,13 +10,13 @@ The Quest 3 and Quest 3S join as Android headsets in phase 4 ([architecture.md](
 - transport, clock sync and the lobby
 - the eye size base and the display rate handling
 
-All of it builds for `aarch64-linux-android` today with the `openxr` and `lobby` features. So do `kestrel-proto`, `kestrel-transport`, `kestrel-fec`, `kestrel-decode` and `kestrel-audio`. `kestrel-audio` needs `cmake` on the path to build libopus.
+All of it builds for `aarch64-linux-android` today with the `openxr` and `lobby` features. So do `kestrel-proto`, `kestrel-transport`, `kestrel-fec`, `kestrel-decode` with its `mediacodec` feature, and `kestrel-audio`. `kestrel-audio` needs `cmake` on the path to build libopus.
 
 Android-only parts:
 
 - **`kestrel-client-android`.** A cdylib with a NativeActivity through `android-activity`. It wires the shared pieces together, as `kestrel-client-linux` does for Linux.
 - **OpenXR start-up.** On Android, `Headset::new` passes `xr::AndroidPlatformInfo`, built from the activity's `JavaVM` and `Activity`, to `Entry::load` and `create_instance`. It also enables `XR_KHR_android_create_instance`.
-- **A `mediacodec` backend in `kestrel-decode`.** It decodes into an `AImageReader` with format `PRIVATE` and usage `GPU_SAMPLED_IMAGE`, and hands out `FrameStorage::HardwareBuffer` frames.
+- **The `mediacodec` backend in `kestrel-decode`.** It decodes into an `AImageReader` with format `PRIVATE` and usage `GPU_SAMPLED_IMAGE`, and hands out `FrameStorage::HardwareBuffer` frames ([decode.md](decode.md#mediacodec-backend)).
 - **A hardware buffer import in the renderer.** The renderer imports each buffer through `VK_ANDROID_external_memory_android_hardware_buffer` with an external format, and samples it through a YCbCr conversion built from that format.
 - **An AAudio backend in `kestrel-audio`.** It covers playback and the microphone.
 - **An APK build in `cargo xtask`.** `cargo-ndk` compiles the Rust library, and the xtask packages, aligns and signs the APK with `aapt2`, `zipalign` and `apksigner` from the SDK's build tools, without Gradle.

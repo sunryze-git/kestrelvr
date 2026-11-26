@@ -269,7 +269,7 @@ Measured on a Quest 3 ([results/quest3-probe.md](results/quest3-probe.md)):
 
 Shared design:
 
-- Crate split: `kestrel-client` holds the OpenXR session, renderer, transport, clock sync and telemetry. `kestrel-decode` defines a `Decoder` trait with `mediacodec`, `v4l2` and `ffmpeg` (desktop development) backends behind cargo features; `mediacodec` arrives with the Android headsets. Thin binary crates per platform (`kestrel-client-linux`, later `kestrel-client-android`) only wire them together.
+- Crate split: `kestrel-client` holds the OpenXR session, renderer, transport, clock sync and telemetry. `kestrel-decode` defines a `Decoder` trait with `mediacodec`, `v4l2` and `ffmpeg` (desktop development) backends behind cargo features; `mediacodec` is for the Android headsets. Thin binary crates per platform (`kestrel-client-linux`, later `kestrel-client-android`) only wire them together.
 - Vulkan only. Decoded frames are imported as external memory and sampled with `VkSamplerYcbcrConversion`, as WiVRn does on both platforms.
 - In the headset the client starts in the lobby, an egui panel shown as an OpenXR quad layer, where the user picks, pairs with and connects to a PC ([lobby.md](lobby.md)). Given the PC's address on the command line it connects at once and prints the pairing code to standard output.
 - Required OpenXR extensions are checked at instance creation, and a missing one fails with a clear message naming it. Optional extensions are enabled only when the runtime reports them.
