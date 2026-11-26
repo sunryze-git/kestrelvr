@@ -233,8 +233,16 @@ pub struct StreamStats {
 /// `kestrel-session`'s defaults.
 pub mod defaults {
     use kestrel_proto::control::{BitrateMode, Thousandths};
+    use kestrel_proto::feedback;
 
-    pub const BITRATE_BPS: u64 = 50_000_000;
+    /// The bitrate of a stream that starts at `refresh_millihertz`, or at
+    /// 90 Hz: two thirds of a megabit per frame.
+    #[must_use]
+    pub fn bitrate_bps(refresh_millihertz: Option<u32>) -> u64 {
+        let frame_rate = feedback::frame_rate(refresh_millihertz.unwrap_or(90_000));
+        u64::from(frame_rate) * 2_000_000 / 3
+    }
+
     pub const BITRATE_MODE: BitrateMode = BitrateMode::Adaptive;
     pub const MIN_BITRATE_BPS: u64 = 10_000_000;
     pub const PACING: Thousandths = Thousandths(250);
@@ -823,7 +831,10 @@ impl Lobby {
     #[must_use]
     pub fn effective(&self) -> Settings {
         let defaults = Settings {
-            bitrate_bps: Some(defaults::BITRATE_BPS),
+            bitrate_bps: Some(defaults::bitrate_bps(
+                self.display_refresh_millihertz()
+                    .or(self.choices.refresh_millihertz),
+            )),
             bitrate_mode: Some(defaults::BITRATE_MODE),
             min_bitrate_bps: Some(defaults::MIN_BITRATE_BPS),
             pacing: Some(defaults::PACING),
@@ -846,6 +857,20 @@ impl Lobby {
             }
             _ => chosen,
         }
+    }
+
+    /// The PC streaming and the bitrate it holds this headset to, when the
+    /// bitrate chosen here is above it. The PC's `bitrate` setting is the
+    /// most a headset can ask for.
+    #[must_use]
+    pub fn bitrate_limit(&self) -> Option<(&str, u64)> {
+        let (Connection::Streaming { pc, info } | Connection::Reconnecting { pc, info }) =
+            &self.connection
+        else {
+            return None;
+        };
+        let applied = info.settings.bitrate_bps?;
+        (self.choices.bitrate_bps? > applied).then_some((pc.name.as_str(), applied))
     }
 
     /// Refresh rates the headset can switch to, in millihertz. Empty when
@@ -1490,16 +1515,19 @@ mod tests {
         transport.step(&mut lobby, now);
         assert_eq!(
             transport.saved.last().unwrap().bitrate_bps,
-            Some(60_000_000)
+            Some(70_000_000)
         );
         assert_eq!(transport.requests, []);
+        assert_eq!(lobby.bitrate_limit(), None);
 
         transport.script = [State::Streaming(session(4))].into();
         lobby.connect(0);
         transport.step(&mut lobby, now);
-        // The PC streams at 50 Mbit/s whatever was saved.
+        // The PC holds the stream to its bitrate setting, 50 Mbit/s.
         assert_eq!(lobby.effective().bitrate_bps, Some(50_000_000));
+        assert_eq!(lobby.bitrate_limit(), Some(("desk-pc", 50_000_000)));
         lobby.step(Setting::Bitrate, -1);
+        assert_eq!(lobby.bitrate_limit(), None);
         lobby.change(Settings {
             codec: Some(Codec::H264),
             ..Settings::default()
@@ -1518,6 +1546,17 @@ mod tests {
         // The codec waits for the next stream, so the page shows the
         // choice.
         assert_eq!(lobby.effective().codec, Some(Codec::H264));
+    }
+
+    #[test]
+    fn the_default_bitrate_follows_the_display_rate() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut lobby, _) = lobby(dir.path());
+        assert_eq!(lobby.effective().bitrate_bps, Some(60_000_000));
+        lobby.display_period(8_333_333);
+        assert_eq!(lobby.effective().bitrate_bps, Some(80_000_000));
+        lobby.display_period(13_888_889);
+        assert_eq!(lobby.effective().bitrate_bps, Some(48_000_000));
     }
 
     #[test]

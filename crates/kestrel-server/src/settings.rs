@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::net::{Ipv4Addr, SocketAddr};
+use std::ops::RangeInclusive;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
@@ -17,19 +18,28 @@ pub const ADVERTISED_UDP_PORT: &str = "advertised-udp-port";
 pub const NAME: &str = "name";
 pub const ADVERTISE: &str = "advertise";
 pub const MICROPHONE: &str = "microphone";
+pub const BITRATE: &str = "bitrate";
 
 /// Every setting, in the order `kestrel config get` lists them.
-pub const KEYS: [&str; 6] = [
+pub const KEYS: [&str; 7] = [
     LISTEN,
     UDP_PORT,
     ADVERTISED_UDP_PORT,
     NAME,
     ADVERTISE,
     MICROPHONE,
+    BITRATE,
 ];
 
 /// Longest server name, in bytes.
 const MAX_NAME_BYTES: usize = 255;
+
+/// The bitrate setting's value for the session's default.
+const AUTO: &str = "auto";
+
+/// Bitrates the bitrate setting takes, in Mbit/s per eye: the range of the
+/// headset lobby's bitrate stepper.
+const BITRATES_MBPS: RangeInclusive<u32> = 10..=200;
 
 /// The values the user set. A missing value means the default.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +57,8 @@ pub struct Settings {
     advertise: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     microphone: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bitrate: Option<u32>,
 }
 
 impl Settings {
@@ -91,6 +103,14 @@ impl Settings {
         self.microphone.unwrap_or(false)
     }
 
+    /// Each eye's bitrate in Mbit/s: fixed, or the most in adaptive mode.
+    /// `None` leaves the session's default, which scales with the display
+    /// rate. The session holds the bitrate a headset asks for to at most
+    /// this.
+    pub fn bitrate(&self) -> Option<u32> {
+        self.bitrate
+    }
+
     /// Every setting with its current value as text.
     pub fn values(&self) -> HashMap<String, String> {
         KEYS.iter()
@@ -108,6 +128,9 @@ impl Settings {
             NAME => self.name(),
             ADVERTISE => on_off(self.advertise()).into(),
             MICROPHONE => on_off(self.microphone()).into(),
+            BITRATE => self
+                .bitrate
+                .map_or_else(|| AUTO.to_owned(), |mbps| mbps.to_string()),
             _ => return None,
         })
     }
@@ -150,6 +173,26 @@ impl Settings {
                     _ => return Err(format!("The {MICROPHONE} setting takes on or off.")),
                 });
             }
+            BITRATE => {
+                self.bitrate = if value == AUTO {
+                    None
+                } else {
+                    Some(
+                        value
+                            .parse()
+                            .ok()
+                            .filter(|mbps| BITRATES_MBPS.contains(mbps))
+                            .ok_or_else(|| {
+                                format!(
+                                    "The {BITRATE} setting takes {AUTO} or a bitrate in Mbit/s \
+                                     per eye from {} to {}.",
+                                    BITRATES_MBPS.start(),
+                                    BITRATES_MBPS.end()
+                                )
+                            })?,
+                    )
+                };
+            }
             _ => return Err(unknown(key)),
         }
         Ok(())
@@ -164,6 +207,7 @@ impl Settings {
             NAME => self.name = None,
             ADVERTISE => self.advertise = None,
             MICROPHONE => self.microphone = None,
+            BITRATE => self.bitrate = None,
             _ => return Err(unknown(key)),
         }
         Ok(())
@@ -244,6 +288,7 @@ mod tests {
         assert_eq!(values[NAME], host_name());
         assert_eq!(values[ADVERTISE], "off");
         assert_eq!(values[MICROPHONE], "off");
+        assert_eq!(values[BITRATE], "auto");
         assert_eq!(values.len(), KEYS.len());
         assert_eq!(settings.fixed_udp_port(), None);
     }
@@ -281,7 +326,7 @@ mod tests {
         assert!(settings.set(NAME, "").is_err());
         assert!(
             settings
-                .set("bitrate", "1")
+                .set("volume", "1")
                 .unwrap_err()
                 .contains("listen, udp-port")
         );
@@ -299,7 +344,28 @@ mod tests {
 
         settings.reset(LISTEN).unwrap();
         assert_eq!(settings.listen().port(), 9770);
-        assert!(settings.reset("bitrate").is_err());
+        assert!(settings.reset("volume").is_err());
+    }
+
+    #[test]
+    fn the_bitrate_is_auto_or_10_to_200_mbit() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.bitrate(), None);
+        settings.set(BITRATE, " 80 ").unwrap();
+        assert_eq!(settings.bitrate(), Some(80));
+        assert_eq!(settings.values()[BITRATE], "80");
+        for wrong in ["9", "201", "80.5", "-1", "fast", ""] {
+            let error = settings.set(BITRATE, wrong).unwrap_err();
+            assert!(error.contains("auto or a bitrate"), "{wrong}: {error}");
+        }
+        assert_eq!(settings.bitrate(), Some(80));
+        settings.set(BITRATE, "10").unwrap();
+        settings.set(BITRATE, "200").unwrap();
+        settings.set(BITRATE, "auto").unwrap();
+        assert_eq!(settings.bitrate(), None);
+        settings.set(BITRATE, "60").unwrap();
+        settings.reset(BITRATE).unwrap();
+        assert_eq!(settings, Settings::default());
     }
 
     #[test]
@@ -315,7 +381,7 @@ mod tests {
             "{\n  \"udp-port\": 9771\n}\n"
         );
         assert_eq!(load(&path).unwrap(), settings);
-        fs::write(&path, "{\"bitrate\": 1}").unwrap();
+        fs::write(&path, "{\"volume\": 1}").unwrap();
         assert!(load(&path).is_err());
     }
 }

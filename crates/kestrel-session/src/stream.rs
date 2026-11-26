@@ -57,8 +57,16 @@ const REFRESH_RANGE_MILLIHERTZ: RangeInclusive<u32> = 10_000..=1_000_000;
 /// leaving room for the terminating NUL.
 const MAX_HEADSET_NAME_BYTES: usize = 255;
 
-/// Each eye's bitrate when the command line names none.
-const BITRATE_MBPS: u32 = 50;
+/// The encoder's quality level when the command line names none, or the
+/// driver's highest if that is lower. On an RX
+/// 9070 XT level 1 adds about 0.4 ms of GPU time per eye to level 0, and
+/// levels 2 and 3 take too long for 90 Hz (results/encoder-quality.md).
+const QUALITY_LEVEL: u32 = 1;
+
+/// The rate control buffer in frame intervals when the command line names
+/// none. On text at 120 Hz two frames raised the lowest frame's VMAF 4K
+/// from 89.5 to 94.1 without a longer send time (results/encoder-quality.md).
+const RATE_BUFFER_FRAMES: u32 = 2;
 
 /// How long the event thread waits for an event before checking whether a
 /// telemetry summary is due, and how long a wait for a headset goes before
@@ -93,9 +101,10 @@ struct Args {
     #[arg(long, env = "KESTREL_PAD_FRAMES")]
     pad_frames: bool,
     /// Each eye's bitrate in Mbit/s in fixed mode, or the most the
-    /// congestion controller allows in adaptive mode.
-    #[arg(long, env = "KESTREL_BITRATE", default_value_t = BITRATE_MBPS)]
-    bitrate: u32,
+    /// congestion controller allows in adaptive mode [default: two thirds
+    /// of a megabit per frame at the rate the stream starts at, 60 at 90 Hz].
+    #[arg(long, env = "KESTREL_BITRATE")]
+    bitrate: Option<u32>,
     /// Whether each eye's bitrate follows the congestion controller or
     /// stays at --bitrate.
     #[arg(long, env = "KESTREL_BITRATE_MODE", value_enum, default_value_t = RateMode::Adaptive)]
@@ -127,9 +136,10 @@ struct Args {
     )]
     microphone: bool,
     /// The encoder's quality level, from 0 to the driver's most less one.
-    /// Higher levels may take more GPU time per frame.
-    #[arg(long, env = "KESTREL_QUALITY_LEVEL", default_value_t = 0)]
-    quality_level: u32,
+    /// Higher levels may take more GPU time per frame. Without it, level 1
+    /// or the driver's highest, whichever is lower.
+    #[arg(long, env = "KESTREL_QUALITY_LEVEL")]
+    quality_level: Option<u32>,
     /// Constant or variable bitrate. With vbr, --bitrate is each eye's
     /// average and --vbr-peak times it the most.
     #[arg(long, env = "KESTREL_RATE_CONTROL", value_enum, default_value_t = RateControlArg::Cbr)]
@@ -139,7 +149,7 @@ struct Args {
     #[arg(long, env = "KESTREL_VBR_PEAK", default_value_t = 2.0, value_parser = parse_vbr_peak)]
     vbr_peak: f32,
     /// Size of the encoder's rate control buffer in frame intervals.
-    #[arg(long, env = "KESTREL_RATE_BUFFER", default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+    #[arg(long, env = "KESTREL_RATE_BUFFER", default_value_t = RATE_BUFFER_FRAMES, value_parser = clap::value_parser!(u32).range(1..))]
     rate_buffer: u32,
 }
 
@@ -194,29 +204,59 @@ enum RateMode {
 pub struct StreamOptions {
     /// See `--pad-frames`.
     pub pad_frames: bool,
-    /// Each eye's bitrate: the most in adaptive mode.
-    pub bitrate_bps: u64,
+    /// Each eye's bitrate: the most in adaptive mode. `None` takes
+    /// [`default_bitrate_bps`] at the frame rate the stream starts at.
+    pub bitrate_bps: Option<u64>,
     pub bitrate_mode: BitrateMode,
     /// See `--microphone`.
     pub microphone: bool,
     /// See `--rate-control`, `--vbr-peak` and `--rate-buffer`.
     pub rate_control: RateControl,
-    /// See `--quality-level`.
-    pub quality_level: u32,
+    /// See `--quality-level`. `None` takes [`QUALITY_LEVEL`] or the
+    /// highest level in `encoder_limits`, whichever is lower.
+    pub quality_level: Option<u32>,
     /// The sizes the encoder takes, which hold the eye size the headset
     /// asks for. `None` holds it to nothing.
     pub encoder_limits: Option<Limits>,
+}
+
+impl StreamOptions {
+    /// Each eye's bitrate for a stream that starts at `frame_rate`.
+    fn bitrate_at(&self, frame_rate: u32) -> u64 {
+        self.bitrate_bps
+            .unwrap_or_else(|| default_bitrate_bps(frame_rate))
+    }
+
+    fn quality_level(&self) -> u32 {
+        self.quality_level.unwrap_or_else(|| {
+            self.encoder_limits.map_or(QUALITY_LEVEL, |limits| {
+                QUALITY_LEVEL.min(limits.highest_quality_level())
+            })
+        })
+    }
+}
+
+/// Each eye's bitrate at `frame_rate` when the command line names none: two
+/// thirds of a megabit per frame, so 60 Mbit/s at 90 Hz and 80 Mbit/s at
+/// 120 Hz. A frame then takes as long to send at every rate. With quality
+/// level 1 and a 2-frame buffer, text scored a VMAF 4K mean of 98.0 at
+/// 80 Mbit/s and 120 Hz (results/encoder-quality.md).
+fn default_bitrate_bps(frame_rate: u32) -> u64 {
+    u64::from(frame_rate) * 2_000_000 / 3
 }
 
 impl Default for StreamOptions {
     fn default() -> Self {
         Self {
             pad_frames: false,
-            bitrate_bps: u64::from(BITRATE_MBPS) * 1_000_000,
+            bitrate_bps: None,
             bitrate_mode: BitrateMode::Adaptive,
             microphone: false,
-            rate_control: RateControl::default(),
-            quality_level: 0,
+            rate_control: RateControl {
+                mode: RateControlMode::Cbr,
+                buffer_frames: RATE_BUFFER_FRAMES,
+            },
+            quality_level: None,
             encoder_limits: None,
         }
     }
@@ -248,7 +288,7 @@ pub fn bind(audio: AudioSet) -> Result<(Listening, StreamOptions)> {
         listening,
         StreamOptions {
             pad_frames: args.pad_frames,
-            bitrate_bps: u64::from(args.bitrate) * 1_000_000,
+            bitrate_bps: args.bitrate.map(|mbps| u64::from(mbps) * 1_000_000),
             bitrate_mode: match args.bitrate_mode {
                 RateMode::Adaptive => BitrateMode::Adaptive,
                 RateMode::Fixed => BitrateMode::Fixed,
@@ -408,10 +448,17 @@ impl Stream {
             options
                 .encoder_limits
                 .map_or(Some((width, height)), |limits| {
-                    let peak = options.rate_control.mode.peak(options.bitrate_bps);
+                    let peak = options
+                        .rate_control
+                        .mode
+                        .peak(options.bitrate_at(frame_rate));
                     limits.largest(width, height, frame_rate, peak)
                 })
         });
+        let options = StreamOptions {
+            bitrate_bps: Some(options.bitrate_at(frame_rate(config.refresh_millihertz))),
+            ..options
+        };
         let identity = headset_identity(incoming.hello());
         let microphone = wants_microphone(link.as_deref(), options);
         let (session, events) =
@@ -463,9 +510,9 @@ impl Stream {
             height: self.state.config.eye_height,
             frame_rate,
             max_frame_rate: frame_rate.max(LEVEL_FRAME_RATE),
-            bitrate: self.state.options.bitrate_bps,
+            bitrate: self.state.options.bitrate_at(frame_rate),
             rate_control: self.state.options.rate_control,
-            quality_level: self.state.options.quality_level,
+            quality_level: self.state.options.quality_level(),
         }
     }
 
@@ -788,7 +835,7 @@ fn settings(config: &StreamConfig, options: StreamOptions, microphone: Option<bo
             height: u16::try_from(config.eye_height).unwrap_or(u16::MAX),
         }),
         refresh_millihertz: Some(config.refresh_millihertz),
-        bitrate_bps: Some(options.bitrate_bps),
+        bitrate_bps: Some(options.bitrate_at(frame_rate(config.refresh_millihertz))),
         bitrate_mode: Some(options.bitrate_mode),
         microphone,
         ..Default::default()
@@ -1156,14 +1203,17 @@ mod tests {
     }
 
     #[test]
-    fn the_encoder_keeps_its_rate_control_without_flags() {
+    fn without_flags_the_encoder_runs_cbr_at_level_1_with_a_2_frame_buffer() {
         let args = Args::try_parse_from(["kestrel-session"]).expect("arguments parse");
-        assert_eq!(args.rate_control(), RateControl::default());
-        assert_eq!(args.quality_level, 0);
-        assert_eq!(
-            StreamOptions::default().rate_control,
-            RateControl::default()
-        );
+        let rate_control = RateControl {
+            mode: RateControlMode::Cbr,
+            buffer_frames: 2,
+        };
+        assert_eq!(args.rate_control(), rate_control);
+        assert_eq!(args.quality_level, None);
+        let options = StreamOptions::default();
+        assert_eq!(options.rate_control, rate_control);
+        assert_eq!(options.quality_level(), 1);
     }
 
     #[test]
@@ -1187,7 +1237,7 @@ mod tests {
                 buffer_frames: 2,
             }
         );
-        assert_eq!(args.quality_level, 3);
+        assert_eq!(args.quality_level, Some(3));
         for wrong in [
             ["--vbr-peak", "0.9"],
             ["--vbr-peak", "11"],
@@ -1297,7 +1347,7 @@ mod tests {
                 eye_width: 1832,
                 eye_height: 1920,
                 refresh_millihertz: 90_000,
-                bitrate_bps: 50_000_000,
+                bitrate_bps: 60_000_000,
                 adaptive: true,
                 min_bitrate_bps: 10_000_000,
                 pacing: 0.25,
@@ -1332,7 +1382,7 @@ mod tests {
         )
         .expect("stream starts");
         wait_for_connected(&receivers);
-        assert_eq!(stream.session().video_bitrate(), 50_000_000);
+        assert_eq!(stream.session().video_bitrate(), 60_000_000);
 
         let request = Settings {
             bitrate_bps: Some(30_000_000),
@@ -1384,6 +1434,42 @@ mod tests {
         assert!((reported.pacing - 0.5).abs() < 1e-9);
         assert!((reported.min_parity - 0.2).abs() < 1e-9);
         assert!((reported.max_parity - 0.4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_headset_asks_for_a_bitrate_up_to_the_sessions() {
+        let keys = paired_keys();
+        let server =
+            Server::bind(server_config(loopback(), keys.server.clone())).expect("server binds");
+        let (client, receivers) =
+            Client::connect(client_config(server.local_addr(), &keys)).expect("client starts");
+        let options = StreamOptions {
+            bitrate_bps: Some(40_000_000),
+            ..StreamOptions::default()
+        };
+        let stream = Stream::start(unlinked(server), options, &AtomicBool::new(false), || {})
+            .expect("stream starts");
+        wait_for_connected(&receivers);
+        let ask = |bitrate_bps| {
+            client
+                .request_settings(Settings {
+                    bitrate_bps: Some(bitrate_bps),
+                    ..Settings::default()
+                })
+                .expect("request sent");
+            let deadline = Instant::now() + TIMEOUT;
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                match receivers.events.recv_timeout(left) {
+                    Ok(ClientEvent::Settings(settings)) => break settings.bitrate_bps,
+                    Ok(_) => {}
+                    Err(error) => panic!("no answer: {error}"),
+                }
+            }
+        };
+        assert_eq!(ask(90_000_000), Some(40_000_000));
+        assert_eq!(ask(30_000_000), Some(30_000_000));
+        assert_eq!(stream.encoder_config().bitrate, 40_000_000);
     }
 
     #[test]
@@ -1565,12 +1651,36 @@ mod tests {
                     height: 2160
                 }),
                 refresh_millihertz: Some(90_000),
-                bitrate_bps: Some(50_000_000),
+                bitrate_bps: Some(60_000_000),
                 bitrate_mode: Some(BitrateMode::Adaptive),
                 microphone: None,
                 ..Default::default()
             }
         );
+    }
+
+    #[test]
+    fn the_default_bitrate_is_two_thirds_of_a_megabit_per_frame() {
+        let at = |refresh_millihertz| {
+            let config = StreamConfig {
+                eye_width: 2160,
+                eye_height: 2160,
+                refresh_millihertz,
+            };
+            settings(&config, StreamOptions::default(), None).bitrate_bps
+        };
+        assert_eq!(at(72_000), Some(48_000_000));
+        assert_eq!(at(90_000), Some(60_000_000));
+        assert_eq!(at(120_000), Some(80_000_000));
+        assert_eq!(at(144_000), Some(96_000_000));
+        let set = StreamOptions {
+            bitrate_bps: Some(70_000_000),
+            ..StreamOptions::default()
+        };
+        let config = stream_config(&hello(2160, 2160), |width, height, _| Some((width, height)));
+        assert_eq!(settings(&config, set, None).bitrate_bps, Some(70_000_000));
+        let args = Args::try_parse_from(["kestrel-session", "--bitrate", "70"]).unwrap();
+        assert_eq!(args.bitrate, Some(70));
     }
 
     #[test]

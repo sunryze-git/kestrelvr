@@ -64,7 +64,7 @@ struct Args {
     #[arg(long, default_value = "2160x2160")]
     size: String,
     /// Bitrate per eye in Mbit/s, for `--server test-server`.
-    /// `kestrel-session` streams at 50.
+    /// `kestrel-session` streams at its default, 60 at 90 Hz.
     #[arg(long, default_value_t = 50)]
     bitrate: u32,
     /// Start the session with `--pad-frames`, so that frames have the size

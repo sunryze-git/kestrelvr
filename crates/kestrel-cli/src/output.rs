@@ -489,7 +489,7 @@ mod tests {
                 ("codec", "h265"),
                 ("eye-size", "2160x2160"),
                 ("refresh-rate", "90"),
-                ("bitrate", "50"),
+                ("bitrate", "60"),
                 ("bitrate-mode", "adaptive"),
                 ("min-bitrate", "10"),
                 ("pacing", "0.25"),
@@ -515,7 +515,7 @@ mod tests {
              Microphone:  off\n\
              \n\
              Stream:   H.265, 2160x2160 per eye at 90 Hz\n\
-             Bitrate:  adaptive, 10 to 50 Mbit/s per eye\n\
+             Bitrate:  adaptive, 10 to 60 Mbit/s per eye\n\
              Pacing:   0.25 of the frame interval\n\
              Parity:   0.1 to 0.3 per data shard\n\
              Video:    90.0 fps per eye, 41.2 Mbit/s\n\

@@ -8,7 +8,7 @@ use crate::error::Error;
 use crate::h265;
 
 /// What the device's H.265 encoder takes: the coded sizes, the alignment a picture is rounded up
-/// to, the highest level and the most bitrate.
+/// to, the highest level, the most bitrate and the number of quality levels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub(crate) min_coded: vk::Extent2D,
@@ -16,6 +16,7 @@ pub struct Limits {
     pub(crate) alignment: vk::Extent2D,
     pub(crate) max_level_idc: native::StdVideoH265LevelIdc,
     pub(crate) max_bitrate: u64,
+    pub(crate) max_quality_levels: u32,
 }
 
 impl Limits {
@@ -64,7 +65,14 @@ impl Limits {
             },
             max_level_idc: h265.max_level_idc,
             max_bitrate: encode.max_bitrate,
+            max_quality_levels: encode.max_quality_levels,
         }
+    }
+
+    /// The highest encode quality level the driver offers.
+    #[must_use]
+    pub fn highest_quality_level(&self) -> u32 {
+        self.max_quality_levels.saturating_sub(1)
     }
 
     /// The coded size of a `width` by `height` picture, rounded up to the alignment, if the
@@ -164,6 +172,7 @@ mod tests {
         },
         max_level_idc: native::StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_6_1,
         max_bitrate: 1_000_000_000,
+        max_quality_levels: 4,
     };
 
     const BITRATE: u64 = 50_000_000;
@@ -210,6 +219,24 @@ mod tests {
         );
         assert_eq!(level(4320, 4320, 144), Some(RX_9070_XT.max_level_idc));
         assert_eq!(level(8192, 4352, 144), None);
+    }
+
+    #[test]
+    fn the_steam_frames_panel_keeps_level_5_2_up_to_200_mbit() {
+        let coded = RX_9070_XT.coded(2160, 2160).unwrap();
+        // The session's default at 144 Hz is 96 Mbit/s. Level 5.2 allows
+        // 240 Mbit/s in the high tier.
+        for bitrate in [96_000_000, 200_000_000] {
+            assert_eq!(
+                RX_9070_XT.level_up_to(coded, 90, 144, bitrate),
+                Some(native::StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_5_2),
+                "{bitrate}"
+            );
+            assert_eq!(
+                RX_9070_XT.largest(2160, 2160, 144, bitrate),
+                Some((2160, 2160))
+            );
+        }
     }
 
     #[test]

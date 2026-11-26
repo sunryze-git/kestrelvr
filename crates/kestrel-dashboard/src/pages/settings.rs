@@ -20,6 +20,7 @@ const NETWORK: [(&str, &str); 3] = [
     ("udp-port", "UDP port"),
     ("advertised-udp-port", "Advertised UDP port"),
 ];
+const STREAM: [(&str, &str); 1] = [("bitrate", "Bitrate per eye (Mbit/s)")];
 /// The on and off settings, with their titles and subtitles.
 const PRIVACY: [(&str, &str, &str); 2] = [
     (
@@ -86,6 +87,14 @@ impl SettingsPage {
                  port forwarding or a relay. Changes apply to the next session.",
             )
             .build();
+        let stream = adw::PreferencesGroup::builder()
+            .title("Stream")
+            .description(
+                "The bitrate each eye streams at, or the most in adaptive mode: 10 to 200 Mbit/s, \
+                 or auto for 60 Mbit/s at 90 Hz and 80 at 120 Hz. A headset can choose a lower \
+                 bitrate. Changes apply to the next session.",
+            )
+            .build();
         let privacy = adw::PreferencesGroup::builder()
             .title("Privacy")
             .description("Both are off by default. Changes take effect at once.")
@@ -106,6 +115,7 @@ impl SettingsPage {
         let page = adw::PreferencesPage::new();
         page.add(&name);
         page.add(&network);
+        page.add(&stream);
         page.add(&privacy);
         page.add(&runtime_group);
         page.add(&other);
@@ -125,7 +135,11 @@ impl SettingsPage {
             switches,
             runtime,
         });
-        for (group, known) in [(&name, &NAME[..]), (&network, &NETWORK[..])] {
+        for (group, known) in [
+            (&name, &NAME[..]),
+            (&network, &NETWORK[..]),
+            (&stream, &STREAM[..]),
+        ] {
             for (key, title) in known {
                 settings.add_row(group, key, title);
             }

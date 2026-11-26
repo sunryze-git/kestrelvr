@@ -322,6 +322,23 @@ pub fn all(config: &Path, now: Instant) -> Vec<Scene> {
         0.0,
     );
 
+    let mut bitrate_limit = lobby(config);
+    bitrate_limit.display_period(11_111_111);
+    bitrate_limit.change(Settings {
+        bitrate_bps: Some(90_000_000),
+        ..Settings::default()
+    });
+    bitrate_limit.connect(0);
+    bitrate_limit.client_state(&State::Streaming(session(5, BitrateMode::Adaptive)), now);
+    bitrate_limit.menu_button();
+    bitrate_limit.show_page(Page::Settings);
+    scene(
+        "4i-settings-bitrate-limit",
+        bitrate_limit,
+        Some(design(1538.0, 428.0)),
+        0.0,
+    );
+
     let mut stream = lobby(config);
     stream.display_period(11_111_111);
     stream.connect(0);

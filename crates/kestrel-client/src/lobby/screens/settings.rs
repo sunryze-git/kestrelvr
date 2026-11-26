@@ -333,6 +333,7 @@ fn runtime_label(lobby: &Lobby) -> &str {
 fn settings_rows(lobby: &Lobby) -> Vec<(&'static str, Vec<Row>)> {
     let prefs = lobby.prefs();
     let bitrate = lobby.effective().bitrate_bps.unwrap_or(0);
+    let limit = lobby.bitrate_limit();
     let passthrough = lobby.headset().passthrough;
     vec![
         (
@@ -342,13 +343,16 @@ fn settings_rows(lobby: &Lobby) -> Vec<(&'static str, Vec<Row>)> {
                 Row {
                     name: "Bitrate",
                     next_stream: false,
-                    sub: "For each eye. The upper limit in adaptive mode.".to_owned(),
+                    sub: limit.map_or_else(
+                        || "For each eye. The upper limit in adaptive mode.".to_owned(),
+                        |(pc, most)| format!("For each eye. {pc} allows at most {}.", mbits(most)),
+                    ),
                     off: false,
                     control: Control::Stepper {
                         value: mbits(bitrate),
                         can_step: [
                             bitrate > *BITRATES_BPS.start(),
-                            bitrate < *BITRATES_BPS.end(),
+                            bitrate < *BITRATES_BPS.end() && limit.is_none(),
                         ],
                         step: Step::Setting(Setting::Bitrate),
                     },
