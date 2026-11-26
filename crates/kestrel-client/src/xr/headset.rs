@@ -1,5 +1,7 @@
 //! OpenXR instance, Vulkan session, swapchains and actions.
 
+use std::ptr;
+
 use ash::vk::{self, Handle as _};
 use kestrel_proto::ViewSize;
 use kestrel_proto::control::TrackingSet;
@@ -37,6 +39,7 @@ pub struct Headset {
     vendor_id: u32,
     eye_base: EyeBase,
     refresh_rates_millihertz: Vec<u32>,
+    eye_gaze: bool,
     /// Declared last: the session and everything drawn with the device must
     /// be gone before the device is destroyed.
     _gpu: Gpu,
@@ -85,6 +88,7 @@ impl Headset {
             u32::from(eye_base.size.height).min(views.max.1),
         );
         let blend_modes = blend_modes(&instance, system)?;
+        let eye_gaze = tracks_eye_gaze(&instance, system);
 
         let gpu = Gpu::through_openxr(&instance, system)?;
         // SAFETY: the handles are valid, and `Headset` keeps `gpu` until the session and
@@ -127,7 +131,8 @@ impl Headset {
                 .create_reference_space(space_type, xr::Posef::IDENTITY)
                 .call("xrCreateReferenceSpace")
         };
-        let poses = XrPoses::new(&instance, &session, space()?)?;
+        let poses = XrPoses::new(&instance, &session, space()?, eye_gaze)?;
+        let eye_gaze = poses.has_eye_gaze();
         let sink_space = space()?;
         let sink = XrSink::new(SinkParts {
             instance: instance.clone(),
@@ -149,6 +154,7 @@ impl Headset {
             vendor_id: properties.vendor_id,
             eye_base,
             refresh_rates_millihertz,
+            eye_gaze,
             _gpu: gpu,
         })
     }
@@ -193,11 +199,24 @@ impl Headset {
         &self.refresh_rates_millihertz
     }
 
+    /// Whether [`XrPoses`] reads the gaze: the runtime has
+    /// `XR_EXT_eye_gaze_interaction` and tracks the eyes of this headset.
+    #[must_use]
+    pub fn has_eye_tracking(&self) -> bool {
+        self.eye_gaze
+    }
+
     /// What [`XrPoses`] sends besides the head pose, and that it applies
     /// haptics.
     #[must_use]
     pub fn tracking(&self) -> TrackingSet {
-        TrackingSet::CONTROLLER_POSE | TrackingSet::CONTROLLER_INPUT | TrackingSet::HAPTICS
+        let tracking =
+            TrackingSet::CONTROLLER_POSE | TrackingSet::CONTROLLER_INPUT | TrackingSet::HAPTICS;
+        if self.eye_gaze {
+            tracking | TrackingSet::EYE_GAZE
+        } else {
+            tracking
+        }
     }
 }
 
@@ -282,6 +301,7 @@ fn create_instance() -> Result<xr::Instance, Error> {
         *wanted = true;
     }
     enabled.fb_display_refresh_rate = available.fb_display_refresh_rate;
+    enabled.ext_eye_gaze_interaction = available.ext_eye_gaze_interaction;
     let app_info = xr::ApplicationInfo {
         application_name: "KestrelVR",
         engine_name: "kestrel-client",
@@ -298,6 +318,32 @@ fn create_instance() -> Result<xr::Instance, Error> {
         properties.runtime_version
     );
     Ok(instance)
+}
+
+/// Whether the runtime has `XR_EXT_eye_gaze_interaction` and says `system`
+/// supports it in `XrSystemEyeGazeInteractionPropertiesEXT`.
+fn tracks_eye_gaze(instance: &xr::Instance, system: xr::SystemId) -> bool {
+    if instance.exts().ext_eye_gaze_interaction.is_none() {
+        return false;
+    }
+    let mut eye_gaze = xr::sys::SystemEyeGazeInteractionPropertiesEXT {
+        ty: xr::sys::SystemEyeGazeInteractionPropertiesEXT::TYPE,
+        next: ptr::null_mut(),
+        supports_eye_gaze_interaction: false.into(),
+    };
+    let mut properties = xr::sys::SystemProperties::out(ptr::from_mut(&mut eye_gaze).cast());
+    // SAFETY: the instance has the extension, `system` is its system, and `properties` is an
+    // `XrSystemProperties` whose next chain holds `eye_gaze`, both alive for the call.
+    let result = unsafe {
+        (instance.fp().get_system_properties)(instance.as_raw(), system, properties.as_mut_ptr())
+    };
+    if result.into_raw() < 0 {
+        tracing::warn!("xrGetSystemProperties for eye gaze failed: {result:?}");
+        return false;
+    }
+    let supported = eye_gaze.supports_eye_gaze_interaction.into();
+    tracing::info!("the OpenXR system tracks the eyes: {supported}");
+    supported
 }
 
 /// The image sizes the runtime gives for the views.
