@@ -28,8 +28,8 @@ use kestrel_proto::frame::{FrameFlags, FrameMetadata};
 use kestrel_proto::input::{Haptics, InputRecord};
 use kestrel_proto::{Fov, Hand, Pose, ViewSize};
 use kestrel_transport::{
-    CloseCause, Eye, PairingRequest, Server, ServerConfig, ServerEvent, ServerKeys, ServerSession,
-    monotonic_ns,
+    CloseCause, Eye, Incoming, PairingRequest, Server, ServerConfig, ServerEvent, ServerKeys,
+    ServerSession, monotonic_ns,
 };
 
 use crate::scene::{EyeScene, PERIOD};
@@ -84,6 +84,9 @@ pub struct Config {
     /// Send the haptics records of [`vibration_at`] while streaming to a
     /// client that takes haptics.
     pub vibrate: bool,
+    /// Offer H.265 10-bit, and stream it to a client that decodes it unless
+    /// the client asks for 8-bit.
+    pub ten_bit: bool,
     /// The server's key and its paired headsets.
     pub keys: ServerKeys,
 }
@@ -104,6 +107,7 @@ impl Config {
             parity_ratio: 0.1,
             corrupt_frame: None,
             vibrate: false,
+            ten_bit: false,
         }
     }
 }
@@ -126,7 +130,43 @@ pub struct Report {
     pub controller_poses: u32,
     /// Haptics records sent.
     pub haptics_sent: u32,
+    /// The codec streamed.
+    pub codec: Codec,
     pub end: CloseCause,
+}
+
+/// Each eye's encoder settings for `codec`.
+fn encoder_config(config: &Config, codec: Codec) -> kestrel_encode::Config {
+    let frame_rate = feedback::frame_rate(config.refresh_millihertz);
+    kestrel_encode::Config {
+        width: config.width,
+        height: config.height,
+        frame_rate,
+        max_frame_rate: frame_rate,
+        bitrate: config.bitrate_bps,
+        rate_control: RateControl::default(),
+        quality_level: 0,
+        bit_depth: if codec == Codec::H265TenBit {
+            BitDepth::Ten
+        } else {
+            BitDepth::Eight
+        },
+    }
+}
+
+/// H.265 10-bit where both sides have it and the client does not ask for
+/// 8-bit, else H.265.
+fn stream_codec(incoming: &Incoming) -> Codec {
+    if incoming
+        .capabilities()
+        .codecs
+        .contains(CodecSet::H265_10BIT)
+        && incoming.hello().codec != Some(Codec::H265)
+    {
+        Codec::H265TenBit
+    } else {
+        Codec::H265
+    }
 }
 
 /// A listening test server with its GPU resources.
@@ -162,7 +202,11 @@ impl TestServer {
         let mut server_config = ServerConfig::new(
             config.listen,
             Capabilities {
-                codecs: CodecSet::H265,
+                codecs: if config.ten_bit {
+                    CodecSet::H265 | CodecSet::H265_10BIT
+                } else {
+                    CodecSet::H265
+                },
                 fec: FecSet::REED_SOLOMON_GF16,
                 tracking: TrackingSet::CONTROLLER_POSE | TrackingSet::HAPTICS,
                 audio: AudioSet::empty(),
@@ -220,8 +264,9 @@ impl TestServer {
             incoming.peer_addr()
         );
         let config = &self.config;
+        let codec = stream_codec(&incoming);
         let (session, events) = incoming.accept(Settings {
-            codec: Some(Codec::H265),
+            codec: Some(codec),
             view_size: Some(ViewSize {
                 width: u16::try_from(config.width).unwrap_or(u16::MAX),
                 height: u16::try_from(config.height).unwrap_or(u16::MAX),
@@ -232,17 +277,7 @@ impl TestServer {
             microphone: None,
             ..Default::default()
         })?;
-        let frame_rate = feedback::frame_rate(config.refresh_millihertz);
-        let encoder_config = kestrel_encode::Config {
-            width: config.width,
-            height: config.height,
-            frame_rate,
-            max_frame_rate: frame_rate,
-            bitrate: config.bitrate_bps,
-            rate_control: RateControl::default(),
-            quality_level: 0,
-            bit_depth: BitDepth::Eight,
-        };
+        let encoder_config = encoder_config(config, codec);
         let queues = self.device.encode_queues().len();
         let encoders = [
             Encoder::new(Arc::clone(&self.device), 0, encoder_config)?,
@@ -271,6 +306,7 @@ impl TestServer {
                 head_poses: 0,
                 controller_poses: 0,
                 haptics_sent: 0,
+                codec,
                 end: CloseCause::LinkLost,
             },
         };
