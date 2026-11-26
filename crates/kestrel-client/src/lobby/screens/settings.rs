@@ -584,7 +584,9 @@ fn video_rows(lobby: &Lobby) -> Vec<Row> {
 fn ten_bit_row(lobby: &Lobby) -> Row {
     let ten_bit = CodecSet::H265_10BIT | CodecSet::AV1_10BIT;
     let pc = lobby.settings_pc();
-    let reason = if lobby.headset().codecs.intersects(ten_bit) {
+    let reason = if lobby.headset().ten_bit_failed {
+        Some("10-bit failed on this headset, so it streams 8-bit".to_owned())
+    } else if lobby.headset().codecs.intersects(ten_bit) {
         pc.filter(|(_, _, codecs)| !codecs.intersects(ten_bit))
             .map(|(name, _, _)| format!("{name} streams 8-bit only"))
     } else {
@@ -1049,9 +1051,29 @@ mod tests {
             codecs,
             passthrough: false,
             eye_tracking: false,
+            ten_bit_failed: false,
         };
         let keys = ClientKeys::open(dir).unwrap();
         Lobby::new(keys, headset, Settings::default(), Prefs::default())
+    }
+
+    #[test]
+    fn ten_bit_that_failed_is_dimmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lobby = lobby_decoding(
+            dir.path(),
+            Vec::new(),
+            "",
+            CodecSet::H265 | CodecSet::H265_10BIT,
+        );
+        lobby.ten_bit_failed();
+        let row = ten_bit_row(&lobby);
+        assert!(row.off);
+        assert_eq!(
+            row.sub,
+            "10-bit failed on this headset, so it streams 8-bit"
+        );
+        assert_eq!(lobby.headset().codecs, CodecSet::H265);
     }
 
     #[test]

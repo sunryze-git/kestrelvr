@@ -145,6 +145,9 @@ pub struct HeadsetInfo {
     pub passthrough: bool,
     /// Whether the runtime tracks the eyes (`XR_EXT_eye_gaze_interaction`).
     pub eye_tracking: bool,
+    /// Whether 10-bit video failed on this headset during this run, after
+    /// which `codecs` offers 8-bit only.
+    pub ten_bit_failed: bool,
 }
 
 /// Whether the foveation band can follow the eyes.
@@ -715,6 +718,18 @@ impl Lobby {
     }
 
     /// New measurements for the in-stream menu.
+    /// 10-bit video failed on this headset: it offers 8-bit only for the
+    /// rest of the run.
+    pub fn ten_bit_failed(&mut self) {
+        if !self.headset.ten_bit_failed {
+            self.headset
+                .codecs
+                .remove(CodecSet::H265_10BIT | CodecSet::AV1_10BIT);
+            self.headset.ten_bit_failed = true;
+            self.changed = true;
+        }
+    }
+
     pub fn stream_stats(&mut self, stats: StreamStats) {
         if self.stats != stats {
             self.stats = stats;
@@ -1469,6 +1484,7 @@ mod tests {
             codecs: CodecSet::H264 | CodecSet::H265,
             passthrough: true,
             eye_tracking: true,
+            ten_bit_failed: false,
         }
     }
 
@@ -1892,6 +1908,7 @@ mod tests {
             keys,
             HeadsetInfo {
                 eye_tracking: false,
+                ten_bit_failed: false,
                 ..headset()
             },
             Settings::default(),

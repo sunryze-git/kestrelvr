@@ -57,6 +57,7 @@ pub fn headset() -> HeadsetInfo {
         codecs: CodecSet::H264 | CodecSet::H265,
         passthrough: true,
         eye_tracking: true,
+        ten_bit_failed: false,
     }
 }
 
@@ -415,6 +416,7 @@ pub fn all(config: &Path, now: Instant) -> Vec<Scene> {
         config,
         HeadsetInfo {
             eye_tracking: false,
+            ten_bit_failed: false,
             ..headset()
         },
     );

@@ -146,9 +146,7 @@ pub fn run(setup: &Setup<'_>) -> anyhow::Result<()> {
         follow_network(browser.as_ref(), &mut lobby);
         let now = Instant::now();
         if let Some(session) = &mut session {
-            lobby.client_state(session.client.state(), now);
-            let stats = session.stats(now);
-            lobby.stream_stats(stats);
+            follow_session(session, &mut lobby, now);
         }
         for command in lobby.take_commands() {
             connector.execute(command, &mut session, &mut lobby, &mut headset.sink);
@@ -200,6 +198,15 @@ pub fn run(setup: &Setup<'_>) -> anyhow::Result<()> {
     result
 }
 
+/// Shows `session`'s state, 10-bit failure and numbers in the lobby.
+fn follow_session(session: &mut Session, lobby: &mut Lobby, now: Instant) {
+    lobby.client_state(session.client.state(), now);
+    if session.client.ten_bit_failure().is_some() {
+        lobby.ten_bit_failed();
+    }
+    lobby.stream_stats(session.stats(now));
+}
+
 /// What the settings pages need to know about `headset`, which decodes with
 /// `decoders`.
 fn headset_info(headset: &Headset, decoders: &Decoders) -> HeadsetInfo {
@@ -210,6 +217,7 @@ fn headset_info(headset: &Headset, decoders: &Decoders) -> HeadsetInfo {
         codecs: decoders.codecs(|memory| headset.draws_ten_bit(memory)),
         passthrough: headset.sink.has_passthrough(),
         eye_tracking: headset.has_eye_tracking(),
+        ten_bit_failed: false,
     }
 }
 
@@ -627,6 +635,7 @@ mod tests {
             codecs,
             passthrough: false,
             eye_tracking: false,
+            ten_bit_failed: false,
         };
         let mut lobby = Lobby::new(keys.clone(), info, Settings::default(), Prefs::default());
         lobby.show_page(kestrel_client::lobby::Page::AddManually);
