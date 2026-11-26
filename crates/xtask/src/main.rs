@@ -1,5 +1,6 @@
 //! Build jobs that need more than one cargo invocation. Run with `cargo xtask <job>`.
 
+mod android;
 mod frame;
 mod loopback;
 mod report;
@@ -13,6 +14,8 @@ use anyhow::{Context, Result, bail};
 const USAGE: &str = "usage: cargo xtask <job>
 
 jobs:
+  android-build build the Quest client's APK, signed with a debug key, inside
+                `nix develop .#android`; `--release` builds the library with the release profile
   frame-build   build the Steam Frame binaries for aarch64 against the Steam Linux Runtime 4 SDK
   frame-tests   build the kestrel-client unit tests the same way, to run on a Steam Frame
   loopback      stream on this machine through kestrel-netsim profiles and summarize what the
@@ -20,6 +23,7 @@ jobs:
 
 fn main() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
+        Some("android-build") => android::build(env::args().skip(2)),
         Some("frame-build") => frame::build(),
         Some("frame-tests") => frame::build_tests(),
         Some("loopback") => loopback::measure(env::args().skip(2)),
