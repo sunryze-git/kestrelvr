@@ -117,17 +117,28 @@ impl Canvas {
         }
     }
 
-    /// Draws `primitives` over a cleared canvas, as the painter does.
-    pub fn draw(&mut self, textures: &Textures, primitives: &[ClippedPrimitive]) {
+    /// Draws `primitives`, laid out in points, over a cleared canvas at
+    /// `pixels_per_point`, as the painter does.
+    pub fn draw(
+        &mut self,
+        textures: &Textures,
+        primitives: &[ClippedPrimitive],
+        pixels_per_point: f32,
+    ) {
         self.pixels.fill([0.0; 4]);
         for primitive in primitives {
             let Primitive::Mesh(mesh) = &primitive.primitive else {
                 continue;
             };
             let texture = &textures.0[&mesh.texture_id];
+            let clip = primitive.clip_rect * pixels_per_point;
             for triangle in mesh.indices.as_chunks::<3>().0 {
-                let [a, b, c] = triangle.map(|index| mesh.vertices[index as usize]);
-                self.triangle(texture, primitive.clip_rect, [a, b, c]);
+                let [a, b, c] = triangle.map(|index| {
+                    let mut vertex = mesh.vertices[index as usize];
+                    vertex.pos = (vertex.pos.to_vec2() * pixels_per_point).to_pos2();
+                    vertex
+                });
+                self.triangle(texture, clip, [a, b, c]);
             }
         }
     }
@@ -316,16 +327,17 @@ mod tests {
             let last = frames.last().expect("the scene drew");
             let [width, height] = super::super::ui::LobbyUi::size_px();
             let mut canvas = Canvas::new(width as usize, height as usize);
-            canvas.draw(&textures, &last.primitives);
+            canvas.draw(&textures, &last.primitives, last.pixels_per_point);
             canvas.save_png(&dir.join(format!("{}.png", scene.name)));
 
-            // The panel's fill shows where nothing else is drawn, and the
+            // The panel's fill shows where nothing else is drawn, at points
+            // (200, 450) on the menu and (20, 700) elsewhere, and the
             // rounded corners are clear. The menu's shadow shows through
             // its fill.
             let (x, y, fill) = if scene.name == "5-in-stream" {
-                (200, 450, [36, 38, 42, 248])
+                (250, 562, [36, 38, 42, 248])
             } else {
-                (20, 700, [36, 39, 43, 245])
+                (25, 875, [36, 39, 43, 245])
             };
             assert_eq!(canvas.srgba(x, y), fill, "{}", scene.name);
             assert_eq!(canvas.srgba(2, 2)[3], 0, "{}", scene.name);

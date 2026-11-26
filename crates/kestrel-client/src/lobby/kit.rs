@@ -1,6 +1,6 @@
 //! The lobby's colours, type and controls, drawn with egui's painter at
-//! fixed positions. Sizes are panel pixels; the panel is 1280 by 800
-//! pixels at one pixel per point.
+//! fixed positions. Sizes are egui points, the design's pixels; the panel
+//! is 1280 by 800 points.
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::sync::Arc;
@@ -47,8 +47,8 @@ const HOVER_OUTLINE: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 2
 /// its em.
 pub const NORMAL_LINE: f32 = 1.164;
 
-/// Controls a ray can hit are at least this tall: 56 mm, 2.7 degrees, on
-/// the panel 1 m wide at 1.2 m.
+/// Controls a ray can hit are at least this tall: 73 mm, 3.2 degrees, on
+/// the panel 1.3 m wide at 1.3 m.
 pub const CONTROL_HEIGHT: f32 = 72.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

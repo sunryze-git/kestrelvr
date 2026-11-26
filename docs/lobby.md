@@ -28,7 +28,7 @@ The refresh rate is the headset's: choosing one switches the display at once, an
 
 ## Input
 
-The aim ray of the hand that last pulled its trigger or grip is the pointer; the right hand has it at first. Where the ray meets the panel, a white dot shows it, and the ray is drawn from the controller to the panel, or 0.6 m when it misses. The trigger clicks above 0.7 and lets go below 0.3. A press may move 24 pixels and still click. Pulling the thumbstick back scrolls down, up to 1400 pixels a second. Moving onto another control gives a 10 ms tick on that hand.
+The aim ray of the hand that last pulled its trigger or grip is the pointer; the right hand has it at first. Where the ray meets the panel, a white dot shows it, and the ray is drawn from the controller to the panel, or 0.6 m when it misses. The trigger clicks above 0.7 and lets go below 0.3. A press may move 24 points and still click. Pulling the thumbstick back scrolls down, up to 1400 points a second. Moving onto another control gives a 10 ms tick on that hand.
 
 Pulling the grip past 0.7 while the ray is on the panel and the trigger is up picks the panel up, with a tick and a white outline round it. The point that was under the ray stays under it at the same distance, and the panel turns to face the head, tilting up or down by at most 45°. Pushing the thumbstick away moves the panel away along the ray, and pulling it back brings it closer, up to 1 m a second, between 0.5 and 4 m. The grip lets go below 0.3. The grip never clicks, and controls get no pointer while the panel is held. A trigger still held when the grip lets go clicks nothing until it is released. The grip is the Touch controller profile's `squeeze/value`. The simple controller profile has no grip.
 
@@ -38,7 +38,7 @@ The left menu button opens and closes the in-stream menu. The PC never gets it, 
 
 ## Panel
 
-The panel is 1280 by 800 pixels at one egui point per pixel, shown as an `XrCompositionLayerQuad` 1 m wide, 1.2 m in front of the head at its height, turned to face it. It is placed when the head is first tracked and each time the panel appears again, such as when the menu opens. A panel moved with the grip stays where it was put. When it appears again, it takes the same place relative to the head's position and heading, the head's turn about the vertical, so the menu opens where it was left even after the player turned. The place lasts until the client exits. The ray is a second quad, 4 mm wide, turned about the ray to face the eye.
+The screens are laid out on 1280 by 800 egui points, one point to a pixel of the design renders. The panel draws them at 1.25 pixels per point into a 1600 by 1000 pixel swapchain. It is shown as an `XrCompositionLayerQuad` 1.3 m wide and 0.81 m tall, 1.3 m in front of the head at its height, turned to face it. That spans 53° by 35°, at 30 pixels per degree. The Steam Frame shows about 21 on average, 2160 pixels over about 105°. The smallest controls, 72 points tall, are 73 mm or 3.2° there. It is placed when the head is first tracked and each time the panel appears again, such as when the menu opens. A panel moved with the grip stays where it was put. When it appears again, it takes the same place relative to the head's position and heading, the head's turn about the vertical, so the menu opens where it was left even after the player turned. The place lasts until the client exits. The ray is a second quad, 4 mm wide, turned about the ray to face the eye.
 
 The panel draws only when something changed: the connection, the list, a setting, pointer input, or an animation that is due. The searching rings and the spinner draw every 33 ms, and the pairing countdown once a second. In frames between, the quad keeps showing the image released last. A draw is submitted without waiting for the GPU. The next draw first waits for the previous draw's fence.
 
@@ -97,7 +97,7 @@ nix develop --command cargo nextest run -p kestrel-client-linux lobby
 
 ## Measurements
 
-Steam Frame, SteamVR/OpenXR 2.19.4, Turnip, inside SLR4, headset not worn so the session stayed `SYNCHRONIZED`, release build of `lobby_screens_on_the_headset`. CPU time is egui's run and tessellation, copying meshes and textures, recording and submitting, for the frames that drew. Times in ms, median / p95 / max; the maxima include the first frame, which builds the font atlas:
+Steam Frame with the panel at 1280 by 800 pixels, SteamVR/OpenXR 2.19.4, Turnip, inside SLR4, headset not worn so the session stayed `SYNCHRONIZED`, release build of `lobby_screens_on_the_headset`. CPU time is egui's run and tessellation, copying meshes and textures, recording and submitting, for the frames that drew. Times in ms, median / p95 / max; the maxima include the first frame, which builds the font atlas:
 
 | 300 frames of | Drawn | CPU | GPU | Fence wait |
 |---|---|---|---|---|
@@ -106,6 +106,8 @@ Steam Frame, SteamVR/OpenXR 2.19.4, Turnip, inside SLR4, headset not worn so the
 | PCs, pointer sweeping | 300 | 0.475 / 0.678 / 6.551 | 0.342 / 0.366 / 0.436 | 0.014 / 0.022 / 0.127 |
 
 All 300 frames of the searching list drew, so the unworn session's frames came more than 33 ms apart. At 90 Hz the rings would draw in about every third frame; that was not measured. On every screen, 3,605 to 5,329 of the 1,024,000 pixels read back differed from the CPU render by more than 2 of 255, at most by 50, all at edges. The Frame's read backs and those from Monado on an RX 9070 XT differed in less than one pixel per screen, as ImageMagick counts them at 1% fuzz.
+
+The panel at 1600 by 1000 pixels was not measured on the Frame. On the desktop, with `monado-service` and its null compositor on an RX 9070 XT, two runs of the same test at each size gave GPU medians of 0.042 ms at 1280 by 800 and 0.057 ms at 1600 by 1000 for the searching list, and 0.040 and 0.054 ms for the sweeping pointer: 1.36 times. CPU medians stayed between 0.17 and 0.26 ms at both sizes. The same factor would put the Frame's GPU time near 0.50 ms. At 1600 by 1000, 3,249 to 5,643 of the 1,600,000 pixels read back differed from the CPU render by more than 2 of 255, at most by 71.
 
 `kestrel-client` for the Frame, stripped with `llvm-strip`: 6,756,616 bytes before the lobby and 9,769,800 with it (+3,013,184).
 

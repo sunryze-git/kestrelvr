@@ -18,11 +18,17 @@ use super::kit::{Kit, PANEL, WELL};
 use super::model::{Lobby, Screen};
 use super::screens::{self, ScreenState};
 
-/// The panel's width in metres; its height follows its aspect.
-pub const PANEL_WIDTH_M: f32 = 1.0;
+/// The panel's width in metres; its height follows its aspect. At
+/// [`PANEL_DISTANCE_M`] it spans 53 by 35 degrees.
+pub const PANEL_WIDTH_M: f32 = 1.3;
 
 /// How far in front of the head the panel appears, in metres.
-pub const PANEL_DISTANCE_M: f32 = 1.2;
+pub const PANEL_DISTANCE_M: f32 = 1.3;
+
+/// Panel pixels per egui point. The panel's 1600 pixels across give 30 per
+/// degree, above the Steam Frame's average of about 21 (2160 pixels over
+/// about 105 degrees), so the compositor scales text down rather than up.
+const PIXELS_PER_POINT: f32 = 1.25;
 
 /// Where the panel stands before the head is tracked: 1.5 m up and
 /// [`PANEL_DISTANCE_M`] ahead in the reference space.
@@ -144,7 +150,7 @@ impl LobbyUi {
             clippy::cast_sign_loss,
             reason = "the panel's size is a small whole number"
         )]
-        let size = [PANEL.x as u32, PANEL.y as u32];
+        let size = [PANEL.x * PIXELS_PER_POINT, PANEL.y * PIXELS_PER_POINT].map(|side| side as u32);
         size
     }
 
@@ -209,7 +215,7 @@ impl LobbyUi {
         raw.viewports
             .entry(ViewportId::ROOT)
             .or_default()
-            .native_pixels_per_point = Some(1.0);
+            .native_pixels_per_point = Some(PIXELS_PER_POINT);
         let time = now.saturating_duration_since(self.started).as_secs_f64();
         let mut hovered = None;
         let mut next_draw = None;

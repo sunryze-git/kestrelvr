@@ -19,13 +19,13 @@ use super::input::{ControllerState, HandInput, QuadPlacement};
 use super::kit::PANEL;
 use super::model::{HeadsetInfo, Lobby, Page, StreamStats};
 use super::prefs::Prefs;
-use super::ui::{Drawn, LobbyUi};
+use super::ui::{Drawn, LobbyUi, PANEL_DISTANCE_M, PANEL_WIDTH_M};
 use crate::State;
 use crate::discovery::DiscoveredServer;
 use crate::display::{EyeBase, EyeBaseSource};
 use crate::settings::Setting;
 
-/// The design's page is the panel's 1280 by 800 pixels at this offset.
+/// The design's page is the panel's 1280 by 800 points at this offset.
 const DESIGN_OFFSET: egui::Vec2 = egui::vec2(320.0, 200.0);
 
 /// A screen to draw: its design file's name, the lobby in that state, the
@@ -396,15 +396,15 @@ pub fn all(config: &Path, now: Instant) -> Vec<Scene> {
     scenes
 }
 
-/// The panel where the scenes put it, 1.2 m ahead at 1.5 m.
+/// The panel where the scenes put it, [`PANEL_DISTANCE_M`] ahead at 1.5 m.
 #[must_use]
 pub fn placement() -> QuadPlacement {
     QuadPlacement {
         pose: kestrel_proto::Pose {
             orientation: [0.0, 0.0, 0.0, 1.0],
-            position: [0.0, 1.5, -1.2],
+            position: [0.0, 1.5, -PANEL_DISTANCE_M],
         },
-        size_m: [1.0, PANEL.y / PANEL.x],
+        size_m: [PANEL_WIDTH_M, PANEL_WIDTH_M * PANEL.y / PANEL.x],
         size_points: PANEL,
     }
 }
