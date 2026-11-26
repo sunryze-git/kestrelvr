@@ -176,6 +176,7 @@ pub fn run(setup: &Setup<'_>) -> anyhow::Result<()> {
                     .map_err(anyhow::Error::from)
             }
         };
+        follow_ten_bit_failure(session.as_ref(), &mut lobby);
         match frame {
             Ok(()) => {}
             Err(error) if session_ended(&error) => break Ok(()),
@@ -198,12 +199,18 @@ pub fn run(setup: &Setup<'_>) -> anyhow::Result<()> {
     result
 }
 
-/// Shows `session`'s state, 10-bit failure and numbers in the lobby.
-fn follow_session(session: &mut Session, lobby: &mut Lobby, now: Instant) {
-    lobby.client_state(session.client.state(), now);
-    if session.client.ten_bit_failure().is_some() {
+/// Marks 10-bit as failed in the lobby once `session` has given it up. It
+/// runs after each frame, since a frame that gives up 10-bit video can also
+/// end the session.
+fn follow_ten_bit_failure(session: Option<&Session>, lobby: &mut Lobby) {
+    if session.is_some_and(|session| session.client.ten_bit_failure().is_some()) {
         lobby.ten_bit_failed();
     }
+}
+
+/// Shows `session`'s state and numbers in the lobby.
+fn follow_session(session: &mut Session, lobby: &mut Lobby, now: Instant) {
+    lobby.client_state(session.client.state(), now);
     lobby.stream_stats(session.stats(now));
 }
 
