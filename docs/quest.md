@@ -69,6 +69,7 @@ These entries come from WiVRn's manifest and Meta's documentation. The probe APK
   - Neither the low-latency component nor the key changed decode latency, which stays about 4 ms at 1680x1760.
   - The client leaves out `operating-rate` and `priority`, which added about 1.4 ms.
 - **YCbCr range.** For the decoded buffers, `vkGetAndroidHardwareBufferPropertiesANDROID` suggests BT.709 narrow range, which matched the limited-range test clips. The KestrelVR encoder writes full range ([encode.md](encode.md)), so the client sets BT.709 full range itself.
+- **Fonts.** The APK ships the DejaVu fonts as assets, and the client passes their bytes to `lobby::Fonts::from_bytes`.
 - **Config directory.** Keys and `stream-settings.json` live in the app's internal data directory.
 - **`android-activity`.** The workspace uses 0.6.1, which `winit` already brings in. ALVR pins `=0.6.0` because 0.6.1 froze with one of its dependencies ([research.md](research.md#rust-tooling)). If the Quest client freezes, pinning `=0.6.0` is compatible with `winit`'s requirement of 0.6.0.
 - **Event polling.** The NativeActivity glue in `android-activity` holds the activity's lifecycle callbacks until `android_main` polls for events (`set_activity_state` in `native_activity/glue.rs`), so the frame loop polls them each frame.

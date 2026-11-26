@@ -40,7 +40,7 @@ The panel draws only when something changed: the connection, the list, a setting
 
 With Passthrough on and `XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND` in the runtime's list for the view configuration, frames without the stream use that mode, and the room shows through the panel's 4% transparency and around it. SteamVR on the Frame lists it. Otherwise, and in every frame with the stream, the mode is `OPAQUE`, which composites the panel over black. The quads have `XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT`. Their colours are premultiplied by alpha, so `XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT` is off.
 
-Text is DejaVu Sans, DejaVu Sans Bold and DejaVu Sans Mono, read at start from `/usr/share/fonts/truetype/dejavu`, where Steam Linux Runtime 4 ships them (checked in platform 4.0.20261021.265997), or from the directory in `KESTREL_FONT_DIR`. The Nix dev shell sets that variable to its `dejavu_fonts`. egui's own fonts are left out of the build. Without the fonts, lobby mode exits with an error that names the variable.
+Text is DejaVu Sans, DejaVu Sans Bold and DejaVu Sans Mono, read at start from `/usr/share/fonts/truetype/dejavu`, where Steam Linux Runtime 4 ships them (checked in platform 4.0.20261021.265997), or from the directory in `KESTREL_FONT_DIR`. The Nix dev shell sets that variable to its `dejavu_fonts`. Fonts that are not files in a directory, such as APK assets, are passed as bytes to `Fonts::from_bytes`. egui's own fonts are left out of the build. Without the fonts, lobby mode exits with an error that names the variable.
 
 ## Choices kept
 
