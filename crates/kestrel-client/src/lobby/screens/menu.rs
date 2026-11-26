@@ -106,7 +106,7 @@ fn stats(kit: &Kit<'_>, lobby: &Lobby, settings: &Settings, menu: Rect) {
     };
     let width = (menu.width() - 96.0 - 32.0) / 3.0;
     for (index, (value, label)) in [
-        (latency, "Median latency"),
+        (latency, "Arrival to display"),
         (refresh, "Refresh rate"),
         (bitrate, bitrate_label),
     ]

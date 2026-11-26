@@ -47,7 +47,7 @@ enum Control {
         step: Step,
     },
     /// A stepper with a button left of it that returns the setting to its
-    /// default.
+    /// default. The button shows only while `can_reset`.
     StepperWithDefault {
         value: String,
         can_step: [bool; 2],
@@ -186,6 +186,28 @@ fn draw_groups(
     (top, action)
 }
 
+/// The width of a row's control, for the controls that size to their text.
+fn control_width(kit: &Kit<'_>, control: &Control) -> f32 {
+    match control {
+        Control::StepperWithDefault {
+            value,
+            default,
+            can_reset,
+            ..
+        } => {
+            let reset = if *can_reset {
+                16.0 + kit.button_width(default, ButtonKind::Normal, 28.0)
+            } else {
+                0.0
+            };
+            kit.stepper_width(value) + reset
+        }
+        Control::Stepper { value, .. } => kit.stepper_width(value),
+        Control::Open { label, .. } => kit.button_width(label, ButtonKind::Normal, 28.0),
+        _ => 0.0,
+    }
+}
+
 fn draw_row(kit: &mut Kit<'_>, row: &Row, rect: Rect) -> Option<Action> {
     let control = rect.right() - 28.0;
     let y = rect.center().y;
@@ -193,14 +215,7 @@ fn draw_row(kit: &mut Kit<'_>, row: &Row, rect: Rect) -> Option<Action> {
     let tag = row.next_stream.then_some("Next stream");
     let sub = (!row.sub.is_empty()).then_some((row.sub.as_str(), TEXT_2));
     let left = rect.left() + 28.0;
-    let control_width = match &row.control {
-        Control::StepperWithDefault { value, default, .. } => {
-            kit.stepper_width(value) + 16.0 + kit.button_width(default, ButtonKind::Normal, 28.0)
-        }
-        Control::Stepper { value, .. } => kit.stepper_width(value),
-        Control::Open { label, .. } => kit.button_width(label, ButtonKind::Normal, 28.0),
-        _ => 0.0,
-    };
+    let control_width = control_width(kit, &row.control);
     let name = Text::new(row.name, 30.0).color(name_color);
     let name = if control_width > 0.0 {
         name.max_width(control - control_width - 24.0 - left)
@@ -250,13 +265,14 @@ fn draw_row(kit: &mut Kit<'_>, row: &Row, rect: Rect) -> Option<Action> {
                 pos2(control - kit.stepper_width(value) - 16.0 - width, y - 36.0),
                 vec2(width, 72.0),
             );
-            let reset = kit.button(
-                button,
-                default,
-                ButtonKind::Normal,
-                *can_reset && !row.off,
-                id.with("default"),
-            );
+            let reset = *can_reset
+                && kit.button(
+                    button,
+                    default,
+                    ButtonKind::Normal,
+                    !row.off,
+                    id.with("default"),
+                );
             if reset {
                 Some(Action::UseDefault(*setting))
             } else {
@@ -597,7 +613,7 @@ fn ten_bit_row(lobby: &Lobby) -> Row {
         name: "10-bit color",
         next_stream: true,
         off: reason.is_some(),
-        sub: reason.unwrap_or_else(|| "Less banding in the video's gradients".to_owned()),
+        sub: reason.unwrap_or_else(|| "Less banding in the video\u{2019}s gradients".to_owned()),
         control: Control::Segments {
             options: TEN_BIT
                 .iter()
@@ -952,19 +968,19 @@ fn network_rows(lobby: &Lobby) -> Vec<Row> {
         row(
             "Pacing",
             Setting::Pacing,
-            "Share of the frame interval used to send each frame",
+            "Spreads each frame out so Wi-Fi drops fewer packets",
             effective.pacing,
         ),
         row(
             "Minimum error correction",
             Setting::MinParity,
-            "Parity per data shard, sent when there is no loss",
+            "Extra data that repairs lost packets on a clean network",
             effective.min_parity,
         ),
         row(
             "Maximum error correction",
             Setting::MaxParity,
-            "Parity per data shard, sent at high loss",
+            "The most repair data sent when packets go missing",
             effective.max_parity,
         ),
     ]

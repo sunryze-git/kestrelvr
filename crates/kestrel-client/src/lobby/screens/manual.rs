@@ -10,6 +10,11 @@ use super::super::kit::{
 use super::super::model::Lobby;
 use super::{HEADER, RIGHT, SIDE, back_header};
 
+/// The height of a key on the number pad, and the distance from one row's
+/// top to the next.
+const KEY_HEIGHT: f32 = 100.0;
+const PAD_PITCH: f32 = 114.0;
+
 /// The number pad's keys, row by row.
 const KEYS: [(Key, &str); 14] = [
     (Key::Digit(1), "1"),
@@ -59,16 +64,19 @@ pub(super) fn add_manually(kit: &mut Kit<'_>, lobby: &mut Lobby) {
         }
     }
     let note_top = ip_rect.bottom() + 14.0;
-    let default_port = format!("Default port: {DEFAULT_PORT}.");
-    let note = match error {
-        Some(error) => Text::new(error.message(), 24.0).color(ERROR_TEXT),
-        None => Text::new(&default_port, 24.0).color(TEXT_2),
+    let default_port = format!("Default: {DEFAULT_PORT}");
+    let (note_left, note) = match error {
+        Some(error) => (SIDE, Text::new(error.message(), 24.0).color(ERROR_TEXT)),
+        None => (
+            port_rect.left(),
+            Text::new(&default_port, 24.0).color(TEXT_2),
+        ),
     };
-    kit.text(pos2(SIDE + 8.0, note_top), Align2::LEFT_TOP, note);
-    let width = kit.button_width("Connect", ButtonKind::Primary, 36.0);
-    let connect = Rect::from_min_size(
-        pos2(form_right - width, note_top + 24.0 * NORMAL_LINE + 40.0),
-        vec2(width, 72.0),
+    kit.text(pos2(note_left + 8.0, note_top), Align2::LEFT_TOP, note);
+    // Connect spans the form, level with the number pad's last row.
+    let connect = Rect::from_min_max(
+        pos2(SIDE, top + 4.0 * PAD_PITCH),
+        pos2(form_right, top + 4.0 * PAD_PITCH + KEY_HEIGHT),
     );
     let connect = kit.button(
         connect,
@@ -143,13 +151,13 @@ fn number_pad(kit: &mut Kit<'_>, origin: Pos2) -> Option<Key> {
     for (index, (key, label)) in KEYS.into_iter().enumerate() {
         let (column, row) = (index % 3, index / 3);
         #[expect(clippy::cast_precision_loss, reason = "small grid positions")]
-        let min = origin + vec2(column as f32 * 146.0, row as f32 * 114.0);
+        let min = origin + vec2(column as f32 * 146.0, row as f32 * PAD_PITCH);
         let width = if key == Key::NextField {
             2.0 * 132.0 + 14.0
         } else {
             132.0
         };
-        let rect = Rect::from_min_size(min, vec2(width, 100.0));
+        let rect = Rect::from_min_size(min, vec2(width, KEY_HEIGHT));
         let response = kit.interact(rect, Id::unique(("key", index)), true);
         let hovered = response.as_ref().is_some_and(egui::Response::hovered);
         kit.fill(rect, 18, if hovered { BUTTON_HOVER } else { BUTTON });
