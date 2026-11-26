@@ -158,6 +158,7 @@ fn input_image(eye: &ffi::EyeImage) -> InputImage {
         // Monado's waiter thread has waited for the app's rendering before
         // the frame reaches the compositor.
         wait: None,
+        foveation: None,
     }
 }
 

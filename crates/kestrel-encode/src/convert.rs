@@ -1,9 +1,10 @@
 //! Compute pass that converts an RGB eye image into the NV12 planes of the encoder's input
-//! picture.
+//! picture, resampling it through the foveation warp when the picture is smaller.
 
 use std::io::Cursor;
 
 use ash::vk;
+use kestrel_foveation::{Foveation, ShaderWarp};
 
 use crate::error::{Error, VkResultExt as _};
 
@@ -33,6 +34,8 @@ pub(crate) struct Source {
     pub extent: vk::Extent2D,
     /// The view decodes sRGB on sampling.
     pub srgb: bool,
+    /// The warp from the image to the picture. Without it the image is the picture's size.
+    pub foveation: Option<Foveation>,
 }
 
 /// The pipeline and its descriptor set, bound to one NV12 picture.
@@ -75,8 +78,8 @@ impl Converter {
         chroma: vk::ImageView,
     ) -> Result<(), Error> {
         let sampler_info = vk::SamplerCreateInfo::default()
-            .mag_filter(vk::Filter::NEAREST)
-            .min_filter(vk::Filter::NEAREST)
+            .mag_filter(vk::Filter::LINEAR)
+            .min_filter(vk::Filter::LINEAR)
             .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
             .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE);
         // SAFETY: `sampler_info` is valid.
@@ -174,8 +177,8 @@ impl Converter {
         Ok(())
     }
 
-    /// Records the conversion of `source` into the output picture of `coded` size. The picture
-    /// must be in `GENERAL` layout.
+    /// Records the conversion of `source` into the output picture of `picture` size, coded at
+    /// `coded` size. The picture must be in `GENERAL` layout.
     ///
     /// # Safety
     ///
@@ -186,6 +189,7 @@ impl Converter {
         device: &ash::Device,
         command_buffer: vk::CommandBuffer,
         source: &Source,
+        picture: vk::Extent2D,
         coded: vk::Extent2D,
     ) {
         let source_info = [vk::DescriptorImageInfo::default()
@@ -197,12 +201,26 @@ impl Converter {
             .dst_binding(0)
             .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
             .image_info(&source_info);
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "image sizes are far below f32's integer precision"
+        )]
         let push_constants = PushConstants {
+            warp: source
+                .foveation
+                .unwrap_or(Foveation::IDENTITY)
+                .shader_warp(),
+            source_size: [source.extent.width as f32, source.extent.height as f32],
+            picture_max: [
+                picture.width.cast_signed() - 1,
+                picture.height.cast_signed() - 1,
+            ],
             source_max: [
                 source.extent.width.cast_signed() - 1,
                 source.extent.height.cast_signed() - 1,
             ],
             srgb_source: u32::from(source.srgb),
+            resample: u32::from(source.foveation.is_some()),
         };
         // SAFETY: the caller guarantees the set is idle and the command buffer is recording.
         unsafe {
@@ -262,18 +280,38 @@ fn binding(index: u32, ty: vk::DescriptorType) -> vk::DescriptorSetLayoutBinding
 
 /// The shader's push constant block, std430 layout.
 struct PushConstants {
+    warp: ShaderWarp,
+    source_size: [f32; 2],
+    picture_max: [i32; 2],
     source_max: [i32; 2],
     srgb_source: u32,
+    resample: u32,
 }
 
 impl PushConstants {
-    const SIZE: u32 = 12;
+    const SIZE: u32 = 80;
 
     fn to_bytes(&self) -> [u8; Self::SIZE as usize] {
         let mut bytes = [0; Self::SIZE as usize];
-        bytes[0..4].copy_from_slice(&self.source_max[0].to_ne_bytes());
-        bytes[4..8].copy_from_slice(&self.source_max[1].to_ne_bytes());
-        bytes[8..12].copy_from_slice(&self.srgb_source.to_ne_bytes());
+        bytes[..ShaderWarp::SIZE].copy_from_slice(&self.warp.to_bytes());
+        let words = [
+            self.source_size[0].to_ne_bytes(),
+            self.source_size[1].to_ne_bytes(),
+            self.picture_max[0].to_ne_bytes(),
+            self.picture_max[1].to_ne_bytes(),
+            self.source_max[0].to_ne_bytes(),
+            self.source_max[1].to_ne_bytes(),
+            self.srgb_source.to_ne_bytes(),
+            self.resample.to_ne_bytes(),
+        ];
+        for (chunk, word) in bytes[ShaderWarp::SIZE..]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(words)
+        {
+            *chunk = word;
+        }
         bytes
     }
 }

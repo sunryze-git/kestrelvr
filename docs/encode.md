@@ -4,7 +4,7 @@
 
 ## Pipeline
 
-1. A compute pass samples the eye image (`R8G8B8A8` or `B8G8R8A8`, UNORM or sRGB) and writes NV12 straight into the encoder's input picture through `R8` and `R8G8` views of its two planes. The picture is created with `MUTABLE_FORMAT` and `EXTENDED_USAGE` and shared concurrently between the compute and encode queue families.
+1. A compute pass samples the eye image (`R8G8B8A8` or `B8G8R8A8`, UNORM or sRGB) and writes NV12 straight into the encoder's input picture through `R8` and `R8G8` views of its two planes. With a foveation warp in `InputImage::foveation` the picture can be smaller than the image ([Foveation](#foveation)). The picture is created with `MUTABLE_FORMAT` and `EXTENDED_USAGE` and shared concurrently between the compute and encode queue families.
 2. The encode queue waits for the conversion on a timeline semaphore and encodes the picture.
 3. `Encoder::encode` waits for the frame, reads the bitstream from host-visible memory and returns it with the frame type and timing (wall time of the call, GPU time of the conversion and of the encode).
 
@@ -28,6 +28,19 @@ The GLSL source is `crates/kestrel-encode/src/shaders/rgb_to_nv12.comp`, and its
 nix develop --command glslangValidator --target-env vulkan1.3 \
   -o crates/kestrel-encode/src/shaders/rgb_to_nv12.spv crates/kestrel-encode/src/shaders/rgb_to_nv12.comp
 ```
+
+## Foveation
+
+`InputImage::foveation` resamples the eye image into the picture through a warp from `kestrel-foveation`. The picture's size is `Config`'s, and the image may then be any size. The warp is separable. On each axis a band around a center keeps one image pixel per picture pixel, and past it each side is compressed more toward its edge, so that the side ends at the same position in both images. With `scale` the picture's length over the image's, `fovea` the band's reach and `t` the distance past it, both as fractions of the image, a distance `d` from the center in the image lands at
+
+```text
+e = d / scale                                        for d <= fovea
+e = fovea / scale + t / (scale * (1 + falloff * t))  for d > fovea, t = d - fovea
+```
+
+in the picture, where each side's `falloff` makes `e` reach the side's length at its edge. Each side keeps its band to at most half its encoded length. The inverse and the slope have closed forms, so the shader, the headset's renderer and the CPU paths share the same math, which `kestrel_foveation::Axis` implements and tests. `Axis::aligned` moves a center to the nearest position where both images have a pixel edge, the multiples of 1 / gcd(image, picture length), so that the band's pixels are copied rather than resampled.
+
+The shader maps each picture pixel's center back into the image and averages the image over the pixel's footprint there: up to 8 by 8 bilinear samples spaced evenly across it, one where the footprint is a pixel or less. sRGB images are averaged in linear light. `Foveation::IDENTITY` scales the image uniformly to the picture, which the session sends a headset that cannot undo the warp. Without a warp the shader reads the image texel for texel, as before.
 
 ## Stream
 
@@ -87,7 +100,7 @@ The GPU tests in `crates/kestrel-encode/tests/encode.rs` are ignored by default,
 nix develop --command cargo nextest run -p kestrel-encode --run-ignored only --no-capture --test-threads 1
 ```
 
-`encodes_on_a_device_from_raw_handles` runs one through `Device::from_raw` with a counting `QueueLock` and checks that every submission took it. `encodes_both_eyes_at_once` encodes two streams on separate threads on one device. `rejects_what_the_device_cannot_use` covers a 1.0 instance version, an oversized picture and a missing encode queue. `encodes_steam_frame_eye_at_the_session_defaults` encodes a 2160x2160 eye at the session's defaults for 90 Hz: 60 Mbit/s, CBR with a 2-frame buffer and quality level 1. `the_limits_say_which_sizes_an_encoder_takes` also creates an encoder at those settings for 144 Hz, at 96 Mbit/s and at 200 Mbit/s, the most the daemon's `bitrate` setting takes. CI has no GPU, so these run by hand.
+`keeps_the_foveated_band_at_full_resolution` encodes a 2160x2160 eye at 1404x1404 with the band reaching 0.1 of the eye to each side of the center, and compares the band's 432x432 pixels in the decoded stream with the same pixels of the source: 51.7 dB mean PSNR, against the 40 dB threshold of the unwarped tests. `encodes_on_a_device_from_raw_handles` runs one through `Device::from_raw` with a counting `QueueLock` and checks that every submission took it. `encodes_both_eyes_at_once` encodes two streams on separate threads on one device. `rejects_what_the_device_cannot_use` covers a 1.0 instance version, an oversized picture and a missing encode queue. `encodes_steam_frame_eye_at_the_session_defaults` encodes a 2160x2160 eye at the session's defaults for 90 Hz: 60 Mbit/s, CBR with a 2-frame buffer and quality level 1. `the_limits_say_which_sizes_an_encoder_takes` also creates an encoder at those settings for 144 Hz, at 96 Mbit/s and at 200 Mbit/s, the most the daemon's `bitrate` setting takes. CI has no GPU, so these run by hand.
 
 Each encoding test encodes moving content, checks the frame types and Annex B framing, decodes the stream with `ffmpeg` and `ffprobe` (frame count, size, profile, colour range), and compares every decoded frame with a CPU BT.709 conversion of the source using ffmpeg's `psnr` filter. Replacing the shader's BT.709 luma weights with BT.601 ones drops the mean PSNR to 29.5 dB, and limited range luma drops it to 34.0 dB; both fail the 40 dB threshold. The Vulkan validation layers (1.4.363) report no errors on these tests. Without the quality level in the session parameters, they report `VUID-vkCmdEncodeVideoKHR-None-08318` for the frames encoded at level 3.
 

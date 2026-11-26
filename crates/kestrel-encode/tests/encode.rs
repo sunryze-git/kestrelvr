@@ -21,9 +21,10 @@ mod support;
 
 use ash::vk;
 use kestrel_encode::{
-    Config, Device, EncodedFrame, Encoder, Error, FrameType, Limits, Queue, QueueLock, RateControl,
-    RateControlMode, RawDevice,
+    Config, Device, EncodedFrame, Encoder, Error, FrameType, InputImage, Limits, Queue, QueueLock,
+    RateControl, RateControlMode, RawDevice,
 };
+use kestrel_foveation::{Axis, Foveation};
 use support::{Upload, to_u8, yuv420};
 
 const FRAME_RATE: u32 = 90;
@@ -86,6 +87,81 @@ fn encodes_srgb_bgra_input() {
         frames: FRAME_RATE as usize / 3,
         ..Case::STREAMING
     });
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
+fn keeps_the_foveated_band_at_full_resolution() {
+    // A 2160-pixel eye at 0.65 of its size, with the band 216 pixels to each side of the
+    // center: source pixels 864 to 1295 land on picture pixels 486 to 917.
+    let case = Case {
+        width: 2160,
+        height: 2160,
+        format: vk::Format::R8G8B8A8_UNORM,
+        frames: FRAME_RATE as usize,
+        ..Case::STREAMING
+    };
+    let picture = 1404;
+    let axis = Axis::aligned(case.width, picture, 0.5, 0.1);
+    let foveation = Foveation { x: axis, y: axis };
+    let device = Device::new().expect("a Vulkan device with H.265 encode");
+    let mut encoder = Encoder::new(
+        Arc::clone(&device),
+        0,
+        Config {
+            width: picture,
+            height: picture,
+            frame_rate: FRAME_RATE,
+            max_frame_rate: FRAME_RATE,
+            bitrate: case.bitrate.into(),
+            rate_control: case.rate_control,
+            quality_level: case.quality_level,
+        },
+    )
+    .expect("the encoder supports this configuration");
+    let canvas = Canvas::new(case);
+    let mut upload = Upload::new(&device, case.width, case.height, case.format);
+    let mut stream = Vec::new();
+    for index in 0..case.frames {
+        canvas.upload(&mut upload, index);
+        let input = InputImage {
+            foveation: Some(foveation),
+            ..upload.input()
+        };
+        // SAFETY: the upload image is live, in SHADER_READ_ONLY_OPTIMAL with the case's format
+        // and size, owned by the compute family, and written by a copy that has completed.
+        let frame = unsafe { encoder.encode(&input) }.expect("encoding a frame succeeds");
+        stream.extend_from_slice(&frame.data);
+    }
+    let path = std::env::temp_dir().join(format!(
+        "kestrel-encode-foveated-{}.h265",
+        std::process::id()
+    ));
+    std::fs::write(&path, &stream).expect("the stream can be written to a temporary file");
+    check_decode(
+        &path,
+        Case {
+            width: picture,
+            height: picture,
+            ..case
+        },
+        case.frames,
+    );
+    let band = psnr(
+        &path,
+        &canvas,
+        case,
+        0..case.frames,
+        [",crop=432:432:486:486", ",crop=432:432:864:864"],
+    );
+    std::fs::remove_file(&path).expect("the temporary stream can be removed");
+    println!("foveated band: {}", band.planes);
+    assert!(
+        band.mean >= case.min_mean_psnr_db,
+        "the band's mean PSNR {:.2} dB is below {} dB",
+        band.mean,
+        case.min_mean_psnr_db
+    );
 }
 
 #[test]
@@ -182,7 +258,7 @@ fn recovers_from_an_older_frame() {
         .collect();
     std::fs::write(&path, &stream).expect("the stream can be written to a temporary file");
     check_decode(&path, case, decoded.len());
-    let psnr = psnr(&path, &canvas, case, decoded.into_iter());
+    let psnr = psnr(&path, &canvas, case, decoded.into_iter(), WHOLE);
     std::fs::remove_file(&path).expect("the temporary stream can be removed");
     println!(
         "recovery frame {} B, the frame it references {} B, the next two {} and {} B, \
@@ -284,7 +360,7 @@ fn follows_a_bitrate_change_without_a_keyframe() {
         .collect();
     std::fs::write(&path, &stream).expect("the stream can be written to a temporary file");
     check_decode(&path, case, case.frames);
-    let psnr = psnr(&path, &canvas, case, 0..case.frames);
+    let psnr = psnr(&path, &canvas, case, 0..case.frames, WHOLE);
     std::fs::remove_file(&path).expect("the temporary stream can be removed");
     println!("  {}", psnr.planes);
     assert!(
@@ -786,7 +862,7 @@ fn run_on(device: &Arc<Device>, case: Case) {
     std::fs::write(&path, &stream).expect("the stream can be written to a temporary file");
 
     check_decode(&path, case, case.frames);
-    let psnr = psnr(&path, &canvas, case, 0..case.frames);
+    let psnr = psnr(&path, &canvas, case, 0..case.frames, WHOLE);
     report(case, &frames, &psnr);
     std::fs::remove_file(&path).expect("the temporary stream can be removed");
 
@@ -889,13 +965,18 @@ struct Psnr {
     planes: String,
 }
 
+/// Filters that [`psnr`] applies to the decoded and the reference frames before comparing
+/// them, such as crops. Empty strings compare whole frames.
+const WHOLE: [&str; 2] = ["", ""];
+
 /// Runs ffmpeg's psnr filter between the decoded stream and the reference frames at
-/// `indices`, which are streamed to it on stdin.
+/// `indices`, which are streamed to it on stdin, after the filters in `crops`.
 fn psnr(
     path: &Path,
     canvas: &Canvas,
     case: Case,
     indices: impl ExactSizeIterator<Item = usize> + Send,
+    crops: [&str; 2],
 ) -> Psnr {
     let frames = indices.len();
     let stats = path.with_extension("psnr");
@@ -906,9 +987,11 @@ fn psnr(
     // reference. setparams gives both the stream's range and matrix, so ffmpeg compares the
     // planes as they are instead of converting the reference through RGB.
     let filter = format!(
-        "[0:v]settb=1/{FRAME_RATE},setpts=N,setparams=range=pc:colorspace=bt709[decoded];\
-         [1:v]settb=1/{FRAME_RATE},setpts=N,setparams=range=pc:colorspace=bt709[reference];\
+        "[0:v]settb=1/{FRAME_RATE},setpts=N,setparams=range=pc:colorspace=bt709{}[decoded];\
+         [1:v]settb=1/{FRAME_RATE},setpts=N,setparams=range=pc:colorspace=bt709{}[reference];\
          [decoded][reference]psnr=stats_file={}",
+        crops[0],
+        crops[1],
         stats.display()
     );
     let mut child = Command::new("ffmpeg")
