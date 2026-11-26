@@ -23,6 +23,7 @@ mod audio;
 pub mod controller;
 mod encode;
 mod foveation;
+mod gaze;
 mod microphone;
 mod pacing;
 pub mod pose;

@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 use kestrel_fec::Encoder;
 use kestrel_proto::clock::ClockSync;
 use kestrel_proto::control::{
-    AudioSet, AuthMessage, BitrateMode, Capabilities, CloseReason, ControlMessage, FecSet, Hello,
-    PairStart, ProtocolVersion, SessionAccept, SessionRequest, SessionToken, Settings, Thousandths,
-    Welcome,
+    AudioSet, AuthMessage, BitrateMode, Capabilities, CloseReason, ControlMessage, FecSet,
+    GazeOffset, Hello, PairStart, ProtocolVersion, SessionAccept, SessionRequest, SessionToken,
+    Settings, Thousandths, Welcome,
 };
 use kestrel_proto::datagram::{Header, ShardHeader, StreamId, TAG_LEN};
 use kestrel_proto::feedback::{self, FeedbackRecord};
@@ -1433,6 +1433,15 @@ fn apply_request(current: Settings, request: Settings, max_bitrate_bps: u64) -> 
         )
     };
     let share = |share: Thousandths| share.min(Thousandths::ONE);
+    let foveation = current.foveation.unwrap_or(Thousandths::ONE).0;
+    let fovea =
+        |fovea: Thousandths| Thousandths(kestrel_foveation::fovea_within(fovea.0, foveation));
+    let angle = |tenths: i16| {
+        tenths.clamp(
+            -kestrel_foveation::MAX_GAZE_OFFSET,
+            kestrel_foveation::MAX_GAZE_OFFSET,
+        )
+    };
     let mut next = current.merged(Settings {
         bitrate_bps: request.bitrate_bps.map(bitrate),
         bitrate_mode: request.bitrate_mode,
@@ -1440,6 +1449,11 @@ fn apply_request(current: Settings, request: Settings, max_bitrate_bps: u64) -> 
         pacing: request.pacing.map(share),
         min_parity: request.min_parity.map(share),
         max_parity: request.max_parity.map(share),
+        fovea: request.fovea.map(fovea),
+        fixed_gaze: request.fixed_gaze.map(|gaze| GazeOffset {
+            right: angle(gaze.right),
+            up: angle(gaze.up),
+        }),
         ..Settings::default()
     });
     put_in_order(
@@ -1983,6 +1997,43 @@ mod tests {
         assert_eq!(next.min_bitrate_bps, Some(LEAST_REQUESTED_BITRATE_BPS));
         assert_eq!(next.pacing, Some(Thousandths::ONE));
         assert_eq!(next.max_parity, Some(Thousandths::ONE));
+    }
+
+    #[test]
+    fn the_fovea_fits_the_share_and_the_fixed_gaze_stays_near_ahead() {
+        let strong = Settings {
+            foveation: Some(Thousandths(700)),
+            ..current()
+        };
+        let next = apply_request(
+            strong,
+            Settings {
+                fovea: Some(Thousandths(250)),
+                fixed_gaze: Some(GazeOffset {
+                    right: 40,
+                    up: -400,
+                }),
+                ..Settings::default()
+            },
+            50_000_000,
+        );
+        assert_eq!(next.fovea, Some(Thousandths(175)));
+        assert_eq!(
+            next.fixed_gaze,
+            Some(GazeOffset {
+                right: 40,
+                up: -kestrel_foveation::MAX_GAZE_OFFSET
+            })
+        );
+        let unwarped = apply_request(
+            current(),
+            Settings {
+                fovea: Some(Thousandths(50)),
+                ..Settings::default()
+            },
+            50_000_000,
+        );
+        assert_eq!(unwarped.fovea, Some(Thousandths(100)));
     }
 
     #[test]

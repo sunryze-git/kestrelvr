@@ -946,6 +946,17 @@ fn stream_setting_values(settings: &StreamSettings) -> HashMap<String, String> {
         (stream_settings::PACING, decimal(settings.pacing)),
         (stream_settings::MIN_PARITY, decimal(settings.min_parity)),
         (stream_settings::MAX_PARITY, decimal(settings.max_parity)),
+        (stream_settings::FOVEATION, decimal(settings.foveation)),
+        (stream_settings::FOVEA, decimal(settings.fovea)),
+        (
+            stream_settings::FOVEATION_CENTER,
+            if settings.eye_tracked {
+                stream_settings::EYE_TRACKED
+            } else {
+                stream_settings::FIXED
+            }
+            .to_owned(),
+        ),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_owned(), value))
@@ -1012,6 +1023,9 @@ mod tests {
             pacing: 0.25,
             min_parity: 0.1,
             max_parity: 0.3,
+            foveation: 0.8,
+            fovea: 0.15,
+            eye_tracked: true,
         });
         let value = |key: &str| values[key].as_str();
         assert_eq!(value(stream_settings::EYE_SIZE), "2160x2160");
@@ -1022,6 +1036,9 @@ mod tests {
         assert_eq!(value(stream_settings::PACING), "0.25");
         assert_eq!(value(stream_settings::MIN_PARITY), "0.1");
         assert_eq!(value(stream_settings::MAX_PARITY), "0.3");
+        assert_eq!(value(stream_settings::FOVEATION), "0.8");
+        assert_eq!(value(stream_settings::FOVEA), "0.15");
+        assert_eq!(value(stream_settings::FOVEATION_CENTER), "eye-tracked");
         assert_eq!(decimal(0.0), "0");
     }
 

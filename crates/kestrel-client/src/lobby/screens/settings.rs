@@ -2,15 +2,19 @@
 //! "Next stream" tag, a line under it and a control on the right.
 
 use egui::{Align2, Color32, Id, Rect, pos2, vec2};
-use kestrel_foveation::Level;
+use kestrel_foveation::{FOVEA_RANGE, Level, MAX_GAZE_OFFSET};
 use kestrel_proto::control::{BitrateMode, Codec, CodecSet, Settings, Thousandths};
 use kestrel_proto::feedback;
 
+use egui::text::{LayoutJob, TextFormat};
+
 use super::super::kit::{
     ButtonKind, Kit, NORMAL_LINE, PANEL, SCROLLBAR, SURFACE, Segments, TEXT, TEXT_2, TEXT_3, Text,
+    Weight, format,
 };
 use super::super::model::{
-    AUDIO_BUFFER_STEP_MS, BITRATES_BPS, EYE_PERCENTS, Lobby, MIN_BITRATES_BPS, Page,
+    AUDIO_BUFFER_STEP_MS, BITRATES_BPS, EYE_PERCENTS, EyeTracking, GazeAxis, Lobby,
+    MIN_BITRATES_BPS, Page,
 };
 use super::super::prefs::AUDIO_BUFFER_MS;
 use super::{
@@ -57,6 +61,11 @@ enum Control {
     },
     /// A value the headset cannot change here.
     Value(String),
+    /// A button that opens a page.
+    Open {
+        label: &'static str,
+        page: Page,
+    },
 }
 
 /// What choosing a segment sets.
@@ -72,6 +81,7 @@ enum Choice {
 enum Step {
     Setting(Setting),
     AudioBuffer,
+    FixedGaze(GazeAxis),
 }
 
 #[derive(Clone, Copy)]
@@ -87,7 +97,9 @@ enum Action {
     Step(Step, i32),
     Toggle(Toggle, bool),
     UseDefault(Setting),
+    Open(Page),
     Reset,
+    ResetRegion,
 }
 
 fn apply(lobby: &mut Lobby, action: Action) {
@@ -109,13 +121,16 @@ fn apply(lobby: &mut Lobby, action: Action) {
         }),
         Action::Step(Step::Setting(setting), steps) => lobby.step(setting, steps),
         Action::Step(Step::AudioBuffer, steps) => lobby.step_audio_buffer(steps),
+        Action::Step(Step::FixedGaze(axis), steps) => lobby.step_fixed_gaze(axis, steps),
         Action::Toggle(Toggle::Microphone, on) => lobby.set_microphone(on),
         Action::Toggle(Toggle::Passthrough, on) => lobby.set_passthrough(on),
         Action::Toggle(Toggle::TenBit, on) => lobby.choose_ten_bit(on),
         Action::UseDefault(Setting::Bitrate) => lobby.use_pc_bitrate(),
         Action::UseDefault(Setting::EyeSize) => lobby.choose_eye_percent(100),
         Action::UseDefault(_) => {}
+        Action::Open(page) => lobby.show_page(page),
         Action::Reset => lobby.reset_advanced(),
+        Action::ResetRegion => lobby.reset_foveation_region(),
     }
 }
 
@@ -178,6 +193,8 @@ fn draw_row(kit: &mut Kit<'_>, row: &Row, rect: Rect) -> Option<Action> {
         Control::StepperWithDefault { value, default, .. } => {
             kit.stepper_width(value) + 16.0 + kit.button_width(default, ButtonKind::Normal, 28.0)
         }
+        Control::Stepper { value, .. } => kit.stepper_width(value),
+        Control::Open { label, .. } => kit.button_width(label, ButtonKind::Normal, 28.0),
         _ => 0.0,
     };
     let name = Text::new(row.name, 30.0).color(name_color);
@@ -252,6 +269,12 @@ fn draw_row(kit: &mut Kit<'_>, row: &Row, rect: Rect) -> Option<Action> {
                 Text::new(value, 28.0).color(TEXT),
             );
             None
+        }
+        Control::Open { label, page } => {
+            let width = kit.button_width(label, ButtonKind::Normal, 28.0);
+            let button = Rect::from_min_size(pos2(control - width, y - 36.0), vec2(width, 72.0));
+            kit.button(button, label, ButtonKind::Normal, !row.off, id)
+                .then_some(Action::Open(*page))
         }
     }
 }
@@ -559,7 +582,219 @@ fn video_rows(lobby: &Lobby) -> Vec<Row> {
         },
         eye_size_row(lobby),
         foveation_row(lobby),
+        region_row(lobby),
     ]
+}
+
+/// The foveation region: its size and whether it follows the eyes, and
+/// the button to the calibration.
+fn region_row(lobby: &Lobby) -> Row {
+    let reason = lobby.unsupported_reason(Setting::Fovea);
+    Row {
+        name: "Foveation region",
+        next_stream: false,
+        off: reason.is_some(),
+        sub: reason.unwrap_or_else(|| {
+            format!(
+                "{} at full detail. {}",
+                region_percent(fovea(lobby)),
+                eye_tracking_text(&lobby.eye_tracking())
+            )
+        }),
+        control: Control::Open {
+            label: "Adjust",
+            page: Page::Calibration,
+        },
+    }
+}
+
+/// The band's reach in effect, in thousandths of the eye.
+fn fovea(lobby: &Lobby) -> u16 {
+    lobby
+        .effective()
+        .fovea
+        .map_or(kestrel_foveation::DEFAULT_FOVEA, |fovea| fovea.0)
+}
+
+/// A band reaching `fovea` thousandths to each side, as the share of the
+/// view's width and height it covers.
+fn region_percent(fovea: u16) -> String {
+    format!("{}%", 2 * fovea / 10)
+}
+
+fn eye_tracking_text(tracking: &EyeTracking) -> String {
+    match tracking {
+        EyeTracking::On => "Eye tracking: on".to_owned(),
+        EyeTracking::Available => "Eye tracking: available".to_owned(),
+        EyeTracking::Unavailable => "Eye tracking: not available on this headset".to_owned(),
+        EyeTracking::NeedsNewerPc(pc) => format!("Eye tracking needs a newer KestrelVR on {pc}"),
+    }
+}
+
+// Foveation region.
+
+/// The calibration: the band's size and the fixed gaze, while the headset
+/// shows the band in the stream.
+pub(super) fn foveation_region(kit: &mut Kit<'_>, lobby: &mut Lobby) {
+    if back_header(kit, "Advanced", "Foveation Region") {
+        lobby.back();
+        return;
+    }
+    let instruction_bottom = paragraph(
+        kit,
+        HEADER + 24.0,
+        "Look at the dot, then change the size until the shaded area covers what you see sharply.",
+        format(28.0, Weight::Regular, TEXT, 1.3),
+    );
+    let status_bottom = paragraph(
+        kit,
+        instruction_bottom + 8.0,
+        &region_status(lobby),
+        format(24.0, Weight::Regular, TEXT_2, 1.3),
+    );
+    let groups = [("Region", region_rows(lobby))];
+    let (bottom, action) = draw_groups(kit, &groups, status_bottom + 24.0, SIDE, RIGHT);
+    let label = "Reset";
+    let button_width = kit.button_width(label, ButtonKind::Normal, 36.0);
+    let reset = Rect::from_min_size(
+        pos2(RIGHT - button_width, bottom + 24.0),
+        vec2(button_width, 72.0),
+    );
+    let choices = lobby.choices();
+    let chosen = choices.fovea.is_some() || choices.fixed_gaze.is_some();
+    let reset = kit.button(
+        reset,
+        label,
+        ButtonKind::Normal,
+        chosen,
+        Id::unique("reset region"),
+    );
+    if let Some(action) = if reset {
+        Some(Action::ResetRegion)
+    } else {
+        action
+    } {
+        apply(lobby, action);
+    }
+}
+
+/// Draws `text` from `top` across the page, wrapped, and returns its
+/// bottom.
+fn paragraph(kit: &Kit<'_>, top: f32, text: &str, format: TextFormat) -> f32 {
+    let color = format.color;
+    let mut job = LayoutJob::default();
+    job.append(text, 0.0, format);
+    job.wrap.max_width = RIGHT - SIDE - 16.0;
+    let galley = kit.painter().layout_job(job);
+    let bottom = top + galley.size().y;
+    kit.painter().galley(pos2(SIDE + 8.0, top), galley, color);
+    bottom
+}
+
+/// What the calibration can show now, and where the band is.
+fn region_status(lobby: &Lobby) -> String {
+    let tracking = lobby.eye_tracking();
+    if !lobby.is_streaming() {
+        return format!(
+            "{}. Start a stream to see the region. Changes here apply to the next stream.",
+            eye_tracking_text(&tracking)
+        );
+    }
+    if lobby.fovea_limit().is_none() {
+        return "This stream has no foveated encoding. Choose Light or Strong under Foveated \
+                encoding, then start a new stream to see the region."
+            .to_owned();
+    }
+    match tracking {
+        EyeTracking::On => "Eye tracking: on. In the stream the region follows your eyes. While \
+                            this page is open, it stays at the fixed center set below."
+            .to_owned(),
+        EyeTracking::NeedsNewerPc(pc) => {
+            format!("{pc} needs a newer KestrelVR to follow your eyes or change the region.")
+        }
+        EyeTracking::Unavailable | EyeTracking::Available => {
+            "Eye tracking: not available on this headset. The region stays at the fixed center \
+             set below."
+                .to_owned()
+        }
+    }
+}
+
+fn region_rows(lobby: &Lobby) -> Vec<Row> {
+    let reason = lobby.unsupported_reason(Setting::Fovea);
+    let off = reason.is_some();
+    let fovea = fovea(lobby);
+    let limit = lobby
+        .fovea_limit()
+        .map(|limit| limit.0.clamp(*FOVEA_RANGE.start(), *FOVEA_RANGE.end()));
+    let high = limit.unwrap_or(*FOVEA_RANGE.end());
+    let chosen = lobby.choices().fovea.map(|fovea| fovea.0);
+    let size_sub = match (limit, lobby.foveation_share()) {
+        (Some(limit), Some(share))
+            if limit < *FOVEA_RANGE.end() && (fovea >= limit || chosen > Some(limit)) =>
+        {
+            let name = FOVEATION
+                .iter()
+                .find(|(_, level)| *level == Some(share))
+                .map_or_else(
+                    || format!("{}%", share.0 / 10),
+                    |(name, _)| (*name).to_owned(),
+                );
+            format!(
+                "{name} foveated encoding fits at most {} of the view",
+                region_percent(limit)
+            )
+        }
+        _ => "Of the view\u{2019}s width and height, at full detail".to_owned(),
+    };
+    let gaze = lobby.effective().fixed_gaze.unwrap_or_default();
+    let max = MAX_GAZE_OFFSET;
+    vec![
+        Row {
+            name: "Size",
+            next_stream: false,
+            off,
+            sub: reason.clone().unwrap_or(size_sub),
+            control: Control::Stepper {
+                value: region_percent(fovea.min(high)),
+                can_step: [fovea > *FOVEA_RANGE.start(), fovea < high],
+                step: Step::Setting(Setting::Fovea),
+            },
+        },
+        Row {
+            name: "Up and down",
+            next_stream: false,
+            off,
+            sub: reason.unwrap_or_else(|| "Where the region sits without eye tracking".to_owned()),
+            control: Control::Stepper {
+                value: angle_text(gaze.up, "up", "down"),
+                can_step: [gaze.up > -max, gaze.up < max],
+                step: Step::FixedGaze(GazeAxis::Up),
+            },
+        },
+        Row {
+            name: "Left and right",
+            next_stream: false,
+            off,
+            sub: String::new(),
+            control: Control::Stepper {
+                value: angle_text(gaze.right, "right", "left"),
+                can_step: [gaze.right > -max, gaze.right < max],
+                step: Step::FixedGaze(GazeAxis::Right),
+            },
+        },
+    ]
+}
+
+/// `decidegrees` from straight ahead in whole degrees, toward `positive`
+/// or `negative`.
+fn angle_text(decidegrees: i16, positive: &str, negative: &str) -> String {
+    let degrees = (decidegrees.unsigned_abs() + 5) / 10;
+    match decidegrees.signum() {
+        _ if degrees == 0 => "0\u{b0}".to_owned(),
+        1 => format!("{degrees}\u{b0} {positive}"),
+        _ => format!("{degrees}\u{b0} {negative}"),
+    }
 }
 
 /// The foveation choices: their names and the share each asks for.
@@ -590,7 +825,7 @@ fn foveation_row(lobby: &Lobby) -> Row {
             });
     let sub = reason.clone().unwrap_or_else(|| match (chosen, streamed) {
         (None, Some(streamed)) => streamed,
-        _ => "Encodes the edges at lower resolution so the center gets more bits".to_owned(),
+        _ => "Encodes the edges at lower resolution".to_owned(),
     });
     Row {
         name: "Foveated encoding",
@@ -770,6 +1005,7 @@ mod tests {
             runtime_name: runtime.to_owned(),
             codecs: CodecSet::H265,
             passthrough: false,
+            eye_tracking: false,
         };
         let keys = ClientKeys::open(dir).unwrap();
         Lobby::new(keys, headset, Settings::default(), Prefs::default())

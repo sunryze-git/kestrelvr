@@ -17,8 +17,8 @@ use clap::{ArgAction, Parser, ValueEnum};
 use kestrel_encode::{Limits, RateControl, RateControlMode};
 use kestrel_foveation::Level;
 use kestrel_proto::control::{
-    AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, Hello, Settings, Thousandths,
-    TrackingSet,
+    AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, GazeOffset, Hello, Settings,
+    Thousandths, TrackingSet,
 };
 use kestrel_proto::feedback::{FeedbackRecord, FrameTimes, frame_rate};
 use kestrel_proto::frame::Foveation;
@@ -32,6 +32,7 @@ use kestrel_transport::{
 use tracing::{debug, info, warn};
 
 use crate::ffi::{HeadsetIdentity, StreamConfig};
+use crate::gaze::{self, GazeFilter};
 use crate::pacing::HeadsetTiming;
 use crate::pose::Motion;
 use crate::telemetry::{self, ClientTimes, LinkState, Telemetry};
@@ -83,6 +84,8 @@ const IDLE_POLL: Duration = Duration::from_millis(500);
 /// Recovery requests kept per eye while no frame is encoded. A newer
 /// request names the same or a later reference, so the oldest can go.
 const MAX_PENDING_REQUESTS: usize = 64;
+/// How often the left eye's band center is logged at debug level.
+const GAZE_LOG_INTERVAL_NS: i64 = 1_000_000_000;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -469,6 +472,18 @@ struct StreamState {
     /// Whether the headset was last told to stream its microphone.
     microphone: AtomicBool,
     telemetry: Mutex<Telemetry>,
+    gaze: Mutex<Gaze>,
+}
+
+/// The headset's gaze, and what the frames last did with it.
+#[derive(Debug, Default)]
+struct Gaze {
+    filter: GazeFilter,
+    /// Whether the last frame's band followed the eyes, as kestrel-server
+    /// was last told.
+    follows_eyes: bool,
+    /// When the left eye's band center was last logged, in server ns.
+    logged_ns: i64,
 }
 
 impl Stream {
@@ -543,6 +558,7 @@ impl Stream {
             ending: AtomicBool::new(false),
             microphone,
             telemetry: Mutex::new(Telemetry::new(monotonic_ns())),
+            gaze: Mutex::default(),
         });
         thread::Builder::new()
             .name("kestrel-events".into())
@@ -583,20 +599,65 @@ impl Stream {
         }
     }
 
-    /// The warp of one eye's frame with `fov` to `session`'s headset: for
-    /// the encoder, and for the frame's metadata. A headset before protocol
-    /// 1.6, which joined a stream set up for one that undoes the warp, gets
-    /// the eye scaled uniformly to the picture size.
+    /// The warp of `eye`'s frame with `fov`, displayed at server time
+    /// `display_time_ns`, to `session`'s headset: for the encoder, and for
+    /// the frame's metadata. The band looks where the headset's gaze does,
+    /// or along the fixed gaze it chose. A headset before protocol 1.6,
+    /// which joined a stream set up for one that undoes the warp, gets the
+    /// eye scaled uniformly to the picture size.
     pub fn foveation(
         &self,
         session: &ServerSession,
+        eye: Eye,
         fov: &Fov,
+        display_time_ns: u64,
     ) -> (Option<Foveation>, Option<Foveation>) {
-        let eye = (self.state.config.eye_width, self.state.config.eye_height);
-        if self.state.picture == eye {
+        let size = (self.state.config.eye_width, self.state.config.eye_height);
+        if self.state.picture == size {
             (None, None)
         } else if session.protocol_minor() >= foveation::SINCE_MINOR {
-            let warp = foveation::fixed(eye, self.state.picture, fov);
+            let settings = session.settings();
+            let fixed = settings.fixed_gaze.unwrap_or_default().radians();
+            let fovea = settings.fovea.map_or(
+                f32::from(kestrel_foveation::DEFAULT_FOVEA) / 1000.0,
+                Thousandths::ratio,
+            );
+            let at_ns = display_time_ns.cast_signed();
+            let mut gaze = self.state.gaze();
+            let looked = gaze.filter.at(at_ns, fixed);
+            let warp = foveation::warp(
+                size,
+                self.state.picture,
+                fov,
+                gaze::direction_of(looked.angles),
+                fovea,
+            );
+            if eye == Eye::Left && at_ns - gaze.logged_ns >= GAZE_LOG_INTERVAL_NS {
+                gaze.logged_ns = at_ns;
+                debug!(
+                    "the left eye's band is centered at ({:.3}, {:.3}), {}",
+                    warp.x.center,
+                    warp.y.center,
+                    if looked.follows_eyes {
+                        "following the eyes"
+                    } else {
+                        "on the fixed gaze"
+                    }
+                );
+            }
+            if gaze.follows_eyes != looked.follows_eyes {
+                gaze.follows_eyes = looked.follows_eyes;
+                drop(gaze);
+                if looked.follows_eyes {
+                    info!("foveation follows the headset's gaze");
+                } else {
+                    info!("foveation holds the fixed gaze; the headset's gaze stopped coming");
+                }
+                report(
+                    self.state.link.as_deref(),
+                    &FromSession::Settings(self.state.stream_settings(&settings)),
+                );
+            }
             (Some(warp), Some(warp))
         } else {
             (Some(Foveation::IDENTITY), None)
@@ -674,6 +735,19 @@ impl StreamState {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn gaze(&self) -> MutexGuard<'_, Gaze> {
+        self.gaze.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `settings` and whether the frames follow the headset's gaze, for
+    /// kestrel-server.
+    fn stream_settings(&self, settings: &Settings) -> StreamSettings {
+        StreamSettings {
+            eye_tracked: self.gaze().follows_eyes,
+            ..StreamSettings::from_settings(settings)
+        }
+    }
+
     /// Streams to the headset that replaced the current one and returns the
     /// new session's events, or `None` if the stream ends first.
     fn replace_headset(&self) -> Result<Option<Receiver<ServerEvent>>> {
@@ -714,7 +788,7 @@ impl StreamState {
                 info!("the headset asked for {request:?}; now streaming with {applied:?}");
                 report(
                     self.link.as_deref(),
-                    &FromSession::Settings(StreamSettings::from_settings(&applied)),
+                    &FromSession::Settings(self.stream_settings(&applied)),
                 );
             }
             Err(error) => warn!("cannot answer the headset's settings request: {error}"),
@@ -737,7 +811,7 @@ impl StreamState {
         match sent {
             Ok(()) => report(
                 self.link.as_deref(),
-                &FromSession::Settings(StreamSettings::from_settings(&session.settings())),
+                &FromSession::Settings(self.stream_settings(&session.settings())),
             ),
             Err(error) => warn!("cannot change the stream's refresh rate: {error}"),
         }
@@ -938,6 +1012,8 @@ fn settings(
         bitrate_mode: Some(options.bitrate_mode),
         microphone,
         foveation: Some(foveation),
+        fovea: Some(Thousandths(kestrel_foveation::DEFAULT_FOVEA)),
+        fixed_gaze: Some(GazeOffset::default()),
         ..Default::default()
     }
 }
@@ -991,13 +1067,11 @@ fn handle_events(mut events: Receiver<ServerEvent>, state: &Weak<StreamState>) -
     }
 }
 
-/// Applies one event other than `Closed`.
-fn handle_event(event: &ServerEvent, state: &StreamState) {
-    let clock = || state.session().clock_offset();
-    // Samples before the first clock sync cannot be placed in time.
-    let server_ns = |xr_time| clock().map(|clock| clock.to_server_ns(xr_time).cast_signed());
-    match event {
-        ServerEvent::Input(InputRecord::HeadPose(head)) => {
+/// Takes a tracking record. `server_ns` places a headset time on the
+/// server's clock, once the clocks are synchronized.
+fn handle_input(record: &InputRecord, server_ns: impl Fn(i64) -> Option<i64>, state: &StreamState) {
+    match record {
+        InputRecord::HeadPose(head) => {
             if let Some(at_ns) = server_ns(head.time) {
                 HEAD_POSES
                     .lock()
@@ -1008,12 +1082,19 @@ fn handle_event(event: &ServerEvent, state: &StreamState) {
                     );
             }
         }
-        ServerEvent::Input(InputRecord::ControllerPose(pose)) => {
+        InputRecord::EyeGaze(gaze) => {
+            if gaze.is_tracked()
+                && let Some(at_ns) = server_ns(gaze.time)
+            {
+                state.gaze().filter.push(at_ns, gaze.direction);
+            }
+        }
+        InputRecord::ControllerPose(pose) => {
             if let Some(at_ns) = server_ns(pose.time) {
                 controllers().push_pose(at_ns, pose);
             }
         }
-        ServerEvent::Input(InputRecord::ControllerInput(input)) => {
+        InputRecord::ControllerInput(input) => {
             if let Some(at_ns) = server_ns(input.time)
                 && controllers().push_input(at_ns, input)
             {
@@ -1023,6 +1104,17 @@ fn handle_event(event: &ServerEvent, state: &StreamState) {
                 );
             }
         }
+        InputRecord::Haptics(_) => {}
+    }
+}
+
+/// Applies one event other than `Closed`.
+fn handle_event(event: &ServerEvent, state: &StreamState) {
+    let clock = || state.session().clock_offset();
+    // Samples before the first clock sync cannot be placed in time.
+    let server_ns = |xr_time| clock().map(|clock| clock.to_server_ns(xr_time).cast_signed());
+    match event {
+        ServerEvent::Input(record) => handle_input(record, server_ns, state),
         ServerEvent::Feedback(FeedbackRecord::FrameTimes(times)) => {
             if let (Some(eye), Some(clock)) = (Eye::from_stream(times.stream), clock()) {
                 let client = client_times(times, clock);
@@ -1087,7 +1179,7 @@ fn handle_event(event: &ServerEvent, state: &StreamState) {
             report(state.link.as_deref(), &FromSession::LinkUp);
         }
         ServerEvent::SettingsRequested(request) => state.answer_settings_request(*request),
-        ServerEvent::Input(_) | ServerEvent::Feedback(_) | ServerEvent::Closed(_) => {}
+        ServerEvent::Feedback(_) | ServerEvent::Closed(_) => {}
     }
 }
 
@@ -1477,6 +1569,9 @@ mod tests {
                 pacing: 0.25,
                 min_parity: 0.1,
                 max_parity: 0.1,
+                foveation: 1.0,
+                fovea: 0.15,
+                eye_tracked: false,
             }
         );
         let FromSession::Telemetry(telemetry) = next() else {
@@ -1780,6 +1875,8 @@ mod tests {
                 bitrate_mode: Some(BitrateMode::Adaptive),
                 microphone: None,
                 foveation: Some(Thousandths::ONE),
+                fovea: Some(Thousandths(150)),
+                fixed_gaze: Some(GazeOffset::default()),
                 ..Default::default()
             }
         );

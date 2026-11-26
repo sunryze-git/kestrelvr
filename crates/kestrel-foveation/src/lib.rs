@@ -305,6 +305,33 @@ impl Level {
     }
 }
 
+/// How far the full-resolution band reaches to each side of its center unless the user chooses,
+/// in thousandths of the eye's width and height. results/foveation.md measured 150 against 100.
+pub const DEFAULT_FOVEA: u16 = 150;
+
+/// The reaches a user can choose, in thousandths of the eye's width and height.
+pub const FOVEA_RANGE: std::ops::RangeInclusive<u16> = 100..=250;
+
+/// The furthest the fixed center may look from straight ahead on each axis, in tenths of a
+/// degree.
+pub const MAX_GAZE_OFFSET: i16 = 150;
+
+/// The reach a band keeps whole around the middle of an eye encoded at `share` thousandths of
+/// its width and height: a side keeps at most half of its encoded length for the band
+/// ([`Axis`]).
+#[must_use]
+pub const fn fovea_limit(share: u16) -> u16 {
+    share / 4
+}
+
+/// `fovea` held to [`FOVEA_RANGE`] and to what `share` leaves for it ([`fovea_limit`]).
+#[must_use]
+pub fn fovea_within(fovea: u16, share: u16) -> u16 {
+    fovea
+        .min(fovea_limit(share))
+        .clamp(*FOVEA_RANGE.start(), *FOVEA_RANGE.end())
+}
+
 /// The encoded length of an eye image `source` pixels long at `share` of its length: even, and
 /// at least 2.
 #[must_use]
@@ -418,6 +445,27 @@ mod tests {
         assert_eq!(encoded_len(2160, 1.0), 2160);
         assert_eq!(encoded_len(2160, 2.0), 2160);
         assert_eq!(encoded_len(2160, 0.0), 2);
+    }
+
+    #[test]
+    fn the_band_fits_what_the_share_leaves() {
+        assert_eq!(fovea_within(DEFAULT_FOVEA, Level::Light.thousandths()), 150);
+        assert_eq!(fovea_within(250, Level::Light.thousandths()), 200);
+        assert_eq!(fovea_within(250, Level::Strong.thousandths()), 175);
+        assert_eq!(fovea_within(250, 1000), 250);
+        assert_eq!(fovea_within(20, 1000), 100);
+        // The largest band at the limit is not narrowed.
+        let limit = f32::from(fovea_limit(700)) / 1000.0;
+        let axis = Axis {
+            center: 0.5,
+            scale: 0.7,
+            fovea: limit,
+        };
+        assert!(
+            axis.sides()
+                .iter()
+                .all(|side| (side.fovea - limit).abs() < 1e-6)
+        );
     }
 
     #[test]

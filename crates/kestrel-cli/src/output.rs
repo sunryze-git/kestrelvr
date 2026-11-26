@@ -153,7 +153,39 @@ fn stream_setting_rows(settings: &HashMap<String, String>) -> Vec<(String, Strin
         };
         rows.push(("Parity".to_owned(), format!("{range} per data shard")));
     }
+    if let Some(foveation) = foveation_text(settings) {
+        rows.push(("Foveation".to_owned(), foveation));
+    }
     rows
+}
+
+/// The foveation row: off, or the share encoded, where the band looks and
+/// how wide it is.
+fn foveation_text(settings: &HashMap<String, String>) -> Option<String> {
+    let value = |key: &str| settings.get(key).map(String::as_str);
+    let share = value(stream_settings::FOVEATION)?;
+    if share == "1" {
+        return Some("off".to_owned());
+    }
+    let center = match value(stream_settings::FOVEATION_CENTER) {
+        Some(stream_settings::EYE_TRACKED) => "eye-tracked",
+        _ => "fixed center",
+    };
+    let band = value(stream_settings::FOVEA)
+        .and_then(|fovea| fovea.parse::<f64>().ok())
+        .map_or_else(String::new, |fovea| {
+            format!(
+                ", full detail over {} of its width and height",
+                round(2.0 * fovea)
+            )
+        });
+    Some(format!("{center}, {share} of each eye{band}"))
+}
+
+/// `value` with at most three decimals and no trailing zeros.
+fn round(value: f64) -> String {
+    let text = format!("{value:.3}");
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
 fn codec_name(codec: &str) -> &str {
@@ -495,6 +527,9 @@ mod tests {
                 ("pacing", "0.25"),
                 ("min-parity", "0.1"),
                 ("max-parity", "0.3"),
+                ("foveation", "0.7"),
+                ("fovea", "0.15"),
+                ("foveation-center", "eye-tracked"),
             ]
             .map(|(key, value)| (key.to_owned(), value.to_owned())),
         );
@@ -514,13 +549,14 @@ mod tests {
              Paired:      1 headset\n\
              Microphone:  off\n\
              \n\
-             Stream:   H.265, 2160x2160 per eye at 90 Hz\n\
-             Bitrate:  adaptive, 10 to 60 Mbit/s per eye\n\
-             Pacing:   0.25 of the frame interval\n\
-             Parity:   0.1 to 0.3 per data shard\n\
-             Video:    90.0 fps per eye, 41.2 Mbit/s\n\
-             Network:  43.0 Mbit/s received, 0.50% loss, parity 0.10, rate lowered once\n\
-             Recovery: 3 requests, 1 recovery frame, 2 keyframes\n\
+             Stream:    H.265, 2160x2160 per eye at 90 Hz\n\
+             Bitrate:   adaptive, 10 to 60 Mbit/s per eye\n\
+             Pacing:    0.25 of the frame interval\n\
+             Parity:    0.1 to 0.3 per data shard\n\
+             Foveation: eye-tracked, 0.7 of each eye, full detail over 0.3 of its width and height\n\
+             Video:     90.0 fps per eye, 41.2 Mbit/s\n\
+             Network:   43.0 Mbit/s received, 0.50% loss, parity 0.10, rate lowered once\n\
+             Recovery:  3 requests, 1 recovery frame, 2 keyframes\n\
              \n\
              Latency                p50 ms    p99 ms\n\
              encode                   1.60      3.10\n\
@@ -541,14 +577,30 @@ mod tests {
                 ("pacing", "0"),
                 ("min-parity", "0.1"),
                 ("max-parity", "0.1"),
+                ("foveation", "1"),
+                ("fovea", "0.15"),
+                ("foveation-center", "fixed"),
             ]
             .map(|(key, value)| (key.to_owned(), value.to_owned())),
         );
         assert_eq!(
             table(&stream_setting_rows(&settings)),
-            "Bitrate: fixed at 30 Mbit/s per eye\n\
-             Pacing:  off, each frame sent at once\n\
-             Parity:  0.1 per data shard\n"
+            "Bitrate:   fixed at 30 Mbit/s per eye\n\
+             Pacing:    off, each frame sent at once\n\
+             Parity:    0.1 per data shard\n\
+             Foveation: off\n"
+        );
+        let fixed = HashMap::from(
+            [
+                ("foveation", "0.8"),
+                ("fovea", "0.2"),
+                ("foveation-center", "fixed"),
+            ]
+            .map(|(key, value)| (key.to_owned(), value.to_owned())),
+        );
+        assert_eq!(
+            foveation_text(&fixed).unwrap(),
+            "fixed center, 0.8 of each eye, full detail over 0.4 of its width and height"
         );
     }
 

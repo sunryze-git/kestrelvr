@@ -17,7 +17,7 @@ use self::connection::{connecting, failed, pairing};
 use self::manual::add_manually;
 use self::menu::menu;
 use self::pcs::pcs;
-use self::settings::{advanced, settings};
+use self::settings::{advanced, foveation_region, settings};
 use super::kit::{
     BUTTON, ButtonKind, GROUP_TITLE, Icon, Kit, LINE, MARK, PANEL, ROW, ROW_HOVER, SURFACE, TEXT,
     TEXT_2, Text, WELL,
@@ -84,6 +84,10 @@ pub fn draw(
         Screen::Advanced => {
             panel(kit);
             advanced(kit, lobby, state);
+        }
+        Screen::Calibration => {
+            panel(kit);
+            foveation_region(kit, lobby);
         }
     }
     if screen != Screen::Hidden && lobby.runtime_has_controllers() {

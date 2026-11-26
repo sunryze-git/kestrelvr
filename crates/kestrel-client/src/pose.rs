@@ -25,6 +25,7 @@ pub(crate) fn is_agreed(record: &InputRecord, tracking: TrackingSet) -> bool {
         InputRecord::HeadPose(_) => true,
         InputRecord::ControllerPose(_) => tracking.contains(TrackingSet::CONTROLLER_POSE),
         InputRecord::ControllerInput(_) => tracking.contains(TrackingSet::CONTROLLER_INPUT),
+        InputRecord::EyeGaze(_) => tracking.contains(TrackingSet::EYE_GAZE),
         InputRecord::Haptics(_) => false,
     }
 }

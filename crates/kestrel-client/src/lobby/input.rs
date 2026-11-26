@@ -70,6 +70,35 @@ impl QuadPlacement {
         }
     }
 
+    /// A quad like [`facing`](Self::facing), `pitch` radians below the
+    /// head's height as the head sees it, and tilted back to face it.
+    #[must_use]
+    pub fn facing_below(
+        head: &Pose,
+        distance: f32,
+        pitch: f32,
+        size_m: [f32; 2],
+        size_points: Vec2,
+    ) -> Self {
+        let level = Self::facing(head, distance * pitch.cos(), size_m, size_points);
+        let [_, yaw_sin, _, yaw_cos] = level.pose.orientation;
+        let (tilt_sin, tilt_cos) = (-pitch / 2.0).sin_cos();
+        let [x, y, z] = level.pose.position;
+        Self {
+            pose: Pose {
+                // The heading's turn about Y, then the tilt about the quad's X.
+                orientation: [
+                    yaw_cos * tilt_sin,
+                    yaw_sin * tilt_cos,
+                    -yaw_sin * tilt_sin,
+                    yaw_cos * tilt_cos,
+                ],
+                position: [x, y - distance * pitch.sin(), z],
+            },
+            ..level
+        }
+    }
+
     /// Where a ray along -Z of `aim`, the direction of an OpenXR aim pose,
     /// meets the plane of the quad's front face, in points, and how far
     /// along the ray that is in metres. `None` if it starts behind the quad
@@ -585,6 +614,38 @@ mod tests {
                 hit_point(&quad, &level).expect("hits"),
                 Pos2::new(320.0, 160.0),
             );
+        }
+    }
+
+    #[test]
+    fn a_lowered_quad_faces_the_head_from_below() {
+        let size_points = Vec2::new(1280.0, 800.0);
+        let size_m = [1.0, 0.625];
+        let pitch = 0.6_f32;
+        for yaw in [0.0_f32, 1.0, -2.5] {
+            let (sin, cos) = (yaw / 2.0).sin_cos();
+            let head = Pose {
+                orientation: [0.0, sin, 0.0, cos],
+                position: [0.3, 1.6, -0.2],
+            };
+            let quad = QuadPlacement::facing_below(&head, 1.2, pitch, size_m, size_points);
+            let down = |angle: f32| Pose {
+                orientation: multiply(
+                    [0.0, sin, 0.0, cos],
+                    [(-angle / 2.0).sin(), 0.0, 0.0, (-angle / 2.0).cos()],
+                ),
+                position: head.position,
+            };
+            // The centre lies `pitch` below the heading, 1.2 m away.
+            let (centre, distance) = quad.hit(&down(pitch)).expect("hits the centre");
+            assert_near(centre, Pos2::new(640.0, 400.0));
+            assert!((distance - 1.2).abs() < 1e-4, "{distance}");
+            // Facing the head, the top edge is half the height above the
+            // centre as the head sees it: atan(0.3125 / 1.2) higher.
+            let top = quad
+                .hit(&down(pitch - (0.3125_f32 / 1.2).atan()))
+                .expect("hits the top edge");
+            assert_near(top.0, Pos2::new(640.0, 0.0));
         }
     }
 

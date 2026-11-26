@@ -143,7 +143,7 @@ The user makes KestrelVR the default OpenXR runtime from the dashboard or with `
 
 ### Compositor stage (one compute pass)
 
-- Foveation warp: non-uniform resampling toward a configurable center, codec-independent. Fixed in the MVP, eye-tracked later. The warp parameters travel with each frame. Done in `kestrel-encode`'s conversion pass (protocol 1.6, [encode.md](encode.md#foveation)), and off by default ([results/foveation.md](results/foveation.md)).
+- Foveation warp: non-uniform resampling toward a center that follows the headset's gaze, or a fixed center without eye tracking, codec-independent. The warp parameters travel with each frame. Done in `kestrel-encode`'s conversion pass (protocol 1.6, [encode.md](encode.md#foveation)), with the gaze from protocol 1.7 ([session.md](session.md#foveation)), and off by default ([results/foveation.md](results/foveation.md)).
 - Color conversion to YUV 4:2:0, BT.709 full range as in WiVRn. On AMD the result is written directly into the encoder's input planes. On NVIDIA and other drivers it goes to an intermediate image followed by a plane copy, as WiVRn does, and the copy is counted in the compositor budget (section 8). On RADV, evaluate `VK_VALVE_video_encode_rgb_conversion` to skip the compute conversion on GPUs whose encoder has AMD's format converter (EFC); it is exposed on the RX 9070 XT and needs the compositor's output image to be created with the video profile and encode-source usage.
 - Output: one image array with left and right eye layers, double or triple buffered.
 
@@ -237,7 +237,7 @@ One Rust client, built for the Steam Frame. Platform differences sit behind trai
 | Decode | Stateful V4L2 M2M (`qcom-iris-decoder`), `VIDIOC_EXPBUF` to dmabuf, imported into Vulkan as NV12 (WiVRn's path). Built and run on a Frame: 1.2 ms median per eye at 1728x1728, and Turnip samples the imported dmabufs the same as a CPU copy ([results](results/frame-client.md)) |
 | Codecs | H.264, H.265 8-bit decoded and verified (H.265). The decoder on SteamOS 0.5.10 (kernel 7.2.0) also lists VP9, AV1 and P010 and Q10C output, not yet exercised ([results](results/frame-probe.md)) |
 | Display | 2160x2160 per eye, 72 to 120 Hz, 144 Hz experimental. SteamVR 2.19.4 recommends 1728x1728 per eye. The client reads the panel's 2160x2160 from DRM and streams at a share of it, 100% by default ([client.md](client.md#eye-size)). It sets the refresh rate per app in its own settings, lists only the rate it displays at, and refused a request for another ([frame.md](frame.md#steamvr-settings-per-binary-name)). The session streams at the headset's display rate and follows it when it changes (protocol 1.5, [session.md](session.md#display-rate)) |
-| Eye tracking | `XR_EXT_eye_gaze_interaction`, `XR_META_foveation_eye_tracked` and `XR_FB_foveation` are present; gaze data not read yet |
+| Eye tracking | `XR_EXT_eye_gaze_interaction`, `XR_META_foveation_eye_tracked` and `XR_FB_foveation` are present. The client reads the gaze through `XR_EXT_eye_gaze_interaction` and sends it for foveation (protocol 1.7, [client.md](client.md#openxr)); not yet run on the Frame |
 | Hands | `XR_EXT_hand_tracking` and `XR_EXT_hand_tracking_data_source` are present. Controller finger curls only (WiVRn #1130), data source not read |
 | Status | New platform, active development |
 
@@ -461,6 +461,8 @@ The session streams every layer apps submit, which overlays such as WayVR need. 
 - Intel Arc as best-effort through ANV's experimental Vulkan Video encode.
 
 ### Phase 4: features and headsets
+
+Status: eye-tracked foveation is implemented and not yet tried on the Frame. The client reads the gaze through the cross-vendor `XR_EXT_eye_gaze_interaction` and sends it with the head pose (protocol 1.7). The session filters it, predicts it to each frame's display time and centers each eye's band where it meets that eye's image, falling back to a fixed center the headset chooses when no tracked gaze comes ([session.md](session.md#foveation)). The headset lobby sets the band's size and the fixed center, and tints the band in the stream while it does ([lobby.md](lobby.md#foveation-calibration)). On loopback, a scripted gaze circling 14 degrees moved the left eye's band center between 0.40 and 0.60 of the image.
 
 - Eye-tracked foveation on the Frame.
 - Hand tracking on Quest.

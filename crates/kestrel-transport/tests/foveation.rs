@@ -39,7 +39,9 @@ fn hello_carries_the_share_the_client_asks_for() {
 #[test]
 fn a_1_6_client_gets_the_warp_and_the_share() {
     let link = Link::new(42, |_| {});
-    let (client, receivers) = link.connect(link.client_config());
+    let mut config = link.client_config();
+    config.protocol_minor = 6;
+    let (client, receivers) = link.connect(config);
     let (server, events) = link
         .server
         .accept()

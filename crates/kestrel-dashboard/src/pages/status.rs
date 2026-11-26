@@ -367,13 +367,14 @@ struct StreamSettings {
 }
 
 impl StreamSettings {
-    const TITLES: [&str; 6] = [
+    const TITLES: [&str; 7] = [
         "Codec",
         "Eye size",
         "Refresh rate",
         "Bitrate",
         "Pacing",
         "Parity",
+        "Foveation",
     ];
 
     fn new() -> Self {

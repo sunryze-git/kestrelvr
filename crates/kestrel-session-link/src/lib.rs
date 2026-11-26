@@ -113,6 +113,15 @@ pub struct StreamSettings {
     pub min_parity: f64,
     /// Most parity shards per data shard, 0 to 1.
     pub max_parity: f64,
+    /// Share of each eye's width and height encoded through the foveation
+    /// warp, 0 to 1; 1 is off.
+    pub foveation: f64,
+    /// How far the warp's full-resolution band reaches to each side of its
+    /// center, as a share of the eye's width and height.
+    pub fovea: f64,
+    /// Whether the band follows the headset's gaze now. Otherwise it holds
+    /// the fixed gaze the headset chose.
+    pub eye_tracked: bool,
 }
 
 impl StreamSettings {
@@ -141,6 +150,9 @@ impl StreamSettings {
             pacing: ratio(settings.pacing),
             min_parity: ratio(settings.min_parity),
             max_parity: ratio(settings.max_parity),
+            foveation: ratio(settings.foveation.or(Some(Thousandths::ONE))),
+            fovea: ratio(settings.fovea),
+            eye_tracked: false,
         }
     }
 }

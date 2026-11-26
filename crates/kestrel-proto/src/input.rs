@@ -66,6 +66,30 @@ pub struct ControllerInput {
     pub thumbstick: [f32; 2],
 }
 
+/// Where the eyes look, sampled on the headset: one gaze direction for both
+/// eyes, in the view space of the head, from protocol minor version 7.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EyeGaze {
+    /// Sample time as headset `XrTime`.
+    pub time: i64,
+    /// The orientation bits tell whether the direction holds a tracked
+    /// gaze.
+    pub flags: PoseFlags,
+    /// A unit vector, -Z straight ahead, +X right and +Y up.
+    pub direction: [f32; 3],
+}
+
+impl EyeGaze {
+    /// Whether the direction is a tracked gaze that is finite and not zero.
+    #[must_use]
+    pub fn is_tracked(&self) -> bool {
+        self.flags
+            .contains(PoseFlags::ORIENTATION_VALID | PoseFlags::ORIENTATION_TRACKED)
+            && self.direction.iter().all(|value| value.is_finite())
+            && self.direction.iter().any(|value| *value != 0.0)
+    }
+}
+
 /// Server to client: start a vibration, after `XrHapticVibration`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Haptics {
@@ -84,6 +108,7 @@ pub enum InputRecord {
     ControllerPose(ControllerPose),
     ControllerInput(ControllerInput),
     Haptics(Haptics),
+    EyeGaze(EyeGaze),
 }
 
 impl InputRecord {
@@ -91,6 +116,7 @@ impl InputRecord {
     const CONTROLLER_POSE: u16 = 2;
     const CONTROLLER_INPUT: u16 = 3;
     const HAPTICS: u16 = 4;
+    const EYE_GAZE: u16 = 5;
 
     /// Appends the record.
     ///
@@ -124,6 +150,11 @@ impl InputRecord {
                 out.put_u8(haptics.hand as u8);
                 out.put_i64(haptics.duration_ns);
                 out.put_f32s(&[haptics.frequency_hz, haptics.amplitude]);
+            }),
+            Self::EyeGaze(gaze) => put_record(out, Self::EYE_GAZE, |out| {
+                out.put_i64(gaze.time);
+                out.put_u8(gaze.flags.bits());
+                out.put_f32s(&gaze.direction);
             }),
         }
     }
@@ -161,6 +192,11 @@ impl InputRecord {
                 duration_ns: reader.i64()?,
                 frequency_hz: reader.f32()?,
                 amplitude: reader.f32()?,
+            }),
+            Self::EYE_GAZE => Self::EyeGaze(EyeGaze {
+                time: reader.i64()?,
+                flags: PoseFlags::from_bits_retain(reader.u8()?),
+                direction: reader.f32s()?,
             }),
             _ => return Ok(None),
         }))
@@ -247,6 +283,18 @@ mod tests {
                         amplitude,
                     })
                 }),
+            (
+                time(),
+                strategy::pose_flags(),
+                proptest::array::uniform3(strategy::finite()),
+            )
+                .prop_map(|(time, flags, direction)| {
+                    InputRecord::EyeGaze(EyeGaze {
+                        time,
+                        flags,
+                        direction,
+                    })
+                }),
         ]
     }
 
@@ -289,11 +337,30 @@ mod tests {
                 frequency_hz: 0.0,
                 amplitude: 0.0,
             }),
+            InputRecord::EyeGaze(EyeGaze {
+                time: 0,
+                flags: PoseFlags::empty(),
+                direction: [0.0, 0.0, -1.0],
+            }),
         ]
         .iter()
         .map(|record| encode_all(&[*record]).len() - 4)
         .collect();
-        assert_eq!(lengths, [61, 90, 29, 17]);
+        assert_eq!(lengths, [61, 90, 29, 17, 21]);
+    }
+
+    #[test]
+    fn only_a_tracked_finite_gaze_counts() {
+        let tracked = PoseFlags::ORIENTATION_VALID | PoseFlags::ORIENTATION_TRACKED;
+        let gaze = |flags, direction| EyeGaze {
+            time: 0,
+            flags,
+            direction,
+        };
+        assert!(gaze(tracked, [0.0, 0.0, -1.0]).is_tracked());
+        assert!(!gaze(PoseFlags::ORIENTATION_VALID, [0.0, 0.0, -1.0]).is_tracked());
+        assert!(!gaze(tracked, [0.0, f32::NAN, -1.0]).is_tracked());
+        assert!(!gaze(tracked, [0.0; 3]).is_tracked());
     }
 
     #[test]
@@ -324,7 +391,7 @@ mod tests {
         #[test]
         fn unknown_tags_are_skipped(
             records in proptest::collection::vec(record(), 1..4),
-            tag in 5u16..,
+            tag in 6u16..,
             value in proptest::collection::vec(any::<u8>(), 0..32),
         ) {
             let mut out = Vec::new();

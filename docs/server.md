@@ -200,6 +200,9 @@ The session starts each stream with its own settings ([session.md](session.md#ru
 | `min-bitrate` | Each eye's least bitrate in Mbit/s in adaptive mode |
 | `pacing` | Share of the frame interval, 0 to 1, over which a frame of the bitrate's per-frame size is sent |
 | `min-parity`, `max-parity` | Least and most parity shards per data shard, 0 to 1 |
+| `foveation` | Share of each eye's width and height encoded through the foveation warp, 0 to 1; 1 is off |
+| `fovea` | How far the warp's full-resolution band reaches to each side of its center, as a share of the eye's width and height |
+| `foveation-center` | `eye-tracked` while the band follows the headset's gaze, else `fixed`, where it holds the fixed gaze the headset chose |
 
 Numbers have at most three decimals. `kestrel_dbus::stream_settings` has the key names.
 
@@ -227,7 +230,7 @@ The daemon keeps the settings that were set in `settings.json` in the key direct
 | `advertise` | `off` | `on` advertises the PC over mDNS on every network it listens on, so headsets can find it by name ([Discovery](#discovery)); without it they connect by address |
 | `microphone` | `off` | `on` streams the headset's microphone to the "KestrelVR headset microphone" source while a headset that offers it streams ([audio.md](audio.md#microphone)). Off by default, since it records the room around the headset. Takes effect at once, also in a running session. |
 | `bitrate` | `auto` | Each eye's bitrate in Mbit/s, 10 to 200: fixed, or the most in adaptive mode. `auto` leaves the session's default of two thirds of a megabit per frame at the display rate the stream starts at, 60 Mbit/s at 90 Hz and 80 at 120 Hz, which holds when the display rate changes during the stream ([session.md](session.md#running)). A headset can ask for a lower bitrate during the stream, and the session holds what it asks for to at most this one ([session.md](session.md#settings-from-the-headset)). |
-| `foveation` | `off` | `light` or `strong` encodes each eye at 0.8 or 0.7 of its width and height, with the edges at lower resolution and the center at full resolution ([session.md](session.md#foveation)). A headset of protocol 1.6 or later can choose its own. Off by default, since at the default bitrate it blurred the edges more than it sharpened the center ([results/foveation.md](results/foveation.md)). Applies to the next session. |
+| `foveation` | `off` | `light` or `strong` encodes each eye at 0.8 or 0.7 of its width and height, with the edges at lower resolution and the center at full resolution ([session.md](session.md#foveation)). A headset of protocol 1.6 or later can choose its own, and from 1.7 also the band's size and the fixed center it uses without eye tracking, which have no daemon setting. Off by default, since at the default bitrate it blurred the edges more than it sharpened the center ([results/foveation.md](results/foveation.md)). Applies to the next session. |
 
 ## kestrel
 

@@ -380,7 +380,7 @@ fn kestrel_pair_pairs_the_desktop_client_and_revoke_unpairs_it() {
     let text = String::from_utf8(text.stdout).expect("UTF-8");
     assert!(
         text.contains(
-            "Bitrate:  fixed at 20 Mbit/s per eye\nPacing:   0.5 of the frame interval\n"
+            "Bitrate:   fixed at 20 Mbit/s per eye\nPacing:    0.5 of the frame interval\n"
         ),
         "{text}"
     );

@@ -2220,6 +2220,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "kestrel-fec",
+ "kestrel-foveation",
  "kestrel-netsim",
  "kestrel-proto",
  "nix 0.32.0",

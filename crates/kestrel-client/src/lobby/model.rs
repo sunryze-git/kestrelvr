@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use kestrel_proto::control::{
-    CloseReason, Codec, CodecSet, ProtocolVersion, Settings, Thousandths,
+    CloseReason, Codec, CodecSet, ProtocolVersion, Settings, Thousandths, TrackingSet,
 };
 use kestrel_proto::discovery::Fingerprint;
 use kestrel_proto::feedback;
@@ -143,6 +143,21 @@ pub struct HeadsetInfo {
     pub codecs: CodecSet,
     /// Whether the runtime can show the room behind the panel.
     pub passthrough: bool,
+    /// Whether the runtime tracks the eyes (`XR_EXT_eye_gaze_interaction`).
+    pub eye_tracking: bool,
+}
+
+/// Whether the foveation band can follow the eyes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EyeTracking {
+    /// The runtime does not track this headset's eyes.
+    Unavailable,
+    /// The headset tracks the eyes, and no stream runs.
+    Available,
+    /// The stream's PC takes the gaze.
+    On,
+    /// The stream's PC, named here, is older than protocol 1.7.
+    NeedsNewerPc(String),
 }
 
 /// Why a connection failed, for the error screens.
@@ -200,6 +215,8 @@ pub enum Page {
     AddManually,
     Settings,
     Advanced,
+    /// The foveation band's size and fixed center, shown in the stream.
+    Calibration,
     Menu,
 }
 
@@ -213,6 +230,7 @@ pub enum Screen {
     Failed,
     Settings,
     Advanced,
+    Calibration,
     Menu,
     /// The stream plays without the panel.
     Hidden,
@@ -232,7 +250,7 @@ pub struct StreamStats {
 /// The value the settings pages show for a setting nobody chose yet:
 /// `kestrel-session`'s defaults.
 pub mod defaults {
-    use kestrel_proto::control::{BitrateMode, Thousandths};
+    use kestrel_proto::control::{BitrateMode, GazeOffset, Settings, Thousandths};
     use kestrel_proto::feedback;
 
     /// The bitrate of a stream that starts at `refresh_millihertz`, or at
@@ -248,6 +266,16 @@ pub mod defaults {
     pub const PACING: Thousandths = Thousandths(250);
     pub const MIN_PARITY: Thousandths = Thousandths(100);
     pub const MAX_PARITY: Thousandths = Thousandths(100);
+
+    /// The foveation band's size and fixed gaze.
+    #[must_use]
+    pub fn foveation_region() -> Settings {
+        Settings {
+            fovea: Some(Thousandths(kestrel_foveation::DEFAULT_FOVEA)),
+            fixed_gaze: Some(GazeOffset::default()),
+            ..Settings::default()
+        }
+    }
 }
 
 /// Bitrate steps and bounds, per eye.
@@ -262,6 +290,22 @@ pub const AUDIO_BUFFER_STEP_MS: u16 = 10;
 /// Eye sizes offered, in percent of the base, and the step between them.
 pub const EYE_PERCENTS: std::ops::RangeInclusive<u16> = 50..=200;
 pub const EYE_PERCENT_STEP: u16 = 5;
+
+/// The foveation band moves by 1% of the eye to each side, so 2% of the
+/// view's width and height.
+pub const FOVEA_STEP: u16 = 10;
+/// The fixed gaze moves in steps of one degree.
+pub const GAZE_STEP_DECIDEGREES: i16 = 10;
+
+/// The protocol minor version from which the PC takes the gaze.
+const EYE_GAZE_MINOR: u16 = 7;
+
+/// An axis of the fixed gaze.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GazeAxis {
+    Up,
+    Right,
+}
 
 /// Eye sizes are multiples of the smallest H.265 coding block.
 const EYE_ALIGNMENT: u32 = 8;
@@ -387,6 +431,7 @@ impl Lobby {
                 Page::AddManually => Screen::AddManually,
                 Page::Settings => Screen::Settings,
                 Page::Advanced => Screen::Advanced,
+                Page::Calibration => Screen::Calibration,
                 Page::Menu => Screen::Menu,
             },
         }
@@ -694,6 +739,7 @@ impl Lobby {
     pub fn back(&mut self) {
         match (self.screen(), self.is_streaming()) {
             (Screen::Advanced, _) => self.page = Page::Settings,
+            (Screen::Calibration, _) => self.page = Page::Advanced,
             (Screen::Settings, true) => self.page = Page::Menu,
             (Screen::AddManually, _) => self.page = Page::Pcs,
             (Screen::Pairing | Screen::Connecting | Screen::Failed, _) => self.cancel(),
@@ -840,7 +886,7 @@ impl Lobby {
             pacing: Some(defaults::PACING),
             min_parity: Some(defaults::MIN_PARITY),
             max_parity: Some(defaults::MAX_PARITY),
-            ..Settings::default()
+            ..defaults::foveation_region()
         };
         let chosen = defaults.merged(self.choices);
         match &self.connection {
@@ -930,6 +976,118 @@ impl Lobby {
             }
             _ => None,
         }
+    }
+
+    /// The foveation share of the stream, or else the one chosen for the
+    /// next stream. `None` before a stream while the PC chooses.
+    #[must_use]
+    pub fn foveation_share(&self) -> Option<Thousandths> {
+        self.streamed_foveation().or(self.choices.foveation)
+    }
+
+    /// Whether the foveation band shows in the stream now: the calibration
+    /// is open over a stream.
+    #[must_use]
+    pub fn is_calibrating(&self) -> bool {
+        self.screen() == Screen::Calibration && self.is_streaming()
+    }
+
+    /// Whether the PC gets the headset's gaze: the stream is foveated, and
+    /// the calibration does not hold the band at the fixed gaze.
+    #[must_use]
+    pub fn sends_gaze(&self) -> bool {
+        self.streamed_foveation()
+            .is_some_and(|share| share < Thousandths::ONE)
+            && !self.is_calibrating()
+    }
+
+    /// Whether the band can follow the eyes in the stream.
+    #[must_use]
+    pub fn eye_tracking(&self) -> EyeTracking {
+        if !self.headset.eye_tracking {
+            return EyeTracking::Unavailable;
+        }
+        match &self.connection {
+            Connection::Streaming { pc, info } | Connection::Reconnecting { pc, info } => {
+                if info.server_version.minor < EYE_GAZE_MINOR {
+                    EyeTracking::NeedsNewerPc(pc.name.clone())
+                } else if info.capabilities.tracking.contains(TrackingSet::EYE_GAZE) {
+                    EyeTracking::On
+                } else {
+                    EyeTracking::Unavailable
+                }
+            }
+            _ => EyeTracking::Available,
+        }
+    }
+
+    /// The most the band can reach at the share in
+    /// [`foveation_share`](Self::foveation_share), if one is known and
+    /// below one.
+    #[must_use]
+    pub fn fovea_limit(&self) -> Option<Thousandths> {
+        self.foveation_share()
+            .filter(|share| *share < Thousandths::ONE)
+            .map(|share| Thousandths(kestrel_foveation::fovea_limit(share.0)))
+    }
+
+    /// Moves the band's reach by `steps` of [`FOVEA_STEP`] from the choice,
+    /// or else from the reach in effect, within
+    /// `kestrel_foveation::FOVEA_RANGE` and the share's limit. The choice
+    /// counts first, so steps taken before the PC answers add up.
+    pub fn step_fovea(&mut self, steps: i32) {
+        let range = kestrel_foveation::FOVEA_RANGE;
+        let high = self.fovea_limit().map_or(*range.end(), |limit| {
+            limit.0.clamp(*range.start(), *range.end())
+        });
+        let current = self
+            .choices
+            .fovea
+            .or(self.effective().fovea)
+            .map_or(kestrel_foveation::DEFAULT_FOVEA, |fovea| fovea.0)
+            .clamp(*range.start(), high);
+        let stepped = (i32::from(current) + steps * i32::from(FOVEA_STEP))
+            .clamp(i32::from(*range.start()), i32::from(high));
+        self.change(Settings {
+            fovea: Some(Thousandths(u16::try_from(stepped).unwrap_or(high))),
+            ..Settings::default()
+        });
+    }
+
+    /// Moves the fixed gaze along `axis` by `steps` degrees from the
+    /// choice, or else from the gaze in effect, within
+    /// `kestrel_foveation::MAX_GAZE_OFFSET`.
+    pub fn step_fixed_gaze(&mut self, axis: GazeAxis, steps: i32) {
+        let mut gaze = self
+            .choices
+            .fixed_gaze
+            .or(self.effective().fixed_gaze)
+            .unwrap_or_default();
+        let angle = match axis {
+            GazeAxis::Up => &mut gaze.up,
+            GazeAxis::Right => &mut gaze.right,
+        };
+        let most = i32::from(kestrel_foveation::MAX_GAZE_OFFSET);
+        let stepped =
+            (i32::from(*angle) + steps * i32::from(GAZE_STEP_DECIDEGREES)).clamp(-most, most);
+        *angle = i16::try_from(stepped).unwrap_or_default();
+        self.change(Settings {
+            fixed_gaze: Some(gaze),
+            ..Settings::default()
+        });
+    }
+
+    /// Returns the band's size and fixed gaze to their defaults, and asks
+    /// the PC for them during a stream.
+    pub fn reset_foveation_region(&mut self) {
+        self.choices.fovea = None;
+        self.choices.fixed_gaze = None;
+        self.commands.push(Command::SaveChoices(self.choices));
+        if self.is_streaming() {
+            self.commands
+                .push(Command::RequestSettings(defaults::foveation_region()));
+        }
+        self.changed = true;
     }
 
     /// Chooses the share of each eye's width and height the next stream
@@ -1073,7 +1231,15 @@ impl Lobby {
                 self.choose_eye_percent(u16::try_from(percent.max(0)).unwrap_or(u16::MAX));
                 return;
             }
-            Setting::Codec | Setting::RefreshRate | Setting::BitrateMode | Setting::Foveation => {
+            Setting::Fovea => {
+                self.step_fovea(steps);
+                return;
+            }
+            Setting::Codec
+            | Setting::RefreshRate
+            | Setting::BitrateMode
+            | Setting::Foveation
+            | Setting::FixedGaze => {
                 return;
             }
         };
@@ -1104,15 +1270,17 @@ impl Lobby {
         self.changed = true;
     }
 
-    /// Reset Advanced Settings: the codec, eye size, foveation, bitrate
-    /// mode, minimum bitrate, pacing, error correction and audio buffer go
-    /// back to their defaults. During a stream the PC is asked for the
-    /// defaults at once.
+    /// Reset Advanced Settings: the codec, eye size, foveation and its
+    /// region, bitrate mode, minimum bitrate, pacing, error correction and
+    /// audio buffer go back to their defaults. During a stream the PC is
+    /// asked for the defaults at once.
     pub fn reset_advanced(&mut self) {
         self.choices = Settings {
             codec: None,
             view_size: None,
             foveation: None,
+            fovea: None,
+            fixed_gaze: None,
             bitrate_mode: None,
             min_bitrate_bps: None,
             pacing: None,
@@ -1130,7 +1298,7 @@ impl Lobby {
                 pacing: Some(defaults::PACING),
                 min_parity: Some(defaults::MIN_PARITY),
                 max_parity: Some(defaults::MAX_PARITY),
-                ..Settings::default()
+                ..defaults::foveation_region()
             }));
         }
         self.changed = true;
@@ -1240,7 +1408,7 @@ fn failure(name: &str, cause: &CloseCause) -> Failure {
 mod tests {
     use std::collections::VecDeque;
 
-    use kestrel_proto::control::{AudioSet, Capabilities, FecSet, TrackingSet};
+    use kestrel_proto::control::{AudioSet, Capabilities, FecSet, GazeOffset};
     use kestrel_proto::discovery::Advertisement;
 
     use super::*;
@@ -1262,6 +1430,7 @@ mod tests {
             runtime_name: "SteamVR/OpenXR".to_owned(),
             codecs: CodecSet::H264 | CodecSet::H265,
             passthrough: true,
+            eye_tracking: true,
         }
     }
 
@@ -1588,6 +1757,109 @@ mod tests {
         // The codec waits for the next stream, so the page shows the
         // choice.
         assert_eq!(lobby.effective().codec, Some(Codec::H264));
+    }
+
+    #[test]
+    fn the_foveation_region_fits_the_share_and_changes_during_a_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut lobby, mut transport) = lobby(dir.path());
+        let now = Instant::now();
+        assert_eq!(lobby.eye_tracking(), EyeTracking::Available);
+        // Under Automatic and before a stream, only the range holds the
+        // band.
+        lobby.step(Setting::Fovea, 20);
+        assert_eq!(lobby.effective().fovea, Some(Thousandths(250)));
+        lobby.choose_foveation(Some(Thousandths(700)));
+        assert_eq!(lobby.fovea_limit(), Some(Thousandths(175)));
+
+        let mut strong = session(7);
+        strong.settings.foveation = Some(Thousandths(700));
+        strong.settings.fovea = Some(Thousandths(175));
+        strong.settings.fixed_gaze = Some(GazeOffset::default());
+        transport.script = [State::Streaming(strong)].into();
+        lobby.connect(0);
+        transport.step(&mut lobby, now);
+        assert_eq!(lobby.eye_tracking(), EyeTracking::On);
+        lobby.menu_button();
+        assert!(lobby.sends_gaze());
+        lobby.show_page(Page::Calibration);
+        assert!(lobby.is_calibrating());
+        assert!(!lobby.sends_gaze());
+        transport.requests.clear();
+
+        lobby.step_fovea(1);
+        lobby.step_fovea(-2);
+        lobby.step_fixed_gaze(GazeAxis::Up, -3);
+        lobby.step_fixed_gaze(GazeAxis::Right, 40);
+        transport.step(&mut lobby, now);
+        assert_eq!(
+            transport.requests,
+            [
+                Settings {
+                    fovea: Some(Thousandths(175)),
+                    ..Settings::default()
+                },
+                Settings {
+                    fovea: Some(Thousandths(155)),
+                    ..Settings::default()
+                },
+                Settings {
+                    fixed_gaze: Some(GazeOffset { right: 0, up: -30 }),
+                    ..Settings::default()
+                },
+                Settings {
+                    fixed_gaze: Some(GazeOffset {
+                        right: 150,
+                        up: -30
+                    }),
+                    ..Settings::default()
+                },
+            ]
+        );
+        let saved = transport.saved.last().unwrap();
+        assert_eq!(saved.fovea, Some(Thousandths(155)));
+        assert_eq!(
+            saved.fixed_gaze,
+            Some(GazeOffset {
+                right: 150,
+                up: -30
+            })
+        );
+
+        lobby.reset_foveation_region();
+        transport.step(&mut lobby, now);
+        assert_eq!(
+            transport.requests.last(),
+            Some(&defaults::foveation_region())
+        );
+        assert_eq!(transport.saved.last().unwrap().fovea, None);
+        lobby.back();
+        assert_eq!(lobby.screen(), Screen::Advanced);
+        assert!(!lobby.is_calibrating());
+    }
+
+    #[test]
+    fn eye_tracking_needs_the_headset_and_a_pc_of_protocol_1_7() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut lobby, mut transport) = lobby(dir.path());
+        transport.script = [State::Streaming(session(6))].into();
+        lobby.connect(0);
+        transport.step(&mut lobby, Instant::now());
+        assert_eq!(
+            lobby.eye_tracking(),
+            EyeTracking::NeedsNewerPc("desk-pc".to_owned())
+        );
+        let keys = ClientKeys::open(dir.path()).unwrap();
+        let without = Lobby::new(
+            keys,
+            HeadsetInfo {
+                eye_tracking: false,
+                ..headset()
+            },
+            Settings::default(),
+            Prefs::default(),
+        );
+        assert_eq!(without.eye_tracking(), EyeTracking::Unavailable);
     }
 
     #[test]

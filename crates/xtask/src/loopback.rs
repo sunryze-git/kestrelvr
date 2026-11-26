@@ -86,6 +86,9 @@ struct Args {
     /// The session's `--foveation`.
     #[arg(long, value_name = "SHARE")]
     foveation: Option<String>,
+    /// Make the client send a scripted eye gaze (`kestrel-client --gaze`).
+    #[arg(long)]
+    gaze: bool,
     /// Directory for the summaries and each run's logs and statistics.
     #[arg(long, default_value = "target/loopback")]
     out: PathBuf,
@@ -326,6 +329,9 @@ impl Run<'_> {
                 "--advertise-udp-port",
                 &udp.server_side().port().to_string(),
             ]);
+        if self.args.gaze {
+            client.arg("--gaze");
+        }
         let mut client = Process::spawn("client", client, &self.dir.join("client.log"), false)?;
         let mut app = match self.runtime_dir {
             Some(dir) => Some(self.start_app(dir, &mut client)?),

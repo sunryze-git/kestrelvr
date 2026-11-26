@@ -2,7 +2,7 @@
 
 This is the wire format between `kestrel-session` on the PC (server) and the headset client (client). The design behind it is in [architecture.md](architecture.md) section 6, and the threat model in [security.md](security.md).
 
-This document is version 1.6, which `kestrel-proto` and `kestrel-transport` implement. The TCP-only wired mode is not part of it.
+This document is version 1.7, which `kestrel-proto` and `kestrel-transport` implement. The TCP-only wired mode is not part of it.
 
 ## 1. Conventions
 
@@ -30,6 +30,7 @@ The protocol version is a major and a minor number, both `u16`.
 | 4 | settings from the headset: the least bitrate, pacing and parity fields of `Settings` and `SettingsRequest`, and the server's answer to `SettingsRequest` (section 4.9) |
 | 5 | the headset's display rate: the display refresh rate in `Hello` (section 4.5), and the server streaming at the headset's display rate (section 4.9) |
 | 6 | foveation: the share the client asks for in `Hello` (section 4.5), the share in `Settings` (section 4.9) and the warp in frame metadata (section 5.3) |
+| 7 | eye gaze: its bit in the tracking set (section 4.5), the eye gaze record (section 6), and the band and fixed gaze fields of `Settings` (section 4.9) |
 
 These parts are frozen across all major versions, so any two builds can recognize a mismatch: the control framing (section 4.1), message types `0x0001` to `0x0003`, field 1 of `Hello` and `Welcome`, and fields 1 to 3 of `Close`.
 
@@ -79,6 +80,7 @@ A peer that receives a malformed frame, or a message it does not expect in the c
 | `view_size` | width `u16`, height `u16`, in pixels per eye |
 | `token` | 16 bytes |
 | `thousandths` | `u16`, a share from 0 to 1 in thousandths: 250 is 0.25 |
+| `gaze_offset` | right and up from straight ahead in the head's view space, each `i16` in tenths of a degree: -50 up is 5 degrees down |
 
 ### 4.3 Message types
 
@@ -190,8 +192,9 @@ Tracking set:
 | 0 | controller poses |
 | 1 | controller buttons and axes |
 | 2 | haptics |
+| 3 | eye gaze, from version 1.7 |
 
-Head pose is always supported and has no bit. Controller pose, controller buttons and axes, and haptics records (section 6) are sent only when their bit is in `Welcome`'s tracking set.
+Head pose is always supported and has no bit. Controller pose, controller buttons and axes, haptics and eye gaze records (section 6) are sent only when their bit is in `Welcome`'s tracking set. A client sets bit 3 when it can report where the eyes look; it may report that they are not tracked for a while, such as while the runtime does not give the session input focus.
 
 Audio set:
 
@@ -273,17 +276,19 @@ After `SessionAccept`, the server sends `Settings` with every field of the lower
 | 9 | least parity shards per data shard | `thousandths` |
 | 10 | most parity shards per data shard | `thousandths` |
 | 11 | foveation: the share of each eye's width and height encoded through the warp of section 5.3. 1000 encodes the whole eye without a warp. | `thousandths` |
+| 12 | band: how far the full-resolution band of the warp reaches to each side of its center, as a share of the eye's width and height | `thousandths` |
+| 13 | fixed gaze: the direction the band's center follows while the server has no tracked gaze from the client | `gaze_offset` |
 
-Fields 7 to 10 are from version 1.4, and field 11 from version 1.6. A side sends them only to a peer of a version that has them, so a client learns from `Welcome`'s version which settings it can ask for.
+Fields 7 to 10 are from version 1.4, field 11 from version 1.6, and fields 12 and 13 from version 1.7. A side sends them only to a peer of a version that has them, so a client learns from `Welcome`'s version which settings it can ask for.
 
 The server is authoritative. `Settings` states what is in effect; the codec is always one from the `Welcome` codec set. In adaptive mode the server sets each stream's bitrate between the least bitrate and the bound from the client's feedback (section 7) and sends no `Settings` for those changes. Each FEC block gets the parity that the loss the client reports calls for ([architecture.md](architecture.md) section 5), within the least and most parity; equal values fix it. The client sends `SettingsRequest` when the user changes a setting on the headset, and the server answers with `Settings` showing what it applied, which may differ from the request.
 
 A server of version 1.4 or later answers each `SettingsRequest` with a `Settings` that sets every field it would send after `SessionAccept`. It handles the request in this order:
 
 1. It ignores fields the client's version does not have, and field 6, which only the PC changes. A server of version 1.5 or later also ignores field 3.
-2. It lowers fields 8 to 10 to at most 1000 and holds fields 4 and 7 within the bitrates it supports, such as no more than its encoder was set up for.
+2. It lowers fields 8 to 10 to at most 1000 and holds fields 4 and 7 within the bitrates it supports, such as no more than its encoder was set up for. It holds field 12 to 100 to 250 and to at most a quarter of field 11, the widest band a side's encoded half takes around the middle of the eye, and each angle of field 13 to 15 degrees either way.
 3. If the least bitrate is then above the bitrate, or the least parity above the most, it sets the one of the pair the request left out to the other's value. If the request set both, it lowers the least to the most.
-4. It applies fields 4, 5 and 7 to 10 from the next frame it sends.
+4. It applies fields 4, 5, 7 to 10, 12 and 13 from the next frame it sends.
 5. Fields 1 to 3 and 11 decide the encoder's setup and what apps render, so the server may keep them until the session ends. Its answer then holds the values in effect. A client that wants another eye size or foveation for its next session sends it in `Hello` field 6 or 11. The server may stream a smaller size than field 6 asks for, such as when its encoder takes no larger size at the display rate, and field 2 names the size it streams.
 
 From version 1.5, field 3 is the rate the headset's display refreshes at, and the server streams at that rate. The server takes it from `Hello` field 10. Without field 10, it takes the rate in `Hello` field 7 if that field holds exactly one, or else a rate of its own. During the session it follows the display period of the client's display timing records (section 7). When the period has shown another rate for several records in a row, the server sends `Settings` with that rate in field 3. A client of version 1.5 or later changes its display rate on its own runtime, and does not ask the server for it.
@@ -466,6 +471,7 @@ The input stream body is a record list. The client sends head and controller rec
 | 2 | controller pose | client to server | 90 |
 | 3 | controller buttons and axes | client to server | 29 |
 | 4 | haptics | server to client | 17 |
+| 5 | eye gaze, from version 1.7 | client to server | 21 |
 
 Velocity, 24 bytes, after `XrSpaceVelocity`: linear `x, y, z` in m/s, then angular `x, y, z` in rad/s, `f32` each. Both are at the sample time and in the tracking space; the angular velocity is the rotation axis scaled by the rate. A part whose valid flag is clear holds no information.
 
@@ -537,6 +543,16 @@ Haptics, after `XrHapticVibration`:
 | 13 | 4 | amplitude, `f32`; the client clamps it to 0 to 1 and treats a value that is not finite as 0 |
 
 A haptics record replaces any vibration running on that hand, as `xrApplyHapticFeedback` does.
+
+Eye gaze, one direction for both eyes:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 8 | sample time, `XrTime` |
+| 8 | 1 | pose flags |
+| 9 | 12 | direction `x, y, z`, `f32` each: a unit vector in the view space of the head, -Z straight ahead, +X right, +Y up |
+
+The direction is a tracked gaze when the orientation valid and orientation tracked flags are both set. An OpenXR client takes it from `XR_EXT_eye_gaze_interaction`'s gaze pose located in the `VIEW` reference space, with that pose's flags. The server moves the warp's band toward where a tracked gaze meets each eye's image and back to the fixed gaze of `Settings` field 13 when the gaze is not tracked or has not come for a while. The client sends the record with each head pose while the gaze action is active.
 
 ## 7. Feedback
 

@@ -71,6 +71,9 @@ bitflags! {
         const CONTROLLER_POSE = 1 << 0;
         const CONTROLLER_INPUT = 1 << 1;
         const HAPTICS = 1 << 2;
+        /// The client sends where the eyes look, from protocol minor
+        /// version 7.
+        const EYE_GAZE = 1 << 3;
     }
 
     /// Audio streams, from protocol minor version 1.
@@ -405,6 +408,37 @@ impl FieldValue for Thousandths {
     }
 }
 
+/// A direction as angles from straight ahead in the head's view space, in
+/// tenths of a degree: to the right about the head's up axis, then up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct GazeOffset {
+    pub right: i16,
+    pub up: i16,
+}
+
+impl GazeOffset {
+    /// The angles to the right and up, in radians.
+    #[must_use]
+    pub fn radians(self) -> [f32; 2] {
+        [self.right, self.up].map(|tenths| f32::from(tenths).to_radians() / 10.0)
+    }
+}
+
+impl FieldValue for GazeOffset {
+    fn decode(value: &[u8]) -> Result<Self, DecodeError> {
+        let bytes = exact::<4>(value)?;
+        Ok(Self {
+            right: i16::from_le_bytes([bytes[0], bytes[1]]),
+            up: i16::from_le_bytes([bytes[2], bytes[3]]),
+        })
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.right.to_le_bytes());
+        out.extend_from_slice(&self.up.to_le_bytes());
+    }
+}
+
 /// Stream settings. Absent fields are unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Settings {
@@ -430,6 +464,13 @@ pub struct Settings {
     /// foveation warp, where one thousand means no foveation, from protocol
     /// minor version 6.
     pub foveation: Option<Thousandths>,
+    /// How far the full-resolution band reaches to each side of its center,
+    /// as a share of the eye's width and height, from protocol minor
+    /// version 7.
+    pub fovea: Option<Thousandths>,
+    /// Where the band's center looks without eye tracking, from protocol
+    /// minor version 7.
+    pub fixed_gaze: Option<GazeOffset>,
 }
 
 impl Settings {
@@ -448,6 +489,8 @@ impl Settings {
             min_parity: update.min_parity.or(self.min_parity),
             max_parity: update.max_parity.or(self.max_parity),
             foveation: update.foveation.or(self.foveation),
+            fovea: update.fovea.or(self.fovea),
+            fixed_gaze: update.fixed_gaze.or(self.fixed_gaze),
         }
     }
 
@@ -467,6 +510,10 @@ impl Settings {
         }
         if minor < 6 {
             settings.foveation = None;
+        }
+        if minor < 7 {
+            settings.fovea = None;
+            settings.fixed_gaze = None;
         }
         settings
     }
@@ -683,7 +730,9 @@ impl Body for Settings {
         fields.put_opt(8, self.pacing.as_ref())?;
         fields.put_opt(9, self.min_parity.as_ref())?;
         fields.put_opt(10, self.max_parity.as_ref())?;
-        fields.put_opt(11, self.foveation.as_ref())
+        fields.put_opt(11, self.foveation.as_ref())?;
+        fields.put_opt(12, self.fovea.as_ref())?;
+        fields.put_opt(13, self.fixed_gaze.as_ref())
     }
 
     fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError> {
@@ -699,6 +748,8 @@ impl Body for Settings {
             min_parity: fields.optional(9)?,
             max_parity: fields.optional(10)?,
             foveation: fields.optional(11)?,
+            fovea: fields.optional(12)?,
+            fixed_gaze: fields.optional(13)?,
         })
     }
 }
@@ -1039,11 +1090,13 @@ mod tests {
                 thousandths(),
                 thousandths(),
             ),
+            (thousandths(), proptest::option::of(gaze_offset())),
         )
             .prop_map(
                 |(
                     (codec, view_size, refresh_millihertz, bitrate_bps, bitrate_mode, microphone),
                     (min_bitrate_bps, pacing, min_parity, max_parity, foveation),
+                    (fovea, fixed_gaze),
                 )| Settings {
                     codec,
                     view_size,
@@ -1056,8 +1109,14 @@ mod tests {
                     min_parity,
                     max_parity,
                     foveation,
+                    fovea,
+                    fixed_gaze,
                 },
             )
+    }
+
+    fn gaze_offset() -> impl Strategy<Value = GazeOffset> {
+        (any::<i16>(), any::<i16>()).prop_map(|(right, up)| GazeOffset { right, up })
     }
 
     fn token() -> impl Strategy<Value = SessionToken> {
@@ -1280,6 +1339,41 @@ mod tests {
             }
         );
         assert_eq!(settings.for_minor(6), settings);
+    }
+
+    #[test]
+    fn the_fovea_and_fixed_gaze_are_fields_12_and_13_and_a_minor_6_peer_gets_neither() {
+        let settings = Settings {
+            foveation: Some(Thousandths(800)),
+            fovea: Some(Thousandths(180)),
+            fixed_gaze: Some(GazeOffset {
+                right: -25,
+                up: -80,
+            }),
+            ..Settings::default()
+        };
+        let frame = encode(&ControlMessage::Settings(settings));
+        #[rustfmt::skip]
+        let expected = [
+            12, 0, 2, 0, 0xb4, 0x00,
+            13, 0, 4, 0, 0xe7, 0xff, 0xb0, 0xff,
+        ];
+        assert_eq!(frame[frame.len() - expected.len()..], expected);
+        assert_eq!(
+            settings.for_minor(6),
+            Settings {
+                foveation: Some(Thousandths(800)),
+                ..Settings::default()
+            }
+        );
+        assert_eq!(settings.for_minor(7), settings);
+        let [right, up] = GazeOffset {
+            right: -25,
+            up: -80,
+        }
+        .radians();
+        assert!((right - (-2.5f32).to_radians()).abs() < 1e-6);
+        assert!((up - (-8.0f32).to_radians()).abs() < 1e-6);
     }
 
     #[test]
@@ -1559,6 +1653,8 @@ mod tests {
                 min_parity: settings.min_parity,
                 max_parity: settings.max_parity,
                 foveation: settings.foveation,
+                fovea: settings.fovea,
+                fixed_gaze: settings.fixed_gaze,
                 ..Settings::default()
             }), settings);
             prop_assert_eq!(older.for_minor(3), older);

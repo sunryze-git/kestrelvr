@@ -16,7 +16,9 @@ use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-use kestrel_proto::control::{BitrateMode, Codec, ProtocolVersion, Settings, Thousandths};
+use kestrel_proto::control::{
+    BitrateMode, Codec, GazeOffset, ProtocolVersion, Settings, Thousandths,
+};
 use kestrel_proto::{PROTOCOL_MAJOR, ViewSize};
 use kestrel_transport::ClientConfig;
 use serde::{Deserialize, Serialize};
@@ -38,10 +40,14 @@ pub enum Setting {
     MinParity,
     MaxParity,
     Foveation,
+    /// How far the foveation band reaches to each side of its center.
+    Fovea,
+    /// Where the band looks without eye tracking.
+    FixedGaze,
 }
 
 impl Setting {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::Codec,
         Self::EyeSize,
         Self::RefreshRate,
@@ -52,6 +58,8 @@ impl Setting {
         Self::MinParity,
         Self::MaxParity,
         Self::Foveation,
+        Self::Fovea,
+        Self::FixedGaze,
     ];
 
     /// The protocol minor version that added it.
@@ -63,6 +71,7 @@ impl Setting {
             }
             Self::MinBitrate | Self::Pacing | Self::MinParity | Self::MaxParity => 4,
             Self::Foveation => 6,
+            Self::Fovea | Self::FixedGaze => 7,
         }
     }
 
@@ -196,6 +205,17 @@ struct SettingsFile {
     max_parity_thousandths: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     foveation_thousandths: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fovea_thousandths: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fixed_gaze_decidegrees: Option<Angles>,
+}
+
+/// Right and up from straight ahead, in tenths of a degree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Angles {
+    right: i16,
+    up: i16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,6 +268,11 @@ impl From<Settings> for SettingsFile {
             min_parity_thousandths: settings.min_parity.map(|share| share.0),
             max_parity_thousandths: settings.max_parity.map(|share| share.0),
             foveation_thousandths: settings.foveation.map(|share| share.0),
+            fovea_thousandths: settings.fovea.map(|share| share.0),
+            fixed_gaze_decidegrees: settings.fixed_gaze.map(|gaze| Angles {
+                right: gaze.right,
+                up: gaze.up,
+            }),
         }
     }
 }
@@ -278,6 +303,11 @@ impl From<SettingsFile> for Settings {
             min_parity: file.min_parity_thousandths.map(Thousandths),
             max_parity: file.max_parity_thousandths.map(Thousandths),
             foveation: file.foveation_thousandths.map(Thousandths),
+            fovea: file.fovea_thousandths.map(Thousandths),
+            fixed_gaze: file.fixed_gaze_decidegrees.map(|gaze| GazeOffset {
+                right: gaze.right,
+                up: gaze.up,
+            }),
         }
     }
 }
@@ -307,6 +337,8 @@ mod tests {
             min_parity: Some(Thousandths(50)),
             max_parity: Some(Thousandths(250)),
             foveation: Some(Thousandths(700)),
+            fovea: Some(Thousandths(180)),
+            fixed_gaze: Some(GazeOffset { right: 0, up: -50 }),
         }
     }
 
@@ -350,6 +382,8 @@ mod tests {
                 "min-parity-thousandths": 50,
                 "max-parity-thousandths": 250,
                 "foveation-thousandths": 700,
+                "fovea-thousandths": 180,
+                "fixed-gaze-decidegrees": {"right": 0, "up": -50},
             })
         );
     }
@@ -385,8 +419,9 @@ mod tests {
                 Setting::BitrateMode
             ]
         );
-        assert_eq!(offered_by(version(5)).len(), Setting::ALL.len() - 1);
-        assert_eq!(offered_by(version(6)), Setting::ALL);
+        assert_eq!(offered_by(version(5)).len(), Setting::ALL.len() - 3);
+        assert_eq!(offered_by(version(6)).len(), Setting::ALL.len() - 2);
+        assert_eq!(offered_by(version(7)), Setting::ALL);
         assert_eq!(offered_by(ProtocolVersion { major: 2, minor: 4 }), []);
     }
 
