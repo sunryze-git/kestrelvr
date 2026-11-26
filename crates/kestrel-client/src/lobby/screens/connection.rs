@@ -227,10 +227,7 @@ impl FailureCopy {
             },
             Failure::Refused => Self {
                 title: format!("{} refused this headset", pc.name),
-                body: format!(
-                    "{} has no key for this headset.\nPair again to connect.",
-                    pc.name
-                ),
+                body: "It has no key for this headset.\nPair again to connect.".to_owned(),
                 checks: Vec::new(),
                 action: Some("Pair Again"),
             },

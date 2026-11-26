@@ -21,7 +21,8 @@ pub(super) fn pcs(kit: &mut Kit<'_>, lobby: &mut Lobby, state: &mut ScreenState)
     let searching_sub = lobby.search_error().map_or_else(
         || {
             empty.then_some(
-                "Turn on Advertise on the Network in the PC\u{2019}s KestrelVR settings.",
+                "Turn on Advertise on the Network in the PC\u{2019}s KestrelVR settings, or add the PC by its \
+                 address.",
             )
         },
         Some,
@@ -172,7 +173,7 @@ fn incompatible_note(pc: &Pc) -> String {
         pc.name.clone()
     };
     format!(
-        "Protocol {}.{}. Update KestrelVR on {side}.",
+        "Needs a newer KestrelVR on {side} (protocol {}.{})",
         version.major, version.minor
     )
 }

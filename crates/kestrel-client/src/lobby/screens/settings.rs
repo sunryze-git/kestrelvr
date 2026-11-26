@@ -392,8 +392,7 @@ fn settings_rows(lobby: &Lobby) -> Vec<(&'static str, Vec<Row>)> {
                 Row {
                     name: "Microphone",
                     next_stream: true,
-                    sub: "Headset Microphone must also be on in the PC\u{2019}s settings"
-                        .to_owned(),
+                    sub: "Also turn on Headset Microphone in the PC\u{2019}s settings".to_owned(),
                     off: false,
                     control: Control::Switch {
                         on: prefs.microphone,
@@ -403,7 +402,7 @@ fn settings_rows(lobby: &Lobby) -> Vec<(&'static str, Vec<Row>)> {
             ],
         ),
         (
-            "Lobby",
+            "Headset",
             vec![Row {
                 name: "Passthrough",
                 next_stream: false,
