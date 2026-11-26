@@ -19,17 +19,17 @@ Android-only parts:
 - **A `mediacodec` backend in `kestrel-decode`.** It decodes into an `AImageReader` with format `PRIVATE` and usage `GPU_SAMPLED_IMAGE`, and hands out `FrameStorage::HardwareBuffer` frames.
 - **A hardware buffer import in the renderer.** The renderer imports each buffer through `VK_ANDROID_external_memory_android_hardware_buffer` with an external format, and samples it through a YCbCr conversion built from that format.
 - **An AAudio backend in `kestrel-audio`.** It covers playback and the microphone.
-- **An APK build in `cargo xtask`.**
+- **An APK build in `cargo xtask`.** `cargo-ndk` compiles the Rust library, and the xtask packages, aligns and signs the APK with `aapt2`, `zipalign` and `apksigner` from the SDK's build tools, without Gradle.
 
 ## Build environment
 
 The default dev shell stays as it is. An `android` dev shell adds:
 
 - the Android SDK through nixpkgs `androidenv`: platform 34, build-tools 35.0.0 and NDK 27.3.13750724
-- `cargo-ndk`, `cargo-apk`, `cmake` and JDK 17
+- `cargo-ndk`, `cmake`, and JDK 17 for `apksigner`
 - `ANDROID_HOME`, `ANDROID_NDK_ROOT` and `ANDROID_NDK_HOME`
 
-The SDK is unfree, and `androidenv` builds it only after its license is accepted. That needs `allowUnfree = true` and `android_sdk.accept_license = true` in the shell's nixpkgs config, or `NIXPKGS_ALLOW_UNFREE=1` and `NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE=1` with `--impure`. The shell's closure is about 6.4 GiB.
+The SDK is unfree, and `androidenv` builds it only after its license is accepted. The `android` shell sets `allowUnfree = true` and `android_sdk.accept_license = true` in its nixpkgs config, so entering it accepts the Android SDK license. The shell's closure is about 6.4 GiB.
 
 Crates are checked with:
 
@@ -59,7 +59,7 @@ These entries come from WiVRn's manifest and Meta's documentation. The probe APK
 
 ## Client behaviour on the Quest
 
-- **Eye size base.** The base is the runtime's recommended 1680x1760, because the Android client leaves `HeadsetOptions::panels` empty. The panel's native 2064x2208 is too much at 120 Hz: two decoders at that size fell behind on 7 to 12% of frames. Whether Horizon OS lets an app read `/sys/class/drm` is unknown, and the client does not rely on it.
+- **Eye size base.** The base is the runtime's recommended 1680x1760, because the Android client leaves `HeadsetOptions::panels` empty. The panel's native 2064x2208 is too much at 120 Hz: two decoders at that size fell behind on 7 to 12% of frames. Whether Horizon OS lets an app read `/sys/class/drm` is unknown, and the client does not rely on it. The lobby's eye resolution setting scales from this base, and passing the panel size instead is a one-line change in `kestrel-client-android`.
 - **Display rate.**
   - The runtime offers 72, 80, 90 and 120 Hz and picks the starting rate itself. In both probe runs it switched from 90 Hz to 72 Hz 25 to 27 ms after the session became focused, without a request.
   - The client requests a saved rate once the session is focused, and again when `XrEventDataDisplayRefreshRateChangedFB` reports a rate it did not ask for.
@@ -70,8 +70,8 @@ These entries come from WiVRn's manifest and Meta's documentation. The probe APK
   - The client leaves out `operating-rate` and `priority`, which added about 1.4 ms.
 - **YCbCr range.** For the decoded buffers, `vkGetAndroidHardwareBufferPropertiesANDROID` suggests BT.709 narrow range, which matched the limited-range test clips. The KestrelVR encoder writes full range ([encode.md](encode.md)), so the client sets BT.709 full range itself.
 - **Config directory.** Keys and `stream-settings.json` live in the app's internal data directory.
-- **`android-activity`.** It is pinned to `=0.6.0`, because ALVR saw freezes with 0.6.1 ([research.md](research.md#rust-tooling)).
-- **Event polling.** The NativeActivity glue in `android-activity` 0.6.0 holds the activity's lifecycle callbacks until `android_main` polls for events (`set_activity_state` in `native_activity/glue.rs`), so the frame loop polls them each frame.
+- **`android-activity`.** The workspace uses 0.6.1, which `winit` already brings in. ALVR pins `=0.6.0` because 0.6.1 froze with one of its dependencies ([research.md](research.md#rust-tooling)). If the Quest client freezes, pinning `=0.6.0` is compatible with `winit`'s requirement of 0.6.0.
+- **Event polling.** The NativeActivity glue in `android-activity` holds the activity's lifecycle callbacks until `android_main` polls for events (`set_activity_state` in `native_activity/glue.rs`), so the frame loop polls them each frame.
 
 ## Order of work
 
@@ -99,30 +99,28 @@ Each step is its own pull request. Each keeps the default build, clippy and test
 7. **Hardware buffer import.**
    - The renderer builds its YCbCr conversion, sampler and pipeline from the buffer's external format, and rebuilds them if it changes.
    - The dmabuf import and its extensions are gated on Linux.
-8. **Controllers and haptics.** These already work through `/interaction_profiles/oculus/touch_controller`. The step checks them in a stream.
-9. **Audio and microphone through AAudio.**
-10. **The lobby on the Quest.**
-    - The lobby driver moves out of `kestrel-client-linux`, with the panel source as a parameter.
+8. **Per-eye field of view and IPD (protocol 1.6).**
+   - Clients send each eye's field of view from `xrLocateViews` and the IPD in optional Hello fields.
+   - The session's HMD uses them in place of the fixed 100° and 63 mm in `server/monado/hmd.cpp` and `compositor.cpp`.
+   - The Steam Frame client sends them too.
+   - The Quest 3 has a physical IPD wheel. Whether an IPD change during a session needs its own record is decided in this step.
+9. **Controllers and haptics.** These already work through `/interaction_profiles/oculus/touch_controller`. The step checks them in a stream.
+10. **Audio and microphone through AAudio.**
+11. **The lobby on the Quest.**
+    - The lobby driver moves from `kestrel-client-linux` into `kestrel-client`. The panel source, audio backend, fonts and config directory become parameters.
     - Text entry goes through an in-headset keyboard, since NativeActivity has no input method.
     - Discovery uses `mdns-sd`, which found a PC on the Quest 3 without a Wi-Fi multicast lock.
 
 ## PC-side gaps
 
-- **Field of view and IPD.** The session's HMD has a fixed symmetric 100° field of view and a 63 mm IPD (`server/monado/hmd.cpp` and `compositor.cpp`). The Quest's own values would need optional Hello fields in a protocol 1.6.
+- **Field of view and IPD.** The session's HMD has a fixed symmetric 100° field of view and a 63 mm IPD (`server/monado/hmd.cpp` and `compositor.cpp`). Step 8 of the order of work replaces them with each headset's own values.
 - **H.265 level at the panel size.** The session chooses the H.265 level for at least 144 fps ([session.md](session.md#eye-size)), so a stream at the panel size is level 5.2 even at 72 Hz. Whether the Quest's decoder accepts level 5.2 is not tested. At 1680x1760 the level is 5.1.
 - **Codec.** The session streams H.265 only. The Quest 3 also decodes AV1 in hardware, at about the same 4 ms per picture as H.265 at 1680x1760.
 - **Hand tracking.** No hand tracking reaches the PC.
 
 ## Open questions
 
-1. Should Quest work start before the phase 1 exit items are done?
-2. Which tool builds the APK?
-   - cargo-apk 0.10.0 built and signed the probe, though it is marked deprecated.
-   - The alternatives are `cargo-ndk` with a minimal Gradle project, or with an `xtask` that runs `aapt2`, `zipalign` and `apksigner`.
-3. Can the `android` dev shell accept the SDK license in `flake.nix`?
-4. Should the lobby driver move into `kestrel-client`, or into a new crate?
-5. Who holds the release signing key, and does CI build or sign the APK?
-6. Should per-eye field of view and IPD go into protocol 1.6 before the Quest client lands?
+- Who holds the release signing key, and does CI build or sign the APK?
 
 ## Not tested
 

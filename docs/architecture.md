@@ -380,7 +380,7 @@ Sources are in research.md section 8.
 
 - Vulkan bindings: `ash` pinned to a git revision of master (headers 1.4.352), because the latest release, 0.38 (April 2024, headers 1.3.281), predates `VK_KHR_video_encode_av1` and `VK_KHR_video_encode_intra_refresh`. Switch to the crates.io release once one includes them. `vulkanalia` 0.35 has both extensions and was the alternative; `ash` won on ecosystem size.
 - `ndk` 0.9.0 (April 2024) covers MediaCodec and ImageReader. ALVR pins `android-activity` to `=0.6.0` because 0.6.1 causes freezes with one of its dependencies; test before upgrading.
-- `cargo-apk` is marked deprecated in favour of `xbuild`. Version 0.10.0 from nixpkgs still built and signed the Quest 3 probe APK with its manifest ([results/quest3-probe.md](results/quest3-probe.md)). The client's packaging tool is not chosen yet. The other options are `cargo-ndk` with a minimal Gradle project, and `xbuild`.
+- `cargo-apk` is marked deprecated in favour of `xbuild`. Version 0.10.0 from nixpkgs still built and signed the Quest 3 probe APK with its manifest ([results/quest3-probe.md](results/quest3-probe.md)). The Android client uses `cargo-ndk` and a `cargo xtask` step that runs the SDK's `aapt2`, `zipalign` and `apksigner`, without Gradle ([quest.md](quest.md)).
 - V4L2 stateful decode: raw ioctls through `nix`, as in `kestrel-probe`. `v4l2r` (0.0.8, July 2026) runs bindgen against the system `videodev2.h` at build time and declares its license only as a file, so it would need a header path on NixOS and in cross builds and a `cargo-deny` clarification, for about 15 ioctls.
 
 ### Contributions
