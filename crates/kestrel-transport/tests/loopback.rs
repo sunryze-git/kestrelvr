@@ -536,7 +536,7 @@ fn a_new_session_replaces_the_clients_own_with_other_codecs() {
     session
         .client
         .start_new_session(
-            CodecSet::H265,
+            CodecSet::H264 | CodecSet::H265,
             Settings {
                 codec: Some(Codec::H265),
                 ..Settings::default()
@@ -547,7 +547,10 @@ fn a_new_session_replaces_the_clients_own_with_other_codecs() {
         matches!(event, ClientEvent::LinkLost).then_some(())
     });
     let incoming = link.server.accept().expect("client comes back");
-    assert_eq!(incoming.hello().capabilities.codecs, CodecSet::H265);
+    assert_eq!(
+        incoming.hello().capabilities.codecs,
+        CodecSet::H264 | CodecSet::H265
+    );
     assert_eq!(incoming.hello().codec, Some(Codec::H265));
     let cause = wait_for(
         &session.events,
