@@ -253,6 +253,10 @@ fn spawn(
         None => process.env_remove("KESTREL_BITRATE"),
     };
     process.env("KESTREL_FOVEATION", settings.foveation().name());
+    process.env(
+        "KESTREL_TEN_BIT",
+        crate::settings::on_off(settings.ten_bit()),
+    );
     process
         .fd_mappings(vec![
             FdMapping {

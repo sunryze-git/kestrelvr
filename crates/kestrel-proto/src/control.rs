@@ -208,6 +208,10 @@ pub struct Hello {
     /// and height to encode, where one thousand turns it off. Without it
     /// the server chooses. Added in protocol 1.6.
     pub foveation: Option<Thousandths>,
+    /// The codec to ask the server for, from the shared codec set. Without
+    /// it the server chooses. A server whose codec set holds a 10-bit codec
+    /// reads it, and older servers skip it, so it has no protocol version.
+    pub codec: Option<Codec>,
 }
 
 /// Server to client, accepting a [`Hello`] with the same major version.
@@ -557,7 +561,8 @@ impl Body for Hello {
         fields.put(7, &self.refresh_rates_millihertz)?;
         fields.put_opt(8, self.vendor_id.as_ref())?;
         fields.put_opt(10, self.display_refresh_millihertz.as_ref())?;
-        fields.put_opt(11, self.foveation.as_ref())
+        fields.put_opt(11, self.foveation.as_ref())?;
+        fields.put_opt(12, self.codec.as_ref())
     }
 
     fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError> {
@@ -570,6 +575,7 @@ impl Body for Hello {
             vendor_id: fields.optional(8)?,
             display_refresh_millihertz: fields.optional(10)?,
             foveation: fields.optional(11)?,
+            codec: fields.optional(12)?,
         })
     }
 }
@@ -1155,6 +1161,7 @@ mod tests {
                             vendor_id,
                             display_refresh_millihertz: display,
                             foveation,
+                            codec: None,
                         })
                     }
                 ),
@@ -1241,6 +1248,7 @@ mod tests {
             vendor_id: Some(0x28de),
             display_refresh_millihertz: None,
             foveation: None,
+            codec: None,
         });
         #[rustfmt::skip]
         let expected = [
@@ -1386,6 +1394,44 @@ mod tests {
     }
 
     #[test]
+    fn the_asked_codec_is_field_12_of_hello_and_optional() {
+        let hello = Hello {
+            version: ProtocolVersion::CURRENT,
+            capabilities: Capabilities {
+                codecs: CodecSet::H265 | CodecSet::H265_10BIT,
+                fec: FecSet::empty(),
+                tracking: TrackingSet::empty(),
+                audio: AudioSet::empty(),
+            },
+            device_name: None,
+            view_size: ViewSize {
+                width: 2,
+                height: 2,
+            },
+            refresh_rates_millihertz: Vec::new(),
+            vendor_id: None,
+            display_refresh_millihertz: None,
+            foveation: None,
+            codec: Some(Codec::H265TenBit),
+        };
+        let frame = encode(&ControlMessage::Hello(hello.clone()));
+        assert_eq!(frame[frame.len() - 5..], [12, 0, 1, 0, 2]);
+        assert_eq!(
+            decode_frame(&frame),
+            Ok(Some((
+                Received::Message(ControlMessage::Hello(hello.clone())),
+                frame.len()
+            )))
+        );
+        let without = Hello {
+            codec: None,
+            ..hello
+        };
+        let frame = encode(&ControlMessage::Hello(without));
+        assert!(!frame.windows(4).any(|header| header == [12, 0, 1, 0]));
+    }
+
+    #[test]
     fn display_refresh_rate_is_field_10_of_hello_and_optional() {
         let older = Hello {
             version: ProtocolVersion { major: 1, minor: 4 },
@@ -1404,6 +1450,7 @@ mod tests {
             vendor_id: None,
             display_refresh_millihertz: None,
             foveation: None,
+            codec: None,
         };
         let frame = encode(&ControlMessage::Hello(older.clone()));
         assert!(!frame.windows(4).any(|header| header == [10, 0, 4, 0]));
@@ -1455,6 +1502,7 @@ mod tests {
             vendor_id: None,
             display_refresh_millihertz: None,
             foveation: None,
+            codec: None,
         }));
         let welcome = encode(&ControlMessage::Welcome(Welcome {
             version: ProtocolVersion::CURRENT,

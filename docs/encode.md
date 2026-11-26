@@ -4,7 +4,7 @@
 
 ## Pipeline
 
-1. A compute pass samples the eye image (`R8G8B8A8` or `B8G8R8A8`, UNORM or sRGB) and writes NV12 straight into the encoder's input picture through `R8` and `R8G8` views of its two planes. With a foveation warp in `InputImage::foveation` the picture can be smaller than the image ([Foveation](#foveation)). The picture is created with `MUTABLE_FORMAT` and `EXTENDED_USAGE` and shared concurrently between the compute and encode queue families.
+1. A compute pass samples the eye image (`R8G8B8A8` or `B8G8R8A8`, UNORM or sRGB) and writes NV12 straight into the encoder's input picture through `R8` and `R8G8` views of its two planes, or P010 through `R16` and `R16G16` views for a 10-bit stream ([Bit depth](#bit-depth)). With a foveation warp in `InputImage::foveation` the picture can be smaller than the image ([Foveation](#foveation)). The picture is created with `MUTABLE_FORMAT` and `EXTENDED_USAGE` and shared concurrently between the compute and encode queue families.
 2. The encode queue waits for the conversion on a timeline semaphore and encodes the picture.
 3. `Encoder::encode` waits for the frame, reads the bitstream from host-visible memory and returns it with the frame type and timing (wall time of the call, GPU time of the conversion and of the encode).
 
@@ -14,7 +14,7 @@ Each call waits for its own frame, so one encoder holds one frame in flight. `En
 
 ## Colour
 
-NV12 is BT.709, full range. WiVRn uses full range on every encoder (`video_full_range_flag` in `server/encoder/video_encoder_vulkan_h265.cpp`, `AVCOL_RANGE_JPEG` for VA-API) and samples decoded frames with `VK_SAMPLER_YCBCR_RANGE_ITU_FULL` in both its MediaCodec and V4L2 decoders. Full range also keeps all 256 luma codes.
+Both bit depths are BT.709, full range. WiVRn uses full range on every encoder (`video_full_range_flag` in `server/encoder/video_encoder_vulkan_h265.cpp`, `AVCOL_RANGE_JPEG` for VA-API) and samples decoded frames with `VK_SAMPLER_YCBCR_RANGE_ITU_FULL` in both its MediaCodec and V4L2 decoders. Full range also keeps all 256 luma codes.
 
 The SPS signals BT.709 primaries and matrix, the sRGB transfer function (13), full range, and chroma sample location 1: each chroma sample is the mean of a 2x2 luma block, so it sits at the block centre. The client's `VkSamplerYcbcrConversion` should use `VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709`, `VK_SAMPLER_YCBCR_RANGE_ITU_FULL` and `VK_CHROMA_LOCATION_MIDPOINT` in both directions.
 
@@ -22,12 +22,22 @@ sRGB input is decoded to linear by the sampler and re-encoded by the shader, so 
 
 ## Shader
 
-The GLSL source is `crates/kestrel-encode/src/shaders/rgb_to_nv12.comp`, and its SPIR-V is checked in next to it. The crate then builds with plain Cargo, without a shader compiler, outside the Nix shell too. The `spirv_matches_source` test compiles the source with `glslangValidator` from the dev shell and fails if the checked-in SPIR-V differs. Without `glslangValidator` it skips itself, unless the `CI` environment variable is set, where it fails. Regenerate it from the repository root with:
+The GLSL source is `crates/kestrel-encode/src/shaders/rgb_to_nv12.comp`, and its SPIR-V is checked in next to it: `rgb_to_nv12.spv`, and `rgb_to_p010.spv` compiled with `TEN_BIT` defined. The crate then builds with plain Cargo, without a shader compiler, outside the Nix shell too. The `spirv_matches_source` test compiles both with `glslangValidator` from the dev shell and fails if the checked-in SPIR-V differs. Without `glslangValidator` it skips itself, unless the `CI` environment variable is set, where it fails. Regenerate them from the repository root with:
 
 ```sh
 nix develop --command glslangValidator --target-env vulkan1.3 \
   -o crates/kestrel-encode/src/shaders/rgb_to_nv12.spv crates/kestrel-encode/src/shaders/rgb_to_nv12.comp
+nix develop --command glslangValidator --target-env vulkan1.3 -DTEN_BIT \
+  -o crates/kestrel-encode/src/shaders/rgb_to_p010.spv crates/kestrel-encode/src/shaders/rgb_to_nv12.comp
 ```
+
+## Bit depth
+
+`Config::bit_depth` selects H.265 Main from NV12 pictures (`BitDepth::Eight`) or Main 10 from P010 pictures (`BitDepth::Ten`, `VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16`). Main 10 uses the video profile with 10-bit luma and chroma and `STD_VIDEO_H265_PROFILE_IDC_MAIN_10`, and the SPS sets `bit_depth_luma_minus8` and `bit_depth_chroma_minus8` to 2. `Encoder::new` returns `Error::Unsupported` naming the profile when the driver lacks it, or the input format when the encoder does not take P010 pictures or the shader cannot write them. `Limits::probe` makes the same checks and reports the answer as `Limits::ten_bit`, so the session knows before a headset connects. It also requires that Main 10 has the same limits as Main, since the session sizes a stream from the Main limits.
+
+The shader writes each 10-bit code through a 16-bit UNORM view as the code times 64, so the low 6 bits of each sample are zero as P010 requires. It rounds the code itself: luma is `round(1023 * Y')` and chroma `round(1023 * Pb + 512)`, as ITU-T H.273 defines full range at 10 bits. The 8-bit pass rounds the same way at 255 and 128.
+
+RADV on the RX 9070 XT (Mesa 26.3.1) offers H.265 Main 10 encode with P010 input and DPB pictures, the same coded sizes, granularity, level and bitrate as Main, and storage use of the P010 input picture through `R16_UNORM` and `R16G16_UNORM` plane views. [results/ten-bit.md](results/ten-bit.md) compares the two bit depths.
 
 ## Foveation
 
@@ -44,7 +54,7 @@ The shader maps each picture pixel's center back into the image and averages the
 
 ## Stream
 
-- H.265 Main, 8-bit 4:2:0, high tier. The level is the lowest from 5 up that allows the coded size, frame rate and bitrate.
+- H.265 Main or Main 10, 4:2:0, high tier. The level is the lowest from 5 up that allows the coded size, frame rate and bitrate.
 - The first frame and any frame after `request_idr` or an error is an IDR picture. Every other frame is a P picture that references one earlier frame: the frame before it or, after `request_recovery(n)`, frame `n` if the encoder still holds it. If it does not, the frame is an IDR picture. The GOP is infinite.
 - `EncodedFrame` carries the frame's number, counted from 0 for each encoder, and the number of the frame it references.
 - The encoder keeps the reconstructed pictures of the last 15 frames in a DPB of 16 slots (the driver's `maxDpbSlots`, at most 16). A recovery frame drops the pictures after its reference, because a decoder that recovers from that reference never had them. A frame references a picture less than 128 frames back, half the range of the 8-bit POC LSB, so that a decoder that skipped the frames in between still derives the picture order count.
@@ -100,13 +110,13 @@ The GPU tests in `crates/kestrel-encode/tests/encode.rs` are ignored by default,
 nix develop --command cargo nextest run -p kestrel-encode --run-ignored only --no-capture --test-threads 1
 ```
 
-`keeps_the_foveated_band_at_full_resolution` encodes a 2160x2160 eye at 1404x1404 with the band reaching 0.1 of the eye to each side of the center, and compares the band's 432x432 pixels in the decoded stream with the same pixels of the source: 51.7 dB mean PSNR, against the 40 dB threshold of the unwarped tests. `encodes_on_a_device_from_raw_handles` runs one through `Device::from_raw` with a counting `QueueLock` and checks that every submission took it. `encodes_both_eyes_at_once` encodes two streams on separate threads on one device. `rejects_what_the_device_cannot_use` covers a 1.0 instance version, an oversized picture and a missing encode queue. `encodes_steam_frame_eye_at_the_session_defaults` encodes a 2160x2160 eye at the session's defaults for 90 Hz: 60 Mbit/s, CBR with a 2-frame buffer and quality level 1. `the_limits_say_which_sizes_an_encoder_takes` also creates an encoder at those settings for 144 Hz, at 96 Mbit/s and at 200 Mbit/s, the most the daemon's `bitrate` setting takes. CI has no GPU, so these run by hand.
+`keeps_the_foveated_band_at_full_resolution` encodes a 2160x2160 eye at 1404x1404 with the band reaching 0.1 of the eye to each side of the center, and compares the band's 432x432 pixels in the decoded stream with the same pixels of the source: 51.7 dB mean PSNR, against the 40 dB threshold of the unwarped tests. `encodes_on_a_device_from_raw_handles` runs one through `Device::from_raw` with a counting `QueueLock` and checks that every submission took it. `encodes_both_eyes_at_once` encodes two streams on separate threads on one device. `rejects_what_the_device_cannot_use` covers a 1.0 instance version, an oversized picture and a missing encode queue. `encodes_steam_frame_eye_at_the_session_defaults` encodes a 2160x2160 eye at the session's defaults for 90 Hz: 60 Mbit/s, CBR with a 2-frame buffer and quality level 1. `the_limits_say_which_sizes_an_encoder_takes` checks that `Limits::ten_bit` reports Main 10, and creates an encoder at those settings for 144 Hz, at 96 Mbit/s and at 200 Mbit/s, the most the daemon's `bitrate` setting takes. `encodes_steam_frame_eye_in_main_10` and `keeps_the_foveated_band_in_main_10` repeat two of the tests in Main 10, compared at 10 bits with a 10-bit reference: 53.9 dB mean PSNR on the whole eye and 53.6 dB in the band. ffprobe must report the `Main 10` profile. CI has no GPU, so these run by hand.
 
 Each encoding test encodes moving content, checks the frame types and Annex B framing, decodes the stream with `ffmpeg` and `ffprobe` (frame count, size, profile, colour range), and compares every decoded frame with a CPU BT.709 conversion of the source using ffmpeg's `psnr` filter. Replacing the shader's BT.709 luma weights with BT.601 ones drops the mean PSNR to 29.5 dB, and limited range luma drops it to 34.0 dB; both fail the 40 dB threshold. The Vulkan validation layers (1.4.363) report no errors on these tests. Without the quality level in the session parameters, they report `VUID-vkCmdEncodeVideoKHR-None-08318` for the frames encoded at level 3.
 
 ## Picture quality
 
-`crates/kestrel-encode/examples/quality.rs` encodes a lossless clip with the encoder as the session does: upload, conversion to NV12 and Vulkan Video encode. It records each frame's size and GPU times, decodes the stream with ffmpeg and scores every frame with libvmaf against the clip converted to YUV 4:2:0 the way the conversion shader does it, with the same function the GPU tests use. The scores then measure compression alone. Its documentation comment lists the options and outputs. The dev shell's ffmpeg has no libvmaf, so it runs with nixpkgs' `ffmpeg-full`. [results/encoder-quality.md](results/encoder-quality.md) has its scores for the quality levels, rate control modes, buffers and bitrates. With `--foveation` it encodes through the warp, samples each decoded frame back to the source's size through the inverse as the headset does, and scores the whole frame and its central third ([results/foveation.md](results/foveation.md)).
+`crates/kestrel-encode/examples/quality.rs` encodes a lossless clip with the encoder as the session does: upload, conversion to NV12 or P010 and Vulkan Video encode. It records each frame's size and GPU times, decodes the stream with ffmpeg and scores every frame with libvmaf against the clip converted to YUV 4:2:0 the way the conversion shader does it, with the same function the GPU tests use. The scores then measure compression alone. Its documentation comment lists the options and outputs. The dev shell's ffmpeg has no libvmaf, so it runs with nixpkgs' `ffmpeg-full`. [results/encoder-quality.md](results/encoder-quality.md) has its scores for the quality levels, rate control modes, buffers and bitrates. With `--foveation` it encodes through the warp, samples each decoded frame back to the source's size through the inverse as the headset does, and scores the whole frame and its central third ([results/foveation.md](results/foveation.md)). With `--ten-bit` it encodes Main 10 and scores against a 10-bit reference. `--ten-bit-reference` scores an 8-bit stream against the same 10-bit reference, so the two bit depths can be compared. Besides VMAF, PSNR and SSIM, libvmaf reports CAMBI, its banding index ([results/ten-bit.md](results/ten-bit.md)).
 
 ## Not implemented
 

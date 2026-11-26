@@ -300,6 +300,15 @@ pub const GAZE_STEP_DECIDEGREES: i16 = 10;
 /// The protocol minor version from which the PC takes the gaze.
 const EYE_GAZE_MINOR: u16 = 7;
 
+/// The bit depth the next stream asks the PC for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TenBit {
+    /// The PC chooses.
+    Automatic,
+    On,
+    Off,
+}
+
 /// An axis of the fixed gaze.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GazeAxis {
@@ -957,13 +966,40 @@ impl Lobby {
         self.changed = true;
     }
 
-    /// Chooses the codec: `None` lets the PC choose.
+    /// Chooses the codec: `None` lets the PC choose. A codec with a 10-bit
+    /// form keeps the 10-bit choice.
     pub fn choose_codec(&mut self, codec: Option<Codec>) {
+        let codec = match (codec, self.ten_bit()) {
+            (Some(Codec::H265), TenBit::On) => Some(Codec::H265TenBit),
+            (Some(Codec::Av1), TenBit::On) => Some(Codec::Av1TenBit),
+            _ => codec,
+        };
         self.choices.codec = None;
         self.change(Settings {
             codec,
             ..Settings::default()
         });
+    }
+
+    /// The bit depth the next stream asks for, from the codec chosen.
+    #[must_use]
+    pub fn ten_bit(&self) -> TenBit {
+        match self.choices.codec {
+            None => TenBit::Automatic,
+            Some(Codec::H265TenBit | Codec::Av1TenBit) => TenBit::On,
+            Some(_) => TenBit::Off,
+        }
+    }
+
+    /// The codec the PC streams with now.
+    #[must_use]
+    pub fn streamed_codec(&self) -> Option<Codec> {
+        match &self.connection {
+            Connection::Streaming { info, .. } | Connection::Reconnecting { info, .. } => {
+                info.settings.codec
+            }
+            _ => None,
+        }
     }
 
     /// The foveation share the PC streams with now, during a stream with a
@@ -1101,18 +1137,20 @@ impl Lobby {
         });
     }
 
-    /// Turns 10-bit colour on or off for the chosen codec, or for H.265
-    /// when the PC chooses.
-    pub fn choose_ten_bit(&mut self, on: bool) {
-        let codec = match (self.choices.codec, on) {
-            (Some(Codec::Av1 | Codec::Av1TenBit), true) => Codec::Av1TenBit,
-            (_, true) => Codec::H265TenBit,
-            (Some(Codec::Av1 | Codec::Av1TenBit), false) => Codec::Av1,
-            (Some(Codec::H264), false) => Codec::H264,
-            (_, false) => Codec::H265,
+    /// Asks for 10-bit or 8-bit colour in the chosen codec, or H.265 when
+    /// the PC chooses the codec, or leaves both to the PC.
+    pub fn choose_ten_bit(&mut self, ten_bit: TenBit) {
+        let codec = match (self.choices.codec, ten_bit) {
+            (_, TenBit::Automatic) => None,
+            (Some(Codec::Av1 | Codec::Av1TenBit), TenBit::On) => Some(Codec::Av1TenBit),
+            (_, TenBit::On) => Some(Codec::H265TenBit),
+            (Some(Codec::Av1 | Codec::Av1TenBit), TenBit::Off) => Some(Codec::Av1),
+            (Some(Codec::H264), TenBit::Off) => Some(Codec::H264),
+            (_, TenBit::Off) => Some(Codec::H265),
         };
+        self.choices.codec = None;
         self.change(Settings {
-            codec: Some(codec),
+            codec,
             ..Settings::default()
         });
     }

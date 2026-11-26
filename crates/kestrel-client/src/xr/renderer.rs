@@ -1,8 +1,10 @@
 //! Draws decoded eye pictures into colour images such as swapchain images.
 //!
-//! Each eye's picture lives in a `G8_B8R8_2PLANE_420_UNORM` image that the
-//! fragment shader samples through a `VkSamplerYcbcrConversion`, undoing the
-//! frame's foveation warp. Frames in
+//! Each eye's picture lives in a `G8_B8R8_2PLANE_420_UNORM` image, or a
+//! `G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16` image for a 10-bit stream, that
+//! the fragment shader samples through a `VkSamplerYcbcrConversion`, undoing
+//! the frame's foveation warp. Each format has its own conversion and
+//! pipeline. Frames in
 //! system memory, from the `ffmpeg` decoder, are copied into an image of the
 //! renderer's through a staging buffer. Frames in dmabufs, from the `v4l2`
 //! decoder, are sampled where the decoder wrote them ([`Imports`]). A frame is
@@ -14,12 +16,13 @@ use std::io::Cursor;
 use std::time::Duration;
 
 use ash::vk::{self, TaggedStructure as _};
-use kestrel_decode::{DRM_FORMAT_MOD_LINEAR, DecodedFrame, FrameStorage, Nv12Planes};
+use kestrel_decode::{DRM_FORMAT_MOD_LINEAR, DecodedFrame, FrameStorage};
 use kestrel_foveation::{Foveation, ShaderWarp};
 
 use super::gpu::Gpu;
-use super::import::{self, Imports};
+use super::import::{self, Conversion, Imports};
 use super::memory::{self, HostBuffer, ReadBack};
+use super::picture::{PictureFormat, PictureMemory};
 use super::sink::EyeImage;
 use super::{Call as _, Error};
 
@@ -31,8 +34,6 @@ use super::{Call as _, Error};
 /// they are.
 const VERTEX_SHADER: &[u8] = include_bytes!("shaders/eye.vert.spv");
 const FRAGMENT_SHADER: &[u8] = include_bytes!("shaders/eye.frag.spv");
-
-pub(crate) const PICTURE_FORMAT: vk::Format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
 
 /// How long a frame's GPU work may take before the renderer gives up.
 const GPU_TIMEOUT: Duration = Duration::from_secs(1);
@@ -72,15 +73,12 @@ pub(crate) struct Renderer {
     command_pool: vk::CommandPool,
     command_buffer: vk::CommandBuffer,
     fence: vk::Fence,
-    conversion: vk::SamplerYcbcrConversion,
-    sampler: vk::Sampler,
-    set_layout: vk::DescriptorSetLayout,
-    descriptor_pool: vk::DescriptorPool,
-    sets: [vk::DescriptorSet; 2],
-    pipeline_layout: vk::PipelineLayout,
-    pipeline: vk::Pipeline,
+    /// By [`PictureFormat::index`]. NV12's is always there, and P010's where
+    /// the GPU samples P010.
+    pipelines: [Option<PicturePipeline>; 2],
     textures: [Option<Texture>; 2],
-    /// Whether an eye's descriptor set points at its texture's view.
+    /// Whether an eye's descriptor set of its texture's format points at the
+    /// texture's view.
     texture_bound: [bool; 2],
     /// `None` where the GPU cannot import dmabufs.
     imports: Option<Imports>,
@@ -98,8 +96,59 @@ enum Source {
     Dmabuf(usize),
 }
 
+/// What draws pictures of one format: the `Y'CbCr` conversion and sampler
+/// they are sampled through, a descriptor set per eye and the pipeline.
+struct PicturePipeline {
+    conversion: Conversion,
+    sampler: vk::Sampler,
+    set_layout: vk::DescriptorSetLayout,
+    descriptor_pool: vk::DescriptorPool,
+    sets: [vk::DescriptorSet; 2],
+    pipeline_layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+}
+
+/// Decoded planes in system memory, of either format.
+struct Planes<'a> {
+    format: PictureFormat,
+    y: &'a [u8],
+    uv: &'a [u8],
+    y_stride: usize,
+    uv_stride: usize,
+}
+
+impl<'a> Planes<'a> {
+    fn of(storage: &'a FrameStorage) -> Option<Self> {
+        let (format, y, uv, y_stride, uv_stride) = match storage {
+            FrameStorage::Cpu(planes) => (
+                PictureFormat::Nv12,
+                &planes.y,
+                &planes.uv,
+                planes.y_stride,
+                planes.uv_stride,
+            ),
+            FrameStorage::CpuP010(planes) => (
+                PictureFormat::P010,
+                &planes.y,
+                &planes.uv,
+                planes.y_stride,
+                planes.uv_stride,
+            ),
+            _ => return None,
+        };
+        Some(Self {
+            format,
+            y,
+            uv,
+            y_stride,
+            uv_stride,
+        })
+    }
+}
+
 /// One eye's picture on the GPU and the staging buffer it is copied through.
 struct Texture {
+    format: PictureFormat,
     frame_id: u64,
     extent: vk::Extent2D,
     image: vk::Image,
@@ -128,13 +177,7 @@ impl Renderer {
             command_pool: vk::CommandPool::null(),
             command_buffer: vk::CommandBuffer::null(),
             fence: vk::Fence::null(),
-            conversion: vk::SamplerYcbcrConversion::null(),
-            sampler: vk::Sampler::null(),
-            set_layout: vk::DescriptorSetLayout::null(),
-            descriptor_pool: vk::DescriptorPool::null(),
-            sets: [vk::DescriptorSet::null(); 2],
-            pipeline_layout: vk::PipelineLayout::null(),
-            pipeline: vk::Pipeline::null(),
+            pipelines: [None, None],
             textures: [None, None],
             texture_bound: [false; 2],
             imports: None,
@@ -164,150 +207,50 @@ impl Renderer {
         self.fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
             .call("vkCreateFence")?;
 
-        let sampling = picture_sampling(gpu)?;
-        let (chroma_offset, filter) = (sampling.chroma_offset, sampling.filter);
-        let conversion_info = vk::SamplerYcbcrConversionCreateInfo::default()
-            .format(PICTURE_FORMAT)
-            .ycbcr_model(vk::SamplerYcbcrModelConversion::YCBCR_709)
-            .ycbcr_range(vk::SamplerYcbcrRange::ITU_FULL)
-            .x_chroma_offset(chroma_offset)
-            .y_chroma_offset(chroma_offset)
-            .chroma_filter(filter);
-        // SAFETY: `conversion_info` is valid and the device enables samplerYcbcrConversion.
-        self.conversion = unsafe { device.create_sampler_ycbcr_conversion(&conversion_info, None) }
-            .call("vkCreateSamplerYcbcrConversion")?;
+        self.pipelines[PictureFormat::Nv12.index()] = Some(PicturePipeline::new(
+            gpu,
+            PictureFormat::Nv12,
+            self.target_format,
+        )?);
+        self.pipelines[PictureFormat::P010.index()] =
+            PicturePipeline::new(gpu, PictureFormat::P010, self.target_format)
+                .inspect_err(|error| tracing::info!("no 10-bit pictures: {error}"))
+                .ok();
         if gpu.imports_dmabufs {
-            self.imports = Some(Imports::new(gpu, self.conversion, sampling.features));
+            let conversions = self
+                .pipelines
+                .each_ref()
+                .map(|pipeline| pipeline.as_ref().map(|pipeline| pipeline.conversion));
+            self.imports = Some(Imports::new(gpu, conversions));
         }
-        let mut conversion = vk::SamplerYcbcrConversionInfo::default().conversion(self.conversion);
-        let sampler_info = vk::SamplerCreateInfo::default()
-            .mag_filter(filter)
-            .min_filter(filter)
-            .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
-            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-            .push(&mut conversion);
-        // SAFETY: `sampler_info` and its chain are valid.
-        self.sampler =
-            unsafe { device.create_sampler(&sampler_info, None) }.call("vkCreateSampler")?;
-
-        // A sampler with a Y'CbCr conversion must be immutable in the layout.
-        let immutable_samplers = [self.sampler];
-        let bindings = [vk::DescriptorSetLayoutBinding::default()
-            .binding(0)
-            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .descriptor_count(1)
-            .stage_flags(vk::ShaderStageFlags::FRAGMENT)
-            .immutable_samplers(&immutable_samplers)];
-        let layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
-        // SAFETY: `layout_info` and what it points to are valid.
-        self.set_layout = unsafe { device.create_descriptor_set_layout(&layout_info, None) }
-            .call("vkCreateDescriptorSetLayout")?;
-
-        let pool_sizes = [vk::DescriptorPoolSize {
-            ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            descriptor_count: 2 * combined_image_sampler_descriptor_count(gpu)?,
-        }];
-        let pool_info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(2)
-            .pool_sizes(&pool_sizes);
-        // SAFETY: `pool_info` is valid.
-        self.descriptor_pool = unsafe { device.create_descriptor_pool(&pool_info, None) }
-            .call("vkCreateDescriptorPool")?;
-        let set_layouts = [self.set_layout; 2];
-        let allocate_info = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(self.descriptor_pool)
-            .set_layouts(&set_layouts);
-        // SAFETY: the pool has room for both sets.
-        let sets = unsafe { device.allocate_descriptor_sets(&allocate_info) }
-            .call("vkAllocateDescriptorSets")?;
-        self.sets = [sets[0], sets[1]];
-
-        let set_layouts = [self.set_layout];
-        let push_constant_ranges = [vk::PushConstantRange {
-            stage_flags: vk::ShaderStageFlags::FRAGMENT,
-            offset: 0,
-            size: PUSH_CONSTANTS_SIZE,
-        }];
-        let layout_info = vk::PipelineLayoutCreateInfo::default()
-            .set_layouts(&set_layouts)
-            .push_constant_ranges(&push_constant_ranges);
-        // SAFETY: `layout_info` and what it points to are valid.
-        self.pipeline_layout = unsafe { device.create_pipeline_layout(&layout_info, None) }
-            .call("vkCreatePipelineLayout")?;
-        self.pipeline = self.create_pipeline()?;
         Ok(())
     }
 
-    fn create_pipeline(&self) -> Result<vk::Pipeline, Error> {
-        let device = &self.device;
-        let vertex = shader_module(device, VERTEX_SHADER)?;
-        let fragment = match shader_module(device, FRAGMENT_SHADER) {
-            Ok(module) => module,
-            Err(error) => {
-                // SAFETY: no pipeline uses the module.
-                unsafe { device.destroy_shader_module(vertex, None) };
-                return Err(error);
-            }
-        };
-        let stages = [
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::VERTEX)
-                .module(vertex)
-                .name(c"main"),
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::FRAGMENT)
-                .module(fragment)
-                .name(c"main"),
-        ];
-        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
-        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-        let viewport = vk::PipelineViewportStateCreateInfo::default()
-            .viewport_count(1)
-            .scissor_count(1);
-        let rasterization = vk::PipelineRasterizationStateCreateInfo::default()
-            .polygon_mode(vk::PolygonMode::FILL)
-            .cull_mode(vk::CullModeFlags::NONE)
-            .line_width(1.0);
-        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        let attachments = [vk::PipelineColorBlendAttachmentState::default()
-            .color_write_mask(vk::ColorComponentFlags::RGBA)];
-        let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
-        let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
-        let formats = [self.target_format];
-        let mut rendering =
-            vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
-        let info = vk::GraphicsPipelineCreateInfo::default()
-            .stages(&stages)
-            .vertex_input_state(&vertex_input)
-            .input_assembly_state(&input_assembly)
-            .viewport_state(&viewport)
-            .rasterization_state(&rasterization)
-            .multisample_state(&multisample)
-            .color_blend_state(&blend)
-            .dynamic_state(&dynamic)
-            .layout(self.pipeline_layout)
-            .push(&mut rendering);
-        // SAFETY: `info` and everything it points to are valid.
-        let pipelines = unsafe {
-            device.create_graphics_pipelines(
-                vk::PipelineCache::null(),
-                std::slice::from_ref(&info),
-                None,
-            )
-        };
-        // SAFETY: the modules are only needed while the pipeline is created.
-        unsafe {
-            device.destroy_shader_module(vertex, None);
-            device.destroy_shader_module(fragment, None);
+    /// Whether the renderer draws `format` pictures that a decoder leaves in
+    /// `memory`.
+    pub fn samples(&self, format: PictureFormat, memory: PictureMemory) -> bool {
+        if self.pipelines[format.index()].is_none() {
+            return false;
         }
-        Ok(pipelines
-            .map_err(|(_, result)| result)
-            .call("vkCreateGraphicsPipelines")?[0])
+        match memory {
+            PictureMemory::System => true,
+            PictureMemory::Dmabuf => self.imports.as_ref().is_some_and(|imports| {
+                imports
+                    .supports(format)
+                    .inspect_err(|error| tracing::info!("{error}"))
+                    .is_ok()
+            }),
+        }
+    }
+
+    /// The pipeline of `format`, or why the renderer cannot draw it.
+    fn pipeline(&self, format: PictureFormat) -> Result<&PicturePipeline, Error> {
+        self.pipelines[format.index()].as_ref().ok_or_else(|| {
+            Error::Unsupported(format!(
+                "the headset GPU cannot sample {} pictures through a Y'CbCr conversion",
+                format.name()
+            ))
+        })
     }
 
     /// Tints the full-resolution band of each warped picture drawn from now
@@ -347,7 +290,7 @@ impl Renderer {
             && let Some(imports) = &mut self.imports
         {
             imports.finish_draw(sources.into_iter().filter_map(|source| match source {
-                Some(Source::Dmabuf(index)) => Some(index),
+                Some((Source::Dmabuf(index), _)) => Some(index),
                 _ => None,
             }));
         }
@@ -370,7 +313,7 @@ impl Renderer {
 
     fn record(
         &self,
-        sources: [Option<Source>; 2],
+        sources: [Option<(Source, PictureFormat)>; 2],
         warps: [Option<Foveation>; 2],
         targets: [Target; 2],
         read_backs: Option<&[ReadBack; 2]>,
@@ -383,23 +326,28 @@ impl Renderer {
         unsafe { device.begin_command_buffer(command_buffer, &begin_info) }
             .call("vkBeginCommandBuffer")?;
         for (eye, source) in sources.iter().enumerate() {
-            match (source, &self.textures[eye], &self.imports) {
+            match (
+                source.map(|(source, _)| source),
+                &self.textures[eye],
+                &self.imports,
+            ) {
                 (Some(Source::Texture { copy: true }), Some(texture), _) => {
                     // SAFETY: the command buffer is recording and the GPU is idle.
                     unsafe { texture.record_copy(device, command_buffer) };
                 }
                 (Some(Source::Dmabuf(index)), _, Some(imports)) => {
                     // SAFETY: the command buffer is recording on the renderer's queue.
-                    unsafe { imports.record_acquire(command_buffer, *index) };
+                    unsafe { imports.record_acquire(command_buffer, index) };
                 }
                 _ => {}
             }
         }
         for (eye, target) in targets.iter().enumerate() {
-            self.record_draw(eye, *target, sources[eye].is_some(), warps[eye]);
+            let shown = sources[eye].map(|(_, format)| format);
+            self.record_draw(eye, *target, shown, warps[eye]);
         }
         for source in sources {
-            if let (Some(Source::Dmabuf(index)), Some(imports)) = (source, &self.imports) {
+            if let (Some((Source::Dmabuf(index), _)), Some(imports)) = (source, &self.imports) {
                 // SAFETY: the command buffer is recording, after the acquire and the draws.
                 unsafe { imports.record_release(command_buffer, index) };
             }
@@ -436,85 +384,99 @@ impl Renderer {
     }
 
     /// Makes `picture` ready to sample for `eye` and points the eye's
-    /// descriptor set at it.
-    fn prepare(&mut self, eye: usize, picture: Picture<'_>) -> Result<Source, Error> {
+    /// descriptor set of the picture's format at it.
+    fn prepare(
+        &mut self,
+        eye: usize,
+        picture: Picture<'_>,
+    ) -> Result<(Source, PictureFormat), Error> {
         let frame = picture.frame;
-        match &frame.storage {
-            FrameStorage::Cpu(planes) => {
-                let copy = self.stage(eye, picture, planes)?;
-                if !self.texture_bound[eye] {
-                    let view = self.textures[eye]
-                        .as_ref()
-                        .expect("staging creates the texture")
-                        .view;
-                    self.write_descriptor(eye, view);
-                    self.texture_bound[eye] = true;
-                }
-                Ok(Source::Texture { copy })
-            }
-            FrameStorage::Dmabuf(dmabuf) => {
-                let imports = self.imports.as_mut().ok_or_else(|| {
-                    Error::Unsupported(
-                        "the headset GPU cannot sample decoded dmabufs; it lacks one of \
-                         VK_KHR_external_memory_fd, VK_EXT_external_memory_dma_buf, \
-                         VK_EXT_image_drm_format_modifier and VK_EXT_queue_family_foreign"
-                            .to_owned(),
-                    )
-                })?;
-                let index = imports.import(frame, dmabuf)?;
-                let view = imports.view(index);
-                self.write_descriptor(eye, view);
-                self.texture_bound[eye] = false;
-                Ok(Source::Dmabuf(index))
-            }
-            _ => Err(Error::Unsupported(
-                "the OpenXR renderer shows frames in system memory or dmabufs".to_owned(),
-            )),
+        if let FrameStorage::Dmabuf(dmabuf) = &frame.storage {
+            let imports = self.imports.as_mut().ok_or_else(|| {
+                Error::Unsupported(
+                    "the headset GPU cannot sample decoded dmabufs; it lacks one of \
+                     VK_KHR_external_memory_fd, VK_EXT_external_memory_dma_buf, \
+                     VK_EXT_image_drm_format_modifier and VK_EXT_queue_family_foreign"
+                        .to_owned(),
+                )
+            })?;
+            let (index, format) = imports.import(frame, dmabuf)?;
+            let view = imports.view(index);
+            self.write_descriptor(eye, format, view)?;
+            self.texture_bound[eye] = false;
+            return Ok((Source::Dmabuf(index), format));
         }
+        let planes = Planes::of(&frame.storage).ok_or_else(|| {
+            Error::Unsupported(
+                "the OpenXR renderer shows frames in system memory or dmabufs".to_owned(),
+            )
+        })?;
+        let copy = self.stage(eye, picture, &planes)?;
+        if !self.texture_bound[eye] {
+            let view = self.textures[eye]
+                .as_ref()
+                .expect("staging creates the texture")
+                .view;
+            self.write_descriptor(eye, planes.format, view)?;
+            self.texture_bound[eye] = true;
+        }
+        Ok((Source::Texture { copy }, planes.format))
     }
 
-    fn write_descriptor(&self, eye: usize, view: vk::ImageView) {
+    fn write_descriptor(
+        &self,
+        eye: usize,
+        format: PictureFormat,
+        view: vk::ImageView,
+    ) -> Result<(), Error> {
         let image_info = [vk::DescriptorImageInfo::default()
             .image_view(view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
         let write = vk::WriteDescriptorSet::default()
-            .dst_set(self.sets[eye])
+            .dst_set(self.pipeline(format)?.sets[eye])
             .dst_binding(0)
             .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
             .image_info(&image_info);
         // SAFETY: no submitted command buffer uses the set; each draw waits for the GPU.
         unsafe { self.device.update_descriptor_sets(&[write], &[]) };
+        Ok(())
     }
 
     /// Copies `planes` into the eye's staging buffer if they differ from the
     /// picture in the eye's texture, creating the texture at the picture's
-    /// size. Returns whether the copy into the texture must be recorded.
+    /// size and format. Returns whether the copy into the texture must be
+    /// recorded.
     fn stage(
         &mut self,
         eye: usize,
         picture: Picture<'_>,
-        planes: &Nv12Planes,
+        planes: &Planes<'_>,
     ) -> Result<bool, Error> {
         let frame = picture.frame;
         let extent = vk::Extent2D {
             width: frame.width,
             height: frame.height,
         };
-        let current = self.textures[eye]
-            .as_ref()
-            .map(|texture| (texture.frame_id, texture.extent, texture.staging.len()));
+        let format = planes.format;
+        let current = self.textures[eye].as_ref().map(|texture| {
+            (
+                texture.frame_id,
+                (texture.extent, texture.format),
+                texture.staging.len(),
+            )
+        });
         if !picture.is_new
-            && current.is_some_and(|(id, size, _)| id == frame.frame_id && size == extent)
+            && current.is_some_and(|(id, kind, _)| id == frame.frame_id && kind == (extent, format))
         {
             return Ok(false);
         }
         check_planes(planes, extent)?;
         let staging_len = staging_layout(planes).1;
-        if current.is_none_or(|(_, size, len)| size != extent || len < staging_len) {
+        if current.is_none_or(|(_, kind, len)| kind != (extent, format) || len < staging_len) {
             if let Some(old) = self.textures[eye].take() {
                 old.destroy(&self.device);
             }
-            self.textures[eye] = Some(Texture::new(self, extent, staging_len)?);
+            self.textures[eye] = Some(Texture::new(self, format, extent, staging_len)?);
             self.texture_bound[eye] = false;
         }
         let texture = self.textures[eye]
@@ -524,9 +486,16 @@ impl Renderer {
         Ok(true)
     }
 
-    /// Records the draw of `eye` into `target`: its picture through the
-    /// inverse of `warp` if `shown` is set, else a clear to black.
-    fn record_draw(&self, eye: usize, target: Target, shown: bool, warp: Option<Foveation>) {
+    /// Records the draw of `eye` into `target`: its picture, of format
+    /// `shown`, through the inverse of `warp`, or a clear to black without
+    /// one.
+    fn record_draw(
+        &self,
+        eye: usize,
+        target: Target,
+        shown: Option<PictureFormat>,
+        warp: Option<Foveation>,
+    ) {
         let device = &self.device;
         let command_buffer = self.command_buffer;
         let range = color_range();
@@ -569,18 +538,20 @@ impl Renderer {
             min_depth: 0.0,
             max_depth: 1.0,
         };
+        // `prepare` found the pipeline of every format shown.
+        let pipeline = shown.and_then(|format| self.pipelines[format.index()].as_ref());
         // SAFETY: the command buffer is recording on a graphics queue; the target, pipeline and
-        // descriptor set are valid, and the set's texture holds a picture when `shown` is set.
+        // descriptor set are valid, and the set points at a picture when one is shown.
         unsafe {
             device.cmd_pipeline_barrier2(
                 command_buffer,
                 &vk::DependencyInfo::default().image_memory_barriers(&[to_attachment]),
             );
             device.cmd_begin_rendering(command_buffer, &rendering);
-            if shown {
+            if let Some(pipeline) = pipeline {
                 device.cmd_push_constants(
                     command_buffer,
-                    self.pipeline_layout,
+                    pipeline.pipeline_layout,
                     vk::ShaderStageFlags::FRAGMENT,
                     0,
                     &push_constants(warp, self.show_band),
@@ -588,14 +559,14 @@ impl Renderer {
                 device.cmd_bind_pipeline(
                     command_buffer,
                     vk::PipelineBindPoint::GRAPHICS,
-                    self.pipeline,
+                    pipeline.pipeline,
                 );
                 device.cmd_bind_descriptor_sets(
                     command_buffer,
                     vk::PipelineBindPoint::GRAPHICS,
-                    self.pipeline_layout,
+                    pipeline.pipeline_layout,
                     0,
-                    &[self.sets[eye]],
+                    &[pipeline.sets[eye]],
                     &[],
                 );
                 device.cmd_set_viewport(command_buffer, 0, &[viewport]);
@@ -636,26 +607,221 @@ impl Drop for Renderer {
         for texture in self.textures.iter_mut().filter_map(Option::take) {
             texture.destroy(device);
         }
-        // The imported images use the conversion destroyed below.
+        // The imported images use the conversions destroyed below.
         self.imports = None;
+        for pipeline in self.pipelines.iter().flatten() {
+            pipeline.destroy(device);
+        }
         // SAFETY: every draw waits for its submission, so the GPU uses none of these objects.
         // Null handles are ignored.
         unsafe {
-            device.destroy_pipeline(self.pipeline, None);
-            device.destroy_pipeline_layout(self.pipeline_layout, None);
-            device.destroy_descriptor_pool(self.descriptor_pool, None);
-            device.destroy_descriptor_set_layout(self.set_layout, None);
-            device.destroy_sampler(self.sampler, None);
-            device.destroy_sampler_ycbcr_conversion(self.conversion, None);
             device.destroy_fence(self.fence, None);
             device.destroy_command_pool(self.command_pool, None);
         }
     }
 }
 
+impl PicturePipeline {
+    /// Creates the conversion, sampler, descriptor sets and pipeline that
+    /// draw `format` pictures into images of `target_format`.
+    fn new(gpu: &Gpu, format: PictureFormat, target_format: vk::Format) -> Result<Self, Error> {
+        let mut pipeline = Self {
+            conversion: Conversion {
+                conversion: vk::SamplerYcbcrConversion::null(),
+                features: vk::FormatFeatureFlags::empty(),
+            },
+            sampler: vk::Sampler::null(),
+            set_layout: vk::DescriptorSetLayout::null(),
+            descriptor_pool: vk::DescriptorPool::null(),
+            sets: [vk::DescriptorSet::null(); 2],
+            pipeline_layout: vk::PipelineLayout::null(),
+            pipeline: vk::Pipeline::null(),
+        };
+        if let Err(error) = pipeline.create(gpu, format, target_format) {
+            pipeline.destroy(&gpu.device);
+            return Err(error);
+        }
+        Ok(pipeline)
+    }
+
+    fn create(
+        &mut self,
+        gpu: &Gpu,
+        format: PictureFormat,
+        target_format: vk::Format,
+    ) -> Result<(), Error> {
+        let device = &gpu.device;
+        let sampling = picture_sampling(gpu, format)?;
+        let (chroma_offset, filter) = (sampling.chroma_offset, sampling.filter);
+        let conversion_info = vk::SamplerYcbcrConversionCreateInfo::default()
+            .format(format.vk_format())
+            .ycbcr_model(vk::SamplerYcbcrModelConversion::YCBCR_709)
+            .ycbcr_range(vk::SamplerYcbcrRange::ITU_FULL)
+            .x_chroma_offset(chroma_offset)
+            .y_chroma_offset(chroma_offset)
+            .chroma_filter(filter);
+        // SAFETY: `conversion_info` is valid and the device enables samplerYcbcrConversion.
+        self.conversion.conversion =
+            unsafe { device.create_sampler_ycbcr_conversion(&conversion_info, None) }
+                .call("vkCreateSamplerYcbcrConversion")?;
+        self.conversion.features = sampling.features;
+        let mut conversion =
+            vk::SamplerYcbcrConversionInfo::default().conversion(self.conversion.conversion);
+        let sampler_info = vk::SamplerCreateInfo::default()
+            .mag_filter(filter)
+            .min_filter(filter)
+            .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .push(&mut conversion);
+        // SAFETY: `sampler_info` and its chain are valid.
+        self.sampler =
+            unsafe { device.create_sampler(&sampler_info, None) }.call("vkCreateSampler")?;
+
+        // A sampler with a Y'CbCr conversion must be immutable in the layout.
+        let immutable_samplers = [self.sampler];
+        let bindings = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+            .immutable_samplers(&immutable_samplers)];
+        let layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+        // SAFETY: `layout_info` and what it points to are valid.
+        self.set_layout = unsafe { device.create_descriptor_set_layout(&layout_info, None) }
+            .call("vkCreateDescriptorSetLayout")?;
+
+        let pool_sizes = [vk::DescriptorPoolSize {
+            ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+            descriptor_count: 2 * combined_image_sampler_descriptor_count(gpu, format)?,
+        }];
+        let pool_info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(2)
+            .pool_sizes(&pool_sizes);
+        // SAFETY: `pool_info` is valid.
+        self.descriptor_pool = unsafe { device.create_descriptor_pool(&pool_info, None) }
+            .call("vkCreateDescriptorPool")?;
+        let set_layouts = [self.set_layout; 2];
+        let allocate_info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(self.descriptor_pool)
+            .set_layouts(&set_layouts);
+        // SAFETY: the pool has room for both sets.
+        let sets = unsafe { device.allocate_descriptor_sets(&allocate_info) }
+            .call("vkAllocateDescriptorSets")?;
+        self.sets = [sets[0], sets[1]];
+
+        let set_layouts = [self.set_layout];
+        let push_constant_ranges = [vk::PushConstantRange {
+            stage_flags: vk::ShaderStageFlags::FRAGMENT,
+            offset: 0,
+            size: PUSH_CONSTANTS_SIZE,
+        }];
+        let layout_info = vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(&set_layouts)
+            .push_constant_ranges(&push_constant_ranges);
+        // SAFETY: `layout_info` and what it points to are valid.
+        self.pipeline_layout = unsafe { device.create_pipeline_layout(&layout_info, None) }
+            .call("vkCreatePipelineLayout")?;
+        self.pipeline = create_pipeline(device, self.pipeline_layout, target_format)?;
+        Ok(())
+    }
+
+    fn destroy(&self, device: &ash::Device) {
+        // SAFETY: no submitted work uses the objects; null handles are ignored.
+        unsafe {
+            device.destroy_pipeline(self.pipeline, None);
+            device.destroy_pipeline_layout(self.pipeline_layout, None);
+            device.destroy_descriptor_pool(self.descriptor_pool, None);
+            device.destroy_descriptor_set_layout(self.set_layout, None);
+            device.destroy_sampler(self.sampler, None);
+            device.destroy_sampler_ycbcr_conversion(self.conversion.conversion, None);
+        }
+    }
+}
+
+fn create_pipeline(
+    device: &ash::Device,
+    layout: vk::PipelineLayout,
+    target_format: vk::Format,
+) -> Result<vk::Pipeline, Error> {
+    let vertex = shader_module(device, VERTEX_SHADER)?;
+    let fragment = match shader_module(device, FRAGMENT_SHADER) {
+        Ok(module) => module,
+        Err(error) => {
+            // SAFETY: no pipeline uses the module.
+            unsafe { device.destroy_shader_module(vertex, None) };
+            return Err(error);
+        }
+    };
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vertex)
+            .name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(fragment)
+            .name(c"main"),
+    ];
+    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+    let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let viewport = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let rasterization = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .line_width(1.0);
+    let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let attachments = [vk::PipelineColorBlendAttachmentState::default()
+        .color_write_mask(vk::ColorComponentFlags::RGBA)];
+    let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
+    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+    let formats = [target_format];
+    let mut rendering =
+        vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
+    let info = vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&vertex_input)
+        .input_assembly_state(&input_assembly)
+        .viewport_state(&viewport)
+        .rasterization_state(&rasterization)
+        .multisample_state(&multisample)
+        .color_blend_state(&blend)
+        .dynamic_state(&dynamic)
+        .layout(layout)
+        .push(&mut rendering);
+    // SAFETY: `info` and everything it points to are valid.
+    let pipelines = unsafe {
+        device.create_graphics_pipelines(
+            vk::PipelineCache::null(),
+            std::slice::from_ref(&info),
+            None,
+        )
+    };
+    // SAFETY: the modules are only needed while the pipeline is created.
+    unsafe {
+        device.destroy_shader_module(vertex, None);
+        device.destroy_shader_module(fragment, None);
+    }
+    Ok(pipelines
+        .map_err(|(_, result)| result)
+        .call("vkCreateGraphicsPipelines")?[0])
+}
+
 impl Texture {
-    fn new(renderer: &Renderer, extent: vk::Extent2D, staging_len: usize) -> Result<Self, Error> {
+    fn new(
+        renderer: &Renderer,
+        format: PictureFormat,
+        extent: vk::Extent2D,
+        staging_len: usize,
+    ) -> Result<Self, Error> {
         let device = &renderer.device;
+        let conversion = renderer.pipeline(format)?.conversion.conversion;
         let staging = HostBuffer::new(
             device,
             &renderer.memory_properties,
@@ -663,6 +829,7 @@ impl Texture {
             vk::BufferUsageFlags::TRANSFER_SRC,
         )?;
         let mut texture = Self {
+            format,
             frame_id: 0,
             extent,
             image: vk::Image::null(),
@@ -675,7 +842,7 @@ impl Texture {
         let created = (|| {
             let image_info = vk::ImageCreateInfo::default()
                 .image_type(vk::ImageType::TYPE_2D)
-                .format(PICTURE_FORMAT)
+                .format(format.vk_format())
                 .extent(extent.into())
                 .mip_levels(1)
                 .array_layers(1)
@@ -698,12 +865,11 @@ impl Texture {
             // SAFETY: the memory fits the image and is not bound.
             unsafe { device.bind_image_memory(texture.image, texture.image_memory, 0) }
                 .call("vkBindImageMemory")?;
-            let mut conversion =
-                vk::SamplerYcbcrConversionInfo::default().conversion(renderer.conversion);
+            let mut conversion = vk::SamplerYcbcrConversionInfo::default().conversion(conversion);
             let view_info = vk::ImageViewCreateInfo::default()
                 .image(texture.image)
                 .view_type(vk::ImageViewType::TYPE_2D)
-                .format(PICTURE_FORMAT)
+                .format(format.vk_format())
                 .subresource_range(color_range())
                 .push(&mut conversion);
             // SAFETY: `view_info` and its chain are valid.
@@ -721,17 +887,18 @@ impl Texture {
     }
 
     /// Copies `planes` of frame `frame_id` into the staging buffer.
-    fn stage(&mut self, frame_id: u64, planes: &Nv12Planes) {
+    fn stage(&mut self, frame_id: u64, planes: &Planes<'_>) {
         let (chroma_offset, len) = staging_layout(planes);
         assert!(len <= self.staging.len(), "the staging buffer is too small");
         // SAFETY: the GPU is idle, so nothing else reads or writes the buffer.
         let staging = unsafe { self.staging.bytes_mut() };
-        staging[..planes.y.len()].copy_from_slice(&planes.y);
-        staging[chroma_offset..len].copy_from_slice(&planes.uv);
+        staging[..planes.y.len()].copy_from_slice(planes.y);
+        staging[chroma_offset..len].copy_from_slice(planes.uv);
         self.frame_id = frame_id;
         self.chroma_offset = chroma_offset as u64;
+        let sample_bytes = planes.format.sample_bytes();
         self.row_lengths = [planes.y_stride, planes.uv_stride / 2]
-            .map(|texels| u32::try_from(texels).unwrap_or(u32::MAX));
+            .map(|bytes| u32::try_from(bytes / sample_bytes).unwrap_or(u32::MAX));
     }
 
     /// Records the copy of the staged picture into the image, which ends in
@@ -866,23 +1033,24 @@ struct Sampling {
     features: vk::FormatFeatureFlags,
 }
 
-/// The chroma sample position and filter the GPU supports for the picture
-/// format, in optimal tiling and, where it imports dmabufs, in the linear
-/// layout the `v4l2` decoder outputs. The encoder averages each 2x2 block,
-/// so its chroma sits at the midpoint; cosited samples shift chroma by a
-/// quarter pixel.
-fn picture_sampling(gpu: &Gpu) -> Result<Sampling, Error> {
+/// The chroma sample position and filter the GPU supports for `format`, in
+/// optimal tiling and, where it imports dmabufs, in the linear layout the
+/// `v4l2` decoder outputs. The encoder averages each 2x2 block, so its
+/// chroma sits at the midpoint; cosited samples shift chroma by a quarter
+/// pixel.
+fn picture_sampling(gpu: &Gpu, format: PictureFormat) -> Result<Sampling, Error> {
     // SAFETY: `physical_device` belongs to `instance`.
     let optimal = unsafe {
         gpu.instance
-            .get_physical_device_format_properties(gpu.physical_device, PICTURE_FORMAT)
+            .get_physical_device_format_properties(gpu.physical_device, format.vk_format())
     }
     .optimal_tiling_features;
     let required = vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::TRANSFER_DST;
     let linear = gpu
         .imports_dmabufs
-        .then(|| linear_modifier_features(gpu))
+        .then(|| linear_modifier_features(gpu, format))
         .flatten();
+    let name = format.name();
     let features = optimal & linear.unwrap_or(optimal);
     let chroma_offset = if features.contains(vk::FormatFeatureFlags::MIDPOINT_CHROMA_SAMPLES) {
         vk::ChromaLocation::MIDPOINT
@@ -890,13 +1058,13 @@ fn picture_sampling(gpu: &Gpu) -> Result<Sampling, Error> {
         vk::ChromaLocation::COSITED_EVEN
     } else {
         return Err(Error::Unsupported(format!(
-            "the headset GPU cannot sample NV12 images through a Y'CbCr conversion (format \
+            "the headset GPU cannot sample {name} images through a Y'CbCr conversion (format \
              features {optimal:?}, linear {linear:?})"
         )));
     };
     if !optimal.contains(required) {
         return Err(Error::Unsupported(format!(
-            "the headset GPU cannot copy into and sample NV12 images (format features \
+            "the headset GPU cannot copy into and sample {name} images (format features \
              {optimal:?})"
         )));
     }
@@ -923,34 +1091,39 @@ fn picture_sampling(gpu: &Gpu) -> Result<Sampling, Error> {
     })
 }
 
-/// The picture format's features with `DRM_FORMAT_MOD_LINEAR`, if the GPU
-/// lists that modifier for it.
-fn linear_modifier_features(gpu: &Gpu) -> Option<vk::FormatFeatureFlags> {
-    import::modifier_properties(&gpu.instance, gpu.physical_device)
+/// The features of `format` with `DRM_FORMAT_MOD_LINEAR`, if the GPU lists
+/// that modifier for it.
+fn linear_modifier_features(gpu: &Gpu, format: PictureFormat) -> Option<vk::FormatFeatureFlags> {
+    import::modifier_properties(&gpu.instance, gpu.physical_device, format)
         .into_iter()
         .find(|properties| properties.drm_format_modifier == DRM_FORMAT_MOD_LINEAR)
         .map(|properties| properties.drm_format_modifier_tiling_features)
 }
 
 /// How many descriptors the implementation uses for one combined image
-/// sampler of the picture format; descriptor pools must count them all.
-fn combined_image_sampler_descriptor_count(gpu: &Gpu) -> Result<u32, Error> {
-    let optimal = image_sampler_descriptor_count(gpu, None)?;
+/// sampler of `format`; descriptor pools must count them all.
+fn combined_image_sampler_descriptor_count(gpu: &Gpu, format: PictureFormat) -> Result<u32, Error> {
+    let optimal = image_sampler_descriptor_count(gpu, format, None)?;
     if !gpu.imports_dmabufs {
         return Ok(optimal);
     }
     // The linear layout may be missing, which the first import reports.
-    let linear = image_sampler_descriptor_count(gpu, Some(DRM_FORMAT_MOD_LINEAR)).unwrap_or(1);
+    let linear =
+        image_sampler_descriptor_count(gpu, format, Some(DRM_FORMAT_MOD_LINEAR)).unwrap_or(1);
     Ok(optimal.max(linear))
 }
 
-/// The descriptor count for optimal tiling, or for `modifier`.
-fn image_sampler_descriptor_count(gpu: &Gpu, modifier: Option<u64>) -> Result<u32, Error> {
+/// The descriptor count of `format` for optimal tiling, or for `modifier`.
+fn image_sampler_descriptor_count(
+    gpu: &Gpu,
+    format: PictureFormat,
+    modifier: Option<u64>,
+) -> Result<u32, Error> {
     let mut modifier_info = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
         .drm_format_modifier(modifier.unwrap_or_default())
         .sharing_mode(vk::SharingMode::EXCLUSIVE);
     let mut format_info = vk::PhysicalDeviceImageFormatInfo2::default()
-        .format(PICTURE_FORMAT)
+        .format(format.vk_format())
         .ty(vk::ImageType::TYPE_2D)
         .tiling(vk::ImageTiling::OPTIMAL)
         .usage(vk::ImageUsageFlags::SAMPLED);
@@ -975,15 +1148,17 @@ fn image_sampler_descriptor_count(gpu: &Gpu, modifier: Option<u64>) -> Result<u3
 
 /// Checks that `planes` hold a whole picture of `extent` that the copy can
 /// read.
-fn check_planes(planes: &Nv12Planes, extent: vk::Extent2D) -> Result<(), Error> {
+fn check_planes(planes: &Planes<'_>, extent: vk::Extent2D) -> Result<(), Error> {
     let (width, height) = (extent.width as usize, extent.height as usize);
+    let sample_bytes = planes.format.sample_bytes();
     let fits = width.is_multiple_of(2)
         && height.is_multiple_of(2)
         && width > 0
         && height > 0
-        && planes.y_stride >= width
-        && planes.uv_stride >= width
-        && planes.uv_stride.is_multiple_of(2)
+        && planes.y_stride >= width * sample_bytes
+        && planes.y_stride.is_multiple_of(sample_bytes)
+        && planes.uv_stride >= width * sample_bytes
+        && planes.uv_stride.is_multiple_of(2 * sample_bytes)
         && planes.y.len() >= planes.y_stride * height
         && planes.uv.len() >= planes.uv_stride * height / 2;
     if fits {
@@ -1002,7 +1177,7 @@ fn check_planes(planes: &Nv12Planes, extent: vk::Extent2D) -> Result<(), Error> 
 
 /// The offset of the chroma plane and the total length of `planes` in a
 /// staging buffer.
-fn staging_layout(planes: &Nv12Planes) -> (usize, usize) {
+fn staging_layout(planes: &Planes<'_>) -> (usize, usize) {
     let chroma_offset = planes.y.len().next_multiple_of(PLANE_ALIGNMENT);
     (chroma_offset, chroma_offset + planes.uv.len())
 }
@@ -1032,7 +1207,9 @@ pub(crate) mod tests {
     use std::process::Command;
     use std::time::Instant;
 
-    use kestrel_decode::{DRM_FORMAT_NV12, Dmabuf, DmabufPlane};
+    use kestrel_decode::{
+        DRM_FORMAT_NV12, DRM_FORMAT_P010, Dmabuf, DmabufPlane, Nv12Planes, P010Planes,
+    };
 
     use super::*;
 
@@ -1081,9 +1258,11 @@ pub(crate) mod tests {
 
     #[test]
     fn planes_must_cover_the_picture() {
-        let planes = Nv12Planes {
-            y: vec![0; 64 * 32],
-            uv: vec![0; 64 * 16],
+        let (y, uv) = (vec![0; 64 * 32], vec![0; 64 * 16]);
+        let planes = Planes {
+            format: PictureFormat::Nv12,
+            y: &y,
+            uv: &uv,
             y_stride: 64,
             uv_stride: 64,
         };
@@ -1094,6 +1273,19 @@ pub(crate) mod tests {
         assert!(check_planes(&planes, extent(64, 34)).is_err());
         assert!(check_planes(&planes, extent(66, 32)).is_err());
         assert_eq!(staging_layout(&planes), (64 * 32, 64 * 32 + 64 * 16));
+
+        // The same bytes hold half as many P010 samples per row.
+        let p010 = Planes {
+            format: PictureFormat::P010,
+            ..planes
+        };
+        assert!(check_planes(&p010, extent(32, 32)).is_ok());
+        assert!(check_planes(&p010, extent(34, 32)).is_err());
+        let odd_stride = Planes {
+            y_stride: 63,
+            ..p010
+        };
+        assert!(check_planes(&odd_stride, extent(30, 32)).is_err());
     }
 
     /// Four flat quadrants of BT.709 full range `Y'CbCr`: the eye picture.
@@ -1104,11 +1296,38 @@ pub(crate) mod tests {
         [41, 240, 110],
     ];
 
-    /// R'G'B' of a full range BT.709 `Y'CbCr` triple (ITU-T H.273).
-    fn bt709_rgb([y, cb, cr]: [u8; 3]) -> [f32; 3] {
-        let y = f32::from(y) / 255.0;
-        let pb = (f32::from(cb) - 128.0) / 255.0;
-        let pr = (f32::from(cr) - 128.0) / 255.0;
+    /// The quadrants' codes in `format`: [`QUADRANTS`] at 8 bits, and the
+    /// same colours at 10.
+    fn quadrant_codes(format: PictureFormat) -> [[u16; 3]; 4] {
+        QUADRANTS.map(|[y, cb, cr]| match format {
+            PictureFormat::Nv12 => [y, cb, cr].map(u16::from),
+            PictureFormat::P010 => {
+                let scale = |code: u8, offset: f32| {
+                    let value = (f32::from(code) - offset) * 1023.0 / 255.0;
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "the codes lie in 0..=1023"
+                    )]
+                    let code = (value + offset * 4.0).round() as u16;
+                    code
+                };
+                [scale(y, 0.0), scale(cb, 128.0), scale(cr, 128.0)]
+            }
+        })
+    }
+
+    /// R'G'B' of a full range BT.709 `Y'CbCr` triple of `format`'s codes
+    /// (ITU-T H.273).
+    fn bt709_rgb([y, cb, cr]: [u16; 3], format: PictureFormat) -> [f32; 3] {
+        let max = match format {
+            PictureFormat::Nv12 => 255.0,
+            PictureFormat::P010 => 1023.0,
+        };
+        let offset = f32::midpoint(max, 1.0);
+        let y = f32::from(y) / max;
+        let pb = (f32::from(cb) - offset) / max;
+        let pr = (f32::from(cr) - offset) / max;
         let r = y + 1.5748 * pr;
         let b = y + 1.8556 * pb;
         let g = (y - 0.2126 * r - 0.0722 * b) / 0.7152;
@@ -1116,27 +1335,56 @@ pub(crate) mod tests {
     }
 
     fn quadrant_frame(width: u32, height: u32) -> DecodedFrame {
+        quadrant_frame_in(PictureFormat::Nv12, width, height)
+    }
+
+    /// The quadrant picture in system memory as NV12 or P010.
+    fn quadrant_frame_in(format: PictureFormat, width: u32, height: u32) -> DecodedFrame {
         let (w, h) = (width as usize, height as usize);
+        let codes = quadrant_codes(format);
         let quadrant =
-            |x: usize, y: usize| QUADRANTS[usize::from(x >= w / 2) + 2 * usize::from(y >= h / 2)];
-        let mut planes = Nv12Planes {
-            y: vec![0; w * h],
-            uv: vec![0; w * h / 2],
-            y_stride: w,
-            uv_stride: w,
-        };
+            |x: usize, y: usize| codes[usize::from(x >= w / 2) + 2 * usize::from(y >= h / 2)];
+        let mut y_plane = Vec::with_capacity(w * h);
         for y in 0..h {
-            for x in 0..w {
-                planes.y[y * w + x] = quadrant(x, y)[0];
-            }
+            y_plane.extend((0..w).map(|x| quadrant(x, y)[0]));
         }
+        let mut uv_plane = Vec::with_capacity(w * h / 2);
         for y in 0..h / 2 {
             for x in 0..w / 2 {
                 let [_, cb, cr] = quadrant(2 * x, 2 * y);
-                planes.uv[y * w + 2 * x] = cb;
-                planes.uv[y * w + 2 * x + 1] = cr;
+                uv_plane.extend([cb, cr]);
             }
         }
+        let storage = match format {
+            PictureFormat::Nv12 => {
+                let bytes = |plane: Vec<u16>| {
+                    plane
+                        .into_iter()
+                        .map(|code| u8::try_from(code).expect("8-bit codes"))
+                        .collect()
+                };
+                FrameStorage::Cpu(Nv12Planes {
+                    y: bytes(y_plane),
+                    uv: bytes(uv_plane),
+                    y_stride: w,
+                    uv_stride: w,
+                })
+            }
+            PictureFormat::P010 => {
+                let bytes = |plane: Vec<u16>| {
+                    plane
+                        .into_iter()
+                        .flat_map(|code| (code << 6).to_le_bytes())
+                        .collect()
+                };
+                FrameStorage::CpuP010(P010Planes {
+                    y: bytes(y_plane),
+                    uv: bytes(uv_plane),
+                    y_stride: 2 * w,
+                    uv_stride: 2 * w,
+                })
+            }
+        };
         DecodedFrame {
             frame_id: 1,
             timestamp_us: 0,
@@ -1144,7 +1392,7 @@ pub(crate) mod tests {
             height,
             decode_start: Instant::now(),
             decode_end: Instant::now(),
-            storage: FrameStorage::Cpu(planes),
+            storage,
         }
     }
 
@@ -1221,6 +1469,12 @@ pub(crate) mod tests {
     /// Checks that `image`, drawn into a target of `format`, shows the four
     /// quadrants of [`quadrant_frame`].
     fn assert_quadrants(image: &EyeImage, format: vk::Format) {
+        assert_quadrants_of(image, format, PictureFormat::Nv12);
+    }
+
+    /// Checks that `image`, drawn into a target of `format` from a picture
+    /// of `picture_format`, shows the four quadrants.
+    fn assert_quadrants_of(image: &EyeImage, format: vk::Format, picture_format: PictureFormat) {
         assert_eq!((image.width, image.height), (64, 48));
         let pixel = |x: u32, y: u32| {
             let at = 3 * (y * image.width + x) as usize;
@@ -1240,7 +1494,7 @@ pub(crate) mod tests {
             .into_iter()
             .enumerate()
         {
-            let expected = bt709_rgb(QUADRANTS[index]);
+            let expected = bt709_rgb(quadrant_codes(picture_format)[index], picture_format);
             for (got, expected) in pixel(x, y).iter().zip(expected) {
                 assert!(
                     (f32::from(*got) - expected).abs() <= tolerance,
@@ -1278,6 +1532,42 @@ pub(crate) mod tests {
                 .expect("read back");
             assert_quadrants(&left, format);
             assert!(right.rgb.iter().all(|&value| value == 0), "{format:?}");
+            for target in test_targets {
+                target.destroy(&gpu.device);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU with Vulkan 1.3"]
+    fn draws_p010_pictures_as_bt709_colour() {
+        let gpu = Gpu::standalone().expect("a Vulkan 1.3 GPU");
+        for format in TARGET_FORMATS {
+            let mut renderer = Renderer::new(&gpu, format).expect("renderer");
+            assert!(renderer.samples(PictureFormat::P010, PictureMemory::System));
+            let test_targets = [0, 1].map(|_| TestTarget::new(&renderer, format, TEST_EXTENT));
+            let frames = [PictureFormat::Nv12, PictureFormat::P010]
+                .map(|picture_format| quadrant_frame_in(picture_format, 128, 96));
+            // An eye whose stream turns 10-bit draws through the other pipeline.
+            for (frame, picture_format) in frames
+                .iter()
+                .zip([PictureFormat::Nv12, PictureFormat::P010])
+            {
+                let picture = Picture {
+                    frame,
+                    is_new: true,
+                    foveation: None,
+                };
+                let [left, _] = renderer
+                    .draw(
+                        [Some(picture), None],
+                        test_targets.each_ref().map(TestTarget::target),
+                        true,
+                    )
+                    .expect("draw")
+                    .expect("read back");
+                assert_quadrants_of(&left, format, picture_format);
+            }
             for target in test_targets {
                 target.destroy(&gpu.device);
             }
@@ -1504,26 +1794,47 @@ pub(crate) mod tests {
         }
     }
 
-    /// The quadrant picture laid out as the Iris decoder writes it: rows
-    /// padded to `stride` and chroma after `coded_height` luma rows.
-    fn padded_nv12(width: u32, height: u32, stride: u32, coded_height: u32) -> Vec<u8> {
-        let FrameStorage::Cpu(planes) = quadrant_frame(width, height).storage else {
-            unreachable!("quadrant frames are in system memory");
-        };
-        let (width, height, stride) = (width as usize, height as usize, stride as usize);
+    /// The quadrant picture in `format` laid out as the Iris decoder writes
+    /// it: rows padded to `stride` bytes and chroma after `coded_height` luma
+    /// rows.
+    fn padded_picture(
+        format: PictureFormat,
+        width: u32,
+        height: u32,
+        stride: u32,
+        coded_height: u32,
+    ) -> Vec<u8> {
+        let frame = quadrant_frame_in(format, width, height);
+        let planes = Planes::of(&frame.storage).expect("quadrant frames are in system memory");
+        let row = width as usize * format.sample_bytes();
+        let (height, stride) = (height as usize, stride as usize);
         let chroma_offset = stride * coded_height as usize;
         let mut bytes = vec![0; chroma_offset + stride * coded_height as usize / 2];
-        for row in 0..height {
-            bytes[row * stride..][..width].copy_from_slice(&planes.y[row * width..][..width]);
+        for line in 0..height {
+            bytes[line * stride..][..row].copy_from_slice(&planes.y[line * row..][..row]);
         }
-        for row in 0..height / 2 {
-            bytes[chroma_offset + row * stride..][..width]
-                .copy_from_slice(&planes.uv[row * width..][..width]);
+        for line in 0..height / 2 {
+            bytes[chroma_offset + line * stride..][..row]
+                .copy_from_slice(&planes.uv[line * row..][..row]);
         }
         bytes
     }
 
+    fn padded_nv12(width: u32, height: u32, stride: u32, coded_height: u32) -> Vec<u8> {
+        padded_picture(PictureFormat::Nv12, width, height, stride, coded_height)
+    }
+
     fn dmabuf_frame(frame_id: u64, fd: OwnedFd, stride: u32, coded_height: u32) -> DecodedFrame {
+        dmabuf_frame_in(DRM_FORMAT_NV12, frame_id, fd, stride, coded_height)
+    }
+
+    fn dmabuf_frame_in(
+        fourcc: u32,
+        frame_id: u64,
+        fd: OwnedFd,
+        stride: u32,
+        coded_height: u32,
+    ) -> DecodedFrame {
         DecodedFrame {
             frame_id,
             timestamp_us: 0,
@@ -1533,7 +1844,7 @@ pub(crate) mod tests {
             decode_end: Instant::now(),
             storage: FrameStorage::Dmabuf(Dmabuf::new(
                 fd,
-                DRM_FORMAT_NV12,
+                fourcc,
                 DRM_FORMAT_MOD_LINEAR,
                 vec![
                     DmabufPlane { offset: 0, stride },
@@ -1598,6 +1909,42 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "needs a GPU with Vulkan 1.3 that imports P010 dmabufs"]
+    fn samples_p010_dmabufs_in_place() {
+        let gpu = Gpu::standalone().expect("a Vulkan 1.3 GPU");
+        assert!(gpu.imports_dmabufs, "the GPU cannot import dmabufs");
+        let format = vk::Format::R8G8B8A8_SRGB;
+        let mut renderer = Renderer::new(&gpu, format).expect("renderer");
+        assert!(renderer.samples(PictureFormat::P010, PictureMemory::Dmabuf));
+        let test_targets = [0, 1].map(|_| TestTarget::new(&renderer, format, TEST_EXTENT));
+        let (stride, coded_height) = (512, 128);
+        let bytes = padded_picture(PictureFormat::P010, 128, 96, stride, coded_height);
+        let exported = ExportedBuffer::new(&gpu, &renderer, bytes.len());
+        exported.write(&gpu.device, &bytes);
+        let frame = dmabuf_frame_in(DRM_FORMAT_P010, 1, exported.fd(), stride, coded_height);
+        let picture = Picture {
+            frame: &frame,
+            is_new: true,
+            foveation: None,
+        };
+        let [_, right] = renderer
+            .draw(
+                [None, Some(picture)],
+                test_targets.each_ref().map(TestTarget::target),
+                true,
+            )
+            .expect("draw")
+            .expect("read back");
+        assert_quadrants_of(&right, format, PictureFormat::P010);
+
+        drop(renderer);
+        exported.destroy(&gpu.device);
+        for target in test_targets {
+            target.destroy(&gpu.device);
+        }
+    }
+
     /// 60 frames of H.265 Main at 2160x2160 with an IDR every 30, the clip
     /// `kestrel-probe --decode` checks the decoder with.
     #[cfg(target_os = "linux")]
@@ -1619,10 +1966,15 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// Copies the visible rows of an NV12 dmabuf into system memory, read
-    /// through a CPU mapping bracketed by `DMA_BUF_IOCTL_SYNC`.
+    /// 60 frames of H.265 Main 10 at 2160x2160 from `kestrel-encode`, with an
+    /// IDR first and access unit delimiters added (docs/frame.md).
     #[cfg(target_os = "linux")]
-    fn read_nv12(frame: &DecodedFrame) -> Nv12Planes {
+    const MAIN_10_CLIP: &[u8] = include_bytes!("../../assets/main10-test.h265");
+
+    /// Copies the visible rows of an NV12 or P010 dmabuf into system memory,
+    /// read through a CPU mapping bracketed by `DMA_BUF_IOCTL_SYNC`.
+    #[cfg(target_os = "linux")]
+    fn read_planes(frame: &DecodedFrame) -> FrameStorage {
         use std::num::NonZeroUsize;
         use std::os::fd::{AsFd as _, AsRawFd as _};
 
@@ -1664,7 +2016,8 @@ pub(crate) mod tests {
         // SAFETY: the mapping is readable for `length` bytes until it is unmapped below.
         let bytes =
             unsafe { std::slice::from_raw_parts(address.as_ptr().cast::<u8>(), length.get()) };
-        let width = frame.width as usize;
+        let format = PictureFormat::of_drm_fourcc(dmabuf.fourcc).expect("an NV12 or P010 dmabuf");
+        let width = frame.width as usize * format.sample_bytes();
         let rows = |plane: &DmabufPlane, count: usize| {
             (0..count)
                 .flat_map(|row| {
@@ -1673,16 +2026,27 @@ pub(crate) mod tests {
                 })
                 .collect::<Vec<u8>>()
         };
-        let planes = Nv12Planes {
-            y: rows(&dmabuf.planes[0], frame.height as usize),
-            uv: rows(&dmabuf.planes[1], frame.height as usize / 2),
-            y_stride: width,
-            uv_stride: width,
-        };
+        let (y, uv) = (
+            rows(&dmabuf.planes[0], frame.height as usize),
+            rows(&dmabuf.planes[1], frame.height as usize / 2),
+        );
         sync(SYNC_READ | SYNC_END);
         // SAFETY: nothing borrows the mapping any more.
         unsafe { munmap(address, length.get()) }.expect("munmap");
-        planes
+        match format {
+            PictureFormat::Nv12 => FrameStorage::Cpu(Nv12Planes {
+                y,
+                uv,
+                y_stride: width,
+                uv_stride: width,
+            }),
+            PictureFormat::P010 => FrameStorage::CpuP010(P010Planes {
+                y,
+                uv,
+                y_stride: width,
+                uv_stride: width,
+            }),
+        }
     }
 
     /// Decodes the probe's clip with the V4L2 decoder and draws each picture
@@ -1695,6 +2059,24 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "needs a V4L2 H.265 decoder and a GPU that imports its dmabufs, as on the Steam Frame"]
     fn samples_v4l2_pictures_like_uploaded_copies() {
+        compare_v4l2_pictures_with_uploads(CLIP, DRM_FORMAT_NV12);
+    }
+
+    /// [`samples_v4l2_pictures_like_uploaded_copies`] with a Main 10 clip,
+    /// whose pictures must come out of the decoder as P010.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs a V4L2 H.265 Main 10 decoder and a GPU that imports P010 dmabufs"]
+    fn samples_v4l2_main_10_pictures_like_uploaded_copies() {
+        use kestrel_decode::v4l2::{V4l2Decoder, V4l2Options};
+
+        let main_10 = V4l2Decoder::decodes_main_10(&V4l2Options::default());
+        eprintln!("the V4L2 decoder reports Main 10 to P010: {main_10:?}");
+        compare_v4l2_pictures_with_uploads(MAIN_10_CLIP, DRM_FORMAT_P010);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn compare_v4l2_pictures_with_uploads(clip: &[u8], fourcc: u32) {
         use kestrel_decode::v4l2::{V4l2Decoder, V4l2Options};
         use kestrel_decode::{AccessUnit, Codec, Decoder as _};
 
@@ -1713,7 +2095,8 @@ pub(crate) mod tests {
         let mut frames = Vec::new();
         let mut held = std::collections::VecDeque::new();
         let mut compared = 0;
-        for (frame_id, data) in (0..).zip(access_units(CLIP)) {
+        let mut decode_times = Vec::new();
+        for (frame_id, data) in (0..).zip(access_units(clip)) {
             let unit = AccessUnit {
                 frame_id,
                 timestamp_us: 0,
@@ -1721,8 +2104,17 @@ pub(crate) mod tests {
             };
             decoder.decode(&unit, &mut frames).expect("decode");
             for frame in frames.drain(..) {
+                let FrameStorage::Dmabuf(dmabuf) = &frame.storage else {
+                    panic!("the V4L2 decoder returns dmabufs");
+                };
+                assert_eq!(
+                    dmabuf.fourcc.to_le_bytes(),
+                    fourcc.to_le_bytes(),
+                    "the decoder's output format"
+                );
+                decode_times.push(frame.decode_time());
                 let copy = DecodedFrame {
-                    storage: FrameStorage::Cpu(read_nv12(&frame)),
+                    storage: read_planes(&frame),
                     ..frame
                 };
                 let [sampled, uploaded] = renderer
@@ -1761,7 +2153,14 @@ pub(crate) mod tests {
             }
         }
         let imports = renderer.imports.as_ref().map_or(0, Imports::len);
-        eprintln!("compared {compared} pictures; {imports} dmabufs imported");
+        decode_times.sort();
+        eprintln!(
+            "compared {compared} pictures; {imports} dmabufs imported; decode time median {:?}, \
+             p95 {:?}, max {:?}",
+            decode_times[decode_times.len() / 2],
+            decode_times[decode_times.len() * 95 / 100],
+            decode_times[decode_times.len() - 1]
+        );
         assert_eq!(compared, 60);
         // At least the nine frames held or being drawn at a time are in different buffers, and
         // each buffer is imported once.

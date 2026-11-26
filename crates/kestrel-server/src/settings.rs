@@ -20,9 +20,10 @@ pub const ADVERTISE: &str = "advertise";
 pub const MICROPHONE: &str = "microphone";
 pub const BITRATE: &str = "bitrate";
 pub const FOVEATION: &str = "foveation";
+pub const TEN_BIT: &str = "ten-bit";
 
 /// Every setting, in the order `kestrel config get` lists them.
-pub const KEYS: [&str; 8] = [
+pub const KEYS: [&str; 9] = [
     LISTEN,
     UDP_PORT,
     ADVERTISED_UDP_PORT,
@@ -31,6 +32,7 @@ pub const KEYS: [&str; 8] = [
     MICROPHONE,
     BITRATE,
     FOVEATION,
+    TEN_BIT,
 ];
 
 /// Longest server name, in bytes.
@@ -63,6 +65,8 @@ pub struct Settings {
     bitrate: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     foveation: Option<Foveation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ten_bit: Option<bool>,
 }
 
 /// The foveation setting's values: off, or a strength the session and the
@@ -145,6 +149,13 @@ impl Settings {
         self.foveation.unwrap_or(Foveation::Off)
     }
 
+    /// Whether a session streams 10-bit to a headset that leaves the bit
+    /// depth to the PC, where both sides support it. On unless set
+    /// (results/ten-bit.md).
+    pub fn ten_bit(&self) -> bool {
+        self.ten_bit.unwrap_or(true)
+    }
+
     /// Every setting with its current value as text.
     pub fn values(&self) -> HashMap<String, String> {
         KEYS.iter()
@@ -166,6 +177,7 @@ impl Settings {
                 .bitrate
                 .map_or_else(|| AUTO.to_owned(), |mbps| mbps.to_string()),
             FOVEATION => self.foveation().name().to_owned(),
+            TEN_BIT => on_off(self.ten_bit()).into(),
             _ => return None,
         })
     }
@@ -206,6 +218,13 @@ impl Settings {
                     "on" => true,
                     "off" => false,
                     _ => return Err(format!("The {MICROPHONE} setting takes on or off.")),
+                });
+            }
+            TEN_BIT => {
+                self.ten_bit = Some(match value {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(format!("The {TEN_BIT} setting takes on or off.")),
                 });
             }
             BITRATE => {
@@ -254,6 +273,7 @@ impl Settings {
             MICROPHONE => self.microphone = None,
             BITRATE => self.bitrate = None,
             FOVEATION => self.foveation = None,
+            TEN_BIT => self.ten_bit = None,
             _ => return Err(unknown(key)),
         }
         Ok(())
@@ -392,6 +412,18 @@ mod tests {
         settings.reset(LISTEN).unwrap();
         assert_eq!(settings.listen().port(), 9770);
         assert!(settings.reset("volume").is_err());
+    }
+
+    #[test]
+    fn ten_bit_is_on_unless_turned_off() {
+        let mut settings = Settings::default();
+        assert!(settings.ten_bit());
+        assert_eq!(settings.values()[TEN_BIT], "on");
+        settings.set(TEN_BIT, "off").unwrap();
+        assert!(!settings.ten_bit());
+        assert!(settings.set(TEN_BIT, "10").is_err());
+        settings.reset(TEN_BIT).unwrap();
+        assert!(settings.ten_bit());
     }
 
     #[test]

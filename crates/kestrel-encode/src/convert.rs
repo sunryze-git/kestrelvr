@@ -1,18 +1,23 @@
-//! Compute pass that converts an RGB eye image into the NV12 planes of the encoder's input
-//! picture, resampling it through the foveation warp when the picture is smaller.
+//! Compute pass that converts an RGB eye image into the NV12 or P010 planes of the encoder's
+//! input picture, resampling it through the foveation warp when the picture is smaller.
 
 use std::io::Cursor;
 
 use ash::vk;
 use kestrel_foveation::{Foveation, ShaderWarp};
 
+use crate::caps::BitDepth;
 use crate::error::{Error, VkResultExt as _};
 
 /// SPIR-V for `shaders/rgb_to_nv12.comp`, checked in so the crate builds without a shader
 /// compiler. Regenerate from the repository root with
 /// `glslangValidator --target-env vulkan1.3 -o crates/kestrel-encode/src/shaders/rgb_to_nv12.spv crates/kestrel-encode/src/shaders/rgb_to_nv12.comp`;
 /// the `spirv_matches_source` test fails until it is.
-const SHADER: &[u8] = include_bytes!("shaders/rgb_to_nv12.spv");
+const NV12_SHADER: &[u8] = include_bytes!("shaders/rgb_to_nv12.spv");
+
+/// SPIR-V for `shaders/rgb_to_nv12.comp` with `TEN_BIT` defined. Regenerate with
+/// `glslangValidator --target-env vulkan1.3 -DTEN_BIT -o crates/kestrel-encode/src/shaders/rgb_to_p010.spv crates/kestrel-encode/src/shaders/rgb_to_nv12.comp`.
+const P010_SHADER: &[u8] = include_bytes!("shaders/rgb_to_p010.spv");
 
 /// Workgroup size in each dimension, `local_size_x` and `local_size_y` in the shader.
 const WORKGROUP_SIZE: u32 = 8;
@@ -38,7 +43,7 @@ pub(crate) struct Source {
     pub foveation: Option<Foveation>,
 }
 
-/// The pipeline and its descriptor set, bound to one NV12 picture.
+/// The pipeline and its descriptor set, bound to one NV12 or P010 picture.
 pub(crate) struct Converter {
     sampler: vk::Sampler,
     set_layout: vk::DescriptorSetLayout,
@@ -49,11 +54,13 @@ pub(crate) struct Converter {
 }
 
 impl Converter {
-    /// Creates the pipeline and binds the luma and chroma plane views of the output picture.
+    /// Creates the pipeline that writes `depth`'s planes and binds the luma and chroma plane
+    /// views of the output picture.
     pub(crate) fn new(
         device: &ash::Device,
         luma: vk::ImageView,
         chroma: vk::ImageView,
+        depth: BitDepth,
     ) -> Result<Self, Error> {
         let mut converter = Self {
             sampler: vk::Sampler::null(),
@@ -63,7 +70,7 @@ impl Converter {
             pipeline_layout: vk::PipelineLayout::null(),
             pipeline: vk::Pipeline::null(),
         };
-        if let Err(error) = converter.create(device, luma, chroma) {
+        if let Err(error) = converter.create(device, luma, chroma, depth) {
             // SAFETY: nothing has used the partly created objects.
             unsafe { converter.destroy(device) };
             return Err(error);
@@ -76,6 +83,7 @@ impl Converter {
         device: &ash::Device,
         luma: vk::ImageView,
         chroma: vk::ImageView,
+        depth: BitDepth,
     ) -> Result<(), Error> {
         let sampler_info = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::LINEAR)
@@ -148,7 +156,11 @@ impl Converter {
             unsafe { device.create_pipeline_layout(&pipeline_layout_info, None) }
                 .call("vkCreatePipelineLayout")?;
 
-        let code = ash::util::read_spv(&mut Cursor::new(SHADER))
+        let shader = match depth {
+            BitDepth::Eight => NV12_SHADER,
+            BitDepth::Ten => P010_SHADER,
+        };
+        let code = ash::util::read_spv(&mut Cursor::new(shader))
             .expect("the checked-in SPIR-V is a whole number of words");
         let module_info = vk::ShaderModuleCreateInfo::default().code(&code);
         // SAFETY: `code` is SPIR-V compiled for Vulkan 1.3.
@@ -320,17 +332,22 @@ impl PushConstants {
 mod tests {
     use std::{io::ErrorKind, process::Command};
 
-    use super::SHADER;
+    use super::{NV12_SHADER, P010_SHADER};
 
     #[test]
     fn spirv_matches_source() {
+        check_spirv("rgb_to_nv12", &[], NV12_SHADER);
+        check_spirv("rgb_to_p010", &["-DTEN_BIT"], P010_SHADER);
+    }
+
+    fn check_spirv(name: &str, defines: &[&str], checked_in: &[u8]) {
         let source = concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders/rgb_to_nv12.comp");
-        let output = std::env::temp_dir().join(format!(
-            "kestrel-encode-rgb_to_nv12-{}.spv",
-            std::process::id()
-        ));
+        let output =
+            std::env::temp_dir().join(format!("kestrel-encode-{name}-{}.spv", std::process::id()));
         let status = match Command::new("glslangValidator")
-            .args(["--target-env", "vulkan1.3", "-o"])
+            .args(["--target-env", "vulkan1.3"])
+            .args(defines)
+            .arg("-o")
             .arg(&output)
             .arg(source)
             .status()
@@ -350,8 +367,8 @@ mod tests {
         let compiled = std::fs::read(&output).expect("glslangValidator wrote its output");
         std::fs::remove_file(&output).expect("the output file can be removed");
         assert!(
-            compiled == SHADER,
-            "src/shaders/rgb_to_nv12.spv is stale; regenerate it with the command in src/convert.rs"
+            compiled == checked_in,
+            "src/shaders/{name}.spv is stale; regenerate it with the command in src/convert.rs"
         );
     }
 }

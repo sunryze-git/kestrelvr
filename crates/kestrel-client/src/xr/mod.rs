@@ -14,6 +14,7 @@ mod input;
 mod memory;
 #[cfg(feature = "lobby")]
 pub mod panel;
+mod picture;
 mod renderer;
 mod sink;
 
@@ -22,6 +23,7 @@ use openxr as xr;
 
 pub use headset::{Headset, HeadsetOptions};
 pub use input::XrPoses;
+pub use picture::PictureMemory;
 pub use sink::{EyeImage, FrameCounts, XrSink};
 
 /// Why the OpenXR session could not start or continue.

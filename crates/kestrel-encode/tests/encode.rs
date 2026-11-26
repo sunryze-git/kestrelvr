@@ -21,11 +21,11 @@ mod support;
 
 use ash::vk;
 use kestrel_encode::{
-    Config, Device, EncodedFrame, Encoder, Error, FrameType, InputImage, Limits, Queue, QueueLock,
-    RateControl, RateControlMode, RawDevice,
+    BitDepth, Config, Device, EncodedFrame, Encoder, Error, FrameType, InputImage, Limits, Queue,
+    QueueLock, RateControl, RateControlMode, RawDevice,
 };
 use kestrel_foveation::{Axis, Foveation};
-use support::{Upload, to_u8, yuv420};
+use support::{Upload, raw_pix_fmt, to_bytes, yuv420_codes};
 
 const FRAME_RATE: u32 = 90;
 /// A per-eye bitrate for streaming. The test content needs far less, so the encoder runs
@@ -79,6 +79,25 @@ fn encodes_steam_frame_eye_at_the_session_defaults() {
 
 #[test]
 #[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
+fn encodes_steam_frame_eye_in_main_10() {
+    run(Case {
+        width: 2160,
+        height: 2160,
+        format: vk::Format::R8G8B8A8_UNORM,
+        frames: 3 * FRAME_RATE as usize,
+        bit_depth: BitDepth::Ten,
+        ..Case::STREAMING
+    });
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
+fn keeps_the_foveated_band_in_main_10() {
+    foveated_band(BitDepth::Ten);
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
 fn encodes_srgb_bgra_input() {
     run(Case {
         width: 1832,
@@ -92,6 +111,10 @@ fn encodes_srgb_bgra_input() {
 #[test]
 #[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
 fn keeps_the_foveated_band_at_full_resolution() {
+    foveated_band(BitDepth::Eight);
+}
+
+fn foveated_band(bit_depth: BitDepth) {
     // A 2160-pixel eye at 0.65 of its size, with the band 216 pixels to each side of the
     // center: source pixels 864 to 1295 land on picture pixels 486 to 917.
     let case = Case {
@@ -99,6 +122,7 @@ fn keeps_the_foveated_band_at_full_resolution() {
         height: 2160,
         format: vk::Format::R8G8B8A8_UNORM,
         frames: FRAME_RATE as usize,
+        bit_depth,
         ..Case::STREAMING
     };
     let picture = 1404;
@@ -116,6 +140,7 @@ fn keeps_the_foveated_band_at_full_resolution() {
             bitrate: case.bitrate.into(),
             rate_control: case.rate_control,
             quality_level: case.quality_level,
+            bit_depth: case.bit_depth,
         },
     )
     .expect("the encoder supports this configuration");
@@ -206,6 +231,7 @@ fn recovers_from_an_older_frame() {
             bitrate: case.bitrate.into(),
             rate_control: case.rate_control,
             quality_level: case.quality_level,
+            bit_depth: case.bit_depth,
         },
     )
     .expect("the encoder supports this configuration");
@@ -301,6 +327,7 @@ fn follows_a_bitrate_change_without_a_keyframe() {
             frame_rate: FRAME_RATE,
             max_frame_rate: FRAME_RATE,
             bitrate: high.into(),
+            bit_depth: BitDepth::Eight,
             rate_control: RateControl::default(),
             quality_level: 0,
         },
@@ -397,6 +424,7 @@ fn keeps_the_quality_level_and_vbr_through_a_bitrate_change() {
                 frame_rate: FRAME_RATE,
                 max_frame_rate: FRAME_RATE,
                 bitrate: high.into(),
+                bit_depth: BitDepth::Eight,
                 rate_control,
                 quality_level,
             },
@@ -499,6 +527,7 @@ fn follows_a_frame_rate_change_without_a_keyframe() {
             frame_rate: FRAME_RATE,
             max_frame_rate: faster,
             bitrate: bitrate.into(),
+            bit_depth: BitDepth::Eight,
             rate_control: RateControl::default(),
             quality_level: 0,
         },
@@ -616,6 +645,7 @@ fn rejects_what_the_device_cannot_use() {
         frame_rate: FRAME_RATE,
         max_frame_rate: FRAME_RATE,
         bitrate: STREAMING_BITRATE.into(),
+        bit_depth: BitDepth::Eight,
         rate_control: RateControl::default(),
         quality_level: 0,
     };
@@ -646,6 +676,8 @@ fn the_limits_say_which_sizes_an_encoder_takes() {
     // SAFETY: the instance and physical device are the live device's.
     let limits = unsafe { Limits::probe(&entry, device.instance(), device.physical_device()) }
         .expect("the device encodes H.265");
+    // RADV on the RX 9070 XT encodes Main 10.
+    assert!(limits.ten_bit());
     let bitrate = u64::from(STREAMING_BITRATE);
     let largest = |rate| {
         limits
@@ -662,6 +694,7 @@ fn the_limits_say_which_sizes_an_encoder_takes() {
                 frame_rate,
                 max_frame_rate: frame_rate,
                 bitrate,
+                bit_depth: BitDepth::Eight,
                 rate_control: RateControl::default(),
                 quality_level: 0,
             },
@@ -696,6 +729,7 @@ fn the_limits_say_which_sizes_an_encoder_takes() {
                     buffer_frames: 2,
                 },
                 quality_level: 1,
+                bit_depth: BitDepth::Eight,
             },
         )
         .expect("the session's defaults encode");
@@ -767,6 +801,7 @@ struct Case {
     min_frame_psnr_db: f64,
     rate_control: RateControl,
     quality_level: u32,
+    bit_depth: BitDepth,
 }
 
 impl Case {
@@ -784,6 +819,7 @@ impl Case {
             buffer_frames: 1,
         },
         quality_level: 0,
+        bit_depth: BitDepth::Eight,
     };
 
     fn size(self) -> (usize, usize) {
@@ -822,6 +858,7 @@ fn encode_stream(
             bitrate: case.bitrate.into(),
             rate_control: case.rate_control,
             quality_level: case.quality_level,
+            bit_depth: case.bit_depth,
         },
     )
     .expect("the encoder supports this configuration");
@@ -849,10 +886,11 @@ fn run_on(device: &Arc<Device>, case: Case) {
     check_frames(&frames, idr_frame);
 
     let path = std::env::temp_dir().join(format!(
-        "kestrel-encode-{}x{}-{:?}-{}.h265",
+        "kestrel-encode-{}x{}-{:?}-{:?}-{}.h265",
         case.width,
         case.height,
         case.format,
+        case.bit_depth,
         std::process::id()
     ));
     let stream: Vec<u8> = frames
@@ -952,7 +990,11 @@ fn check_decode(path: &Path, case: Case, frames: usize) {
             .to_owned()
     };
     assert_eq!(field("codec_name"), "hevc");
-    assert_eq!(field("profile"), "Main");
+    let profile = match case.bit_depth {
+        BitDepth::Eight => "Main",
+        BitDepth::Ten => "Main 10",
+    };
+    assert_eq!(field("profile"), profile);
     assert_eq!(field("width"), case.width.to_string());
     assert_eq!(field("height"), case.height.to_string());
     assert_eq!(field("color_range"), "pc");
@@ -997,7 +1039,14 @@ fn psnr(
     let mut child = Command::new("ffmpeg")
         .args(["-v", "info", "-nostats", "-framerate", &rate, "-i"])
         .arg(path)
-        .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", &size])
+        .args([
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            raw_pix_fmt(case.bit_depth),
+            "-s",
+            &size,
+        ])
         .args(["-framerate", &rate, "-i", "pipe:0"])
         .args(["-lavfi", &filter, "-f", "null", "-"])
         .stdin(Stdio::piped())
@@ -1088,13 +1137,14 @@ fn report(case: Case, frames: &[EncodedFrame], psnr: &Psnr) {
         .map(|frame| frame.data.len())
         .collect();
     println!(
-        "{}x{} {:?}, {} frames at {FRAME_RATE} Hz, target {} bit/s\n  \
+        "{}x{} {:?} {:?}, {} frames at {FRAME_RATE} Hz, target {} bit/s\n  \
          encode call:  {}\n  gpu convert:  {}\n  gpu encode:   {}\n  \
          achieved {:.0} bit/s; IDR sizes {idr_sizes:?} B; largest P {} B \
          (budget {:.0} B per frame)\n  {}",
         case.width,
         case.height,
         case.format,
+        case.bit_depth,
         case.frames,
         case.bitrate,
         stats(|frame| Some(frame.timing.total)),
@@ -1113,8 +1163,8 @@ struct Canvas {
     width: usize,
     /// Pixels in the channel order of the input format.
     pixels: Vec<u8>,
-    /// The whole canvas as planar YUV 4:2:0.
-    yuv: Vec<u8>,
+    /// The whole canvas as planar YUV 4:2:0 codes at the case's bit depth.
+    yuv: Vec<u16>,
     case: Case,
 }
 
@@ -1130,7 +1180,7 @@ impl Canvas {
             }
         }
 
-        let yuv = yuv420(&rgba, width, height);
+        let yuv = yuv420_codes(&rgba, width, height, case.bit_depth);
         if matches!(
             case.format,
             vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
@@ -1162,7 +1212,7 @@ impl Canvas {
         upload.copy();
     }
 
-    /// The frame as planar YUV 4:2:0, BT.709 full range.
+    /// The frame as raw planar YUV 4:2:0, BT.709 full range, at the case's bit depth.
     fn reference_yuv(&self, index: usize) -> Vec<u8> {
         let (x0, y0) = Self::origin(index);
         let (width, height) = self.case.size();
@@ -1178,7 +1228,7 @@ impl Canvas {
                 yuv.extend_from_slice(&self.yuv[start..start + width / 2]);
             }
         }
-        yuv
+        to_bytes(&yuv, self.case.bit_depth)
     }
 }
 
@@ -1233,4 +1283,13 @@ fn pattern(x: u32, y: u32) -> [u8; 4] {
     let green = 0.5 + 0.3 * (fy / 157.0 + fx / 401.0).cos();
     let blue = if checker { 0.8 } else { 0.25 } + 0.1 * rings;
     [to_u8(red), to_u8(green), to_u8(blue), 255]
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the value is clamped to 0..=255 first"
+)]
+fn to_u8(value: f64) -> u8 {
+    (value.clamp(0.0, 1.0) * 255.0).round() as u8
 }

@@ -107,7 +107,8 @@ impl SettingsPage {
             .description(
                 "The bitrate each eye streams at, or the most in adaptive mode: 10 to 200 Mbit/s, \
                  or auto for 60 Mbit/s at 90 Hz and 80 at 120 Hz. A headset can choose a lower \
-                 bitrate or its own foveated encoding. Changes apply to the next session.",
+                 bitrate, its own foveated encoding or its own color depth. Changes apply to the \
+                 next session.",
             )
             .build();
         let privacy = adw::PreferencesGroup::builder()
@@ -143,7 +144,15 @@ impl SettingsPage {
             &FOVEATION,
         );
         stream.add(&foveation.row);
-        let switches = PRIVACY
+        let ten_bit = SwitchSetting::new(
+            context,
+            "ten-bit",
+            "10-bit Color",
+            "Streams 10 bits per color where this PC's GPU and the headset support it, which \
+             lowers banding in the video's gradients",
+        );
+        stream.add(&ten_bit.row);
+        let mut switches: BTreeMap<_, _> = PRIVACY
             .iter()
             .map(|(key, title, subtitle)| {
                 let switch = SwitchSetting::new(context, key, title, subtitle);
@@ -151,6 +160,7 @@ impl SettingsPage {
                 ((*key).to_owned(), switch)
             })
             .collect();
+        switches.insert("ten-bit".to_owned(), ten_bit);
         let settings = Rc::new(Self {
             context: context.clone(),
             page,

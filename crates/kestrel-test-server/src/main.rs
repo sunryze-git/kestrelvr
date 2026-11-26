@@ -39,6 +39,10 @@ struct Args {
     /// left for the shortest time, then right until stopped.
     #[arg(long)]
     vibrate: bool,
+    /// Offer H.265 10-bit and stream it to a client that decodes it, unless
+    /// the client asks for 8-bit.
+    #[arg(long)]
+    ten_bit: bool,
     /// Accept a pairing request and read its code from standard input.
     #[arg(long)]
     pair: bool,
@@ -69,6 +73,7 @@ fn main() -> anyhow::Result<()> {
     config.advertised_udp_port = args.advertise_udp_port;
     config.corrupt_frame = args.corrupt_frame;
     config.vibrate = args.vibrate;
+    config.ten_bit = args.ten_bit;
     let mut server = TestServer::bind(config).context("cannot start the test server")?;
     if args.pair {
         let requests = server.accept_pairing();

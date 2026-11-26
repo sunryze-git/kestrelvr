@@ -1,8 +1,8 @@
-//! NV12 to RGB on the CPU, scaled to the window as it converts, so the cost
-//! follows the window size rather than the stream size. A foveated picture
-//! is sampled back through the inverse of its warp.
+//! NV12 or P010 to RGB on the CPU, scaled to the window as it converts, so
+//! the cost follows the window size rather than the stream size. A foveated
+//! picture is sampled back through the inverse of its warp.
 
-use kestrel_decode::Nv12Planes;
+use kestrel_decode::{FrameStorage, Nv12Planes, P010Planes};
 use kestrel_proto::frame::{Axis, Foveation};
 use rayon::prelude::*;
 
@@ -12,6 +12,61 @@ const CR_TO_R: i32 = 103_206;
 const CB_TO_G: i32 = 12_275;
 const CR_TO_G: i32 = 30_677;
 const CB_TO_B: i32 = 121_608;
+
+/// A decoded picture's planes in system memory.
+#[derive(Debug, Clone, Copy)]
+pub enum CpuPlanes<'a> {
+    Nv12(&'a Nv12Planes),
+    P010(&'a P010Planes),
+}
+
+impl<'a> CpuPlanes<'a> {
+    /// The planes of `storage`, if it is in system memory.
+    #[must_use]
+    pub fn of(storage: &'a FrameStorage) -> Option<Self> {
+        match storage {
+            FrameStorage::Cpu(planes) => Some(Self::Nv12(planes)),
+            FrameStorage::CpuP010(planes) => Some(Self::P010(planes)),
+            _ => None,
+        }
+    }
+
+    /// The largest code: 255 or 1023.
+    fn max(self) -> i64 {
+        match self {
+            Self::Nv12(_) => 255,
+            Self::P010(_) => 1023,
+        }
+    }
+
+    /// The code of luma sample `x` in row `y`.
+    fn luma(self, x: usize, y: usize) -> u32 {
+        match self {
+            Self::Nv12(planes) => u32::from(planes.y[y * planes.y_stride + x]),
+            Self::P010(planes) => p010_sample(&planes.y, y * planes.y_stride + 2 * x),
+        }
+    }
+
+    /// The Cb and Cr codes of the chroma sample at luma column `x`, which is
+    /// even, in chroma row `y`.
+    fn chroma(self, x: usize, y: usize) -> (u32, u32) {
+        match self {
+            Self::Nv12(planes) => {
+                let at = y * planes.uv_stride + x;
+                (u32::from(planes.uv[at]), u32::from(planes.uv[at + 1]))
+            }
+            Self::P010(planes) => {
+                let at = y * planes.uv_stride + 2 * x;
+                (p010_sample(&planes.uv, at), p010_sample(&planes.uv, at + 2))
+            }
+        }
+    }
+}
+
+/// The 10-bit code in the top bits of the little-endian sample at `at`.
+fn p010_sample(plane: &[u8], at: usize) -> u32 {
+    u32::from(u16::from_le_bytes([plane[at], plane[at + 1]]) >> 6)
+}
 
 /// A source picture and the size it is shown at.
 #[derive(Debug, Clone, Copy)]
@@ -50,7 +105,7 @@ impl Scale {
 /// `scale.target.0` pixels. Each output pixel averages a 2x2 luma block
 /// around its source position, which keeps thin lines from vanishing when
 /// a 1832-pixel eye is shown a few hundred pixels wide.
-pub fn nv12_to_rgb(planes: &Nv12Planes, scale: Scale, out: &mut [u32]) {
+pub fn to_rgb(planes: CpuPlanes<'_>, scale: Scale, out: &mut [u32]) {
     let (width, height) = scale.target;
     let (source_width, source_height) = scale.source;
     if width == 0 || height == 0 || source_width < 2 || source_height < 2 {
@@ -96,29 +151,27 @@ fn source_pixels(target: usize, source: usize, warp: Option<&Axis>) -> Vec<usize
         .collect()
 }
 
-fn convert_row(planes: &Nv12Planes, columns: &[usize], source_y: usize, row: &mut [u32]) {
-    let luma = &planes.y[source_y * planes.y_stride..];
-    let luma_below = &planes.y[(source_y + 1) * planes.y_stride..];
-    let chroma = &planes.uv[source_y / 2 * planes.uv_stride..];
+fn convert_row(planes: CpuPlanes<'_>, columns: &[usize], source_y: usize, row: &mut [u32]) {
+    let max = planes.max();
+    // A code in 16.16 fixed point on the 8-bit scale.
+    let fixed = |code: i64| ((code * 255) << 16) / max;
     for (&x, pixel) in columns.iter().zip(row.iter_mut()) {
-        let y = (u32::from(luma[x])
-            + u32::from(luma[x + 1])
-            + u32::from(luma_below[x])
-            + u32::from(luma_below[x + 1])
-            + 2)
-            / 4;
-        let chroma_x = x & !1;
-        let cb = i32::from(chroma[chroma_x]) - 128;
-        let cr = i32::from(chroma[chroma_x + 1]) - 128;
-        let y = i32::try_from(y).unwrap_or(255) << 16;
-        let red = channel(y + CR_TO_R * cr);
-        let green = channel(y - CB_TO_G * cb - CR_TO_G * cr);
-        let blue = channel(y + CB_TO_B * cb);
+        let luma_sum = planes.luma(x, source_y)
+            + planes.luma(x + 1, source_y)
+            + planes.luma(x, source_y + 1)
+            + planes.luma(x + 1, source_y + 1);
+        let (cb, cr) = planes.chroma(x & !1, source_y / 2);
+        let y = fixed(i64::from(luma_sum)) / 4;
+        let cb = fixed(i64::from(cb) - (max + 1) / 2);
+        let cr = fixed(i64::from(cr) - (max + 1) / 2);
+        let red = channel(y + ((i64::from(CR_TO_R) * cr) >> 16));
+        let green = channel(y - ((i64::from(CB_TO_G) * cb + i64::from(CR_TO_G) * cr) >> 16));
+        let blue = channel(y + ((i64::from(CB_TO_B) * cb) >> 16));
         *pixel = red << 16 | green << 8 | blue;
     }
 }
 
-fn channel(fixed: i32) -> u32 {
+fn channel(fixed: i64) -> u32 {
     u32::try_from((fixed + (1 << 15)) >> 16)
         .unwrap_or(0)
         .min(255)
@@ -137,10 +190,36 @@ mod tests {
         }
     }
 
+    /// `planes` as P010 of the same colours: each code scaled to 10 bits,
+    /// around 512 for chroma, and moved into the top bits.
+    fn as_p010(planes: &Nv12Planes) -> P010Planes {
+        let samples = |plane: &[u8], offset: f64| {
+            plane
+                .iter()
+                .flat_map(|&code| {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "the codes lie in 0..=1023"
+                    )]
+                    let code =
+                        ((f64::from(code) - offset) * 1023.0 / 255.0 + offset * 4.0).round() as u16;
+                    (code << 6).to_le_bytes()
+                })
+                .collect()
+        };
+        P010Planes {
+            y: samples(&planes.y, 0.0),
+            uv: samples(&planes.uv, 128.0),
+            y_stride: 2 * planes.y_stride,
+            uv_stride: 2 * planes.uv_stride,
+        }
+    }
+
     fn convert(planes: &Nv12Planes, source: (usize, usize), target: (usize, usize)) -> Vec<u32> {
         let mut out = vec![0; target.0 * target.1];
-        nv12_to_rgb(
-            planes,
+        to_rgb(
+            CpuPlanes::Nv12(planes),
             Scale {
                 source,
                 target,
@@ -173,6 +252,55 @@ mod tests {
     }
 
     #[test]
+    fn converts_p010_like_the_same_colours_in_nv12() {
+        for (y, cb, cr) in [
+            (128, 128, 128),
+            (255, 128, 128),
+            (54, 99, 255),
+            (20, 200, 60),
+        ] {
+            let nv12 = uniform(4, 4, y, cb, cr);
+            let p010 = as_p010(&nv12);
+            let mut out = vec![0; 4];
+            to_rgb(
+                CpuPlanes::P010(&p010),
+                Scale {
+                    source: (4, 4),
+                    target: (2, 2),
+                    foveation: None,
+                },
+                &mut out,
+            );
+            let expected = convert(&nv12, (4, 4), (2, 2));
+            for (got, expected) in out.iter().zip(&expected) {
+                for shift in [0, 8, 16] {
+                    let (got, expected) = (got >> shift & 0xff, expected >> shift & 0xff);
+                    assert!(
+                        got.abs_diff(expected) <= 1,
+                        "{got} {expected} for {y} {cb} {cr}"
+                    );
+                }
+            }
+        }
+        // A 10-bit step between two 8-bit codes shows between them.
+        let mut grey = as_p010(&uniform(4, 4, 128, 128, 128));
+        for sample in grey.y.as_chunks_mut::<2>().0 {
+            *sample = (514_u16 << 6).to_le_bytes();
+        }
+        let mut out = vec![0; 1];
+        to_rgb(
+            CpuPlanes::P010(&grey),
+            Scale {
+                source: (4, 4),
+                target: (1, 1),
+                foveation: None,
+            },
+            &mut out,
+        );
+        assert_eq!(out[0], 0x0080_8080);
+    }
+
+    #[test]
     fn undoes_the_foveation_warp() {
         // The halves meet in the middle of the picture, which the warp took
         // from left of the middle of the eye.
@@ -193,8 +321,8 @@ mod tests {
         let eye = Scale::eye_size((width, height), Some(&foveation));
         assert_eq!(eye, (256, 8));
         let mut out = vec![0; eye.0 * eye.1];
-        nv12_to_rgb(
-            &planes,
+        to_rgb(
+            CpuPlanes::Nv12(&planes),
             Scale {
                 source: (width, height),
                 target: eye,

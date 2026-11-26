@@ -7,6 +7,7 @@ use crate::{DRM_FORMAT_NV12, DRM_FORMAT_P010};
 const IDR: [u8; 7] = [0, 0, 0, 1, 19 << 1, 1, 0xaa];
 const TRAIL: [u8; 7] = [0, 0, 0, 1, 1 << 1, 1, 0xaa];
 const Q08C: u32 = u32::from_le_bytes(*b"Q08C");
+const Q10C: u32 = u32::from_le_bytes(*b"Q10C");
 const NOTHING: [u64; 0] = [];
 
 fn machine(device: FakeDevice) -> Machine<FakeDevice> {
@@ -396,6 +397,41 @@ fn p010_is_used_when_the_driver_picks_it() {
     let dmabuf = dmabuf(&output[0]);
     assert_eq!(dmabuf.fourcc, DRM_FORMAT_P010);
     assert_eq!(dmabuf.planes[1].offset, 3840 * 1920);
+}
+
+#[test]
+fn p010_is_used_when_the_driver_refuses_nv12() {
+    let mut machine = machine(FakeDevice {
+        format: CaptureFormat {
+            fourcc: Q10C,
+            bytes_per_line: 3840,
+            ..nv12(1832, 1920)
+        },
+        offered: vec![PIX_FMT_NV12, Q10C, PIX_FMT_P010],
+        refused: vec![PIX_FMT_NV12],
+        capture_length: 3840 * 1920 * 3 / 2,
+        ..FakeDevice::default()
+    });
+    let mut output = Vec::new();
+    machine.decode(&unit(1, &IDR), &mut output).unwrap();
+    assert_eq!(dmabuf(&output[0]).fourcc, DRM_FORMAT_P010);
+}
+
+#[test]
+fn main_10_needs_the_profile_and_p010_output() {
+    let check = |lists_main_10, offered: &[u32]| {
+        let mut device = FakeDevice {
+            lists_main_10,
+            offered: offered.to_vec(),
+            ..FakeDevice::default()
+        };
+        let supported = decodes_main_10(&mut device, &V4l2Options::default()).unwrap();
+        assert_eq!(device.output_format, Some(PIX_FMT_HEVC));
+        supported
+    };
+    assert!(check(true, &[PIX_FMT_NV12, Q10C, PIX_FMT_P010]));
+    assert!(!check(false, &[PIX_FMT_NV12, PIX_FMT_P010]));
+    assert!(!check(true, &[PIX_FMT_NV12, Q10C]));
 }
 
 #[test]

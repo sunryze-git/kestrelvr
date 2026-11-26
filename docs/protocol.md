@@ -149,6 +149,7 @@ Before `AuthResponse`, only `Hello`, `Welcome`, `Close`, the pairing messages, `
 | 9 | audio | `u32`, audio set | no |
 | 10 | display refresh rate the headset shows now, millihertz | `u32` | no |
 | 11 | foveation share the client asks for (section 4.9) | `thousandths` | no |
+| 12 | codec the client asks for, from the table below | `u8` | no |
 
 `Welcome`:
 
@@ -166,6 +167,8 @@ A client on an OpenXR runtime sends the runtime's `XrSystemProperties` `systemNa
 Field 10 is from version 1.5. The client sets it to the rate of the display period its runtime predicted for its latest frame (`XrFrameState` `predictedDisplayPeriod`), or before its first frame to the rate its runtime reports (`xrGetDisplayRefreshRateFB`). It leaves the field out if it knows neither. Field 7 lists the rates the client can switch its display to.
 
 Field 11 is from version 1.6. The client leaves it out to let the server choose. A server of version 1.6 or later encodes the session at the share field 11 names, held to its own least share, or at a share of its own without it.
+
+Field 12 has no protocol version of its own. The client leaves it out to let the server choose, and sets it to ask for a codec of the shared codec set, such as H.265 8-bit or 10-bit. A server whose own codec set holds a 10-bit codec streams the asked codec when both sides support it. Older servers skip the field as an unknown tag and have no 10-bit codec, so a client learns from `Welcome`'s codec set whether the server reads it, and from `Settings` field 1 which codec it streams.
 
 Fields 2 to 4 and 6 of `Welcome` hold the bitwise AND of both sides' sets; an absent audio field is an empty set. Unknown bits are kept, so a newer peer's bits pass through an older one unchanged.
 

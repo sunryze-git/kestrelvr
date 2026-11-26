@@ -12,6 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use kestrel_netsim::{Impairment, TcpProxy, UdpProxy};
+use kestrel_proto::control::Codec;
 use kestrel_test_server::{Config, Report, TestServer};
 use kestrel_transport::{ClientKeys, Eye, ServerKeys};
 use serde_json::Value;
@@ -58,6 +59,18 @@ impl Run {
 /// Streams `FRAMES` frames per eye with `loss` in each direction and
 /// returns what both sides saw.
 fn run(seed: u64, loss: f64, corrupt_frame: Option<u32>) -> Run {
+    run_with(seed, loss, corrupt_frame, TenBit::default())
+}
+
+/// Whether the server offers 10-bit, and the client's saved codec choice.
+#[derive(Clone, Copy, Default)]
+struct TenBit {
+    server: bool,
+    /// The `codec` of the client's `stream-settings.json`.
+    client_choice: Option<&'static str>,
+}
+
+fn run_with(seed: u64, loss: f64, corrupt_frame: Option<u32>, ten_bit: TenBit) -> Run {
     let udp = UdpProxy::new(seed).expect("UDP relay binds");
     let impairment = Impairment {
         loss,
@@ -77,6 +90,7 @@ fn run(seed: u64, loss: f64, corrupt_frame: Option<u32>) -> Run {
         .add_headset(client_keys.public_key(), None)
         .expect("headset stored");
     let server_public_key = server_keys.public_key();
+    save_codec_choice(dirs[1].path(), ten_bit.client_choice);
 
     let (addresses, server_addresses) = mpsc::channel();
     let advertised = udp.client_side().port();
@@ -84,6 +98,7 @@ fn run(seed: u64, loss: f64, corrupt_frame: Option<u32>) -> Run {
         let mut config = Config::new(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0), server_keys);
         config.advertised_udp_port = Some(advertised);
         config.corrupt_frame = corrupt_frame;
+        config.ten_bit = ten_bit.server;
         let mut server = TestServer::bind(config).expect("a GPU with H.265 encode");
         addresses
             .send((server.local_addr(), server.udp_addr()))
@@ -162,6 +177,17 @@ fn run(seed: u64, loss: f64, corrupt_frame: Option<u32>) -> Run {
     }
 }
 
+/// Saves `codec` as the client's choice in its config directory `dir`.
+fn save_codec_choice(dir: &std::path::Path, codec: Option<&str>) {
+    if let Some(codec) = codec {
+        std::fs::write(
+            dir.join("stream-settings.json"),
+            format!("{{\"codec\": \"{codec}\"}}"),
+        )
+        .expect("the client's settings file is written");
+    }
+}
+
 /// Frames of `eye` among the first `FRAMES` that were decoded.
 fn decoded(run: &Run, eye: &str) -> usize {
     run.eye(eye)
@@ -218,6 +244,33 @@ fn decodes_and_presents_every_frame_without_loss() {
     }
     assert_eq!(run.report.idr_requests, []);
     assert!(run.report.head_poses > 0);
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video H.265 encode"]
+fn streams_ten_bit_where_both_sides_have_it_and_the_client_does_not_ask_for_eight() {
+    let cases = [
+        (false, None, Codec::H265),
+        (true, None, Codec::H265TenBit),
+        (true, Some("h265-10bit"), Codec::H265TenBit),
+        (true, Some("h265"), Codec::H265),
+    ];
+    for (seed, (server, client_choice, codec)) in (10..).zip(cases) {
+        let run = run_with(
+            seed,
+            0.0,
+            None,
+            TenBit {
+                server,
+                client_choice,
+            },
+        );
+        assert!(run.output.status.success(), "{}", run.stdout());
+        assert_eq!(run.report.codec, codec, "{server} {client_choice:?}");
+        for eye in ["left", "right"] {
+            assert_eq!(decoded(&run, eye), FRAMES as usize, "{eye}");
+        }
+    }
 }
 
 #[test]

@@ -16,7 +16,7 @@ pub mod v4l2;
 pub use annexb::contains_keyframe;
 pub use frame::{
     DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_NV12, DRM_FORMAT_P010, DecodedFrame, Dmabuf, DmabufPlane,
-    FrameStorage, HardwareBuffer, Nv12Planes,
+    FrameStorage, HardwareBuffer, Nv12Planes, P010Planes,
 };
 
 /// Video codecs the decoders accept.

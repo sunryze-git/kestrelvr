@@ -14,10 +14,11 @@
 use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, IntoRawFd as _, OwnedFd};
 
 use ash::vk::{self, TaggedStructure as _};
-use kestrel_decode::{DRM_FORMAT_NV12, DecodedFrame, Dmabuf};
+use kestrel_decode::{DRM_FORMAT_MOD_LINEAR, DecodedFrame, Dmabuf};
 
 use super::gpu::Gpu;
-use super::renderer::{PICTURE_FORMAT, color_range};
+use super::picture::PictureFormat;
+use super::renderer::color_range;
 use super::{Call as _, Error};
 
 /// Draws after which an image no frame has used is destroyed. The decoders
@@ -34,9 +35,10 @@ pub(crate) struct Imports {
     physical_device: vk::PhysicalDevice,
     queue_family: u32,
     external_memory_fd: ash::khr::external_memory_fd::Device,
-    conversion: vk::SamplerYcbcrConversion,
-    /// Format features the conversion needs of every sampled image.
-    required_features: vk::FormatFeatureFlags,
+    /// By [`PictureFormat::index`]: the conversion pictures of the format are
+    /// sampled through and the format features it needs of every sampled
+    /// image, or `None` where the renderer cannot sample the format.
+    conversions: [Option<Conversion>; 2],
     images: Vec<Imported>,
     draws: u64,
 }
@@ -60,9 +62,18 @@ struct BufferId {
     inode: u64,
 }
 
+/// A `Y'CbCr` conversion and the format features it needs of every image
+/// sampled through it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Conversion {
+    pub conversion: vk::SamplerYcbcrConversion,
+    pub features: vk::FormatFeatureFlags,
+}
+
 /// Everything about a picture's layout that the image is created with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Layout {
+    format: PictureFormat,
     width: u32,
     height: u32,
     modifier: u64,
@@ -72,13 +83,9 @@ struct Layout {
 
 impl Imports {
     /// Prepares to import dmabufs on `gpu`, whose device must have the
-    /// dmabuf extensions enabled, sampled with `conversion`, which needs
-    /// `required_features` of the picture format.
-    pub fn new(
-        gpu: &Gpu,
-        conversion: vk::SamplerYcbcrConversion,
-        required_features: vk::FormatFeatureFlags,
-    ) -> Self {
+    /// dmabuf extensions enabled, sampled through `conversions`, by
+    /// [`PictureFormat::index`].
+    pub fn new(gpu: &Gpu, conversions: [Option<Conversion>; 2]) -> Self {
         Self {
             device: gpu.device.clone(),
             instance: gpu.instance.clone(),
@@ -88,8 +95,7 @@ impl Imports {
                 &gpu.instance,
                 &gpu.device,
             ),
-            conversion,
-            required_features,
+            conversions,
             images: Vec::new(),
             draws: 0,
         }
@@ -99,10 +105,14 @@ impl Imports {
     /// been seen with this layout. Returns its index for
     /// [`record_acquire`](Self::record_acquire),
     /// [`record_release`](Self::record_release) and [`view`](Self::view),
-    /// valid until [`finish_draw`](Self::finish_draw).
+    /// valid until [`finish_draw`](Self::finish_draw), and its format.
     ///
     /// No submitted work may use the images.
-    pub fn import(&mut self, frame: &DecodedFrame, dmabuf: &Dmabuf) -> Result<usize, Error> {
+    pub fn import(
+        &mut self,
+        frame: &DecodedFrame,
+        dmabuf: &Dmabuf,
+    ) -> Result<(usize, PictureFormat), Error> {
         let layout = picture_layout(frame, dmabuf)?;
         let buffer = buffer_id(&dmabuf.fd)?;
         let index = match self.images.iter().position(|image| image.buffer == buffer) {
@@ -110,7 +120,8 @@ impl Imports {
             found => {
                 let imported = self.create(buffer, layout, &dmabuf.fd)?;
                 tracing::debug!(
-                    "imported dmabuf {}:{} ({}x{}, modifier {:#x})",
+                    "imported {} dmabuf {}:{} ({}x{}, modifier {:#x})",
+                    layout.format.name(),
                     buffer.device,
                     buffer.inode,
                     layout.width,
@@ -129,7 +140,14 @@ impl Imports {
             }
         };
         self.images[index].last_used = self.draws;
-        Ok(index)
+        Ok((index, layout.format))
+    }
+
+    /// Checks that the GPU imports linear dmabufs of `format` and samples
+    /// them through the format's conversion, at any size the format allows.
+    pub fn supports(&self, format: PictureFormat) -> Result<(), Error> {
+        self.check_modifier(format, DRM_FORMAT_MOD_LINEAR)?;
+        self.importable(format, DRM_FORMAT_MOD_LINEAR).map(|_| ())
     }
 
     pub fn view(&self, index: usize) -> vk::ImageView {
@@ -252,7 +270,7 @@ impl Imports {
         // so too.
         let image_info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
-            .format(PICTURE_FORMAT)
+            .format(layout.format.vk_format())
             .extent(vk::Extent3D {
                 width: layout.width,
                 height: layout.height,
@@ -320,11 +338,12 @@ impl Imports {
         unsafe { device.bind_image_memory(imported.image, imported.memory, 0) }
             .call("vkBindImageMemory")?;
 
-        let mut conversion = vk::SamplerYcbcrConversionInfo::default().conversion(self.conversion);
+        let mut conversion = vk::SamplerYcbcrConversionInfo::default()
+            .conversion(self.conversion(layout.format)?.conversion);
         let view_info = vk::ImageViewCreateInfo::default()
             .image(imported.image)
             .view_type(vk::ImageViewType::TYPE_2D)
-            .format(PICTURE_FORMAT)
+            .format(layout.format.vk_format())
             .subresource_range(color_range())
             .push(&mut conversion);
         // SAFETY: `view_info` and its chain are valid.
@@ -333,39 +352,76 @@ impl Imports {
         Ok(())
     }
 
-    /// Checks that the GPU samples NV12 in `layout`'s modifier the way the
-    /// conversion needs and imports it from a dmabuf at `layout`'s size.
+    /// The conversion of `format`, or why the renderer cannot sample it.
+    fn conversion(&self, format: PictureFormat) -> Result<Conversion, Error> {
+        self.conversions[format.index()].ok_or_else(|| {
+            Error::Unsupported(format!(
+                "the headset GPU cannot sample {} pictures through a Y'CbCr conversion",
+                format.name()
+            ))
+        })
+    }
+
+    /// Checks that the GPU samples `layout`'s format in its modifier the way
+    /// the conversion needs and imports it from a dmabuf at `layout`'s size.
     fn check_support(&self, layout: &Layout) -> Result<(), Error> {
-        let modifier = modifier_properties(&self.instance, self.physical_device)
-            .into_iter()
-            .find(|properties| properties.drm_format_modifier == layout.modifier)
-            .ok_or_else(|| {
-                Error::Unsupported(format!(
-                    "the headset GPU cannot use NV12 images with DRM format modifier {:#x}",
-                    layout.modifier
-                ))
-            })?;
-        if modifier.drm_format_modifier_plane_count != 2
-            || !modifier
-                .drm_format_modifier_tiling_features
-                .contains(self.required_features)
-        {
+        self.check_modifier(layout.format, layout.modifier)?;
+        let max = self.importable(layout.format, layout.modifier)?;
+        if layout.width > max.width || layout.height > max.height {
             return Err(Error::Unsupported(format!(
-                "the headset GPU cannot sample NV12 images with DRM format modifier {:#x} through \
-                 the Y'CbCr conversion (format features {:?}, {} memory planes)",
+                "the headset GPU cannot import a {}x{} {} dmabuf with modifier {:#x} (largest \
+                 {}x{})",
+                layout.width,
+                layout.height,
+                layout.format.name(),
                 layout.modifier,
-                modifier.drm_format_modifier_tiling_features,
-                modifier.drm_format_modifier_plane_count
+                max.width,
+                max.height
             )));
         }
+        Ok(())
+    }
 
+    /// Checks that the GPU lists `modifier` for `format` with two memory
+    /// planes and the features the format's conversion needs.
+    fn check_modifier(&self, format: PictureFormat, modifier: u64) -> Result<(), Error> {
+        let required = self.conversion(format)?.features;
+        let name = format.name();
+        let properties = modifier_properties(&self.instance, self.physical_device, format)
+            .into_iter()
+            .find(|properties| properties.drm_format_modifier == modifier)
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "the headset GPU cannot use {name} images with DRM format modifier \
+                     {modifier:#x}"
+                ))
+            })?;
+        if properties.drm_format_modifier_plane_count != 2
+            || !properties
+                .drm_format_modifier_tiling_features
+                .contains(required)
+        {
+            return Err(Error::Unsupported(format!(
+                "the headset GPU cannot sample {name} images with DRM format modifier \
+                 {modifier:#x} through the Y'CbCr conversion (format features {:?}, {} memory \
+                 planes)",
+                properties.drm_format_modifier_tiling_features,
+                properties.drm_format_modifier_plane_count
+            )));
+        }
+        Ok(())
+    }
+
+    /// The largest `format` image in `modifier` the GPU imports from a
+    /// dmabuf, or why it imports none.
+    fn importable(&self, format: PictureFormat, modifier: u64) -> Result<vk::Extent3D, Error> {
         let mut modifier_info = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
-            .drm_format_modifier(layout.modifier)
+            .drm_format_modifier(modifier)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let mut external_info = vk::PhysicalDeviceExternalImageFormatInfo::default()
             .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
         let format_info = vk::PhysicalDeviceImageFormatInfo2::default()
-            .format(PICTURE_FORMAT)
+            .format(format.vk_format())
             .ty(vk::ImageType::TYPE_2D)
             .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
             .usage(vk::ImageUsageFlags::SAMPLED)
@@ -387,14 +443,13 @@ impl Imports {
             .external_memory_properties
             .external_memory_features
             .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE);
-        if !importable || layout.width > max.width || layout.height > max.height {
+        if !importable {
             return Err(Error::Unsupported(format!(
-                "the headset GPU cannot import a {}x{} NV12 dmabuf with modifier {:#x} (importable: \
-                 {importable}, largest {}x{})",
-                layout.width, layout.height, layout.modifier, max.width, max.height
+                "the headset GPU cannot import {} dmabufs with modifier {modifier:#x}",
+                format.name()
             )));
         }
-        Ok(())
+        Ok(max)
     }
 }
 
@@ -422,11 +477,11 @@ impl Imported {
     }
 }
 
-/// The modifiers the GPU supports for the picture format, with their
-/// features.
+/// The modifiers the GPU supports for `format`, with their features.
 pub(crate) fn modifier_properties(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
+    format: PictureFormat,
 ) -> Vec<vk::DrmFormatModifierPropertiesEXT> {
     let mut list = vk::DrmFormatModifierPropertiesListEXT::default();
     let mut properties = vk::FormatProperties2::default().push(&mut list);
@@ -435,7 +490,7 @@ pub(crate) fn modifier_properties(
     unsafe {
         instance.get_physical_device_format_properties2(
             physical_device,
-            PICTURE_FORMAT,
+            format.vk_format(),
             &mut properties,
         );
     }
@@ -450,7 +505,7 @@ pub(crate) fn modifier_properties(
     unsafe {
         instance.get_physical_device_format_properties2(
             physical_device,
-            PICTURE_FORMAT,
+            format.vk_format(),
             &mut properties,
         );
     }
@@ -459,28 +514,27 @@ pub(crate) fn modifier_properties(
     modifiers
 }
 
-/// The layout of an NV12 frame in a dmabuf, or why the renderer cannot
-/// sample it.
+/// The layout of an NV12 or P010 frame in a dmabuf, or why the renderer
+/// cannot sample it.
 fn picture_layout(frame: &DecodedFrame, dmabuf: &Dmabuf) -> Result<Layout, Error> {
-    let planes = match dmabuf.planes.as_slice() {
-        [luma, chroma] if dmabuf.fourcc == DRM_FORMAT_NV12 => {
-            [(luma.offset, luma.stride), (chroma.offset, chroma.stride)]
-        }
-        _ => {
-            let fourcc = String::from_utf8_lossy(&dmabuf.fourcc.to_le_bytes()).into_owned();
-            return Err(Error::Unsupported(format!(
-                "the renderer samples 8-bit NV12 dmabufs in two planes, not {fourcc} in {}",
-                dmabuf.planes.len()
-            )));
-        }
+    let format = PictureFormat::of_drm_fourcc(dmabuf.fourcc);
+    let (Some(format), [luma, chroma]) = (format, dmabuf.planes.as_slice()) else {
+        let fourcc = String::from_utf8_lossy(&dmabuf.fourcc.to_le_bytes()).into_owned();
+        return Err(Error::Unsupported(format!(
+            "the renderer samples NV12 and P010 dmabufs in two planes, not {fourcc} in {}",
+            dmabuf.planes.len()
+        )));
     };
+    let planes = [(luma.offset, luma.stride), (chroma.offset, chroma.stride)];
     let (width, height) = (frame.width, frame.height);
     if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
         return Err(Error::Unsupported(format!(
-            "a decoded NV12 picture of {width}x{height} has no whole chroma samples"
+            "a decoded {} picture of {width}x{height} has no whole chroma samples",
+            format.name()
         )));
     }
     Ok(Layout {
+        format,
         width,
         height,
         modifier: dmabuf.modifier,
