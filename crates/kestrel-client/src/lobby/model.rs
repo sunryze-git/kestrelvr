@@ -992,6 +992,15 @@ impl Lobby {
         self.screen() == Screen::Calibration && self.is_streaming()
     }
 
+    /// Whether the PC gets the headset's gaze: the stream is foveated, and
+    /// the calibration does not hold the band at the fixed gaze.
+    #[must_use]
+    pub fn sends_gaze(&self) -> bool {
+        self.streamed_foveation()
+            .is_some_and(|share| share < Thousandths::ONE)
+            && !self.is_calibrating()
+    }
+
     /// Whether the band can follow the eyes in the stream.
     #[must_use]
     pub fn eye_tracking(&self) -> EyeTracking {
@@ -1772,8 +1781,10 @@ mod tests {
         transport.step(&mut lobby, now);
         assert_eq!(lobby.eye_tracking(), EyeTracking::On);
         lobby.menu_button();
+        assert!(lobby.sends_gaze());
         lobby.show_page(Page::Calibration);
         assert!(lobby.is_calibrating());
+        assert!(!lobby.sends_gaze());
         transport.requests.clear();
 
         lobby.step_fovea(1);
