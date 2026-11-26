@@ -116,6 +116,7 @@ fn server_turns_away_a_newer_major_version() {
             vendor_id: None,
             display_refresh_millihertz: None,
             foveation: None,
+            codec: None,
         }),
     );
     let reply = receive(&mut stream, &mut Vec::new());

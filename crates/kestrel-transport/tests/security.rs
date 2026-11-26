@@ -264,6 +264,7 @@ fn hello() -> ControlMessage {
         vendor_id: None,
         display_refresh_millihertz: None,
         foveation: None,
+        codec: None,
     })
 }
 

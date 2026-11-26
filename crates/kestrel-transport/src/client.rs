@@ -566,6 +566,7 @@ impl ClientCore {
     /// The `Hello` that opens each connection.
     fn hello(&self) -> Hello {
         let config = &self.config;
+        let request = *lock(&self.settings_request);
         Hello {
             version: ProtocolVersion {
                 major: PROTOCOL_MAJOR,
@@ -580,7 +581,8 @@ impl ClientCore {
                 self.display_refresh_millihertz.load(Ordering::Relaxed),
             )
             .filter(|millihertz| *millihertz != 0),
-            foveation: lock(&self.settings_request).foveation,
+            foveation: request.foveation,
+            codec: request.codec,
         }
     }
 
