@@ -8,12 +8,12 @@ use std::thread::{self, JoinHandle};
 
 use anyhow::{Context, Result, bail};
 use ash::vk::{self, Handle as _};
-use kestrel_encode::{Device, Encoder, FrameType, InputImage};
+use kestrel_encode::{BitDepth, Device, Encoder, FrameType, InputImage};
 use kestrel_proto::feedback;
 use kestrel_proto::frame::{Foveation, FrameFlags, FrameMetadata};
 use kestrel_proto::{Fov, Pose};
 use kestrel_transport::{Eye, ServerSession, monotonic_ns};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::ffi;
 use crate::recovery::{Answer, Recovery};
@@ -48,22 +48,26 @@ struct EyeThread {
 
 impl EyeEncoders {
     /// Creates an encoder per eye on `device`, each on its own encode queue
-    /// where the device has two, and starts their threads.
+    /// where the device has two, and starts their threads. A thread creates
+    /// its encoder again for a headset that takes over in another codec.
     ///
     /// # Errors
     ///
     /// Fails if an encoder cannot be created for the stream's settings.
     pub fn start(device: &Arc<Device>, stream: &Arc<Stream>) -> Result<Self> {
-        let encoder_config = stream.encoder_config();
+        let encoder_config = stream.encoder_config(&stream.session());
         let queues = device.encode_queues().len();
         let mut threads = Vec::new();
         for eye in Eye::BOTH {
-            let encoder = Encoder::new(Arc::clone(device), eye as usize % queues, encoder_config)
+            let queue = eye as usize % queues;
+            let encoder = Encoder::new(Arc::clone(device), queue, encoder_config)
                 .with_context(|| format!("cannot create the {eye:?} eye encoder"))?;
             let (jobs, job_receiver) = mpsc::sync_channel(1);
             let (gpu_done_sender, gpu_done) = mpsc::sync_channel(1);
             let worker = Worker {
                 eye,
+                device: Arc::clone(device),
+                queue,
                 encoder,
                 stream: Arc::clone(stream),
                 sent_to: Weak::new(),
@@ -164,6 +168,9 @@ fn input_image(eye: &ffi::EyeImage) -> InputImage {
 
 struct Worker {
     eye: Eye,
+    device: Arc<Device>,
+    /// The encoder's index in [`Device::encode_queues`].
+    queue: usize,
     encoder: Encoder,
     stream: Arc<Stream>,
     /// The session of the last frame. A new session starts with a keyframe.
@@ -180,6 +187,10 @@ impl Worker {
             let new_session = !Weak::ptr_eq(&self.sent_to, &Arc::downgrade(&session));
             if new_session {
                 self.recovery = Recovery::default();
+                if let Err(error) = self.follow_codec(&session) {
+                    error!("{error:#}; stopping the {:?} eye's encoder", self.eye);
+                    return;
+                }
             }
             let wanted = self.stream.take_wanted(self.eye);
             let encoder = &self.encoder;
@@ -230,13 +241,30 @@ impl Worker {
         }
     }
 
+    /// Creates the encoder again if `session` streams another bit depth
+    /// than it encodes.
+    fn follow_codec(&mut self, session: &ServerSession) -> Result<()> {
+        let wanted = self.stream.encoder_config(session);
+        if wanted.bit_depth == self.encoder.config().bit_depth {
+            return Ok(());
+        }
+        let bits = match wanted.bit_depth {
+            BitDepth::Eight => 8,
+            BitDepth::Ten => 10,
+        };
+        info!("{:?} eye encodes {bits}-bit for the new headset", self.eye);
+        self.encoder = Encoder::new(Arc::clone(&self.device), self.queue, wanted)
+            .with_context(|| format!("cannot create the {:?} eye encoder again", self.eye))?;
+        Ok(())
+    }
+
     /// Sets the encoder to the session's bitrate, unless it is within 1/32
     /// of it, which saves a rate control command on most frames. The most
     /// bitrate is always set, so a rate that grows back reaches it.
     fn follow_bitrate(&mut self, session: &ServerSession) {
         let wanted = session.video_bitrate();
         let current = self.encoder.config().bitrate;
-        let most = self.stream.encoder_config().bitrate;
+        let most = self.stream.encoder_config(session).bitrate;
         if wanted != current && (wanted.abs_diff(current) > current / 32 || wanted == most) {
             self.encoder.set_bitrate(wanted);
         }

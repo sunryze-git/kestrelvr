@@ -484,8 +484,6 @@ struct StreamState {
     foveation: Thousandths,
     /// The encoded picture's width and height.
     picture: (u32, u32),
-    /// The codec the encoders run, from the first headset's `Hello`.
-    codec: Codec,
     /// The first headset's, like `config`.
     identity: HeadsetIdentity,
     /// The headset is reachable. Frames are not encoded while it is away.
@@ -538,7 +536,7 @@ impl Stream {
             );
         }
         report(link.as_deref(), &FromSession::Waiting);
-        let incoming = accept_headset(&server, cancel, Codec::H265)?
+        let (incoming, codec) = accept_headset(&server, cancel, options.ten_bit)?
             .context("stopped while waiting for a headset")?;
         let config = stream_config(incoming.hello(), |width, height, frame_rate| {
             options
@@ -559,11 +557,6 @@ impl Stream {
         let foveation = foveation::share(incoming.hello(), options.foveation);
         let picture = foveation::picture_size((config.eye_width, config.eye_height), foveation);
         let microphone = wants_microphone(link.as_deref(), options);
-        let codec = stream_codec(
-            incoming.capabilities().codecs,
-            incoming.hello().codec,
-            options.ten_bit,
-        );
         let (session, events) = start_streaming(
             incoming,
             &config,
@@ -586,7 +579,6 @@ impl Stream {
             options,
             foveation,
             picture,
-            codec,
             identity,
             link_up: AtomicBool::new(true),
             wanted: Default::default(),
@@ -617,10 +609,11 @@ impl Stream {
         self.state.identity.clone()
     }
 
-    /// Encoder settings for each eye, at the most bitrate and the rate the
-    /// stream started at. The quality level stays when the display rate
-    /// changes, since the encoder's session parameters were created for it.
-    pub fn encoder_config(&self) -> kestrel_encode::Config {
+    /// Encoder settings for each eye of `session`, at the most bitrate and
+    /// the rate the stream started at, in the session's codec. The quality
+    /// level stays when the display rate changes, since the encoder's
+    /// session parameters were created for it.
+    pub fn encoder_config(&self, session: &ServerSession) -> kestrel_encode::Config {
         let (width, height) = self.state.picture;
         let frame_rate = frame_rate(self.state.config.refresh_millihertz);
         kestrel_encode::Config {
@@ -631,8 +624,8 @@ impl Stream {
             bitrate: self.state.options.bitrate_at(frame_rate),
             rate_control: self.state.options.rate_control,
             quality_level: self.state.options.quality_level(width, height, frame_rate),
-            bit_depth: match self.state.codec {
-                Codec::H265TenBit => BitDepth::Ten,
+            bit_depth: match session.settings().codec {
+                Some(Codec::H265TenBit) => BitDepth::Ten,
                 _ => BitDepth::Eight,
             },
         }
@@ -790,7 +783,9 @@ impl StreamState {
     /// Streams to the headset that replaced the current one and returns the
     /// new session's events, or `None` if the stream ends first.
     fn replace_headset(&self) -> Result<Option<Receiver<ServerEvent>>> {
-        let Some(incoming) = accept_headset(&self.server, &self.ending, self.codec)? else {
+        let Some((incoming, codec)) =
+            accept_headset(&self.server, &self.ending, self.options.ten_bit)?
+        else {
             return Ok(None);
         };
         let microphone = wants_microphone(self.link.as_deref(), self.options);
@@ -808,7 +803,7 @@ impl StreamState {
             Encoding {
                 options: self.options,
                 foveation: self.foveation,
-                codec: self.codec,
+                codec,
             },
             microphone,
             self.link.as_deref(),
@@ -894,29 +889,34 @@ fn wants_microphone(link: Option<&SessionLink>, options: StreamOptions) -> bool 
         .unwrap_or(options.microphone)
 }
 
-/// Waits for a headset that decodes `codec`. Returns `None` once `give_up`
-/// is set. The server is locked for one poll at a time, so that the link
-/// thread can turn pairing on and off in between.
+/// Waits for a headset that decodes H.265 and returns it with the codec to
+/// stream to it, as [`stream_codec`] chooses with the PC's `ten_bit`.
+/// Returns `None` once `give_up` is set. The server is locked for one poll
+/// at a time, so that the link thread can turn pairing on and off in
+/// between.
 fn accept_headset(
     server: &Mutex<Server>,
     give_up: &AtomicBool,
-    codec: Codec,
-) -> Result<Option<Incoming>> {
+    ten_bit: bool,
+) -> Result<Option<(Incoming, Codec)>> {
     while !give_up.load(Ordering::Relaxed) {
         let accepted = server
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .accept_timeout(IDLE_POLL);
         match accepted {
-            Ok(Some(incoming)) if incoming.capabilities().codecs.contains(codec.flag()) => {
-                return Ok(Some(incoming));
+            Ok(Some(incoming)) => {
+                let shared = incoming.capabilities().codecs;
+                let codec = stream_codec(shared, incoming.hello().codec, ten_bit);
+                if shared.contains(codec.flag()) {
+                    return Ok(Some((incoming, codec)));
+                }
+                warn!(
+                    "turned away {}: it cannot decode H.265",
+                    incoming.peer_addr()
+                );
             }
             Ok(None) => {}
-            Ok(Some(incoming)) => warn!(
-                "turned away {}: it cannot decode {}, which the stream runs",
-                incoming.peer_addr(),
-                codec_name(codec)
-            ),
             Err(error @ Error::VersionMismatch { .. }) => warn!("{error}"),
             Err(error) => return Err(error).context("cannot accept headsets"),
         }
@@ -953,7 +953,7 @@ fn codec_name(codec: Codec) -> &'static str {
 
 /// Starts `incoming`'s session with `config` and `encoding`. Monado's HMD
 /// keeps the first headset's eye size, so a later headset gets that size
-/// too, and the encoders keep the first headset's codec.
+/// too.
 fn start_streaming(
     incoming: Incoming,
     config: &StreamConfig,
@@ -1417,13 +1417,28 @@ mod tests {
         assert_eq!(wanted.requests[63].frame_index, Some(99));
     }
 
-    #[test]
-    fn new_headset_takes_over_without_stopping_monado() {
+    /// A stream on a PC that streams `pc_codecs`, whose first headset
+    /// decodes `first_codecs` and loses its link, and the headset that
+    /// takes over, which decodes `second_codecs`. The relays and the first
+    /// client are kept alive with it.
+    struct TakenOver {
+        stream: Stream,
+        first_session: Arc<ServerSession>,
+        second: ClientReceivers,
+        _held: (UdpProxy, TcpProxy, Client, ClientReceivers, Client),
+    }
+
+    fn take_over(
+        pc_codecs: CodecSet,
+        first_codecs: CodecSet,
+        second_codecs: CodecSet,
+    ) -> TakenOver {
         // The first headset goes through relays, so that it can go silent
         // like a killed client process.
         let udp = UdpProxy::new(1).expect("UDP relay binds");
         let keys = paired_keys();
         let mut config = server_config(loopback(), keys.server.clone());
+        config.capabilities.codecs = pc_codecs;
         config.advertised_udp_port = Some(udp.client_side().port());
         let server = Server::bind(config).expect("server binds");
         udp.set_server(server.udp_addr());
@@ -1431,12 +1446,16 @@ mod tests {
         let direct = server.local_addr();
 
         let mut first_config = client_config(tcp.addr(), &keys);
+        first_config.capabilities.codecs = first_codecs;
         first_config.advertised_udp_port = Some(udp.server_side().port());
-        let (first, _first_receivers) = Client::connect(first_config).expect("client starts");
+        let (first, first_receivers) = Client::connect(first_config).expect("client starts");
         udp.set_client(first.local_udp_addr());
         let stream = Stream::start(
             unlinked(server),
-            StreamOptions::default(),
+            StreamOptions {
+                ten_bit: true,
+                ..StreamOptions::default()
+            },
             &AtomicBool::new(false),
             || {
                 REPLACED_STOPPED.store(true, Ordering::Relaxed);
@@ -1449,12 +1468,24 @@ mod tests {
         udp.set_blackhole(true);
         wait_until("link loss", || !stream.is_link_up());
 
-        let (_second, second_receivers) =
-            Client::connect(client_config(direct, &keys)).expect("client starts");
+        let mut second_config = client_config(direct, &keys);
+        second_config.capabilities.codecs = second_codecs;
+        let (second, second_receivers) = Client::connect(second_config).expect("client starts");
         assert!(!wait_for_connected(&second_receivers));
         wait_until("the new session", || {
             stream.is_link_up() && !Arc::ptr_eq(&stream.session(), &first_session)
         });
+        TakenOver {
+            stream,
+            first_session,
+            second: second_receivers,
+            _held: (udp, tcp, first, first_receivers, second),
+        }
+    }
+
+    #[test]
+    fn new_headset_takes_over_without_stopping_monado() {
+        let taken = take_over(CodecSet::H265, CodecSet::H265, CodecSet::H265);
         let metadata = FrameMetadata {
             display_time: 0,
             view_pose: Pose::default(),
@@ -1463,17 +1494,34 @@ mod tests {
             reference: None,
             foveation: None,
         };
-        let index = stream
+        let index = taken
+            .stream
             .session()
             .send_frame(Eye::Left, &metadata, &[7; 3000])
             .expect("frame sent");
         assert_eq!(index, 0);
-        let frame = second_receivers
+        let frame = taken
+            .second
             .left
             .recv_timeout(TIMEOUT)
             .expect("frame arrives");
         assert_eq!(frame.frame_index, 0);
         assert!(!REPLACED_STOPPED.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_headset_in_another_bit_depth_takes_over_in_its_own() {
+        let both = CodecSet::H265 | CodecSet::H265_10BIT;
+        for (first, second, depths) in [
+            (both, CodecSet::H265, [BitDepth::Ten, BitDepth::Eight]),
+            (CodecSet::H265, both, [BitDepth::Eight, BitDepth::Ten]),
+        ] {
+            let taken = take_over(both, first, second);
+            let depth = |session| taken.stream.encoder_config(session).bit_depth;
+            assert_eq!(depth(&taken.first_session), depths[0]);
+            assert_eq!(depth(&taken.stream.session()), depths[1]);
+            assert!(!REPLACED_STOPPED.load(Ordering::Relaxed));
+        }
     }
 
     #[test]
@@ -1782,7 +1830,7 @@ mod tests {
         };
         assert_eq!(ask(90_000_000), Some(40_000_000));
         assert_eq!(ask(30_000_000), Some(30_000_000));
-        assert_eq!(stream.encoder_config().bitrate, 40_000_000);
+        assert_eq!(stream.encoder_config(&stream.session()).bitrate, 40_000_000);
     }
 
     #[test]
@@ -2153,8 +2201,8 @@ mod tests {
         frame_pacer().set_stream_rate(stream.config().refresh_millihertz);
         wait_for_connected(&receivers);
         assert_eq!(stream.config().refresh_millihertz, 120_000);
-        assert_eq!(stream.encoder_config().frame_rate, 120);
-        assert_eq!(stream.encoder_config().max_frame_rate, 144);
+        assert_eq!(stream.encoder_config(&stream.session()).frame_rate, 120);
+        assert_eq!(stream.encoder_config(&stream.session()).max_frame_rate, 144);
         wait_until("a clock sync", || stream.session().clock_offset().is_some());
 
         // The user switched the headset to 90 Hz.
