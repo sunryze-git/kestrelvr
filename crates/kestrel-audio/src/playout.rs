@@ -1,6 +1,7 @@
 //! The receiving side: a jitter buffer that decodes packets in order,
 //! conceals lost ones and matches the sender's clock.
 
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Duration;
 
 use opus::Channels;
@@ -337,6 +338,17 @@ fn extend(sequence: u32, reference: u64) -> u64 {
     let low = reference as u32;
     let step = i64::from(sequence.wrapping_sub(low).cast_signed());
     reference.saturating_add_signed(step)
+}
+
+/// A playback fill that pulls from `playout`, for the PipeWire and AAudio
+/// streams. A callback that finds the buffer locked plays silence instead
+/// of waiting; the network thread holds the lock only to store a packet.
+pub fn pull_from(playout: Arc<Mutex<Playout>>) -> impl FnMut(&mut [f32], u64) + Send + 'static {
+    move |samples, played_ns| match playout.try_lock() {
+        Ok(mut playout) => playout.pull(samples, played_ns),
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().pull(samples, played_ns),
+        Err(TryLockError::WouldBlock) => {}
+    }
 }
 
 #[cfg(test)]

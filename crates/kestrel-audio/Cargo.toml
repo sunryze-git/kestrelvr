@@ -1,13 +1,15 @@
 [package]
 name = "kestrel-audio"
 version = "0.0.0"
-description = "Opus audio streams of KestrelVR: packetizer, jitter buffer and PipeWire devices"
+description = "Opus audio streams of KestrelVR: packetizer, jitter buffer, PipeWire and AAudio devices"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
 [features]
+# The Android headset's playback and capture streams.
+aaudio = ["dep:libc", "dep:ndk"]
 # The PC's virtual sink and the headset's playback stream. Needs libpipewire.
 pipewire = ["dep:pipewire"]
 
@@ -16,6 +18,10 @@ opus.workspace = true
 pipewire = { workspace = true, optional = true }
 thiserror.workspace = true
 tracing.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+libc = { workspace = true, optional = true }
+ndk = { workspace = true, optional = true, features = ["api-level-28", "audio"] }
 
 [dev-dependencies]
 anyhow.workspace = true

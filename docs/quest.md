@@ -18,7 +18,7 @@ Android-only parts:
 - **OpenXR start-up.** On Android, `HeadsetOptions::activity` holds an `xr::AndroidActivity` built from the activity's `JavaVM` and `Activity`. `Headset::new` passes it as the `openxr` crate's `AndroidPlatformInfo` to `Entry::load` and `create_instance`, and requires `XR_KHR_android_create_instance` ([client.md](client.md#openxr)).
 - **The `mediacodec` backend in `kestrel-decode`.** It decodes into an `AImageReader` with format `PRIVATE` and usage `GPU_SAMPLED_IMAGE`, and hands out `FrameStorage::HardwareBuffer` frames ([decode.md](decode.md#mediacodec-backend)).
 - **A hardware buffer import in the renderer.** The renderer imports each buffer through `VK_ANDROID_external_memory_android_hardware_buffer` with an external format, and samples it through a YCbCr conversion built from that format, with a pipeline per format ([client.md](client.md#openxr)). The import lives in `crates/kestrel-client/src/xr/hardware_buffer.rs`, behind `cfg(target_os = "android")`. Its choices of conversion, rebuild and crop are plain functions in `external_format.rs` beside it, tested on the host.
-- **An AAudio backend in `kestrel-audio`.** It covers playback and the microphone.
+- **The `aaudio` backend in `kestrel-audio`.** `aaudio::Playback` and `aaudio::Capture` have the shape of the PipeWire ones, with low-latency 48 kHz stereo `f32` streams that reopen after a device disconnects ([audio.md](audio.md#aaudio)). The client has to ask the user for `RECORD_AUDIO` through JNI before it starts a `Capture`. Without the permission, `Capture::start` fails with `Error::MicrophonePermission`.
 - **An APK build in `cargo xtask android-build`.** `cargo-ndk` compiles the Rust library, and the xtask packages, aligns and signs the APK with `aapt2`, `zipalign` and `apksigner` from the SDK's build tools, without Gradle.
 
 ## Build environment
@@ -122,6 +122,9 @@ Each step is its own pull request. Each keeps the default build, clippy and test
    - An IPD change during a session, such as from the Quest 3's IPD wheel, takes effect only in the next session ([session.md](session.md#not-done)).
 9. **Controllers and haptics.** These already work through `/interaction_profiles/oculus/touch_controller`. The step checks them in a stream.
 10. **Audio and microphone through AAudio.**
+    - The `aaudio` feature of `kestrel-audio` holds `Playback` and `Capture` on AAudio ([audio.md](audio.md#aaudio)).
+    - Their delay arithmetic and stereo conversion are tested on the host with plain `cargo test`.
+    - `kestrel-client-android` asks for `RECORD_AUDIO` at run time and plays and records through them. The streams are not tested on a headset.
 11. **The lobby on the Quest.**
     - The lobby driver moves from `kestrel-client-linux` into `kestrel-client`. The panel source, audio backend, fonts and config directory become parameters.
     - Text entry goes through an in-headset keyboard, since NativeActivity has no input method.
