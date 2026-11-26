@@ -20,7 +20,10 @@ const NETWORK: [(&str, &str); 3] = [
     ("udp-port", "UDP port"),
     ("advertised-udp-port", "Advertised UDP port"),
 ];
-const STREAM: [(&str, &str); 1] = [("bitrate", "Bitrate per eye (Mbit/s)")];
+const STREAM: [(&str, &str); 2] = [
+    ("bitrate", "Bitrate per eye (Mbit/s)"),
+    ("foveation", "Foveated encoding"),
+];
 /// The on and off settings, with their titles and subtitles.
 const PRIVACY: [(&str, &str, &str); 2] = [
     (
@@ -92,7 +95,9 @@ impl SettingsPage {
             .description(
                 "The bitrate each eye streams at, or the most in adaptive mode: 10 to 200 Mbit/s, \
                  or auto for 60 Mbit/s at 90 Hz and 80 at 120 Hz. A headset can choose a lower \
-                 bitrate. Changes apply to the next session.",
+                 bitrate. Foveated encoding is off, light or strong: it encodes the edges of \
+                 each eye at lower resolution, so the center gets more of the bitrate. A \
+                 headset can choose its own. Changes apply to the next session.",
             )
             .build();
         let privacy = adw::PreferencesGroup::builder()
