@@ -142,7 +142,7 @@ pub fn run(setup: &Setup<'_>) -> anyhow::Result<()> {
     // instance their clock calls into is destroyed.
     let mut session: Option<Session> = None;
     let records = RefCell::new(Vec::new());
-    let menu_open = Cell::new(false);
+    let (menu_open, calibrating) = (Cell::new(false), Cell::new(false));
     let poses = RefCell::new(&mut headset.poses);
     let result = loop {
         follow_network(browser.as_ref(), &mut lobby);
@@ -161,6 +161,7 @@ pub fn run(setup: &Setup<'_>) -> anyhow::Result<()> {
             poses: &poses,
             records: &records,
             menu_open: &menu_open,
+            calibrating: &calibrating,
             lobby: &mut lobby,
             ui: &mut ui,
         };
@@ -171,6 +172,7 @@ pub fn run(setup: &Setup<'_>) -> anyhow::Result<()> {
                     poses: &poses,
                     records: &records,
                     menu_open: &menu_open,
+                    calibrating: &calibrating,
                 };
                 session
                     .client
@@ -209,6 +211,7 @@ fn headset_info(headset: &Headset, codecs: CodecSet) -> HeadsetInfo {
         runtime_name: headset.runtime_name().to_owned(),
         codecs,
         passthrough: headset.sink.has_passthrough(),
+        eye_tracking: headset.has_eye_tracking(),
     }
 }
 
@@ -379,6 +382,9 @@ struct LobbyFrames<'a, 'p> {
     records: &'a RefCell<Vec<InputRecord>>,
     /// Whether the lobby shows over the stream after this frame's input.
     menu_open: &'a Cell<bool>,
+    /// Whether the foveation calibration shows the band after this frame's
+    /// input.
+    calibrating: &'a Cell<bool>,
     lobby: &'a mut Lobby,
     ui: &'a mut LobbyUi,
 }
@@ -400,6 +406,9 @@ impl LobbyFrames<'_, '_> {
         drop(records);
         let mut frame = self.ui.frame(self.lobby, &input, Instant::now());
         self.menu_open.set(self.lobby.screen() != Screen::Hidden);
+        let calibrating = self.lobby.is_calibrating();
+        self.calibrating.set(calibrating);
+        self.sink.show_foveation_band(calibrating);
         if let Some(tick) = frame.tick {
             self.poses
                 .borrow_mut()
@@ -453,25 +462,44 @@ impl FrameSink for LobbyFrames<'_, '_> {
 
 /// The pose source in lobby mode: the records [`LobbyFrames`] sampled for
 /// this frame. The left menu button belongs to the lobby, and while the
-/// menu is open the PC sees the controllers at rest.
+/// menu is open the PC sees the controllers at rest. While the calibration
+/// shows the band, the PC gets no gaze, so the band holds the fixed gaze
+/// the user sets there.
 struct LobbyPoses<'a, 'p> {
     poses: &'a RefCell<&'p mut XrPoses>,
     records: &'a RefCell<Vec<InputRecord>>,
     menu_open: &'a Cell<bool>,
+    calibrating: &'a Cell<bool>,
 }
 
 impl PoseSource for LobbyPoses<'_, '_> {
     fn sample(&mut self, _time: i64, records: &mut Vec<InputRecord>) {
-        records.extend(self.records.borrow().iter().map(|record| match record {
-            InputRecord::ControllerInput(input) => {
-                InputRecord::ControllerInput(for_the_pc(*input, self.menu_open.get()))
-            }
-            other => *other,
-        }));
+        let (menu_open, calibrating) = (self.menu_open.get(), self.calibrating.get());
+        records.extend(
+            self.records
+                .borrow()
+                .iter()
+                .filter_map(|record| record_for_the_pc(*record, menu_open, calibrating)),
+        );
     }
 
     fn haptics(&mut self, haptics: &Haptics) {
         self.poses.borrow_mut().haptics(haptics);
+    }
+}
+
+/// `record` as the PC gets it, if it does.
+fn record_for_the_pc(
+    record: InputRecord,
+    menu_open: bool,
+    calibrating: bool,
+) -> Option<InputRecord> {
+    match record {
+        InputRecord::ControllerInput(input) => {
+            Some(InputRecord::ControllerInput(for_the_pc(input, menu_open)))
+        }
+        InputRecord::EyeGaze(_) if calibrating => None,
+        other => Some(other),
     }
 }
 
@@ -510,8 +538,9 @@ mod tests {
     use kestrel_client::display::{EyeBase, EyeBaseSource};
     use kestrel_client::lobby::Connection;
     use kestrel_client::lobby::address::Key;
-    use kestrel_proto::ViewSize;
     use kestrel_proto::control::{BitrateMode, CloseReason, Codec, Settings};
+    use kestrel_proto::input::EyeGaze;
+    use kestrel_proto::{PoseFlags, ViewSize};
     use kestrel_transport::{CloseCause, Server, ServerConfig, ServerEvent, ServerKeys};
 
     use super::*;
@@ -601,6 +630,7 @@ mod tests {
             runtime_name: String::new(),
             codecs,
             passthrough: false,
+            eye_tracking: false,
         };
         let mut lobby = Lobby::new(keys.clone(), info, Settings::default(), Prefs::default());
         lobby.show_page(kestrel_client::lobby::Page::AddManually);
@@ -709,6 +739,24 @@ mod tests {
         assert_eq!(left.buttons, Buttons::PRIMARY_CLICK);
         assert!((left.trigger - 0.8).abs() < f32::EPSILON);
         assert_eq!(for_the_pc(input(Hand::Right), false), input(Hand::Right));
+    }
+
+    #[test]
+    fn the_calibration_keeps_the_gaze_from_the_pc() {
+        let gaze = InputRecord::EyeGaze(EyeGaze {
+            time: 1,
+            flags: PoseFlags::ORIENTATION_VALID | PoseFlags::ORIENTATION_TRACKED,
+            direction: [0.0, 0.0, -1.0],
+        });
+        assert_eq!(record_for_the_pc(gaze, true, false), Some(gaze));
+        assert_eq!(record_for_the_pc(gaze, true, true), None);
+        assert_eq!(
+            record_for_the_pc(InputRecord::ControllerInput(input(Hand::Right)), true, true),
+            Some(InputRecord::ControllerInput(for_the_pc(
+                input(Hand::Right),
+                true
+            )))
+        );
     }
 
     #[test]

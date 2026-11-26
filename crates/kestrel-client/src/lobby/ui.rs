@@ -21,6 +21,12 @@ pub const PANEL_WIDTH_M: f32 = 1.0;
 /// How far in front of the head the panel appears, in metres.
 pub const PANEL_DISTANCE_M: f32 = 1.2;
 
+/// How far below the head's height the panel sits while the foveation
+/// calibration shows the band, in radians. Its top edge then stays below
+/// the default band, which reaches about 20 degrees below the center of
+/// Monado's 100-degree views (`server/monado/hmd.cpp`).
+const CALIBRATION_PITCH: f32 = 0.61;
+
 /// Where the panel stands before the head is tracked: 1.5 m up and
 /// [`PANEL_DISTANCE_M`] ahead in the reference space.
 const DEFAULT_PANEL: Pose = Pose {
@@ -72,6 +78,8 @@ pub struct LobbyUi {
     /// Whether the panel was placed in front of a tracked head since it
     /// last appeared.
     placed: bool,
+    /// Whether it was placed below the head, for the calibration.
+    lowered: bool,
     screens: ScreenState,
     started: Instant,
     last_frame: Option<Instant>,
@@ -109,6 +117,7 @@ impl LobbyUi {
                 size_points: PANEL,
             },
             placed: false,
+            lowered: false,
             screens: ScreenState::default(),
             started: now,
             last_frame: None,
@@ -131,6 +140,37 @@ impl LobbyUi {
         size
     }
 
+    /// Places the panel in front of `head` once it is tracked, each time the
+    /// panel appears, and when the calibration starts or stops showing the
+    /// band, which puts it below the head.
+    fn place(&mut self, lobby: &Lobby, head: Option<Pose>) {
+        let lowered = lobby.is_calibrating();
+        if lowered != self.lowered {
+            self.lowered = lowered;
+            self.placed = false;
+        }
+        let Some(head) = head.filter(|_| !self.placed) else {
+            return;
+        };
+        let QuadPlacement {
+            size_m,
+            size_points,
+            ..
+        } = self.placement;
+        self.placement = if lowered {
+            QuadPlacement::facing_below(
+                &head,
+                PANEL_DISTANCE_M,
+                CALIBRATION_PITCH,
+                size_m,
+                size_points,
+            )
+        } else {
+            QuadPlacement::facing(&head, PANEL_DISTANCE_M, size_m, size_points)
+        };
+        self.placed = true;
+    }
+
     /// Runs one frame at `now` with `input`, and draws the screen if it
     /// changed.
     pub fn frame(&mut self, lobby: &mut Lobby, input: &ControllerState, now: Instant) -> UiFrame {
@@ -151,17 +191,7 @@ impl LobbyUi {
             self.placed = false;
             return frame;
         }
-        if !self.placed
-            && let Some(head) = input.head
-        {
-            self.placement = QuadPlacement::facing(
-                &head,
-                PANEL_DISTANCE_M,
-                self.placement.size_m,
-                self.placement.size_points,
-            );
-            self.placed = true;
-        }
+        self.place(lobby, input.head);
         frame.panel = Some(self.placement);
         frame.ray = routed.ray.map(|(aim, reach)| {
             let eye = input.head.map_or(aim.position, |head| head.position);

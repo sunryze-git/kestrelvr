@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use egui::{Pos2, pos2};
 use kestrel_proto::ViewSize;
 use kestrel_proto::control::{
-    AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, ProtocolVersion, Settings,
-    TrackingSet,
+    AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, GazeOffset, ProtocolVersion,
+    Settings, Thousandths, TrackingSet,
 };
 use kestrel_proto::discovery::{Advertisement, Fingerprint};
 use kestrel_transport::{ClientKeys, PublicKey, SessionInfo};
@@ -17,7 +17,7 @@ use super::address::Key;
 use super::fonts::Fonts;
 use super::input::{ControllerState, HandInput, QuadPlacement};
 use super::kit::PANEL;
-use super::model::{HeadsetInfo, Lobby, Page, StreamStats};
+use super::model::{GazeAxis, HeadsetInfo, Lobby, Page, StreamStats};
 use super::prefs::Prefs;
 use super::ui::{Drawn, LobbyUi};
 use crate::State;
@@ -54,6 +54,7 @@ pub fn headset() -> HeadsetInfo {
         runtime_name: "Monado".to_owned(),
         codecs: CodecSet::H264 | CodecSet::H265,
         passthrough: true,
+        eye_tracking: true,
     }
 }
 
@@ -133,13 +134,11 @@ fn session(minor: u16, mode: BitrateMode) -> SessionInfo {
             bitrate_mode: Some(mode),
             microphone: Some(false),
             min_bitrate_bps: (minor >= 4).then_some(10_000_000),
-            pacing: (minor >= 4).then_some(kestrel_proto::control::Thousandths(250)),
-            min_parity: (minor >= 4).then_some(kestrel_proto::control::Thousandths(100)),
-            max_parity: (minor >= 4).then_some(kestrel_proto::control::Thousandths(100)),
-            foveation: (minor >= 6).then_some(kestrel_proto::control::Thousandths::ONE),
-            fovea: (minor >= 7).then_some(kestrel_proto::control::Thousandths(
-                kestrel_foveation::DEFAULT_FOVEA,
-            )),
+            pacing: (minor >= 4).then_some(Thousandths(250)),
+            min_parity: (minor >= 4).then_some(Thousandths(100)),
+            max_parity: (minor >= 4).then_some(Thousandths(100)),
+            foveation: (minor >= 6).then_some(Thousandths::ONE),
+            fovea: (minor >= 7).then_some(Thousandths(kestrel_foveation::DEFAULT_FOVEA)),
             fixed_gaze: (minor >= 7).then(kestrel_proto::control::GazeOffset::default),
         },
     }
@@ -387,6 +386,42 @@ pub fn all(config: &Path, now: Instant) -> Vec<Scene> {
         "6b-add-manually-invalid",
         invalid,
         Some(design(1270.0, 640.0)),
+        0.0,
+    );
+
+    let mut region = lobby_on(config, steam_frame());
+    region.choose_foveation(Some(Thousandths(800)));
+    region.connect(0);
+    let mut light = session(7, BitrateMode::Adaptive);
+    light.settings.foveation = Some(Thousandths(800));
+    region.client_state(&State::Streaming(light.clone()), now);
+    region.menu_button();
+    region.show_page(Page::Calibration);
+    region.step_fixed_gaze(GazeAxis::Up, -4);
+    // The PC's answer.
+    light.settings.fixed_gaze = Some(GazeOffset { right: 0, up: -40 });
+    region.client_state(&State::Streaming(light), now);
+    scene(
+        "8-foveation-region",
+        region,
+        Some(design(1490.0, 560.0)),
+        0.0,
+    );
+
+    let mut before_stream = lobby_on(
+        config,
+        HeadsetInfo {
+            eye_tracking: false,
+            ..headset()
+        },
+    );
+    before_stream.choose_foveation(Some(Thousandths(700)));
+    before_stream.step(Setting::Fovea, 10);
+    before_stream.show_page(Page::Calibration);
+    scene(
+        "8b-foveation-region-before-stream",
+        before_stream,
+        Some(design(1062.0, 560.0)),
         0.0,
     );
 

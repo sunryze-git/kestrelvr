@@ -40,10 +40,14 @@ pub enum Setting {
     MinParity,
     MaxParity,
     Foveation,
+    /// How far the foveation band reaches to each side of its center.
+    Fovea,
+    /// Where the band looks without eye tracking.
+    FixedGaze,
 }
 
 impl Setting {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::Codec,
         Self::EyeSize,
         Self::RefreshRate,
@@ -54,6 +58,8 @@ impl Setting {
         Self::MinParity,
         Self::MaxParity,
         Self::Foveation,
+        Self::Fovea,
+        Self::FixedGaze,
     ];
 
     /// The protocol minor version that added it.
@@ -65,6 +71,7 @@ impl Setting {
             }
             Self::MinBitrate | Self::Pacing | Self::MinParity | Self::MaxParity => 4,
             Self::Foveation => 6,
+            Self::Fovea | Self::FixedGaze => 7,
         }
     }
 
@@ -412,8 +419,9 @@ mod tests {
                 Setting::BitrateMode
             ]
         );
-        assert_eq!(offered_by(version(5)).len(), Setting::ALL.len() - 1);
-        assert_eq!(offered_by(version(6)), Setting::ALL);
+        assert_eq!(offered_by(version(5)).len(), Setting::ALL.len() - 3);
+        assert_eq!(offered_by(version(6)).len(), Setting::ALL.len() - 2);
+        assert_eq!(offered_by(version(7)), Setting::ALL);
         assert_eq!(offered_by(ProtocolVersion { major: 2, minor: 4 }), []);
     }
 
