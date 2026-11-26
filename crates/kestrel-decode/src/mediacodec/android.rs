@@ -318,6 +318,17 @@ impl Device for NdkDevice {
         };
         let timestamp_ns = image.timestamp().map_err(fail("AImage_getTimestamp"))?;
         let crop = image.crop_rect().map_err(fail("AImage_getCropRect"))?;
+        // The renderer scales picture coordinates from the buffer's top left
+        // and has no offset for a crop that starts elsewhere.
+        if crop.left != 0 || crop.top != 0 {
+            return Err(DeviceError {
+                operation: "AImage_getCropRect",
+                reason: format!(
+                    "the crop rectangle starts at ({}, {}), not at the buffer's top left",
+                    crop.left, crop.top
+                ),
+            });
+        }
         let (Ok(width), Ok(height)) = (
             u32::try_from(crop.right - crop.left),
             u32::try_from(crop.bottom - crop.top),
