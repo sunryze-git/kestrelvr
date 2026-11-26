@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 
+use crate::permissions;
+
 /// The app's activity, as `android_main` was given it.
 #[derive(Debug)]
 pub struct Activity<'a> {
@@ -29,6 +31,7 @@ impl<'a> Activity<'a> {
     pub fn poll(&self, timeout: Duration) -> ControlFlow<()> {
         let mut destroyed = false;
         let mut input = false;
+        let mut resumed = false;
         self.app.poll_events(Some(timeout), |event| {
             let PollEvent::Main(event) = event else {
                 return;
@@ -37,12 +40,21 @@ impl<'a> Activity<'a> {
                 MainEvent::Destroy => destroyed = true,
                 MainEvent::InputAvailable => input = true,
                 MainEvent::Start => tracing::info!("activity started"),
-                MainEvent::Resume { .. } => tracing::info!("activity resumed"),
+                MainEvent::Resume { .. } => {
+                    tracing::info!("activity resumed");
+                    resumed = true;
+                }
                 MainEvent::Pause => tracing::info!("activity paused"),
                 MainEvent::Stop => tracing::info!("activity stopped"),
                 _ => {}
             }
         });
+        if resumed {
+            tracing::info!(
+                granted = permissions::microphone_granted(self.app),
+                "microphone permission"
+            );
+        }
         if input {
             self.skip_input();
         }

@@ -13,6 +13,7 @@ mod assets;
 mod audio;
 mod lobby;
 mod microphone;
+mod permissions;
 
 use android_activity::AndroidApp;
 use tracing_subscriber::filter::LevelFilter;
@@ -39,6 +40,9 @@ extern "Rust" fn android_main(app: AndroidApp) {
         env!("CARGO_PKG_NAME"),
         env!("CARGO_PKG_VERSION")
     );
+    if let Err(error) = permissions::request_microphone(&app) {
+        tracing::warn!("{error:#}");
+    }
     match lobby::run(&Activity::new(&app)) {
         Ok(()) => tracing::info!("stopped"),
         Err(error) => tracing::error!("{error:#}"),

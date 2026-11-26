@@ -240,7 +240,6 @@ Headless against the test server on loopback, release build: 90 presented frames
 
 ## Not done
 
-- Asking for `RECORD_AUDIO` on Android. Without the permission the Quest client streams without the microphone ([quest.md](quest.md#client-behaviour-on-the-quest)).
 - Streaming from the Quest client on a headset ([quest.md](quest.md#not-tested)).
 - Checking the picture on a Frame's display. SteamVR asked for frames in the 30-minute run, but the images shown were not inspected ([results/phase1-frame.md](results/phase1-frame.md)).
 - The desktop shows no vibration; it only logs it.
