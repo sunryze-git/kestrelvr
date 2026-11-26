@@ -39,8 +39,12 @@ impl FrameSink for HeadlessSink {
     ) -> Result<i64, SinkError> {
         if let Some(dir) = self.snapshot.take() {
             for view in eyes.iter().flatten() {
-                let path = snapshot::save(&dir, view.frame)?;
+                let path = snapshot::save(&dir, view.frame, view.alpha)?;
                 println!("saved {}", path.display());
+                if let Some(alpha) = view.alpha {
+                    let path = snapshot::save_alpha(&dir, view.frame, alpha)?;
+                    println!("saved {}", path.display());
+                }
             }
         }
         Ok(self.clock.now())

@@ -18,6 +18,8 @@ use std::time::Duration;
 use ash::vk::{self, TaggedStructure as _};
 use kestrel_decode::{DRM_FORMAT_MOD_LINEAR, DecodedFrame, FrameStorage};
 use kestrel_foveation::{Foveation, ShaderWarp};
+use kestrel_proto::control::AlphaFormat;
+use kestrel_proto::frame::AlphaBand;
 
 use super::gpu::Gpu;
 use super::import::{self, Conversion, Imports};
@@ -59,11 +61,16 @@ pub(crate) struct Picture<'a> {
     pub is_new: bool,
     /// The warp the frame was encoded through, from its metadata.
     pub foveation: Option<Foveation>,
+    /// The alpha band below the picture's colour.
+    pub alpha: Option<AlphaFormat>,
+    /// Draw the band's alpha. Otherwise the picture is opaque.
+    pub alpha_blended: bool,
 }
 
-/// Bytes of `eye.frag`'s push constants: the warp, and whether to apply it
-/// and show its band.
-const PUSH_CONSTANTS_SIZE: u32 = 52;
+/// Bytes of `eye.frag`'s push constants: the warp, whether to apply it,
+/// show its band and draw alpha, the alpha band's layout and the picture's
+/// sizes.
+const PUSH_CONSTANTS_SIZE: u32 = 96;
 
 pub(crate) struct Renderer {
     device: ash::Device,
@@ -287,9 +294,9 @@ impl Renderer {
             None
         };
 
-        let warps = pictures.map(|picture| picture.and_then(|picture| picture.foveation));
+        let layouts = pictures.map(|picture| picture.map(PictureLayout::of));
         let drawn = self
-            .record(sources, warps, targets, read_backs.as_ref())
+            .record(sources, layouts, targets, read_backs.as_ref())
             .and_then(|()| self.submit_and_wait());
         if drawn.is_ok()
             && let Some(imports) = &mut self.imports
@@ -319,7 +326,7 @@ impl Renderer {
     fn record(
         &self,
         sources: [Option<(Source, PictureFormat)>; 2],
-        warps: [Option<Foveation>; 2],
+        layouts: [Option<PictureLayout>; 2],
         targets: [Target; 2],
         read_backs: Option<&[ReadBack; 2]>,
     ) -> Result<(), Error> {
@@ -349,7 +356,7 @@ impl Renderer {
         }
         for (eye, target) in targets.iter().enumerate() {
             let shown = sources[eye].map(|(_, format)| format);
-            self.record_draw(eye, *target, shown, warps[eye]);
+            self.record_draw(eye, *target, shown, layouts[eye]);
         }
         for source in sources {
             if let (Some((Source::Dmabuf(index), _)), Some(imports)) = (source, &self.imports) {
@@ -492,14 +499,14 @@ impl Renderer {
     }
 
     /// Records the draw of `eye` into `target`: its picture, of format
-    /// `shown`, through the inverse of `warp`, or a clear to black without
+    /// `shown` and laid out as `layout` says, or a clear to black without
     /// one.
     fn record_draw(
         &self,
         eye: usize,
         target: Target,
         shown: Option<PictureFormat>,
-        warp: Option<Foveation>,
+        layout: Option<PictureLayout>,
     ) {
         let device = &self.device;
         let command_buffer = self.command_buffer;
@@ -559,7 +566,7 @@ impl Renderer {
                     pipeline.pipeline_layout,
                     vk::ShaderStageFlags::FRAGMENT,
                     0,
-                    &push_constants(warp, self.show_band),
+                    &push_constants(layout.unwrap_or_default(), self.show_band),
                 );
                 device.cmd_bind_pipeline(
                     command_buffer,
@@ -1015,19 +1022,87 @@ impl Texture {
 /// `eye.frag`'s push constants for a picture encoded through `warp`, with
 /// its band shown if `show_band` is set. A picture without a warp has no
 /// band.
-fn push_constants(warp: Option<Foveation>, show_band: bool) -> [u8; PUSH_CONSTANTS_SIZE as usize] {
+fn push_constants(layout: PictureLayout, show_band: bool) -> [u8; PUSH_CONSTANTS_SIZE as usize] {
     const WARPED: u32 = 1;
     const SHOW_BAND: u32 = 2;
+    const ALPHA: u32 = 4;
     let mut bytes = [0; PUSH_CONSTANTS_SIZE as usize];
-    bytes[..ShaderWarp::SIZE]
-        .copy_from_slice(&warp.unwrap_or(Foveation::IDENTITY).shader_warp().to_bytes());
-    let flags = match (warp, show_band) {
-        (None, _) => 0,
-        (Some(_), false) => WARPED,
-        (Some(_), true) => WARPED | SHOW_BAND,
-    };
-    bytes[ShaderWarp::SIZE..].copy_from_slice(&flags.to_ne_bytes());
+    bytes[..ShaderWarp::SIZE].copy_from_slice(
+        &layout
+            .warp
+            .unwrap_or(Foveation::IDENTITY)
+            .shader_warp()
+            .to_bytes(),
+    );
+    let mut flags = 0;
+    if layout.warp.is_some() {
+        flags |= WARPED;
+        if show_band {
+            flags |= SHOW_BAND;
+        }
+    }
+    if layout.alpha_blended && layout.band.is_some() {
+        flags |= ALPHA;
+    }
+    bytes[ShaderWarp::SIZE..ShaderWarp::SIZE + 4].copy_from_slice(&flags.to_ne_bytes());
+    let band = layout.band.unwrap_or(AlphaBand {
+        scale: 1,
+        top: layout.height,
+        rows: 1,
+        strip_width: layout.width,
+        alpha_height: 1,
+    });
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "picture sizes are far below f32's integer precision"
+    )]
+    let floats = [
+        band.top,
+        band.rows,
+        band.strip_width,
+        band.scale,
+        layout.width,
+        layout.colour_height,
+        layout.height,
+        band.alpha_height,
+    ]
+    .map(|value| value as f32);
+    for (chunk, value) in bytes[64..].as_chunks_mut::<4>().0.iter_mut().zip(floats) {
+        *chunk = value.to_ne_bytes();
+    }
     bytes
+}
+
+/// How a decoded picture is laid out: the warp from the eye to its colour,
+/// and the alpha band below the colour.
+#[derive(Debug, Clone, Copy, Default)]
+struct PictureLayout {
+    warp: Option<Foveation>,
+    band: Option<AlphaBand>,
+    alpha_blended: bool,
+    width: u32,
+    /// Rows of colour, above the band.
+    colour_height: u32,
+    /// Rows of the decoded picture.
+    height: u32,
+}
+
+impl PictureLayout {
+    fn of(picture: Picture<'_>) -> Self {
+        let (width, height) = (picture.frame.width, picture.frame.height);
+        let alpha = picture
+            .alpha
+            .and_then(|alpha| Some((alpha, alpha.band(width)?)))
+            .filter(|(_, band)| band.picture_height() <= height);
+        Self {
+            warp: picture.foveation,
+            band: alpha.map(|(_, band)| band),
+            alpha_blended: picture.alpha_blended,
+            width,
+            colour_height: alpha.map_or(height, |(alpha, _)| alpha.picture_height.into()),
+            height,
+        }
+    }
 }
 
 /// An eye's read back as 8-bit sRGB-encoded RGB.
@@ -1564,6 +1639,8 @@ pub(crate) mod tests {
                 frame: &frame,
                 is_new: true,
                 foveation: None,
+                alpha_blended: false,
+                alpha: None,
             };
             let [left, right] = renderer
                 .draw(
@@ -1600,6 +1677,8 @@ pub(crate) mod tests {
                     frame,
                     is_new: true,
                     foveation: None,
+                    alpha_blended: false,
+                    alpha: None,
                 };
                 let [left, _] = renderer
                     .draw(
@@ -1649,6 +1728,8 @@ pub(crate) mod tests {
                         frame: &frame,
                         is_new: true,
                         foveation: Some(foveation),
+                        alpha_blended: false,
+                        alpha: None,
                     }),
                     None,
                 ],
@@ -1708,6 +1789,8 @@ pub(crate) mod tests {
                             frame: &frame,
                             is_new: true,
                             foveation: Some(foveation),
+                            alpha_blended: false,
+                            alpha: None,
                         }),
                         None,
                     ],
@@ -1920,6 +2003,8 @@ pub(crate) mod tests {
                 frame: &frame,
                 is_new: true,
                 foveation: None,
+                alpha_blended: false,
+                alpha: None,
             };
             let [left, right] = renderer
                 .draw(
@@ -1970,6 +2055,8 @@ pub(crate) mod tests {
             frame: &frame,
             is_new: true,
             foveation: None,
+            alpha_blended: false,
+            alpha: None,
         };
         let [_, right] = renderer
             .draw(
@@ -2171,6 +2258,8 @@ pub(crate) mod tests {
                                 frame,
                                 is_new: true,
                                 foveation: None,
+                                alpha_blended: false,
+                                alpha: None,
                             })
                         }),
                         targets,

@@ -1404,6 +1404,12 @@ fn check_settings(settings: &Settings, capabilities: &Capabilities) -> Result<()
     if settings.bitrate_bps == Some(0) || settings.min_bitrate_bps == Some(0) {
         return Err(Error::Settings("bitrates must be above 0"));
     }
+    if settings
+        .alpha
+        .is_some_and(|alpha| !matches!(alpha.scale, 2 | 4))
+    {
+        return Err(Error::Settings("the alpha scale must be 2 or 4"));
+    }
     Ok(())
 }
 

@@ -265,6 +265,7 @@ fn hello() -> ControlMessage {
         display_refresh_millihertz: None,
         foveation: None,
         codec: None,
+        blend: kestrel_proto::control::BlendSet::empty(),
     })
 }
 

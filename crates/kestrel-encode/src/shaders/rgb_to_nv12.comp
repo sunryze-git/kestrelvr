@@ -1,6 +1,6 @@
 // Converts an RGB eye image to NV12, or to P010 with TEN_BIT defined, BT.709 full range, into
 // the planes of the encoder's input picture, resampling it through the foveation warp when the
-// picture is smaller. Rebuild rgb_to_nv12.spv and rgb_to_p010.spv after editing; the commands
+// picture is smaller. Below the picture it writes the alpha band of protocol.md section 5.3. Rebuild rgb_to_nv12.spv and rgb_to_p010.spv after editing; the commands
 // are in src/convert.rs.
 
 #version 460
@@ -38,6 +38,11 @@ layout(push_constant) uniform PushConstants {
     uint srgb_source;
     // Nonzero to resample through the warp. Zero reads the source texel for texel.
     uint resample;
+    // The alpha band's top row, rows per strip, strip width and scale. The top is past every
+    // row without a band.
+    ivec4 alpha_band;
+    // Nonzero to write the source's alpha into the band. Zero writes an opaque band.
+    uint alpha_source;
 } pc;
 
 const vec3 BT709_LUMA = vec3(0.2126, 0.7152, 0.0722);
@@ -70,34 +75,68 @@ vec2 unwarp(float encoded, float center, float scale, vec4 sides) {
     return vec2(center + (after ? source_distance : -source_distance), scale / (denominator * denominator));
 }
 
+// The average of the source over a square of `size` picture texels centered at `encoded`, a
+// position in picture texels, under the warp.
+vec4 picture_area(vec2 encoded, float size) {
+    vec2 picture_size = vec2(pc.picture_max + 1);
+    encoded /= picture_size;
+    vec2 x = unwarp(encoded.x, pc.center.x, pc.scale.x, pc.sides[0]);
+    vec2 y = unwarp(encoded.y, pc.center.y, pc.scale.y, pc.sides[1]);
+    vec2 position = vec2(x.x, y.x) * pc.source_size;
+    vec2 footprint = vec2(x.y, y.y) * pc.source_size * size / picture_size;
+    ivec2 taps = clamp(ivec2(ceil(footprint - 1e-3)), ivec2(1), ivec2(MAX_TAPS));
+    vec2 step = footprint / vec2(taps);
+    vec2 first = position - 0.5 * footprint + 0.5 * step;
+    vec4 sum = vec4(0.0);
+    for (int ty = 0; ty < taps.y; ++ty) {
+        for (int tx = 0; tx < taps.x; ++tx) {
+            sum += texture(source, (first + vec2(tx, ty) * step) / pc.source_size);
+        }
+    }
+    return sum / float(taps.x * taps.y);
+}
+
 // The picture texel at `luma_pos`: the source texel itself, or the average of the source over
 // the texel's footprint under the warp.
 vec3 picture_texel(ivec2 luma_pos) {
     if (pc.resample == 0) {
         return texelFetch(source, min(luma_pos, pc.source_max), 0).rgb;
     }
-    vec2 picture_size = vec2(pc.picture_max + 1);
-    vec2 encoded = (vec2(min(luma_pos, pc.picture_max)) + 0.5) / picture_size;
-    vec2 x = unwarp(encoded.x, pc.center.x, pc.scale.x, pc.sides[0]);
-    vec2 y = unwarp(encoded.y, pc.center.y, pc.scale.y, pc.sides[1]);
-    vec2 position = vec2(x.x, y.x) * pc.source_size;
-    vec2 footprint = vec2(x.y, y.y) * pc.source_size / picture_size;
-    ivec2 taps = clamp(ivec2(ceil(footprint - 1e-3)), ivec2(1), ivec2(MAX_TAPS));
-    vec2 step = footprint / vec2(taps);
-    vec2 first = position - 0.5 * footprint + 0.5 * step;
-    vec3 sum = vec3(0.0);
-    for (int ty = 0; ty < taps.y; ++ty) {
-        for (int tx = 0; tx < taps.x; ++tx) {
-            sum += texture(source, (first + vec2(tx, ty) * step) / pc.source_size).rgb;
-        }
+    return picture_area(vec2(min(luma_pos, pc.picture_max)) + 0.5, 1.0).rgb;
+}
+
+// The alpha band texel at `luma_pos`, a row at most two above the band's top: the mean alpha
+// of the picture block its alpha texel covers. The two rows above the band repeat its first.
+float band_texel(ivec2 luma_pos) {
+    if (pc.alpha_source == 0) {
+        return 1.0;
     }
-    return sum / float(taps.x * taps.y);
+    int rows = pc.alpha_band.y;
+    int strip_width = pc.alpha_band.z;
+    int scale = pc.alpha_band.w;
+    int strip = min(luma_pos.x / strip_width, scale - 1);
+    ivec2 texel = ivec2(
+        min(luma_pos.x - strip * strip_width, strip_width - 1),
+        strip * rows + clamp(luma_pos.y - pc.alpha_band.x, 0, rows - 1));
+    vec2 block_center = min((vec2(texel) + 0.5) * float(scale), vec2(pc.picture_max + 1));
+    return picture_area(block_center, float(scale)).a;
 }
 
 // One invocation per 2x2 luma block, which shares one chroma sample.
 void main() {
     ivec2 chroma_pos = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(chroma_pos, imageSize(chroma)))) {
+        return;
+    }
+
+    if (2 * chroma_pos.y + 2 >= pc.alpha_band.x) {
+        for (int dy = 0; dy < 2; ++dy) {
+            for (int dx = 0; dx < 2; ++dx) {
+                ivec2 luma_pos = 2 * chroma_pos + ivec2(dx, dy);
+                imageStore(luma, luma_pos, vec4(quantize(vec2(band_texel(luma_pos)), 0.0).x));
+            }
+        }
+        imageStore(chroma, chroma_pos, vec4(quantize(vec2(0.0), (CODE_MAX + 1.0) / 2.0), 0.0, 0.0));
         return;
     }
 

@@ -12,6 +12,9 @@ bitflags! {
     pub struct FrameFlags: u8 {
         /// The frame decodes without earlier frames (IDR).
         const KEYFRAME = 1 << 0;
+        /// The app ended the frame with `XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND`,
+        /// so the picture's alpha band holds its alpha. From minor version 8.
+        const ALPHA_BLEND = 1 << 1;
     }
 }
 
@@ -138,6 +141,51 @@ impl FrameMetadata {
     }
 }
 
+/// The rows below a picture that carry its alpha (section 5.3), for a picture of a width
+/// and height and an alpha scale from `Settings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AlphaBand {
+    /// The alpha image has a texel for each `scale` by `scale` block of the picture.
+    pub scale: u32,
+    /// The band's first row, at least four rows below the picture and a multiple of 16.
+    pub top: u32,
+    /// Rows of each of the `scale` strips the alpha image is cut into, even.
+    pub rows: u32,
+    /// Texels across each strip: the alpha image's width.
+    pub strip_width: u32,
+    /// Rows of the alpha image.
+    pub alpha_height: u32,
+}
+
+impl AlphaBand {
+    /// The scale the server uses: half the picture's resolution.
+    pub const DEFAULT_SCALE: u8 = 2;
+
+    /// The band below a `width` by `height` picture, or `None` for a scale other than 2 or 4
+    /// or an empty picture.
+    #[must_use]
+    pub fn new(scale: u8, width: u32, height: u32) -> Option<Self> {
+        let scale = u32::from(scale);
+        if !matches!(scale, 2 | 4) || width < scale || height == 0 {
+            return None;
+        }
+        let alpha_height = height.div_ceil(scale);
+        Some(Self {
+            scale,
+            top: (height + 4).next_multiple_of(16),
+            rows: alpha_height.div_ceil(scale).next_multiple_of(2),
+            strip_width: width / scale,
+            alpha_height,
+        })
+    }
+
+    /// Height of the picture with the band.
+    #[must_use]
+    pub fn picture_height(&self) -> u32 {
+        self.top + self.rows
+    }
+}
+
 /// The fixed start of a frame payload. It lies in the first data shard of
 /// block 0, so the receiver learns the block count from that shard alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -245,6 +293,28 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn the_alpha_band_lies_below_the_picture_at_its_scale() {
+        let band = AlphaBand::new(2, 1728, 1766).expect("scale 2 is valid");
+        assert_eq!(
+            band,
+            AlphaBand {
+                scale: 2,
+                top: 1776,
+                rows: 442,
+                strip_width: 864,
+                alpha_height: 883,
+            }
+        );
+        assert_eq!(band.picture_height(), 2218);
+        let quarter = AlphaBand::new(4, 1730, 1760).expect("scale 4 is valid");
+        assert_eq!(
+            (quarter.top, quarter.rows, quarter.strip_width),
+            (1776, 110, 432)
+        );
+        assert_eq!(AlphaBand::new(3, 1728, 1766), None);
+    }
     use crate::codec::put_record;
     use crate::types::strategy;
 

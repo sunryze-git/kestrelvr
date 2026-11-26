@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use kestrel_proto::clock::ClockSync;
 use kestrel_proto::control::{
-    AudioSet, AuthMessage, Capabilities, Close, CloseReason, CodecSet, ControlMessage, Hello,
-    ProtocolVersion, RecoveryRequest, SessionAccept, SessionRequest, SessionToken, Settings,
+    AudioSet, AuthMessage, BlendSet, Capabilities, Close, CloseReason, CodecSet, ControlMessage,
+    Hello, ProtocolVersion, RecoveryRequest, SessionAccept, SessionRequest, SessionToken, Settings,
     Welcome,
 };
 use kestrel_proto::datagram::{Header, StreamId};
@@ -91,6 +91,8 @@ pub struct ClientConfig {
     /// loop reports its display period with
     /// [`Client::send_display_timing`]. `Hello` carries the latest.
     pub display_refresh_millihertz: Option<u32>,
+    /// The blend modes the headset shows besides opaque.
+    pub blend: BlendSet,
     /// How long after its first shard a frame may stay incomplete. Then it
     /// is dropped and the eye's next keyframe requested.
     pub frame_deadline: Duration,
@@ -145,6 +147,7 @@ impl ClientConfig {
             view_size,
             refresh_rates_millihertz,
             display_refresh_millihertz: None,
+            blend: BlendSet::empty(),
             frame_deadline: Duration::from_millis(100),
             reconnect_window: Duration::from_secs(30),
             clock: XrClock::monotonic(),
@@ -619,6 +622,11 @@ impl ClientCore {
             .filter(|millihertz| *millihertz != 0),
             foveation: request.foveation,
             codec: request.codec,
+            blend: if self.minor() >= 8 {
+                config.blend
+            } else {
+                BlendSet::empty()
+            },
         }
     }
 

@@ -58,6 +58,33 @@ pub struct Config {
     pub quality_level: u32,
     /// The bit depth of the stream: H.265 Main or Main 10.
     pub bit_depth: BitDepth,
+    /// Rows below the picture that carry its alpha, or `None` for a picture of colour alone.
+    pub alpha_band: Option<AlphaBand>,
+}
+
+impl Config {
+    /// Height of the encoded picture: the colour, and the alpha band where there is one.
+    #[must_use]
+    pub fn encoded_height(&self) -> u32 {
+        self.alpha_band
+            .map_or(self.height, |band| band.top + band.rows)
+    }
+}
+
+/// Where the picture's alpha lies in the luma plane, as protocol.md section 5.3 lays it out.
+/// The alpha image has a texel for each `scale` by `scale` block of the picture. It is cut
+/// into `scale` strips of `rows` rows, which lie side by side from row `top`, each
+/// `width / scale` texels wide. The band's chroma is neutral.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AlphaBand {
+    /// 2 or 4.
+    pub scale: u32,
+    /// The band's first row: even, and at least four rows below the colour. The two rows above
+    /// it repeat its first row with neutral chroma, so that the chroma filter of a decoder's
+    /// first band row does not reach the colour.
+    pub top: u32,
+    /// Rows of each strip, even.
+    pub rows: u32,
 }
 
 /// Rate control settings. The default is constant bitrate with a virtual buffer of one frame
@@ -140,6 +167,8 @@ pub struct InputImage {
     /// The warp that resamples the image to the picture size. [`Foveation::IDENTITY`] scales it
     /// uniformly.
     pub foveation: Option<Foveation>,
+    /// Write the image's alpha into the alpha band. Without it the band is opaque.
+    pub alpha: bool,
 }
 
 /// One encoded frame.
@@ -323,14 +352,14 @@ impl Encoder {
 
         let picture = vk::Extent2D {
             width: config.width,
-            height: config.height,
+            height: config.encoded_height(),
         };
         let limits = Limits::from_capabilities(&caps);
-        let coded = limits.coded(config.width, config.height).ok_or_else(|| {
+        let coded = limits.coded(picture.width, picture.height).ok_or_else(|| {
             let (min, max) = (limits.min_coded, limits.max_coded);
             Error::Unsupported(format!(
                 "the encoder supports pictures from {}x{} to {}x{}; {}x{} is outside that range",
-                min.width, min.height, max.width, max.height, config.width, config.height
+                min.width, min.height, max.width, max.height, picture.width, picture.height
             ))
         })?;
 
@@ -649,6 +678,7 @@ impl Encoder {
                     width: self.config.width,
                     height: self.config.height,
                 },
+                self.config.alpha_band.map(|band| (band, input.alpha)),
                 self.coded,
             );
             if resources.timestamp_pool != vk::QueryPool::null() {
@@ -1069,6 +1099,18 @@ fn check_config(config: &Config) -> Result<(), Error> {
         return Err(Error::InvalidInput(
             "frame rate and bitrate must be nonzero".into(),
         ));
+    }
+    if let Some(band) = config.alpha_band
+        && (!matches!(band.scale, 2 | 4)
+            || band.top < config.height + 4
+            || !band.top.is_multiple_of(2)
+            || band.rows == 0
+            || !band.rows.is_multiple_of(2))
+    {
+        return Err(Error::InvalidInput(format!(
+            "the alpha band {band:?} does not fit below a {}x{} picture",
+            config.width, config.height
+        )));
     }
     if config.rate_control.buffer_frames == 0 {
         return Err(Error::InvalidInput(
@@ -1816,6 +1858,7 @@ mod tests {
         },
         quality_level: 0,
         bit_depth: BitDepth::Eight,
+        alpha_band: None,
     };
 
     const MAX_QUALITY_LEVELS: u32 = 4;

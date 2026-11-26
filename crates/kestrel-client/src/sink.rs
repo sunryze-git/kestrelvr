@@ -1,4 +1,5 @@
 use kestrel_decode::DecodedFrame;
+use kestrel_proto::control::AlphaFormat;
 use kestrel_proto::feedback::FrameTimes;
 use kestrel_proto::frame::FrameMetadata;
 use kestrel_transport::Eye;
@@ -46,6 +47,10 @@ pub struct EyeView<'a> {
     /// A sink that keeps its own copy of the image only needs to update it
     /// when this is set.
     pub is_new: bool,
+    /// The alpha band below the picture's colour, from the session's
+    /// `Settings`. Frames with `FrameFlags::ALPHA_BLEND` hold their alpha
+    /// there.
+    pub alpha: Option<AlphaFormat>,
 }
 
 /// Where decoded eye images are shown: an OpenXR swapchain on a headset, a

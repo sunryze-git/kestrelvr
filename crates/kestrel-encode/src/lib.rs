@@ -19,7 +19,8 @@ mod limits;
 pub use caps::BitDepth;
 pub use device::{Device, Queue, QueueLock, REQUIRED_DEVICE_EXTENSIONS, RawDevice};
 pub use encoder::{
-    Config, EncodedFrame, Encoder, InputImage, RateControl, RateControlMode, SemaphoreWait, Timing,
+    AlphaBand, Config, EncodedFrame, Encoder, InputImage, RateControl, RateControlMode,
+    SemaphoreWait, Timing,
 };
 pub use error::Error;
 pub use h265::FrameType;

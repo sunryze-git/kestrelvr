@@ -324,6 +324,7 @@ impl From<SettingsFile> for Settings {
                 right: gaze.right,
                 up: gaze.up,
             }),
+            alpha: None,
         }
     }
 }
@@ -355,6 +356,7 @@ mod tests {
             foveation: Some(Thousandths(700)),
             fovea: Some(Thousandths(180)),
             fixed_gaze: Some(GazeOffset { right: 0, up: -50 }),
+            alpha: None,
         }
     }
 

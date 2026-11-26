@@ -8,7 +8,7 @@ use kestrel_client::display::{DrmPanels, PanelSource as _};
 use kestrel_client::settings;
 use kestrel_client::xr::{self, Headset, HeadsetOptions, XrSink};
 use kestrel_client::{EyeView, FrameSink, FrameTiming, SinkError};
-use kestrel_proto::control::{Capabilities, FecSet, Settings};
+use kestrel_proto::control::{BlendSet, Capabilities, FecSet, Settings};
 use kestrel_transport::{ClientKeys, Eye};
 
 use crate::console::{self, Snapshot};
@@ -99,6 +99,9 @@ pub fn run(
     }
     config.display_refresh_millihertz = headset.sink.display_refresh_millihertz();
     config.device_name = Some(headset.system_name().to_owned());
+    if args.passthrough && headset.sink.has_passthrough() {
+        config.blend = BlendSet::ALPHA_BLEND;
+    }
     config.vendor_id = Some(headset.vendor_id());
     config.clock = headset.clock();
     let mut client = connect(config, target, decoders.factory)?;

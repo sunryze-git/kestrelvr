@@ -184,11 +184,13 @@ bool fits_stream(const Compositor &c, const struct comp_swapchain &sc, const xrt
 }
 
 // The frame's projection layer if the encoder can read it in place: it is the
-// only layer, needs none of the squasher's colour or flip handling, and each
-// view fills a swapchain image of the stream's eye size. Monado's compositor
-// takes the same shortcut and also ignores the layer's alpha.
+// only layer of an opaque frame, needs none of the squasher's colour or flip
+// handling, and each view fills a swapchain image of the stream's eye size.
+// Monado's compositor takes the same shortcut and also ignores the layer's
+// alpha. An alpha-blended frame goes through the squasher, which writes the
+// alpha of layers with BLEND_TEXTURE_SOURCE_ALPHA and 1 for others.
 const comp_layer *in_place_layer(const Compositor &c, const comp_layer_accum &layers) {
-    if (layers.layer_count != 1) {
+    if (layers.layer_count != 1 || layers.data.env_blend_mode != XRT_BLEND_MODE_OPAQUE) {
         return nullptr;
     }
     const comp_layer &layer = layers.layers[0];
@@ -258,7 +260,7 @@ void submit(Compositor &c, const Frame &frame) {
 
 void stream_in_place(Compositor &c, const comp_layer &layer, int64_t display_time_ns) {
     const xrt_layer_projection_view_data *views = projection_views(layer);
-    Frame frame{.eyes = {}, .display_time_ns = display_time_ns};
+    Frame frame{.eyes = {}, .display_time_ns = display_time_ns, .alpha_blend = false};
     for (uint32_t eye = 0; eye < 2; ++eye) {
         frame.eyes[eye] = swapchain_eye_image(*comp_swapchain(layer.sc_array[eye]), views[eye]);
     }
@@ -319,7 +321,9 @@ void stream_composited(Compositor &c, const comp_layer_accum &layers) {
         return;
     }
     const int64_t squash_cpu_ns = os_monotonic_get_ns() - squash_start_ns;
-    Frame frame{.eyes = {}, .display_time_ns = layers.data.display_time_ns};
+    Frame frame{.eyes = {},
+                .display_time_ns = layers.data.display_time_ns,
+                .alpha_blend = layers.data.env_blend_mode == XRT_BLEND_MODE_ALPHA_BLEND};
     for (uint32_t eye = 0; eye < 2; ++eye) {
         frame.eyes[eye] = EyeImage{
             .image = reinterpret_cast<uint64_t>(c.squasher->image(eye)),

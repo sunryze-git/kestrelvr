@@ -77,7 +77,7 @@ pub fn image_position(fov: &Fov, direction: [f32; 3]) -> [f32; 2] {
 mod tests {
     use kestrel_proto::ViewSize;
     use kestrel_proto::control::{
-        AudioSet, Capabilities, CodecSet, FecSet, ProtocolVersion, TrackingSet,
+        AudioSet, BlendSet, Capabilities, CodecSet, FecSet, ProtocolVersion, TrackingSet,
     };
 
     use super::*;
@@ -101,6 +101,7 @@ mod tests {
             display_refresh_millihertz: None,
             foveation,
             codec: None,
+            blend: BlendSet::empty(),
         }
     }
 

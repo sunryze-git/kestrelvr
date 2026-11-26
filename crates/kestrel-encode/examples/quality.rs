@@ -268,6 +268,7 @@ fn encode(args: &Args, width: u32, height: u32) -> Result<Vec<FrameRecord>> {
             },
             quality_level: args.quality_level,
             bit_depth: args.bit_depth(),
+            alpha_band: None,
         },
     )?;
     let mut upload = Upload::new(&device, width, height, vk::Format::R8G8B8A8_UNORM);

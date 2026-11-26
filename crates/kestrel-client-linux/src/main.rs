@@ -33,7 +33,9 @@ use kestrel_decode::v4l2::{V4l2Decoder, V4l2Options};
 #[cfg(any(feature = "ffmpeg", feature = "v4l2"))]
 use kestrel_decode::{Codec, DecodeError, Decoder};
 use kestrel_proto::ViewSize;
-use kestrel_proto::control::{AudioSet, Capabilities, CodecSet, FecSet, Settings, TrackingSet};
+use kestrel_proto::control::{
+    AudioSet, BlendSet, Capabilities, CodecSet, FecSet, Settings, TrackingSet,
+};
 use kestrel_transport::{ClientConfig, ClientKeys, XrClock, keys};
 use tracing_subscriber::EnvFilter;
 
@@ -77,6 +79,13 @@ struct Args {
     /// swapchains.
     #[arg(long, value_name = "DIR", requires = "frames")]
     snapshot: Option<PathBuf>,
+    /// With --headless or --openxr, ask the PC for each frame's alpha, so
+    /// that the room shows behind frames an app alpha-blends. With --openxr
+    /// it takes effect where the runtime shows the room. With --snapshot,
+    /// the headless client also saves each eye's alpha as left-alpha.pgm
+    /// and right-alpha.pgm.
+    #[arg(long, requires = "console")]
+    passthrough: bool,
     /// Write one JSON object per frame to FILE, with its stage times.
     #[arg(long, value_name = "FILE")]
     stats_json: Option<PathBuf>,
@@ -227,6 +236,9 @@ fn main() -> anyhow::Result<()> {
             .unwrap_or(DESKTOP_REFRESH_MILLIHERTZ),
     );
     config.device_name = Some("Desktop client".into());
+    if args.passthrough {
+        config.blend = BlendSet::ALPHA_BLEND;
+    }
     config.clock = clock.clone();
     let mut client = connect(config, &target, decoders.factory)?;
     let _playing = play(audio, &mut client, clock.clone());

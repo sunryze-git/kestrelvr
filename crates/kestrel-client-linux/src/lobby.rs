@@ -23,7 +23,7 @@ use kestrel_client::{
     Client, EyeView, FrameOutcome, FrameSink, FrameTiming, PoseSource, SinkError, settings,
 };
 use kestrel_proto::Hand;
-use kestrel_proto::control::{AudioSet, Capabilities, FecSet, TrackingSet};
+use kestrel_proto::control::{AudioSet, BlendSet, Capabilities, FecSet, TrackingSet};
 use kestrel_proto::input::{Buttons, ControllerInput, Haptics, InputRecord};
 use kestrel_transport::{ClientConfig, ClientKeys, XrClock, keys};
 
@@ -355,6 +355,9 @@ impl Connector<'_> {
         }
         config.advertised_udp_port = args.advertise_udp_port;
         config.device_name = Some(self.device_name.clone());
+        if prefs.passthrough && headset.passthrough {
+            config.blend = BlendSet::ALPHA_BLEND;
+        }
         config.vendor_id = Some(self.vendor_id);
         config.display_refresh_millihertz = lobby.display_refresh_millihertz();
         config.clock = self.clock.clone();

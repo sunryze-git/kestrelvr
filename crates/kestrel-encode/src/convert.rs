@@ -7,6 +7,7 @@ use ash::vk;
 use kestrel_foveation::{Foveation, ShaderWarp};
 
 use crate::caps::BitDepth;
+use crate::encoder::AlphaBand;
 use crate::error::{Error, VkResultExt as _};
 
 /// SPIR-V for `shaders/rgb_to_nv12.comp`, checked in so the crate builds without a shader
@@ -202,6 +203,7 @@ impl Converter {
         command_buffer: vk::CommandBuffer,
         source: &Source,
         picture: vk::Extent2D,
+        alpha: Option<(AlphaBand, bool)>,
         coded: vk::Extent2D,
     ) {
         let source_info = [vk::DescriptorImageInfo::default()
@@ -233,6 +235,10 @@ impl Converter {
             ],
             srgb_source: u32::from(source.srgb),
             resample: u32::from(source.foveation.is_some()),
+            alpha_band: alpha.map_or([i32::MAX, 0, 0, 0], |(band, _)| {
+                [band.top, band.rows, picture.width / band.scale, band.scale].map(u32::cast_signed)
+            }),
+            alpha_source: u32::from(alpha.is_some_and(|(_, from_source)| from_source)),
         };
         // SAFETY: the caller guarantees the set is idle and the command buffer is recording.
         unsafe {
@@ -298,10 +304,13 @@ struct PushConstants {
     source_max: [i32; 2],
     srgb_source: u32,
     resample: u32,
+    /// Top row, rows per strip, strip width and scale, or a top of `i32::MAX` without a band.
+    alpha_band: [i32; 4],
+    alpha_source: u32,
 }
 
 impl PushConstants {
-    const SIZE: u32 = 80;
+    const SIZE: u32 = 100;
 
     fn to_bytes(&self) -> [u8; Self::SIZE as usize] {
         let mut bytes = [0; Self::SIZE as usize];
@@ -315,6 +324,11 @@ impl PushConstants {
             self.source_max[1].to_ne_bytes(),
             self.srgb_source.to_ne_bytes(),
             self.resample.to_ne_bytes(),
+            self.alpha_band[0].to_ne_bytes(),
+            self.alpha_band[1].to_ne_bytes(),
+            self.alpha_band[2].to_ne_bytes(),
+            self.alpha_band[3].to_ne_bytes(),
+            self.alpha_source.to_ne_bytes(),
         ];
         for (chunk, word) in bytes[ShaderWarp::SIZE..]
             .as_chunks_mut::<4>()

@@ -24,6 +24,7 @@ The first run pairs: the client prints `Pairing code: 483 920. Enter it on the P
 | `--stats-json FILE` | One JSON object per frame and eye (JSON Lines): outcome, keyframe flag, the frame it references (`reference`), `reference_broken`, the server's display time and the client stage times, all as `XrTime` nanoseconds. Readers must skip lines without an `"eye"` key. Every second and at exit, one line holds the display and reassembly counts so far: `{"display":{"left":{"frozen":…,"refreshes":…},"right":{…}},"reassembly":{"left":{"complete":…,"lost":…,"recovered":…},"right":{…}}}`. |
 | `--motion` | Turn the head 0.35 rad to each side over 8 s instead of holding it still. |
 | `--press-buttons` | Press, for the first half of each second in turn: left grip, right grip, left trigger, right trigger, X, Y, A, B. Conflicts with `--openxr`. |
+| `--passthrough` | With `--headless` or `--openxr`: set the alpha-blend bit of `Hello`'s blend set, so a PC of protocol 1.8 sends each frame's alpha ([passthrough.md](passthrough.md)). With `--openxr` only where the runtime lists `ALPHA_BLEND`. With `--snapshot`, the headless client also saves each eye's alpha image as `left-alpha.pgm` and `right-alpha.pgm`. |
 | `--gaze` | Offer eye gaze in `Hello` and send a tracked gaze that circles 0.25 rad around straight ahead every 4 s, starting to the right, so a PC of protocol 1.7 moves its foveation band with it. `cargo xtask loopback --gaze` passes it on. Conflicts with `--openxr`. |
 | `--view-size SIZE` | Eye size to ask the server for, such as `2160x2160`. The default is the eye size in the saved stream settings ([Stream settings](#stream-settings)), else `1832x1920`, the Quest 2's. `kestrel-session` streams at this size. Conflicts with `--openxr`, which asks for the saved eye size or the eye size base ([Eye size](#eye-size)). |
 | `--udp-port PORT` | Bind this local UDP port instead of a free one. |
@@ -145,6 +146,10 @@ The `openxr` feature of `kestrel-client` adds the `xr` module, which `kestrel-cl
 The client binds the Oculus Touch profile, which SteamVR maps onto the Steam Frame's controllers, and the Khronos simple controller profile. SteamVR 2.19.4 on the Frame also offers `XR_VALVE_frame_controller_interaction` (`/interaction_profiles/valve/frame_controller_valve`), and the client does not use it: the session shows apps Oculus Touch controllers, Monado has no Frame controller profile, and the Frame profile's extra inputs (bumper, squeeze touch and click, separate X and Y on the right, the four directions on the left) have no place in the input records. Mapped onto those records, the Frame profile gives what SteamVR's Touch mapping gives, except that the bumper no longer drives the trigger, and it has no thumbrest: SteamVR rejects `thumbrest/touch` for it with `XR_ERROR_PATH_UNSUPPORTED` ([results/frame-controllers.md](results/frame-controllers.md)).
 
 Only 8-bit RGBA and BGRA swapchain formats are supported.
+
+### Passthrough
+
+The headset sets the alpha-blend bit of `Hello`'s blend set when the runtime lists `XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND` for the view configuration, and in the lobby when its Passthrough switch is on. A PC of protocol 1.8 then puts each frame's alpha in an alpha band below the picture ([passthrough.md](passthrough.md)). For a frame with the alpha-blend flag, `eye.frag` reads the band at the same picture position as the colour, filters it bilinearly across the band's strips, and writes the colour with that alpha. The projection layer gets `XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT`, and `xrEndFrame` uses `ALPHA_BLEND`. Other frames are opaque.
 
 ### Foveation
 

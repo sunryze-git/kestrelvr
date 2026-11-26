@@ -54,7 +54,7 @@ The encoders read the app's swapchain images directly when the frame is a single
 - is not flipped (`flip_y`, which OpenGL apps set),
 - fills a swapchain image of the stream's eye size in each view.
 
-Nothing is copied and the squasher is not used. The layer's alpha is ignored, as in the fast path of Monado's own compositor, which also requires the first condition. `hello_xr` takes this path.
+Nothing is copied and the squasher is not used. The layer's alpha is ignored, as in the fast path of Monado's own compositor, which also requires the first condition. An alpha-blended frame is composited ([Passthrough](#passthrough)). `hello_xr` takes this path.
 
 ### Composited
 
@@ -153,6 +153,14 @@ Monado sees two Oculus Touch controllers (`XRT_DEVICE_TOUCH_CONTROLLER`), one pe
 
 With `RUST_LOG=kestrel_session::stream=debug` the session logs each change of a controller's buttons and axes and each vibration from an app.
 
+## Passthrough
+
+When the first headset's `Hello` sets the alpha-blend bit of its blend set (protocol 1.8), the HMD's blend modes and the system compositor's are `[OPAQUE, ALPHA_BLEND]`, so apps that take the first mode stay opaque. Without the bit apps get only `OPAQUE`. Each picture then carries an alpha band at half resolution below its colour, and the `Settings` after `SessionAccept` name it in field 14 ([passthrough.md](passthrough.md)). The session logs `apps can show the room; each picture carries its alpha at 1/2 resolution`.
+
+`comp_multi` passes each frame's blend mode in `xrt_layer_frame_data::env_blend_mode`: the focused session's, or else the first visible one's, so an overlay that streams alone chooses it. A frame whose mode is `ALPHA_BLEND` always goes through the squasher, which writes colour premultiplied by alpha, the alpha of layers with `BLEND_TEXTURE_SOURCE_ALPHA`, 1 for other layers, and 0 where no layer covers a pixel. The encoder writes that alpha into the band, and the frame's metadata gets the alpha-blend flag. Other frames get a band of alpha 1.
+
+A headset that replaces the first without the bit makes each encoder thread create its encoder again without the band, as for a change of bit depth. Apps keep `ALPHA_BLEND` in their list, and that headset shows their frames opaque. A headset with the bit that replaces one without it streams opaque, since apps were offered only `OPAQUE`.
+
 ## What apps see
 
 | OpenXR query | Value |
@@ -163,6 +171,7 @@ With `RUST_LOG=kestrel_session::stream=debug` the session logs each change of a 
 | `xrGetCurrentInteractionProfile` | `/interaction_profiles/oculus/touch_controller` ([Controllers](#controllers)). |
 | `xrGetDisplayRefreshRateFB`, `XrFrameState` `predictedDisplayPeriod` | The headset's display rate and period ([Display rate](#display-rate)). |
 | `xrEnumerateDisplayRefreshRatesFB` | The display rate the stream started at. |
+| `xrEnumerateEnvironmentBlendModes` | `[OPAQUE, ALPHA_BLEND]` when the first headset shows the room ([Passthrough](#passthrough)), else `[OPAQUE]`. |
 | `XrSpaceVelocity` from `xrLocateSpace` | The head and grip velocities the headset reported and the aim's derived from the grip's; not valid where the headset reported none. |
 
 When another headset replaces the first, the session keeps the first one's name and vendor id, as it keeps its eye size. `hello_xr` against a session streaming to the Frame logs `System Properties: Name=SteamVR/OpenXR : cv VendorId=10462`.
@@ -235,7 +244,7 @@ The session names the relay's UDP port to the client, and the client names the r
 
 ### Layers test app
 
-`crates/kestrel-session/examples/layers.rs` is an OpenXR app that submits a projection layer and two quads, or with `--overlay` the quads alone from an `XR_EXTX_overlay` session. Its images are fixed patterns, and it prints the views it located and the quads' poses, so a `--snapshot` of the stream shows whether each layer landed where the app put it. `--unorm` makes its swapchains R8G8B8A8_UNORM, and `--frames N` ends it after N frames. Run it in place of `hello_xr`:
+`crates/kestrel-session/examples/layers.rs` is an OpenXR app that submits a projection layer and two quads, or with `--overlay` the quads alone from an `XR_EXTX_overlay` session. Its images are fixed patterns, and it prints the views it located and the quads' poses, so a `--snapshot` of the stream shows whether each layer landed where the app put it. `--unorm` makes its swapchains R8G8B8A8_UNORM, `--alpha-blend` ends its frames with `ALPHA_BLEND` over a transparent projection background, and `--frames N` ends it after N frames. Run it in place of `hello_xr`:
 
 ```sh
 nix develop --command env XR_RUNTIME_JSON=$PWD/build/session/openxr_kestrel-dev.json \

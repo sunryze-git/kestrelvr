@@ -10,6 +10,7 @@ use bitflags::bitflags;
 use crate::codec::{FieldReader, FieldValue, FieldWriter, Put, Reader, exact};
 use crate::datagram::StreamId;
 use crate::error::{DecodeError, EncodeError};
+use crate::frame::AlphaBand;
 use crate::types::ViewSize;
 
 /// Largest value of the frame length field.
@@ -86,6 +87,14 @@ bitflags! {
         /// [`StreamId::MICROPHONE`], from protocol minor version 3.
         const MICROPHONE = 1 << 1;
     }
+
+    /// Environment blend modes besides opaque that a headset shows, from
+    /// protocol minor version 8.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct BlendSet: u32 {
+        /// The headset shows the room behind alpha-blended frames.
+        const ALPHA_BLEND = 1 << 0;
+    }
 }
 
 macro_rules! flags_field {
@@ -102,7 +111,7 @@ macro_rules! flags_field {
     )*};
 }
 
-flags_field!(CodecSet, FecSet, TrackingSet, AudioSet);
+flags_field!(CodecSet, FecSet, TrackingSet, AudioSet, BlendSet);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Codec {
@@ -212,6 +221,9 @@ pub struct Hello {
     /// it the server chooses. A server whose codec set holds a 10-bit codec
     /// reads it, and older servers skip it, so it has no protocol version.
     pub codec: Option<Codec>,
+    /// The blend modes the headset can show besides opaque. Added in
+    /// protocol 1.8.
+    pub blend: BlendSet,
 }
 
 /// Server to client, accepting a [`Hello`] with the same major version.
@@ -443,6 +455,38 @@ impl FieldValue for GazeOffset {
     }
 }
 
+/// The alpha band each picture carries (section 4.9): its scale and the
+/// height of the picture above it. [`AlphaFormat::band`] gives the layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AlphaFormat {
+    pub scale: u8,
+    pub picture_height: u16,
+}
+
+impl AlphaFormat {
+    /// The band below a picture of `width` in this format, or `None` for a
+    /// scale other than 2 or 4.
+    #[must_use]
+    pub fn band(self, width: u32) -> Option<AlphaBand> {
+        AlphaBand::new(self.scale, width, self.picture_height.into())
+    }
+}
+
+impl FieldValue for AlphaFormat {
+    fn decode(value: &[u8]) -> Result<Self, DecodeError> {
+        let [scale, low, high] = exact::<3>(value)?;
+        Ok(Self {
+            scale,
+            picture_height: u16::from_le_bytes([low, high]),
+        })
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.put_u8(self.scale);
+        out.extend_from_slice(&self.picture_height.to_le_bytes());
+    }
+}
+
 /// Stream settings. Absent fields are unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Settings {
@@ -475,6 +519,9 @@ pub struct Settings {
     /// Where the band's center looks without eye tracking, from protocol
     /// minor version 7.
     pub fixed_gaze: Option<GazeOffset>,
+    /// The alpha band each picture carries, from protocol minor version 8.
+    /// Only the server sets it.
+    pub alpha: Option<AlphaFormat>,
 }
 
 impl Settings {
@@ -495,6 +542,7 @@ impl Settings {
             foveation: update.foveation.or(self.foveation),
             fovea: update.fovea.or(self.fovea),
             fixed_gaze: update.fixed_gaze.or(self.fixed_gaze),
+            alpha: update.alpha.or(self.alpha),
         }
     }
 
@@ -518,6 +566,9 @@ impl Settings {
         if minor < 7 {
             settings.fovea = None;
             settings.fixed_gaze = None;
+        }
+        if minor < 8 {
+            settings.alpha = None;
         }
         settings
     }
@@ -562,7 +613,8 @@ impl Body for Hello {
         fields.put_opt(8, self.vendor_id.as_ref())?;
         fields.put_opt(10, self.display_refresh_millihertz.as_ref())?;
         fields.put_opt(11, self.foveation.as_ref())?;
-        fields.put_opt(12, self.codec.as_ref())
+        fields.put_opt(12, self.codec.as_ref())?;
+        fields.put_opt(13, Some(&self.blend).filter(|blend| !blend.is_empty()))
     }
 
     fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError> {
@@ -576,6 +628,7 @@ impl Body for Hello {
             display_refresh_millihertz: fields.optional(10)?,
             foveation: fields.optional(11)?,
             codec: fields.optional(12)?,
+            blend: fields.optional(13)?.unwrap_or_else(BlendSet::empty),
         })
     }
 }
@@ -738,7 +791,8 @@ impl Body for Settings {
         fields.put_opt(10, self.max_parity.as_ref())?;
         fields.put_opt(11, self.foveation.as_ref())?;
         fields.put_opt(12, self.fovea.as_ref())?;
-        fields.put_opt(13, self.fixed_gaze.as_ref())
+        fields.put_opt(13, self.fixed_gaze.as_ref())?;
+        fields.put_opt(14, self.alpha.as_ref())
     }
 
     fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError> {
@@ -756,6 +810,7 @@ impl Body for Settings {
             foveation: fields.optional(11)?,
             fovea: fields.optional(12)?,
             fixed_gaze: fields.optional(13)?,
+            alpha: fields.optional(14)?,
         })
     }
 }
@@ -1096,13 +1151,22 @@ mod tests {
                 thousandths(),
                 thousandths(),
             ),
-            (thousandths(), proptest::option::of(gaze_offset())),
+            (
+                thousandths(),
+                proptest::option::of(gaze_offset()),
+                proptest::option::of((any::<u8>(), any::<u16>()).prop_map(
+                    |(scale, picture_height)| AlphaFormat {
+                        scale,
+                        picture_height,
+                    },
+                )),
+            ),
         )
             .prop_map(
                 |(
                     (codec, view_size, refresh_millihertz, bitrate_bps, bitrate_mode, microphone),
                     (min_bitrate_bps, pacing, min_parity, max_parity, foveation),
-                    (fovea, fixed_gaze),
+                    (fovea, fixed_gaze, alpha),
                 )| Settings {
                     codec,
                     view_size,
@@ -1117,6 +1181,7 @@ mod tests {
                     foveation,
                     fovea,
                     fixed_gaze,
+                    alpha,
                 },
             )
     }
@@ -1140,6 +1205,7 @@ mod tests {
                 any::<Option<u32>>(),
                 any::<Option<u32>>(),
                 thousandths(),
+                any::<u32>(),
             )
                 .prop_map(
                     |(
@@ -1151,6 +1217,7 @@ mod tests {
                         vendor_id,
                         display,
                         foveation,
+                        blend,
                     )| {
                         ControlMessage::Hello(Hello {
                             version,
@@ -1162,6 +1229,7 @@ mod tests {
                             display_refresh_millihertz: display,
                             foveation,
                             codec: None,
+                            blend: BlendSet::from_bits_retain(blend),
                         })
                     }
                 ),
@@ -1249,6 +1317,7 @@ mod tests {
             display_refresh_millihertz: None,
             foveation: None,
             codec: None,
+            blend: BlendSet::empty(),
         });
         #[rustfmt::skip]
         let expected = [
@@ -1385,6 +1454,60 @@ mod tests {
     }
 
     #[test]
+    fn the_alpha_format_is_field_14_and_a_minor_7_peer_does_not_get_it() {
+        let settings = Settings {
+            alpha: Some(AlphaFormat {
+                scale: 2,
+                picture_height: 1766,
+            }),
+            ..Settings::default()
+        };
+        let frame = encode(&ControlMessage::Settings(settings));
+        assert_eq!(frame[frame.len() - 7..], [14, 0, 3, 0, 2, 0xe6, 0x06]);
+        assert_eq!(settings.for_minor(7), Settings::default());
+        assert_eq!(settings.for_minor(8), settings);
+    }
+
+    #[test]
+    fn the_blend_set_is_field_13_of_hello_and_left_out_when_empty() {
+        let hello = Hello {
+            version: ProtocolVersion::CURRENT,
+            capabilities: Capabilities {
+                codecs: CodecSet::H265,
+                fec: FecSet::empty(),
+                tracking: TrackingSet::empty(),
+                audio: AudioSet::empty(),
+            },
+            device_name: None,
+            view_size: ViewSize {
+                width: 2,
+                height: 2,
+            },
+            refresh_rates_millihertz: Vec::new(),
+            vendor_id: None,
+            display_refresh_millihertz: None,
+            foveation: None,
+            codec: None,
+            blend: BlendSet::ALPHA_BLEND,
+        };
+        let frame = encode(&ControlMessage::Hello(hello.clone()));
+        assert_eq!(frame[frame.len() - 8..], [13, 0, 4, 0, 1, 0, 0, 0]);
+        assert_eq!(
+            decode_frame(&frame),
+            Ok(Some((
+                Received::Message(ControlMessage::Hello(hello.clone())),
+                frame.len()
+            )))
+        );
+        let without = Hello {
+            blend: BlendSet::empty(),
+            ..hello
+        };
+        let frame = encode(&ControlMessage::Hello(without));
+        assert!(!frame.windows(4).any(|header| header == [13, 0, 4, 0]));
+    }
+
+    #[test]
     fn thousandths_convert_to_ratios() {
         assert_eq!(Thousandths::from_ratio(0.25), Thousandths(250));
         assert_eq!(Thousandths::from_ratio(0.1234), Thousandths(123));
@@ -1413,6 +1536,7 @@ mod tests {
             display_refresh_millihertz: None,
             foveation: None,
             codec: Some(Codec::H265TenBit),
+            blend: BlendSet::empty(),
         };
         let frame = encode(&ControlMessage::Hello(hello.clone()));
         assert_eq!(frame[frame.len() - 5..], [12, 0, 1, 0, 2]);
@@ -1451,6 +1575,7 @@ mod tests {
             display_refresh_millihertz: None,
             foveation: None,
             codec: None,
+            blend: BlendSet::empty(),
         };
         let frame = encode(&ControlMessage::Hello(older.clone()));
         assert!(!frame.windows(4).any(|header| header == [10, 0, 4, 0]));
@@ -1503,6 +1628,7 @@ mod tests {
             display_refresh_millihertz: None,
             foveation: None,
             codec: None,
+            blend: BlendSet::empty(),
         }));
         let welcome = encode(&ControlMessage::Welcome(Welcome {
             version: ProtocolVersion::CURRENT,
@@ -1703,6 +1829,7 @@ mod tests {
                 foveation: settings.foveation,
                 fovea: settings.fovea,
                 fixed_gaze: settings.fixed_gaze,
+                alpha: settings.alpha,
                 ..Settings::default()
             }), settings);
             prop_assert_eq!(older.for_minor(3), older);

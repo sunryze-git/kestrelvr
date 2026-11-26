@@ -17,11 +17,11 @@ use clap::{ArgAction, Parser, ValueEnum};
 use kestrel_encode::{BitDepth, Limits, RateControl, RateControlMode};
 use kestrel_foveation::Level;
 use kestrel_proto::control::{
-    AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, GazeOffset, Hello, Settings,
-    Thousandths, TrackingSet,
+    AlphaFormat, AudioSet, BitrateMode, BlendSet, Capabilities, Codec, CodecSet, FecSet,
+    GazeOffset, Hello, Settings, Thousandths, TrackingSet,
 };
 use kestrel_proto::feedback::{FeedbackRecord, FrameTimes, frame_rate};
-use kestrel_proto::frame::Foveation;
+use kestrel_proto::frame::{AlphaBand, Foveation};
 use kestrel_proto::input::{Haptics, InputRecord};
 use kestrel_proto::{DEFAULT_PORT, Fov, ViewSize};
 use kestrel_session_link::{FromSession, Headset, SessionLink, SharedServer, StreamSettings};
@@ -484,6 +484,9 @@ struct StreamState {
     foveation: Thousandths,
     /// The encoded picture's width and height.
     picture: (u32, u32),
+    /// The alpha band below each picture for a headset that shows the room
+    /// behind alpha-blended frames, when the first headset did.
+    alpha: Option<AlphaFormat>,
     /// The first headset's, like `config`.
     identity: HeadsetIdentity,
     /// The headset is reachable. Frames are not encoded while it is away.
@@ -556,6 +559,13 @@ impl Stream {
         let identity = headset_identity(incoming.hello());
         let foveation = foveation::share(incoming.hello(), options.foveation);
         let picture = foveation::picture_size((config.eye_width, config.eye_height), foveation);
+        let alpha = config
+            .alpha_blend
+            .then(|| AlphaFormat {
+                scale: AlphaBand::DEFAULT_SCALE,
+                picture_height: u16::try_from(picture.1).unwrap_or(u16::MAX),
+            })
+            .filter(|alpha| alpha.band(picture.0).is_some());
         let microphone = wants_microphone(link.as_deref(), options);
         let (session, events) = start_streaming(
             incoming,
@@ -564,6 +574,7 @@ impl Stream {
                 options,
                 foveation,
                 codec,
+                alpha,
             },
             microphone,
             link.as_deref(),
@@ -579,6 +590,7 @@ impl Stream {
             options,
             foveation,
             picture,
+            alpha,
             identity,
             link_up: AtomicBool::new(true),
             wanted: Default::default(),
@@ -628,6 +640,13 @@ impl Stream {
                 Some(Codec::H265TenBit) => BitDepth::Ten,
                 _ => BitDepth::Eight,
             },
+            alpha_band: alpha_for(self.state.alpha, session.hello())
+                .and_then(|alpha| alpha.band(width))
+                .map(|band| kestrel_encode::AlphaBand {
+                    scale: band.scale,
+                    top: band.top,
+                    rows: band.rows,
+                }),
         }
     }
 
@@ -804,6 +823,7 @@ impl StreamState {
                 options: self.options,
                 foveation: self.foveation,
                 codec,
+                alpha: self.alpha,
             },
             microphone,
             self.link.as_deref(),
@@ -924,13 +944,20 @@ fn accept_headset(
     Ok(None)
 }
 
-/// How the encoders run: the stream's options, the foveation share and the
-/// codec.
+/// How the encoders run: the stream's options, the foveation share, the
+/// codec and the alpha band a headset that asks for one gets.
 #[derive(Debug, Clone, Copy)]
 struct Encoding {
     options: StreamOptions,
     foveation: Thousandths,
     codec: Codec,
+    alpha: Option<AlphaFormat>,
+}
+
+/// The stream's alpha band if the headset that sent `hello` shows the room
+/// behind alpha-blended frames.
+fn alpha_for(alpha: Option<AlphaFormat>, hello: &Hello) -> Option<AlphaFormat> {
+    alpha.filter(|_| hello.blend.contains(BlendSet::ALPHA_BLEND))
 }
 
 /// The codec a stream starts with: the one the headset asks for where both
@@ -965,7 +992,9 @@ fn start_streaming(
         options,
         foveation,
         codec,
+        alpha,
     } = encoding;
+    let alpha = alpha_for(alpha, incoming.hello());
     info!(
         "{} connected from {}; streaming {} {}x{} per eye at {} Hz",
         incoming
@@ -984,6 +1013,12 @@ fn start_streaming(
             foveation::picture_size((config.eye_width, config.eye_height), foveation);
         info!("foveation encodes each eye as {width}x{height}");
     }
+    if let Some(alpha) = alpha {
+        info!(
+            "apps can show the room; each picture carries its alpha at 1/{} resolution",
+            alpha.scale
+        );
+    }
     let headset = Headset {
         name: incoming.hello().device_name.clone(),
         address: incoming.peer_addr(),
@@ -995,7 +1030,9 @@ fn start_streaming(
         .contains(AudioSet::MICROPHONE)
         .then_some(microphone);
     let started = incoming
-        .accept(settings(config, options, foveation, codec, microphone))
+        .accept(settings(
+            config, options, foveation, codec, microphone, alpha,
+        ))
         .context("cannot start the session")?;
     report(link, &FromSession::Streaming { headset });
     report(
@@ -1055,6 +1092,7 @@ fn stream_config(
         eye_width,
         eye_height,
         refresh_millihertz,
+        alpha_blend: hello.blend.contains(BlendSet::ALPHA_BLEND),
     }
 }
 
@@ -1073,14 +1111,16 @@ fn headset_identity(hello: &Hello) -> HeadsetIdentity {
     }
 }
 
-/// `codec` at the configured bitrate and mode with the foveation share, and
-/// the microphone if the headset streams it.
+/// `codec` at the configured bitrate and mode with the foveation share, the
+/// microphone if the headset streams it, and the alpha band if its pictures
+/// carry one.
 fn settings(
     config: &StreamConfig,
     options: StreamOptions,
     foveation: Thousandths,
     codec: Codec,
     microphone: Option<bool>,
+    alpha: Option<AlphaFormat>,
 ) -> Settings {
     Settings {
         codec: Some(codec),
@@ -1095,6 +1135,7 @@ fn settings(
         foveation: Some(foveation),
         fovea: Some(Thousandths(kestrel_foveation::DEFAULT_FOVEA)),
         fixed_gaze: Some(GazeOffset::default()),
+        alpha,
         ..Default::default()
     }
 }
@@ -1765,6 +1806,7 @@ mod tests {
                 StreamOptions::default(),
                 FOVEATION,
                 Codec::H265,
+                None,
                 None
             )
             .merged(request)
@@ -1991,6 +2033,7 @@ mod tests {
             display_refresh_millihertz: None,
             foveation: None,
             codec: None,
+            blend: BlendSet::empty(),
         }
     }
 
@@ -2003,6 +2046,7 @@ mod tests {
                 eye_width: 2160,
                 eye_height: 2160,
                 refresh_millihertz: 90_000,
+                alpha_blend: false,
             }
         );
         assert_eq!(
@@ -2011,6 +2055,7 @@ mod tests {
                 StreamOptions::default(),
                 FOVEATION,
                 Codec::H265,
+                None,
                 None
             ),
             Settings {
@@ -2038,12 +2083,14 @@ mod tests {
                 eye_width: 2160,
                 eye_height: 2160,
                 refresh_millihertz,
+                alpha_blend: false,
             };
             settings(
                 &config,
                 StreamOptions::default(),
                 FOVEATION,
                 Codec::H265,
+                None,
                 None,
             )
             .bitrate_bps
@@ -2058,7 +2105,7 @@ mod tests {
         };
         let config = stream_config(&hello(2160, 2160), |width, height, _| Some((width, height)));
         assert_eq!(
-            settings(&config, set, FOVEATION, Codec::H265, None).bitrate_bps,
+            settings(&config, set, FOVEATION, Codec::H265, None, None).bitrate_bps,
             Some(70_000_000)
         );
         let args = Args::try_parse_from(["kestrel-session", "--bitrate", "70"]).unwrap();

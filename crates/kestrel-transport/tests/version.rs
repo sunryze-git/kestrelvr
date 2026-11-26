@@ -117,6 +117,7 @@ fn server_turns_away_a_newer_major_version() {
             display_refresh_millihertz: None,
             foveation: None,
             codec: None,
+            blend: kestrel_proto::control::BlendSet::empty(),
         }),
     );
     let reply = receive(&mut stream, &mut Vec::new());

@@ -483,6 +483,7 @@ The session streams every layer apps submit, which overlays such as WayVR need. 
 Status: eye-tracked foveation is implemented. On a worn Frame the band followed the gaze, and at a share of 0.8 the wearer did not notice foveation ([results/frame-worn.md](results/frame-worn.md)). The client reads the gaze through the cross-vendor `XR_EXT_eye_gaze_interaction` and sends it with the head pose (protocol 1.7). The session filters it, predicts it to each frame's display time and centers each eye's band where it meets that eye's image, falling back to a fixed center the headset chooses when no tracked gaze comes ([session.md](session.md#foveation)). The headset lobby sets the band's size and the fixed center, and tints the band in the stream while it does ([lobby.md](lobby.md#foveation-calibration)). On loopback, a scripted gaze circling 14 degrees moved the left eye's band center between 0.40 and 0.60 of the image.
 
 - Eye-tracked foveation on the Frame.
+- Passthrough during a stream: apps that alpha-blend their frames show the room, with each frame's alpha in a band below its picture (protocol 1.8, [passthrough.md](passthrough.md)). Tested on loopback; not yet seen on the Frame.
 - Hand tracking on Quest.
 - NVIDIA (Vulkan Video and NVENC) once hardware or a regular tester is available.
 - More headsets as testers appear: Quest 2, Quest 3/3S, Pico 4, Galaxy XR. This brings the Android client with its `mediacodec` decoder and APK packaging.

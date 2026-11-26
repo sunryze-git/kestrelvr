@@ -32,7 +32,7 @@ impl<'a> CpuPlanes<'a> {
     }
 
     /// The largest code: 255 or 1023.
-    fn max(self) -> i64 {
+    pub fn max(self) -> i64 {
         match self {
             Self::Nv12(_) => 255,
             Self::P010(_) => 1023,
@@ -40,7 +40,7 @@ impl<'a> CpuPlanes<'a> {
     }
 
     /// The code of luma sample `x` in row `y`.
-    fn luma(self, x: usize, y: usize) -> u32 {
+    pub fn luma(self, x: usize, y: usize) -> u32 {
         match self {
             Self::Nv12(planes) => u32::from(planes.y[y * planes.y_stride + x]),
             Self::P010(planes) => p010_sample(&planes.y, y * planes.y_stride + 2 * x),

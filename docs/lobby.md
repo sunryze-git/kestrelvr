@@ -55,7 +55,7 @@ The screens are laid out on 1280 by 800 egui points, one point to a pixel of the
 
 The panel draws only when something changed: the connection, the list, a setting, pointer input, or an animation that is due. The searching rings and the spinner draw every 33 ms, and the pairing countdown once a second. In frames between, the quad keeps showing the image released last. A draw is submitted without waiting for the GPU. The next draw first waits for the previous draw's fence.
 
-The panel's background is 95% opaque, at alpha 242 of 255. Its text, rows and controls are opaque. The in-stream menu's card is 96% opaque in the middle, where its shadow lies under it. With Passthrough on and `XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND` in the runtime's list for the view configuration, frames without the stream use that mode, and the room shows through the panel's background and around it. SteamVR on the Frame lists it. Otherwise, and in every frame with the stream, the mode is `OPAQUE`. The background then shows the stream, or black without one. The quads have `XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT`. Their colours are premultiplied by alpha, so `XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT` is off.
+The panel's background is 95% opaque, at alpha 242 of 255. Its text, rows and controls are opaque. The in-stream menu's card is 96% opaque in the middle, where its shadow lies under it. With Passthrough on and `XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND` in the runtime's list for the view configuration, frames without the stream use that mode, and the room shows through the panel's background and around it. SteamVR on the Frame lists it. A connection from the lobby then asks the PC for each frame's alpha, and the stream's frames that an app alpha-blends show the room too ([passthrough.md](passthrough.md)). Otherwise, and in every other frame with the stream, the mode is `OPAQUE`. The background then shows the stream, or black without one. The quads have `XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT`. Their colours are premultiplied by alpha, so `XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT` is off.
 
 Text is DejaVu Sans, DejaVu Sans Bold and DejaVu Sans Mono, read at start from `/usr/share/fonts/truetype/dejavu`, where Steam Linux Runtime 4 ships them (checked in platform 4.0.20261021.265997), or from the directory in `KESTREL_FONT_DIR`. The Nix dev shell sets that variable to its `dejavu_fonts`. egui's own fonts are left out of the build. Without the fonts, lobby mode exits with an error that names the variable.
 
@@ -65,7 +65,7 @@ The lobby saves the stream settings in `stream-settings.json` ([client.md](clien
 
 | Key | Default | Meaning |
 |---|---|---|
-| `passthrough` | `true` | Show the room behind the panel |
+| `passthrough` | `true` | Show the room behind the panel and behind apps that alpha-blend their frames |
 | `microphone` | `false` | Offer the microphone to the PC |
 | `audio-buffer-ms` | `30` | How far audio plays behind the newest packet, 10 to 500 |
 | `manual-address` | none | The address last entered in Add Manually |

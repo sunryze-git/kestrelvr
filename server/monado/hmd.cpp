@@ -70,6 +70,11 @@ xrt_device *create_hmd(xrt_tracking_origin *origin, const StreamConfig &config,
         return nullptr;
     }
     u_distortion_mesh_set_none(hmd);
+    if (config.alpha_blend) {
+        hmd->hmd->blend_modes[0] = XRT_BLEND_MODE_OPAQUE;
+        hmd->hmd->blend_modes[1] = XRT_BLEND_MODE_ALPHA_BLEND;
+        hmd->hmd->blend_mode_count = 2;
+    }
     hmd->hmd->screens[0].nominal_frame_interval_ns =
         U_TIME_1S_IN_NS * uint64_t{1000} / config.refresh_millihertz;
 

@@ -143,6 +143,7 @@ fn session(minor: u16, mode: BitrateMode) -> SessionInfo {
             foveation: (minor >= 6).then_some(Thousandths::ONE),
             fovea: (minor >= 7).then_some(Thousandths(kestrel_foveation::DEFAULT_FOVEA)),
             fixed_gaze: (minor >= 7).then(kestrel_proto::control::GazeOffset::default),
+            alpha: None,
         },
     }
 }

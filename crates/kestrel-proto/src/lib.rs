@@ -23,7 +23,7 @@ pub use types::{Fov, Hand, Pose, PoseFlags, Velocity, ViewSize};
 /// Peers with different major versions refuse to connect.
 pub const PROTOCOL_MAJOR: u16 = 1;
 /// Peers with the same major version use the lower minor version's features.
-pub const PROTOCOL_MINOR: u16 = 7;
+pub const PROTOCOL_MINOR: u16 = 8;
 
 /// TCP port the server listens on unless configured otherwise.
 pub const DEFAULT_PORT: u16 = 9770;

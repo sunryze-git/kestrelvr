@@ -21,8 +21,8 @@ mod support;
 
 use ash::vk;
 use kestrel_encode::{
-    BitDepth, Config, Device, EncodedFrame, Encoder, Error, FrameType, InputImage, Limits, Queue,
-    QueueLock, RateControl, RateControlMode, RawDevice,
+    AlphaBand, BitDepth, Config, Device, EncodedFrame, Encoder, Error, FrameType, InputImage,
+    Limits, Queue, QueueLock, RateControl, RateControlMode, RawDevice,
 };
 use kestrel_foveation::{Axis, Foveation};
 use support::{Upload, raw_pix_fmt, to_bytes, yuv420_codes};
@@ -141,6 +141,7 @@ fn foveated_band(bit_depth: BitDepth) {
             rate_control: case.rate_control,
             quality_level: case.quality_level,
             bit_depth: case.bit_depth,
+            alpha_band: None,
         },
     )
     .expect("the encoder supports this configuration");
@@ -191,6 +192,165 @@ fn foveated_band(bit_depth: BitDepth) {
 
 #[test]
 #[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
+fn writes_the_alpha_band_at_half_resolution() {
+    alpha_band(2, true);
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
+fn writes_the_alpha_band_at_quarter_resolution() {
+    alpha_band(4, true);
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
+fn writes_an_opaque_alpha_band_for_an_opaque_frame() {
+    alpha_band(2, false);
+}
+
+/// Encodes a square of alpha 1 and a horizontal ramp of alpha over alpha 0, with colour
+/// premultiplied by alpha, and compares the decoded band with each block's mean alpha.
+fn alpha_band(scale: u32, from_source: bool) {
+    const SIZE: u32 = 1024;
+    const FRAMES: usize = 10;
+    let alpha_of = |x: u32, y: u32| -> u8 {
+        if y < 128 {
+            u8::try_from(x / 4).expect("x is below 1024")
+        } else if (256..768).contains(&x) && (256..768).contains(&y) {
+            255
+        } else {
+            0
+        }
+    };
+    let rows = SIZE.div_ceil(scale).div_ceil(scale).next_multiple_of(2);
+    let band = AlphaBand {
+        scale,
+        top: (SIZE + 4).next_multiple_of(16),
+        rows,
+    };
+    let device = Device::new().expect("a Vulkan device with H.265 encode");
+    let mut encoder = Encoder::new(
+        Arc::clone(&device),
+        0,
+        Config {
+            width: SIZE,
+            height: SIZE,
+            frame_rate: FRAME_RATE,
+            max_frame_rate: FRAME_RATE,
+            bitrate: STREAMING_BITRATE.into(),
+            rate_control: RateControl::default(),
+            quality_level: 0,
+            bit_depth: BitDepth::Eight,
+            alpha_band: Some(band),
+        },
+    )
+    .expect("the encoder supports this configuration");
+    let mut upload = Upload::new(&device, SIZE, SIZE, vk::Format::R8G8B8A8_UNORM);
+    for (index, pixel) in upload
+        .pixels()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let index = u32::try_from(index).expect("the image has fewer than 2^32 pixels");
+        let alpha = alpha_of(index % SIZE, index / SIZE);
+        *pixel = [alpha, alpha, alpha, alpha];
+    }
+    upload.copy();
+    let mut stream = Vec::new();
+    for _ in 0..FRAMES {
+        let input = InputImage {
+            alpha: from_source,
+            ..upload.input()
+        };
+        // SAFETY: the upload image is live, in SHADER_READ_ONLY_OPTIMAL with its format and
+        // size, owned by the compute family, and written by a copy that has completed.
+        let frame = unsafe { encoder.encode(&input) }.expect("encoding a frame succeeds");
+        stream.extend_from_slice(&frame.data);
+    }
+    let path = std::env::temp_dir().join(format!(
+        "kestrel-encode-alpha-{scale}-{from_source}-{}.h265",
+        std::process::id(),
+    ));
+    std::fs::write(&path, &stream).expect("the stream can be written to a temporary file");
+    let width = SIZE as usize;
+    let last = last_luma(&path, width, (band.top + band.rows) as usize, FRAMES);
+    std::fs::remove_file(&path).expect("the temporary stream can be removed");
+
+    let expected = |texel_x: u32, texel_y: u32| {
+        if !from_source {
+            return 255;
+        }
+        let block = (0..scale).flat_map(|dy| (0..scale).map(move |dx| (dx, dy)));
+        let sum: u32 = block
+            .map(|(dx, dy)| u32::from(alpha_of(texel_x * scale + dx, texel_y * scale + dy)))
+            .sum();
+        (sum + scale * scale / 2) / (scale * scale)
+    };
+    let (mean_error, largest_error) = band_error(&last, width, band, SIZE, expected);
+    println!("alpha band at 1/{scale}: mean error {mean_error:.2}, largest {largest_error}");
+    assert!(
+        mean_error < 1.5,
+        "the band's mean error is {mean_error:.2} codes"
+    );
+    assert!(
+        largest_error <= 24,
+        "a band texel is off by {largest_error} codes"
+    );
+}
+
+/// The mean and largest difference between the alpha band in `luma` and `expected` alpha
+/// texels, for a picture `size` pixels square in rows `width` wide.
+fn band_error(
+    luma: &[u8],
+    width: usize,
+    band: AlphaBand,
+    size: u32,
+    expected: impl Fn(u32, u32) -> u32,
+) -> (f64, u32) {
+    let strip_width = size / band.scale;
+    let mut largest_error = 0;
+    let mut error_sum = 0;
+    let mut texels = 0;
+    for row in 0..band.rows {
+        for column in 0..strip_width * band.scale {
+            let strip = column / strip_width;
+            let (texel_x, texel_y) = (column % strip_width, strip * band.rows + row);
+            if texel_y >= size.div_ceil(band.scale) {
+                continue;
+            }
+            let decoded = u32::from(luma[(band.top + row) as usize * width + column as usize]);
+            let error = decoded.abs_diff(expected(texel_x, texel_y));
+            largest_error = largest_error.max(error);
+            error_sum += error;
+            texels += 1;
+        }
+    }
+    (f64::from(error_sum) / f64::from(texels), largest_error)
+}
+
+/// The luma plane of the last of `frames` 8-bit pictures of `width` by `height` in the H.265
+/// stream at `path`.
+fn last_luma(path: &Path, width: usize, height: usize, frames: usize) -> Vec<u8> {
+    let output = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
+        .output()
+        .expect("ffmpeg runs; it is in the Nix dev shell");
+    assert!(output.status.success(), "ffmpeg failed: {output:?}");
+    let frame_len = width * height * 3 / 2;
+    assert_eq!(
+        output.stdout.len(),
+        frame_len * frames,
+        "decoded picture size"
+    );
+    output.stdout[frame_len * (frames - 1)..][..width * height].to_vec()
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
 fn holds_a_constrained_bitrate() {
     run(Case {
         width: 1832,
@@ -232,6 +392,7 @@ fn recovers_from_an_older_frame() {
             rate_control: case.rate_control,
             quality_level: case.quality_level,
             bit_depth: case.bit_depth,
+            alpha_band: None,
         },
     )
     .expect("the encoder supports this configuration");
@@ -330,6 +491,7 @@ fn follows_a_bitrate_change_without_a_keyframe() {
             bit_depth: BitDepth::Eight,
             rate_control: RateControl::default(),
             quality_level: 0,
+            alpha_band: None,
         },
     )
     .expect("the encoder supports this configuration");
@@ -427,6 +589,7 @@ fn keeps_the_quality_level_and_vbr_through_a_bitrate_change() {
                 bit_depth: BitDepth::Eight,
                 rate_control,
                 quality_level,
+                alpha_band: None,
             },
             |index| {
                 if index == lower_at {
@@ -530,6 +693,7 @@ fn follows_a_frame_rate_change_without_a_keyframe() {
             bit_depth: BitDepth::Eight,
             rate_control: RateControl::default(),
             quality_level: 0,
+            alpha_band: None,
         },
     )
     .expect("the encoder supports this configuration");
@@ -648,6 +812,7 @@ fn rejects_what_the_device_cannot_use() {
         bit_depth: BitDepth::Eight,
         rate_control: RateControl::default(),
         quality_level: 0,
+        alpha_band: None,
     };
     assert!(matches!(
         Encoder::new(Arc::clone(&owner), 0, config),
@@ -697,6 +862,7 @@ fn the_limits_say_which_sizes_an_encoder_takes() {
                 bit_depth: BitDepth::Eight,
                 rate_control: RateControl::default(),
                 quality_level: 0,
+                alpha_band: None,
             },
         )
     };
@@ -730,6 +896,7 @@ fn the_limits_say_which_sizes_an_encoder_takes() {
                 },
                 quality_level: 1,
                 bit_depth: BitDepth::Eight,
+                alpha_band: None,
             },
         )
         .expect("the session's defaults encode");
@@ -859,6 +1026,7 @@ fn encode_stream(
             rate_control: case.rate_control,
             quality_level: case.quality_level,
             bit_depth: case.bit_depth,
+            alpha_band: None,
         },
     )
     .expect("the encoder supports this configuration");

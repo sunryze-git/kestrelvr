@@ -27,6 +27,8 @@ struct Job {
     fov: Fov,
     display_time_ns: u64,
     commit_ns: u64,
+    /// The app ended the frame with `ALPHA_BLEND`.
+    alpha_blend: bool,
 }
 
 /// The encoder threads of both eyes.
@@ -122,6 +124,7 @@ impl EyeEncoders {
                     },
                     display_time_ns,
                     commit_ns,
+                    alpha_blend: frame.alpha_blend,
                 };
                 thread.jobs.send(job).is_ok()
             })
@@ -164,7 +167,18 @@ fn input_image(eye: &ffi::EyeImage) -> InputImage {
         // the frame reaches the compositor.
         wait: None,
         foveation: None,
+        alpha: false,
     }
+}
+
+/// What a frame was encoded with, for its metadata and telemetry.
+#[derive(Clone, Copy)]
+struct Sent {
+    foveation: Option<Foveation>,
+    /// The picture's alpha band holds the frame's alpha.
+    alpha_blend: bool,
+    encode_start_ns: u64,
+    encode_end_ns: u64,
 }
 
 struct Worker {
@@ -228,8 +242,10 @@ impl Worker {
             let (warp, sent_warp) =
                 self.stream
                     .foveation(&session, self.eye, &job.fov, job.display_time_ns);
+            let alpha_blend = job.alpha_blend && self.encoder.config().alpha_band.is_some();
             let input = InputImage {
                 foveation: warp,
+                alpha: alpha_blend,
                 ..job.input
             };
             let encode_start_ns = monotonic_ns();
@@ -248,9 +264,12 @@ impl Worker {
                     &session,
                     &job,
                     &frame,
-                    sent_warp,
-                    encode_start_ns,
-                    encode_end_ns,
+                    &Sent {
+                        foveation: sent_warp,
+                        alpha_blend,
+                        encode_start_ns,
+                        encode_end_ns,
+                    },
                 ),
                 Err(error) => warn!("cannot encode the {:?} eye: {error}", self.eye),
             }
@@ -258,17 +277,27 @@ impl Worker {
     }
 
     /// Creates the encoder again if `session` streams another bit depth
-    /// than it encodes.
+    /// than it encodes, or wants an alpha band where it has none or the
+    /// other way round.
     fn follow_codec(&mut self, session: &ServerSession) -> Result<()> {
         let wanted = self.stream.encoder_config(session);
-        if wanted.bit_depth == self.encoder.config().bit_depth {
+        let current = self.encoder.config();
+        if wanted.bit_depth == current.bit_depth && wanted.alpha_band == current.alpha_band {
             return Ok(());
         }
         let bits = match wanted.bit_depth {
             BitDepth::Eight => 8,
             BitDepth::Ten => 10,
         };
-        info!("{:?} eye encodes {bits}-bit for the new headset", self.eye);
+        let alpha = if wanted.alpha_band.is_some() {
+            "with"
+        } else {
+            "without"
+        };
+        info!(
+            "{:?} eye encodes {bits}-bit {alpha} an alpha band for the new headset",
+            self.eye
+        );
         self.encoder = Encoder::new(Arc::clone(&self.device), self.queue, wanted)
             .with_context(|| format!("cannot create the {:?} eye encoder again", self.eye))?;
         Ok(())
@@ -303,10 +332,17 @@ impl Worker {
         session: &ServerSession,
         job: &Job,
         frame: &kestrel_encode::EncodedFrame,
-        foveation: Option<Foveation>,
-        encode_start_ns: u64,
-        encode_end_ns: u64,
+        sent: &Sent,
     ) {
+        let Sent {
+            foveation,
+            alpha_blend,
+            encode_start_ns,
+            encode_end_ns,
+        } = *sent;
+        let mut flags = FrameFlags::empty();
+        flags.set(FrameFlags::KEYFRAME, frame.frame_type == FrameType::Idr);
+        flags.set(FrameFlags::ALPHA_BLEND, alpha_blend);
         let metadata = FrameMetadata {
             display_time: session
                 .clock_offset()
@@ -315,11 +351,7 @@ impl Worker {
                 }),
             view_pose: job.pose,
             fov: job.fov,
-            flags: if frame.frame_type == FrameType::Idr {
-                FrameFlags::KEYFRAME
-            } else {
-                FrameFlags::empty()
-            },
+            flags,
             reference: frame
                 .reference
                 .and_then(|number| self.recovery.frame_index(number)),
