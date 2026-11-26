@@ -6,8 +6,9 @@
 //! writes the H.265 stream and each frame's size and GPU times, decodes the stream with ffmpeg
 //! and scores it with libvmaf against the source converted to YUV 4:2:0 as the conversion
 //! shader does, so the scores measure compression alone. libvmaf runs the 4K model
-//! (`vmaf_4k_v0.6.1`), the default model (`vmaf_v0.6.1`), PSNR and SSIM on every frame, once on
-//! the whole frame and once on its central third in each dimension.
+//! (`vmaf_4k_v0.6.1`), the default model (`vmaf_v0.6.1`), PSNR, SSIM and the CAMBI banding
+//! index on every frame, once on the whole frame and once on its central third in each
+//! dimension.
 //!
 //! The reference has the stream's bit depth. `--ten-bit-reference` makes it 10-bit for an 8-bit
 //! stream too, and ffmpeg converts the decoded 8-bit frames to 10 bits before scoring, so that
@@ -343,7 +344,7 @@ fn score(args: &Args, width: u32, height: u32, frames: usize) -> Result<()> {
     let libvmaf = |log: &str| {
         format!(
             "libvmaf=model=version=vmaf_4k_v0.6.1\\\\:name=vmaf_4k|version=vmaf_v0.6.1\\\\:name=vmaf:\
-             feature=name=psnr|name=float_ssim:n_threads={}:log_fmt=csv:log_path={}",
+             feature=name=psnr|name=float_ssim|name=cambi:n_threads={}:log_fmt=csv:log_path={}",
             threads.max(1),
             args.out.join(log).display()
         )
@@ -523,6 +524,7 @@ struct Scores {
     vmaf: Vec<f64>,
     psnr_y: Vec<f64>,
     ssim: Vec<f64>,
+    cambi: Vec<f64>,
 }
 
 fn read_scores(path: &Path) -> Result<Scores> {
@@ -544,20 +546,22 @@ fn read_scores(path: &Path) -> Result<Scores> {
         column("vmaf")?,
         column("psnr_y")?,
         column("float_ssim")?,
+        column("cambi")?,
     ];
-    let mut scores: [Vec<f64>; 4] = Default::default();
+    let mut scores: [Vec<f64>; 5] = Default::default();
     for line in lines.filter(|line| !line.is_empty()) {
         let fields: Vec<&str> = line.split(',').collect();
         for (values, &column) in scores.iter_mut().zip(&columns) {
             values.push(fields.get(column).context("short libvmaf line")?.parse()?);
         }
     }
-    let [vmaf_4k, vmaf, psnr_y, ssim] = scores;
+    let [vmaf_4k, vmaf, psnr_y, ssim, cambi] = scores;
     Ok(Scores {
         vmaf_4k,
         vmaf,
         psnr_y,
         ssim,
+        cambi,
     })
 }
 
@@ -641,10 +645,12 @@ fn summarize(
         "vmaf": stats(&scores.vmaf),
         "psnr_y": stats(&scores.psnr_y),
         "ssim": stats(&scores.ssim),
+        "cambi": stats(&scores.cambi),
         "center_vmaf_4k": stats(&center.vmaf_4k),
         "center_vmaf": stats(&center.vmaf),
         "center_psnr_y": stats(&center.psnr_y),
         "center_ssim": stats(&center.ssim),
+        "center_cambi": stats(&center.cambi),
         "gpu_encode_ms": stats(&gpu_encode),
         "gpu_convert_ms": stats(&gpu_convert),
         "p_frame_bytes": stats(&p_bytes),

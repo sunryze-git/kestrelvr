@@ -137,7 +137,7 @@ Foveation is off by default. At 60 Mbit/s and 90 Hz it sharpened the center of t
 
 Before it listens, the session asks `kestrel_encode::Limits::probe` whether the GPU encodes H.265 Main 10 from P010 pictures ([encode.md](encode.md#bit-depth)), and puts H.265 10-bit in its codec set if it does. A headset that decodes and shows 10-bit puts it in its own ([client.md](client.md#10-bit-pictures)), so `Welcome`'s codec set holds it when both sides support it. The stream is then 10-bit unless the headset asks for 8-bit in `Hello` field 12, or leaves the choice to the PC and `--ten-bit` is off. A headset that asks for 10-bit gets it whatever `--ten-bit` says. The encoders keep the bit depth for the session, and a headset that replaces the first must decode it, or the session turns it away. Older headsets and PCs have no 10-bit codec, so they stream 8-bit.
 
-10-bit is on by default. On the RX 9070 XT it took the same GPU encode time as 8-bit, 0.011 ms more for the conversion, and cut banding in a dark gradient clip from a CAMBI of 6.87 to 0.49 at 60 Mbit/s, while text scored the same ([results/ten-bit.md](results/ten-bit.md)).
+10-bit is on by default. On the RX 9070 XT it took the same GPU encode time as 8-bit, 0.011 ms more for the conversion, and cut banding in a dark gradient clip from a CAMBI of 6.87 to 0.49 at 60 Mbit/s, while text scored slightly higher VMAF at the same bitrate ([results/ten-bit.md](results/ten-bit.md)).
 
 ## Settings from the headset
 
