@@ -182,7 +182,7 @@ fn main() -> anyhow::Result<()> {
             bail!("--frames and --pair need a SERVER; without one, pair and connect in the lobby");
         }
         let (codecs, decoders) = decoders()?;
-        return lobby::run(&lobby::Setup {
+        return lobby::run(lobby::Setup {
             args: &args,
             codecs,
             decoders,
