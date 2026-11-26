@@ -253,7 +253,7 @@ The Quest 3 and Quest 3S use the same Android client. Their differences from the
 
 - Quest 3: 2064x2208 per eye. Quest 3S: 1832x1920 per eye, as on the Quest 2. Both reach 120 Hz.
 - Snapdragon XR2 Gen 2 and Android 14.
-- AV1 hardware decode on the Quest 3. The server encodes only H.265 so far.
+- AV1 hardware decode on the Quest 3. The server encodes AV1 where the GPU does ([encode.md](encode.md#av1)).
 - Colour passthrough through `XR_FB_passthrough`. The runtime offers it only when the manifest declares `com.oculus.feature.PASSTHROUGH`. No eye tracking.
 
 Measured on a Quest 3 ([results/quest3-probe.md](results/quest3-probe.md)):
@@ -494,7 +494,7 @@ Status: eye-tracked foveation is implemented. On a worn Frame the band followed 
 - Wired mode: `adb reverse` TCP for Quest, then native USB without developer mode; the Frame's options are unresearched.
 - Depth and space warp / frame synthesis.
 - QP-map foveation on RADV.
-- AV1 streams to the Frame: the client decodes AV1 8-bit and 10-bit ([results/frame-av1.md](results/frame-av1.md)), and the session encodes only H.265. 10-bit H.265 is implemented on both sides and turns on by itself where the Frame's decoder and GPU report support. On a worn Frame, 10-bit video looked good ([results/frame-worn.md](results/frame-worn.md)).
+- AV1 streams to the Frame: the client decodes AV1 8-bit and 10-bit ([results/frame-av1.md](results/frame-av1.md)), and the session encodes it where the GPU does ([encode.md](encode.md#av1)). An AV1 10-bit stream from the session decoded on a Frame that was not worn, so how it looks is unchecked ([results](results/frame-av1.md#stream-from-kestrel-session)). 10-bit H.265 is implemented on both sides and turns on by itself where the Frame's decoder and GPU report support. On a worn Frame, 10-bit video looked good ([results/frame-worn.md](results/frame-worn.md)).
 
 ## 15. Testing
 

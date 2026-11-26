@@ -42,8 +42,21 @@ The `v4l2` backend decodes AV1 into NV12, and AV1 10-bit into P010 ([decode.md](
 | Resume after flush | first picture frame 30, 30 pictures |
 | Corrupt frame 1 | keyframe requested at frame 1, no pictures before the keyframe, recovered at frame 30 |
 
+## Stream from kestrel-session
+
+Later the same day, `kestrel-session` streamed AV1 10-bit from the RX 9070 XT to `kestrel-client --openxr` on the Frame, with `hello_xr` as the app ([encode.md](../encode.md#av1)). The client asked for `av1-10bit` in `stream-settings.json`, with the eye size, rate and foveation it had saved: 2704x2704 per eye at 120 Hz and a share of 0.8. The session rounded the foveated picture to 2160x2164, a width AV1 takes whole, and created both encoders at level 5.2. Iris decoded into P010, 2160x2164 visible in a 2176x2176 coded frame. The headset was not worn, so SteamVR drew about 10 frames a second.
+
+Over the 12 telemetry windows of 5 s that ran at full rate, between the windows of starting and stopping:
+
+| | p50 | p99 |
+|---|---|---|
+| GPU encode | 1.91 to 1.92 ms | 2.39 to 2.95 ms |
+| Decode on the Frame | 2.02 to 2.04 ms | 3.49 to 3.62 ms |
+| Commit to decoded | 7.05 to 7.39 ms | 10.31 to 21.83 ms |
+
+Both eyes ran at 119.2 to 120.1 fps. Loss was 0.03% in one window and 0 in the others, the client counted no missing or lost frames, and no keyframe or recovery was requested. `hello_xr`'s scene took 4.8 Mbit/s of the 50 Mbit/s per eye.
+
 ## Not tested
 
-- A stream from `kestrel-session`, which encodes only H.265.
-- Drawing AV1 pictures. They are P010 dmabufs like H.265 Main 10 pictures, which the renderer tests draw on the Frame.
-- 8-bit AV1 through `kestrel-decode`, a resolution change in an AV1 stream, and packet loss in a live stream.
+- How AV1 pictures look in the headset: the stream above was not worn. They are P010 dmabufs like H.265 Main 10 pictures, which the renderer tests draw on the Frame.
+- 8-bit AV1 through `kestrel-decode`, a resolution change in an AV1 stream, and packet loss in a live AV1 stream.
