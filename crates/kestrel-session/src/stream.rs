@@ -60,6 +60,16 @@ const MAX_HEADSET_NAME_BYTES: usize = 255;
 /// Each eye's bitrate when the command line names none.
 const BITRATE_MBPS: u32 = 50;
 
+/// The encoder's quality level when the command line names none. On an RX
+/// 9070 XT level 1 adds about 0.4 ms of GPU time per eye to level 0, and
+/// levels 2 and 3 take too long for 90 Hz (results/encoder-quality.md).
+const QUALITY_LEVEL: u32 = 1;
+
+/// The rate control buffer in frame intervals when the command line names
+/// none. On text at 120 Hz two frames raised the lowest frame's VMAF 4K
+/// from 89.5 to 94.1 without a longer send time (results/encoder-quality.md).
+const RATE_BUFFER_FRAMES: u32 = 2;
+
 /// How long the event thread waits for an event before checking whether a
 /// telemetry summary is due, and how long a wait for a headset goes before
 /// checking whether to give up.
@@ -128,7 +138,7 @@ struct Args {
     microphone: bool,
     /// The encoder's quality level, from 0 to the driver's most less one.
     /// Higher levels may take more GPU time per frame.
-    #[arg(long, env = "KESTREL_QUALITY_LEVEL", default_value_t = 0)]
+    #[arg(long, env = "KESTREL_QUALITY_LEVEL", default_value_t = QUALITY_LEVEL)]
     quality_level: u32,
     /// Constant or variable bitrate. With vbr, --bitrate is each eye's
     /// average and --vbr-peak times it the most.
@@ -139,7 +149,7 @@ struct Args {
     #[arg(long, env = "KESTREL_VBR_PEAK", default_value_t = 2.0, value_parser = parse_vbr_peak)]
     vbr_peak: f32,
     /// Size of the encoder's rate control buffer in frame intervals.
-    #[arg(long, env = "KESTREL_RATE_BUFFER", default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+    #[arg(long, env = "KESTREL_RATE_BUFFER", default_value_t = RATE_BUFFER_FRAMES, value_parser = clap::value_parser!(u32).range(1..))]
     rate_buffer: u32,
 }
 
@@ -215,8 +225,11 @@ impl Default for StreamOptions {
             bitrate_bps: u64::from(BITRATE_MBPS) * 1_000_000,
             bitrate_mode: BitrateMode::Adaptive,
             microphone: false,
-            rate_control: RateControl::default(),
-            quality_level: 0,
+            rate_control: RateControl {
+                mode: RateControlMode::Cbr,
+                buffer_frames: RATE_BUFFER_FRAMES,
+            },
+            quality_level: QUALITY_LEVEL,
             encoder_limits: None,
         }
     }
@@ -1156,14 +1169,17 @@ mod tests {
     }
 
     #[test]
-    fn the_encoder_keeps_its_rate_control_without_flags() {
+    fn without_flags_the_encoder_runs_cbr_at_level_1_with_a_2_frame_buffer() {
         let args = Args::try_parse_from(["kestrel-session"]).expect("arguments parse");
-        assert_eq!(args.rate_control(), RateControl::default());
-        assert_eq!(args.quality_level, 0);
-        assert_eq!(
-            StreamOptions::default().rate_control,
-            RateControl::default()
-        );
+        let rate_control = RateControl {
+            mode: RateControlMode::Cbr,
+            buffer_frames: 2,
+        };
+        assert_eq!(args.rate_control(), rate_control);
+        assert_eq!(args.quality_level, 1);
+        let options = StreamOptions::default();
+        assert_eq!(options.rate_control, rate_control);
+        assert_eq!(options.quality_level, 1);
     }
 
     #[test]
