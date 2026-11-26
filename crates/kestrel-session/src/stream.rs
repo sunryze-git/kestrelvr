@@ -57,11 +57,12 @@ const REFRESH_RANGE_MILLIHERTZ: RangeInclusive<u32> = 10_000..=1_000_000;
 /// leaving room for the terminating NUL.
 const MAX_HEADSET_NAME_BYTES: usize = 255;
 
-/// The encoder's quality level when the command line names none, or the
-/// driver's highest if that is lower. On an RX
-/// 9070 XT level 1 adds about 0.4 ms of GPU time per eye to level 0, and
-/// levels 2 and 3 take too long for 90 Hz (results/encoder-quality.md).
-const QUALITY_LEVEL: u32 = 1;
+/// GPU time of one eye's encode at quality level 1, in picoseconds per
+/// pixel: on an RX 9070 XT at p50, 2.25 to 2.27 ms in most runs at
+/// 2160x2160 and 3.55 ms at 2704x2704 (results/encoder-quality.md). Level 0
+/// takes about 0.4 ms less at 2160x2160, and levels 2 and 3 too long for
+/// 90 Hz.
+const LEVEL_1_ENCODE_PS_PER_PIXEL: u64 = 490;
 
 /// The rate control buffer in frame intervals when the command line names
 /// none. On text at 120 Hz two frames raised the lowest frame's VMAF 4K
@@ -137,7 +138,7 @@ struct Args {
     microphone: bool,
     /// The encoder's quality level, from 0 to the driver's most less one.
     /// Higher levels may take more GPU time per frame. Without it, level 1
-    /// or the driver's highest, whichever is lower.
+    /// where both eyes' encode fits in half the frame interval, else 0.
     #[arg(long, env = "KESTREL_QUALITY_LEVEL")]
     quality_level: Option<u32>,
     /// Constant or variable bitrate. With vbr, --bitrate is each eye's
@@ -212,8 +213,8 @@ pub struct StreamOptions {
     pub microphone: bool,
     /// See `--rate-control`, `--vbr-peak` and `--rate-buffer`.
     pub rate_control: RateControl,
-    /// See `--quality-level`. `None` takes [`QUALITY_LEVEL`] or the
-    /// highest level in `encoder_limits`, whichever is lower.
+    /// See `--quality-level`. `None` takes [`default_quality_level`], held
+    /// to the highest level in `encoder_limits`.
     pub quality_level: Option<u32>,
     /// The sizes the encoder takes, which hold the eye size the headset
     /// asks for. `None` holds it to nothing.
@@ -227,13 +228,27 @@ impl StreamOptions {
             .unwrap_or_else(|| default_bitrate_bps(frame_rate))
     }
 
-    fn quality_level(&self) -> u32 {
+    /// The encoder's quality level for `width` by `height` eyes at
+    /// `frame_rate`.
+    fn quality_level(&self, width: u32, height: u32, frame_rate: u32) -> u32 {
         self.quality_level.unwrap_or_else(|| {
-            self.encoder_limits.map_or(QUALITY_LEVEL, |limits| {
-                QUALITY_LEVEL.min(limits.highest_quality_level())
-            })
+            let level = default_quality_level(width, height, frame_rate);
+            self.encoder_limits
+                .map_or(level, |limits| level.min(limits.highest_quality_level()))
         })
     }
+}
+
+/// Level 1 if both eyes' encode at level 1 takes at most half the frame
+/// interval, else level 0. The other half is for the game, which renders
+/// on the same GPU. The estimate comes from the quality benchmark and is
+/// below what a game session measured: at 2704x2704 and 120 Hz it puts an
+/// eye at 3.6 ms, and the session took 5.67 ms p50 and 8.41 ms p99 per eye
+/// and ran at 100.9 fps.
+fn default_quality_level(width: u32, height: u32, frame_rate: u32) -> u32 {
+    let both_eyes_ps = 2 * u64::from(width) * u64::from(height) * LEVEL_1_ENCODE_PS_PER_PIXEL;
+    let frame_ps = 1_000_000_000_000 / u64::from(frame_rate.max(1));
+    u32::from(both_eyes_ps <= frame_ps / 2)
 }
 
 /// Each eye's bitrate at `frame_rate` when the command line names none: two
@@ -502,17 +517,23 @@ impl Stream {
     }
 
     /// Encoder settings for each eye, at the most bitrate and the rate the
-    /// stream started at.
+    /// stream started at. The quality level stays when the display rate
+    /// changes, since the encoder's session parameters were created for it.
     pub fn encoder_config(&self) -> kestrel_encode::Config {
-        let frame_rate = frame_rate(self.state.config.refresh_millihertz);
+        let StreamConfig {
+            eye_width: width,
+            eye_height: height,
+            refresh_millihertz,
+        } = self.state.config;
+        let frame_rate = frame_rate(refresh_millihertz);
         kestrel_encode::Config {
-            width: self.state.config.eye_width,
-            height: self.state.config.eye_height,
+            width,
+            height,
             frame_rate,
             max_frame_rate: frame_rate.max(LEVEL_FRAME_RATE),
             bitrate: self.state.options.bitrate_at(frame_rate),
             rate_control: self.state.options.rate_control,
-            quality_level: self.state.options.quality_level(),
+            quality_level: self.state.options.quality_level(width, height, frame_rate),
         }
     }
 
@@ -1203,7 +1224,7 @@ mod tests {
     }
 
     #[test]
-    fn without_flags_the_encoder_runs_cbr_at_level_1_with_a_2_frame_buffer() {
+    fn without_flags_the_encoder_runs_cbr_with_a_2_frame_buffer() {
         let args = Args::try_parse_from(["kestrel-session"]).expect("arguments parse");
         let rate_control = RateControl {
             mode: RateControlMode::Cbr,
@@ -1211,9 +1232,32 @@ mod tests {
         };
         assert_eq!(args.rate_control(), rate_control);
         assert_eq!(args.quality_level, None);
+        assert_eq!(StreamOptions::default().rate_control, rate_control);
+    }
+
+    #[test]
+    fn the_default_quality_level_is_1_where_it_fits_half_a_frame() {
         let options = StreamOptions::default();
-        assert_eq!(options.rate_control, rate_control);
-        assert_eq!(options.quality_level(), 1);
+        assert_eq!(options.quality_level(1832, 1920, 120), 1);
+        assert_eq!(options.quality_level(2160, 2160, 90), 1);
+        assert_eq!(options.quality_level(2160, 2160, 120), 0);
+        assert_eq!(options.quality_level(2160, 2160, 72), 1);
+        assert_eq!(options.quality_level(2704, 2704, 72), 0);
+        assert_eq!(options.quality_level(2704, 2704, 90), 0);
+        assert_eq!(options.quality_level(2704, 2704, 120), 0);
+        // Level 1 fits up to 4.25 million pixels per eye at 120 Hz.
+        assert_eq!(options.quality_level(2056, 2056, 120), 1);
+        assert_eq!(options.quality_level(2064, 2064, 120), 0);
+    }
+
+    #[test]
+    fn the_quality_level_flag_overrides_the_default() {
+        let chosen = StreamOptions {
+            quality_level: Some(3),
+            ..StreamOptions::default()
+        };
+        assert_eq!(chosen.quality_level(2704, 2704, 120), 3);
+        assert_eq!(chosen.quality_level(1832, 1920, 90), 3);
     }
 
     #[test]
