@@ -201,10 +201,10 @@ fn foveation(share: f64, values: &HashMap<String, String>) -> String {
 
 fn codec_name(codec: &str) -> &str {
     match codec {
-        "h264" => "H.264",
-        "h265" => "H.265",
+        "h264" => "H.264 8-bit",
+        "h265" => "H.265 8-bit",
         "h265-10bit" => "H.265 10-bit",
-        "av1" => "AV1",
+        "av1" => "AV1 8-bit",
         "av1-10bit" => "AV1 10-bit",
         other => other,
     }
@@ -396,7 +396,7 @@ mod tests {
         assert_eq!(
             stream_settings(&adaptive),
             [
-                ("Codec", "H.265".to_owned()),
+                ("Codec", "H.265 8-bit".to_owned()),
                 ("Eye size", "2160 × 2160 pixels".to_owned()),
                 ("Refresh rate", "90 Hz".to_owned()),
                 ("Bitrate", "Adaptive, 10 to 60 Mbit/s per eye".to_owned()),

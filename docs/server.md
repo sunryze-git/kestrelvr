@@ -64,6 +64,7 @@ The daemon binds the `listen` setting and waits until a connection is pending on
 | `KESTREL_MICROPHONE` | The `microphone` setting, `on` or `off` |
 | `KESTREL_BITRATE` | The `bitrate` setting, unset if `auto` |
 | `KESTREL_FOVEATION` | The `foveation` setting |
+| `KESTREL_TEN_BIT` | The `ten-bit` setting |
 
 The session accepts headsets on the listener with `Server::from_listener`, so the pending connection reaches it, and so do reconnects during its grace period. The daemon does not watch the listener while a session runs, and starts the next session when one is pending after the last one exited. A session runs as [session.md](session.md) describes: it waits for a headset, streams to it, and exits when the stream ends. A headset that fails to pair leaves the session waiting for the next one.
 
@@ -231,6 +232,7 @@ The daemon keeps the settings that were set in `settings.json` in the key direct
 | `microphone` | `off` | `on` streams the headset's microphone to the "KestrelVR headset microphone" source while a headset that offers it streams ([audio.md](audio.md#microphone)). Off by default, since it records the room around the headset. Takes effect at once, also in a running session. |
 | `bitrate` | `auto` | Each eye's bitrate in Mbit/s, 10 to 200: fixed, or the most in adaptive mode. `auto` leaves the session's default of two thirds of a megabit per frame at the display rate the stream starts at, 60 Mbit/s at 90 Hz and 80 at 120 Hz, which holds when the display rate changes during the stream ([session.md](session.md#running)). A headset can ask for a lower bitrate during the stream, and the session holds what it asks for to at most this one ([session.md](session.md#settings-from-the-headset)). |
 | `foveation` | `off` | `light` or `strong` encodes each eye at 0.8 or 0.7 of its width and height, with the edges at lower resolution and the center at full resolution ([session.md](session.md#foveation)). A headset of protocol 1.6 or later can choose its own, and from 1.7 also the band's size and the fixed center it uses without eye tracking, which have no daemon setting. Off by default, since at the default bitrate it blurred the edges more than it sharpened the center ([results/foveation.md](results/foveation.md)). Applies to the next session. |
+| `ten-bit` | `on` | `on` streams H.265 10-bit to a headset that leaves the bit depth to the PC, where the GPU encodes Main 10 and the headset decodes and shows it ([session.md](session.md#bit-depth)). A headset can ask for 8-bit or 10-bit itself. On by default, since 10-bit cost no encode time and cut banding in gradients ([results/ten-bit.md](results/ten-bit.md)). Applies to the next session. |
 
 ## kestrel
 
@@ -262,7 +264,7 @@ Paired with Steam Frame.
 
 `kestrel pair` reads codes from standard input, so a script can pipe one in. A malformed code prompts again; a wrong code ends that request and waits for the next.
 
-While a headset streams, `kestrel status` adds the stream's settings and statistics:
+While a headset streams, `kestrel status` adds the stream's settings and statistics, with the codec's bit depth on the Stream line:
 
 ```
 $ kestrel status
@@ -273,7 +275,7 @@ Pairing:     off
 Paired:      1 headset
 Microphone:  off
 
-Stream:   H.265, 2160x2160 per eye at 90 Hz
+Stream:   H.265 10-bit, 2160x2160 per eye at 90 Hz
 Bitrate:  adaptive, 10 to 60 Mbit/s per eye
 Pacing:   0.25 of the frame interval
 Parity:   0.1 per data shard

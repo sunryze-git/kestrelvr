@@ -190,10 +190,10 @@ fn round(value: f64) -> String {
 
 fn codec_name(codec: &str) -> &str {
     match codec {
-        "h264" => "H.264",
-        "h265" => "H.265",
+        "h264" => "H.264 8-bit",
+        "h265" => "H.265 8-bit",
         "h265-10bit" => "H.265 10-bit",
-        "av1" => "AV1",
+        "av1" => "AV1 8-bit",
         "av1-10bit" => "AV1 10-bit",
         other => other,
     }
@@ -549,7 +549,7 @@ mod tests {
              Paired:      1 headset\n\
              Microphone:  off\n\
              \n\
-             Stream:    H.265, 2160x2160 per eye at 90 Hz\n\
+             Stream:    H.265 8-bit, 2160x2160 per eye at 90 Hz\n\
              Bitrate:   adaptive, 10 to 60 Mbit/s per eye\n\
              Pacing:    0.25 of the frame interval\n\
              Parity:    0.1 to 0.3 per data shard\n\
@@ -565,6 +565,26 @@ mod tests {
         let value: Value = serde_json::from_str(&status_json(&streaming)).unwrap();
         assert_eq!(value["telemetry"]["keyframes"], 2.0);
         assert_eq!(value["stream_settings"]["pacing"], "0.25");
+    }
+
+    #[test]
+    fn the_stream_row_names_the_bit_depth() {
+        let stream = |codec: &str| {
+            let settings = HashMap::from(
+                [
+                    ("codec", codec),
+                    ("eye-size", "1728x1728"),
+                    ("refresh-rate", "72"),
+                ]
+                .map(|(key, value)| (key.to_owned(), value.to_owned())),
+            );
+            stream_setting_rows(&settings).remove(0).1
+        };
+        assert_eq!(
+            stream("h265-10bit"),
+            "H.265 10-bit, 1728x1728 per eye at 72 Hz"
+        );
+        assert_eq!(stream("h265"), "H.265 8-bit, 1728x1728 per eye at 72 Hz");
     }
 
     #[test]
