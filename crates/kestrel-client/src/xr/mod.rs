@@ -55,6 +55,9 @@ pub enum Error {
     /// The runtime, GPU or a frame lacks something the client needs.
     #[error("{0}")]
     Unsupported(String),
+    /// A decoded picture could not be imported or sampled.
+    #[error("cannot draw a decoded picture: {0}")]
+    Picture(Box<Error>),
     /// The runtime asked the client to exit, or lost the session.
     #[error("the OpenXR runtime ended the session")]
     SessionEnded,

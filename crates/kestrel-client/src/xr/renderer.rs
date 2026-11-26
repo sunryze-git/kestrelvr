@@ -273,7 +273,10 @@ impl Renderer {
         let mut sources = [None; 2];
         for (eye, picture) in pictures.iter().enumerate() {
             if let Some(picture) = picture {
-                sources[eye] = Some(self.prepare(eye, *picture)?);
+                sources[eye] = Some(
+                    self.prepare(eye, *picture)
+                        .map_err(|error| Error::Picture(Box::new(error)))?,
+                );
             }
         }
         let read_backs = if read_back {

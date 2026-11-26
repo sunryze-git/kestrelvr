@@ -40,7 +40,7 @@
 
 ## Default
 
-10-bit is on by default where both sides support it: the PC's `ten-bit` setting and `--ten-bit` are on, and the headset's 10-bit row is Automatic. On the PC it costs no encode time, 0.011 ms of conversion and nothing in send time, it does not lower quality on text, and it removes most of the banding 8-bit shows on dark gradients in the decoded video. A headset offers 10-bit only when its decoder and renderer handle it, so the default reaches only headsets where both were checked. Decode time on a headset is not part of this comparison; the Steam Frame's is in [Steam Frame](#steam-frame).
+10-bit is on by default where both sides support it: the PC's `ten-bit` setting and `--ten-bit` are on, and the headset's 10-bit row is Automatic. On the PC it costs no encode time, 0.011 ms of conversion and nothing in send time, it does not lower quality on text, and it removes most of the banding 8-bit shows on dark gradients in the decoded video. A headset offers 10-bit only when its decoder and renderer handle it, so the default reaches only headsets where both were checked. A headset whose checks pass but whose decoder or renderer then fails on Main 10 frames reconnects for 8-bit ([client.md](../client.md#10-bit-pictures)). Decode time on a headset is not part of this comparison; the Steam Frame's is in [Steam Frame](#steam-frame).
 
 ## Steam Frame
 

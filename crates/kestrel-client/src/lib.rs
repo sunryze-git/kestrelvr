@@ -30,5 +30,5 @@ pub mod xr;
 pub use client::{AudioLink, Client, DecoderFactory, MicrophoneLink, State};
 pub use error::Error;
 pub use pose::PoseSource;
-pub use sink::{EyeFrame, EyeView, FrameSink, FrameTiming, SinkError};
+pub use sink::{EyeFrame, EyeView, FrameSink, FrameTiming, PictureError, SinkError};
 pub use stats::{DisplayStats, FrameOutcome, FrameRecord, Stats, Summary};

@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use kestrel_client::settings::{Setting, offered_by};
 use kestrel_client::{
-    Client, EyeView, FrameOutcome, FrameRecord, FrameSink, FrameTiming, PoseSource, SinkError,
-    State,
+    Client, DecoderFactory, EyeView, FrameOutcome, FrameRecord, FrameSink, FrameTiming,
+    PictureError, PoseSource, SinkError, State,
 };
 use kestrel_decode::{AccessUnit, DecodeError, DecodedFrame, Decoder, FrameStorage, Nv12Planes};
 use kestrel_netsim::TcpProxy;
@@ -86,11 +86,13 @@ impl Decoder for FakeDecoder {
     }
 }
 
-/// Paces at 500 Hz and remembers which frames it showed.
+/// Paces at 500 Hz and remembers which frames it showed. With
+/// `fails_pictures`, it cannot draw any picture.
 #[derive(Default)]
 struct RecordingSink {
     shown: Vec<(Eye, u32)>,
     refresh_millihertz: Option<u32>,
+    fails_pictures: bool,
 }
 
 impl FrameSink for RecordingSink {
@@ -111,6 +113,9 @@ impl FrameSink for RecordingSink {
         _timing: &FrameTiming,
         eyes: [Option<EyeView<'_>>; 2],
     ) -> Result<i64, SinkError> {
+        if self.fails_pictures && eyes.iter().any(Option::is_some) {
+            return Err(Box::new(PictureError("test import failure".to_owned())));
+        }
         for view in eyes.into_iter().flatten().filter(|view| view.is_new) {
             assert_eq!(view.frame.decoded.width, 2);
             self.shown.push((view.frame.eye, view.frame.frame_index));
@@ -164,13 +169,22 @@ impl PoseSource for StillPoses {
     }
 }
 
+/// Decoders that read the made-up bitstream at either bit depth.
+fn fake_decoders() -> DecoderFactory {
+    Arc::new(|_| {
+        Ok(Box::new(FakeDecoder {
+            awaiting_keyframe: true,
+        }) as Box<dyn Decoder>)
+    })
+}
+
 fn loopback() -> SocketAddr {
     SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)
 }
 
 fn capabilities(tracking: TrackingSet) -> Capabilities {
     Capabilities {
-        codecs: CodecSet::H264 | CodecSet::H265,
+        codecs: CodecSet::H264 | CodecSet::H265 | CodecSet::H265_10BIT,
         fec: FecSet::REED_SOLOMON_GF16,
         tracking,
         audio: AudioSet::empty(),
@@ -180,7 +194,7 @@ fn capabilities(tracking: TrackingSet) -> Capabilities {
 /// A server, a client core reaching it through a TCP relay, and the
 /// accepted session.
 struct Harness {
-    _server: Server,
+    server: Server,
     tcp: TcpProxy,
     session: ServerSession,
     events: Receiver<ServerEvent>,
@@ -200,6 +214,26 @@ impl Harness {
     /// A server that supports `tracking`, and a client that supports
     /// controllers and haptics.
     fn with_server_tracking(tracking: TrackingSet) -> Self {
+        Self::build(
+            tracking,
+            Codec::H265,
+            RecordingSink::default(),
+            fake_decoders(),
+        )
+    }
+
+    /// A 10-bit stream to a client that opens its decoders with `decoders`
+    /// and draws into `sink`.
+    fn ten_bit(sink: RecordingSink, decoders: DecoderFactory) -> Self {
+        Self::build(TrackingSet::empty(), Codec::H265TenBit, sink, decoders)
+    }
+
+    fn build(
+        tracking: TrackingSet,
+        codec: Codec,
+        sink: RecordingSink,
+        decoders: DecoderFactory,
+    ) -> Self {
         let dirs = [
             tempfile::tempdir().expect("temporary directory"),
             tempfile::tempdir().expect("temporary directory"),
@@ -230,20 +264,12 @@ impl Harness {
             client_keys,
         );
         config.udp_bind = loopback();
-        let client = Client::connect(
-            config,
-            Arc::new(|_| {
-                Ok(Box::new(FakeDecoder {
-                    awaiting_keyframe: true,
-                }) as Box<dyn Decoder>)
-            }),
-        )
-        .expect("client starts");
+        let client = Client::connect(config, decoders).expect("client starts");
         let (session, events) = server
             .accept()
             .expect("client arrives")
             .accept(Settings {
-                codec: Some(Codec::H265),
+                codec: Some(codec),
                 view_size: Some(ViewSize {
                     width: 64,
                     height: 64,
@@ -256,18 +282,19 @@ impl Harness {
             })
             .expect("session starts");
         let mut harness = Self {
-            _server: server,
+            server,
             tcp,
             session,
             events,
             client,
-            sink: RecordingSink::default(),
+            sink,
             poses: StillPoses::default(),
             records: Vec::new(),
             _keys: dirs,
         };
         harness.run_until("the session", |harness| {
             matches!(harness.client.state(), State::Streaming(_))
+                || harness.client.ten_bit_failure().is_some()
         });
         harness
     }
@@ -784,4 +811,77 @@ fn the_server_answers_a_settings_request_during_the_stream() {
     });
     assert_eq!(applied.bitrate_bps, Some(8_000_000));
     assert_eq!(applied.pacing, Some(Thousandths(0)));
+}
+
+/// Runs `harness` until its client gives up 10-bit video, then checks that
+/// it comes back offering and asking for 8-bit H.265, and returns why.
+fn reconnects_for_eight_bit(harness: &mut Harness) -> String {
+    harness.run_until("the 10-bit failure", |harness| {
+        harness.client.ten_bit_failure().is_some()
+    });
+    assert!(matches!(harness.client.state(), State::Reconnecting));
+    let incoming = harness.server.accept().expect("the client comes back");
+    assert!(
+        !incoming
+            .hello()
+            .capabilities
+            .codecs
+            .contains(CodecSet::H265_10BIT)
+    );
+    assert_eq!(incoming.hello().codec, Some(Codec::H265));
+    harness
+        .client
+        .ten_bit_failure()
+        .expect("the failure is kept")
+        .to_owned()
+}
+
+#[test]
+fn a_ten_bit_decoder_that_fails_brings_the_client_back_in_eight_bit() {
+    let decoders: DecoderFactory = Arc::new(|codec| match codec {
+        kestrel_decode::Codec::H265Main10 => {
+            Err(DecodeError::Backend("no Main 10 here".to_owned()))
+        }
+        _ => Ok(Box::new(FakeDecoder {
+            awaiting_keyframe: true,
+        }) as Box<dyn Decoder>),
+    });
+    let mut harness = Harness::ten_bit(RecordingSink::default(), decoders);
+    let reason = reconnects_for_eight_bit(&mut harness);
+    assert!(reason.contains("no Main 10 here"), "{reason}");
+}
+
+#[test]
+fn a_ten_bit_picture_the_sink_cannot_draw_brings_the_client_back_in_eight_bit() {
+    let sink = RecordingSink {
+        fails_pictures: true,
+        ..RecordingSink::default()
+    };
+    let mut harness = Harness::ten_bit(sink, fake_decoders());
+    harness.wait_for_datagrams();
+    harness.send(Eye::Left, b'K');
+    harness.send(Eye::Right, b'K');
+    let reason = reconnects_for_eight_bit(&mut harness);
+    assert!(reason.contains("test import failure"), "{reason}");
+}
+
+#[test]
+fn an_eight_bit_picture_the_sink_cannot_draw_ends_the_render_loop() {
+    let mut harness = Harness::new();
+    harness.sink.fails_pictures = true;
+    harness.wait_for_datagrams();
+    harness.send(Eye::Left, b'K');
+    harness.send(Eye::Right, b'K');
+    let deadline = Instant::now() + TIMEOUT;
+    let error = loop {
+        assert!(Instant::now() < deadline, "timed out waiting for the error");
+        if let Err(error) = harness
+            .client
+            .run_frame(&mut harness.sink, &mut harness.poses)
+        {
+            break error;
+        }
+    };
+    assert!(error.to_string().contains("test import failure"), "{error}");
+    assert!(harness.client.ten_bit_failure().is_none());
 }

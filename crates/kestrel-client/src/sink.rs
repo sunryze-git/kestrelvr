@@ -6,6 +6,13 @@ use kestrel_transport::Eye;
 /// A failure the sink reports, such as a lost window or OpenXR session.
 pub type SinkError = Box<dyn std::error::Error + Send + Sync>;
 
+/// The sink's failure to draw a decoded picture, such as a dmabuf it cannot
+/// import. A sink returns it as its [`SinkError`], so that the client can
+/// stop using 10-bit video when a 10-bit picture fails.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct PictureError(pub String);
+
 /// When the frame being composed will be shown, as `xrWaitFrame` reports
 /// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

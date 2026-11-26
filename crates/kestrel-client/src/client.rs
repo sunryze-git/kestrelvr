@@ -3,9 +3,10 @@ use std::net::SocketAddr;
 use std::num::NonZeroI64;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
 
 use kestrel_decode::{DecodeError, Decoder};
-use kestrel_proto::control::{Codec, Settings};
+use kestrel_proto::control::{Codec, CodecSet, Settings};
 use kestrel_proto::feedback::{AudioCapture, AudioPlayback, DisplayTiming};
 use kestrel_proto::input::InputRecord;
 use kestrel_transport::{
@@ -15,7 +16,7 @@ use kestrel_transport::{
 
 use crate::error::Error;
 use crate::pose::{self, PoseSource};
-use crate::sink::{EyeFrame, EyeView, FrameSink, FrameTiming};
+use crate::sink::{EyeFrame, EyeView, FrameSink, FrameTiming, PictureError};
 use crate::stats::{DisplayStats, FrameOutcome, FrameRecord};
 use crate::worker::{Report, Shared, Slot, Worker};
 
@@ -23,6 +24,10 @@ use crate::worker::{Report, Shared, Slot, Worker};
 /// composed is shown at once rather than held: its display time cannot be
 /// right, as before the server's first clock sync.
 const MAX_WAIT_NS: i64 = 100_000_000;
+
+/// How long after its first frame a 10-bit decoder must return a picture
+/// before the client falls back to 8-bit.
+const TEN_BIT_FIRST_PICTURE_WITHIN: Duration = Duration::from_secs(3);
 
 /// Opens a decoder for a codec. Called on a decoder thread whenever a
 /// session starts or changes codec.
@@ -61,6 +66,10 @@ pub struct Client {
     /// The failure of the current decoders, returned by every `run_frame`
     /// until they restart.
     decoder_failure: Option<(Eye, DecodeError)>,
+    /// The codecs offered to the server.
+    codecs: CodecSet,
+    /// Why 10-bit video failed, after which the client offers 8-bit only.
+    ten_bit_failure: Option<String>,
     /// Predicted display time of the previous present.
     last_display_time: Option<i64>,
     records: Vec<FrameRecord>,
@@ -166,6 +175,7 @@ impl Client {
     /// Fails if the transport cannot bind its socket or start its threads.
     pub fn connect(config: ClientConfig, decoders: DecoderFactory) -> Result<Self, Error> {
         let clock = config.clock.clone();
+        let codecs = config.capabilities.codecs;
         let (transport, receivers) = kestrel_transport::Client::connect(config)?;
         let transport = Arc::new(transport);
         let (reports_sender, reports) = mpsc::channel();
@@ -191,6 +201,8 @@ impl Client {
             generation: 0,
             decoder_codec: None,
             decoder_failure: None,
+            codecs,
+            ten_bit_failure: None,
             last_display_time: None,
             records: Vec::new(),
             input: Vec::new(),
@@ -241,6 +253,13 @@ impl Client {
         &self.state
     }
 
+    /// Why 10-bit video failed on this headset, if it did. The client then
+    /// streams 8-bit for the rest of its run.
+    #[must_use]
+    pub fn ten_bit_failure(&self) -> Option<&str> {
+        self.ten_bit_failure.as_deref()
+    }
+
     /// What became of each eye's frames in the transport's reassembly, left
     /// first.
     #[must_use]
@@ -266,6 +285,11 @@ impl Client {
     ///
     /// The loop keeps presenting while no session runs, so the sink can show
     /// the connection state.
+    ///
+    /// If 10-bit video fails to decode or draw, the client logs why, keeps
+    /// it as [`ten_bit_failure`](Self::ten_bit_failure), and starts a new
+    /// session that offers and asks for 8-bit H.265. The state is
+    /// [`State::Reconnecting`] until that session starts.
     ///
     /// # Errors
     ///
@@ -296,7 +320,16 @@ impl Client {
                 is_new: false,
             }),
         });
-        let composited = sink.present(&timing, views).map_err(Error::Sink)?;
+        let composited = match sink.present(&timing, views) {
+            Ok(composited) => composited,
+            Err(error) => match error.downcast::<PictureError>() {
+                Ok(failure) if self.decodes_ten_bit() => {
+                    return self.give_up_ten_bit(format!("cannot draw a picture: {failure}"));
+                }
+                Ok(failure) => return Err(Error::Sink(failure)),
+                Err(error) => return Err(Error::Sink(error)),
+            },
+        };
         self.send_display_timing(&timing, latch_time);
 
         for (eye, frame) in self.eyes.iter_mut().zip(new) {
@@ -489,10 +522,13 @@ impl Client {
     }
 
     fn start_decoders(&mut self, codec: Option<Codec>) -> Result<(), Error> {
-        let decoder_codec = match codec {
-            Some(Codec::H264) => kestrel_decode::Codec::H264,
-            Some(Codec::H265) => kestrel_decode::Codec::H265,
-            Some(Codec::H265TenBit) => kestrel_decode::Codec::H265Main10,
+        let (decoder_codec, first_picture_within) = match codec {
+            Some(Codec::H264) => (kestrel_decode::Codec::H264, None),
+            Some(Codec::H265) => (kestrel_decode::Codec::H265, None),
+            Some(Codec::H265TenBit) => (
+                kestrel_decode::Codec::H265Main10,
+                Some(TEN_BIT_FIRST_PICTURE_WITHIN),
+            ),
             Some(other) => return Err(Error::UnsupportedCodec(other)),
             // A complete Settings always names the codec.
             None => return Ok(()),
@@ -511,6 +547,7 @@ impl Client {
             state.worker = Some(Worker::spawn(
                 eye,
                 decoder_codec,
+                first_picture_within,
                 Arc::clone(&state.frames),
                 Arc::clone(&state.slot),
                 self.shared.clone(),
@@ -539,12 +576,55 @@ impl Client {
         while let Ok(report) = self.reports.try_recv() {
             match report {
                 Report::Record(record) => self.records.push(record),
-                Report::Failed(eye, source) => {
+                // A decoder that was replaced or stopped since.
+                Report::Failed { generation, .. }
+                    if generation != self.generation || self.decoder_codec.is_none() => {}
+                Report::Failed { eye, source, .. } if self.decodes_ten_bit() => {
+                    let reason = match source {
+                        DecodeError::Backend(reason) => reason,
+                        other @ DecodeError::NeedKeyframe { .. } => other.to_string(),
+                    };
+                    let eye = match eye {
+                        Eye::Left => "left",
+                        Eye::Right => "right",
+                    };
+                    return self.give_up_ten_bit(format!("the {eye} eye's decoder: {reason}"));
+                }
+                Report::Failed { eye, source, .. } => {
                     self.decoder_failure = Some((eye, source.clone()));
                     return Err(Error::Decoder { eye, source });
                 }
             }
         }
+        Ok(())
+    }
+
+    fn decodes_ten_bit(&self) -> bool {
+        self.decoder_codec == Some(Codec::H265TenBit)
+    }
+
+    /// Stops using 10-bit video for `reason`: drops its pictures and starts
+    /// a new session that offers and asks for 8-bit H.265.
+    fn give_up_ten_bit(&mut self, reason: String) -> Result<(), Error> {
+        tracing::warn!("10-bit video failed on this headset ({reason}); reconnecting for 8-bit");
+        self.stop_decoders();
+        for eye in &mut self.eyes {
+            eye.shown = None;
+            eye.slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+        }
+        self.codecs.remove(CodecSet::H265_10BIT);
+        self.ten_bit_failure = Some(reason);
+        self.state = State::Reconnecting;
+        self.transport.start_new_session(
+            self.codecs,
+            Settings {
+                codec: Some(Codec::H265),
+                ..Settings::default()
+            },
+        )?;
         Ok(())
     }
 }

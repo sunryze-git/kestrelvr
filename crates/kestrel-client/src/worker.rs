@@ -43,9 +43,13 @@ const SLOT_FRAMES: usize = 4;
 #[derive(Debug)]
 pub(crate) enum Report {
     Record(FrameRecord),
-    /// The decoder failed in a way a keyframe does not fix. The worker has
-    /// stopped decoding.
-    Failed(Eye, DecodeError),
+    /// The decoder of worker `generation` failed in a way a keyframe does
+    /// not fix. The worker has stopped decoding.
+    Failed {
+        eye: Eye,
+        generation: u64,
+        source: DecodeError,
+    },
 }
 
 /// What a worker needs from the client.
@@ -84,9 +88,12 @@ pub(crate) struct Worker {
 
 impl Worker {
     /// Starts decoding `frames` of `eye` with a new decoder for `codec`.
+    /// With `first_picture_within`, a decoder that returns no picture that
+    /// long after its first frame arrived counts as failed.
     pub fn spawn(
         eye: Eye,
         codec: Codec,
+        first_picture_within: Option<Duration>,
         frames: Arc<Mutex<Receiver<ReceivedFrame>>>,
         slot: Slot,
         shared: Shared,
@@ -108,6 +115,8 @@ impl Worker {
                         next_index: None,
                         last_passed: None,
                         first_frame: true,
+                        first_picture_within,
+                        first_frame_at: None,
                         output: Vec::new(),
                     };
                     // Held until the thread ends; the next worker waits for it.
@@ -162,6 +171,11 @@ struct DecodeLoop {
     last_passed: Option<u32>,
     /// Whether no frame has reached this decoder yet.
     first_frame: bool,
+    /// How long after its first frame the decoder must return a picture,
+    /// until it has.
+    first_picture_within: Option<Duration>,
+    /// When the first frame arrived.
+    first_frame_at: Option<Instant>,
     output: Vec<DecodedFrame>,
 }
 
@@ -176,7 +190,7 @@ impl DecodeLoop {
         let mut decoder = match (self.shared.decoders)(codec) {
             Ok(decoder) => decoder,
             Err(error) => {
-                self.report(Report::Failed(self.eye, error));
+                self.fail(error);
                 return;
             }
         };
@@ -184,16 +198,42 @@ impl DecodeLoop {
             for frame in recycled.try_iter() {
                 decoder.recycle(frame);
             }
+            if let Some(error) = self.first_picture_overdue() {
+                self.fail(error);
+                return;
+            }
             let frame = match frames.recv_timeout(POLL) {
                 Ok(frame) => frame,
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => return,
             };
+            self.first_frame_at.get_or_insert_with(Instant::now);
             if let Err(error) = self.decode(decoder.as_mut(), &frame) {
-                self.report(Report::Failed(self.eye, error));
+                self.fail(error);
                 return;
             }
         }
+    }
+
+    fn fail(&self, source: DecodeError) {
+        self.report(Report::Failed {
+            eye: self.eye,
+            generation: self.generation,
+            source,
+        });
+    }
+
+    /// The failure of a decoder that has returned no picture within
+    /// `first_picture_within` of its first frame.
+    fn first_picture_overdue(&self) -> Option<DecodeError> {
+        let limit = self.first_picture_within?;
+        let waited = self.first_frame_at?.elapsed();
+        (waited > limit).then(|| {
+            DecodeError::Backend(format!(
+                "no picture came out within {:.1} s of the first frame",
+                limit.as_secs_f32()
+            ))
+        })
     }
 
     fn decode(
@@ -249,6 +289,9 @@ impl DecodeLoop {
                 }
             }
             Err(error) => return Err(error),
+        }
+        if !self.output.is_empty() {
+            self.first_picture_within = None;
         }
         for decoded in mem::take(&mut self.output) {
             for superseded in self.deliver(decoded) {

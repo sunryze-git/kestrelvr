@@ -16,7 +16,7 @@ use super::input::to_posef;
 use super::panel::Panel;
 use super::renderer::{Picture, Renderer, Target};
 use super::{Call as _, Error};
-use crate::sink::{EyeView, FrameSink, FrameTiming, SinkError};
+use crate::sink::{EyeView, FrameSink, FrameTiming, PictureError, SinkError};
 
 pub(crate) const VIEW_CONFIGURATION: xr::ViewConfigurationType =
     xr::ViewConfigurationType::PRIMARY_STEREO;
@@ -484,7 +484,10 @@ impl FrameSink for XrSink {
             }
             _ => None,
         };
-        Ok(self.end(display_time, eyes)?)
+        self.end(display_time, eyes).map_err(|error| match error {
+            Error::Picture(_) => Box::new(PictureError(error.to_string())) as SinkError,
+            other => Box::new(other),
+        })
     }
 }
 
