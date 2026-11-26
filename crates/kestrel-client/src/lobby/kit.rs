@@ -16,7 +16,7 @@ use super::fonts::BOLD_FAMILY;
 
 pub const PANEL: Vec2 = vec2(1280.0, 800.0);
 
-pub const SURFACE: Color32 = Color32::from_rgba_unmultiplied_const(36, 39, 43, 230);
+pub const SURFACE: Color32 = Color32::from_rgba_unmultiplied_const(36, 39, 43, 242);
 pub const ROW: Color32 = Color32::from_rgb(0x2f, 0x33, 0x38);
 pub const ROW_HOVER: Color32 = Color32::from_rgb(0x38, 0x3d, 0x43);
 pub const LINE: Color32 = Color32::from_rgb(0x41, 0x46, 0x4c);

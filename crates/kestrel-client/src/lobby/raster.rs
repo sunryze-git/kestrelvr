@@ -335,9 +335,9 @@ mod tests {
             // rounded corners are clear. The menu's shadow shows through
             // its fill.
             let (x, y, fill) = if scene.name == "5-in-stream" {
-                (250, 562, [35, 38, 43, 237])
+                (250, 562, [36, 39, 43, 246])
             } else {
-                (25, 875, [35, 39, 43, 230])
+                (25, 875, [36, 39, 43, 242])
             };
             assert_eq!(canvas.srgba(x, y), fill, "{}", scene.name);
             assert_eq!(canvas.srgba(2, 2)[3], 0, "{}", scene.name);
