@@ -601,7 +601,7 @@ fn ten_bit_row(lobby: &Lobby) -> Row {
     });
     let sub = reason.clone().unwrap_or_else(|| match (chosen, streamed) {
         (TenBit::Automatic, Some(streamed)) => streamed,
-        _ => "Smooth gradients without banding".to_owned(),
+        _ => "Less banding in the video's gradients".to_owned(),
     });
     Row {
         name: "10-bit color",

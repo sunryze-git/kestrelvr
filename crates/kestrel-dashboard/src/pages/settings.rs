@@ -149,7 +149,7 @@ impl SettingsPage {
             "ten-bit",
             "10-bit Color",
             "Streams 10 bits per color where this PC's GPU and the headset support it, which \
-             keeps smooth gradients free of banding",
+             lowers banding in the video's gradients",
         );
         stream.add(&ten_bit.row);
         let mut switches: BTreeMap<_, _> = PRIVACY
