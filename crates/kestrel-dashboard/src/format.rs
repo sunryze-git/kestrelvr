@@ -358,7 +358,7 @@ mod tests {
             ("codec", "h265"),
             ("eye-size", "2160x2160"),
             ("refresh-rate", "90"),
-            ("bitrate", "50"),
+            ("bitrate", "60"),
             ("bitrate-mode", "adaptive"),
             ("min-bitrate", "10"),
             ("pacing", "0.125"),
@@ -371,7 +371,7 @@ mod tests {
                 ("Codec", "H.265".to_owned()),
                 ("Eye size", "2160 × 2160 pixels".to_owned()),
                 ("Refresh rate", "90 Hz".to_owned()),
-                ("Bitrate", "Adaptive, 10 to 50 Mbit/s per eye".to_owned()),
+                ("Bitrate", "Adaptive, 10 to 60 Mbit/s per eye".to_owned()),
                 ("Pacing", "Over 12.5% of the frame interval".to_owned()),
                 ("Parity", "10 to 30% of data shards".to_owned()),
             ]
