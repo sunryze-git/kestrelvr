@@ -1,6 +1,6 @@
 # Quest client
 
-The Quest 3 and Quest 3S join as Android headsets in phase 4 ([architecture.md](architecture.md) section 14). The Android client, `kestrel-client-android`, starts the OpenXR session, shows the lobby and streams from a PC with MediaCodec decoders and AAudio. It has not been run on a Quest 3 yet. This document holds the plan for it: what the client shares with the Steam Frame client, what is Android-only, how it builds on NixOS, and the order of work. What the Quest 3 offers comes from [results/quest3-probe.md](results/quest3-probe.md). The design it follows is in [architecture.md](architecture.md) section 7.
+The Quest 3 and Quest 3S join as Android headsets in phase 4 ([architecture.md](architecture.md) section 14). The Android client, `kestrel-client-android`, starts the OpenXR session, shows the lobby and streams from a PC with MediaCodec decoders and AAudio. It has shown the lobby and a stream from `kestrel-test-server` on a Quest 3 ([results/quest3-client.md](results/quest3-client.md)). This document holds the plan for it: what the client shares with the Steam Frame client, what is Android-only, how it builds on NixOS, and the order of work. What the Quest 3 offers comes from [results/quest3-probe.md](results/quest3-probe.md). The design it follows is in [architecture.md](architecture.md) section 7.
 
 ## Shared and Android-only parts
 
@@ -169,7 +169,7 @@ Later connections need no code, since the headset keeps the PC's key in `servers
 
 ## Not tested
 
-- Streaming from the APK: a picture from `kestrel-test-server` or `kestrel-session`, the controllers and haptics, audio playback and its delay reports, and the microphone.
+- Streaming from the APK beyond the first picture from `kestrel-test-server`: `kestrel-session` with an app, the colours, frame timing, the controllers and haptics in a stream, audio playback and its delay reports, and the microphone.
 - The lobby's discovery in the APK. The probe's `mdns-sd` browser found a PC, and the client uses the same crate.
 - A stream while the activity is paused, and the close the PC receives when the activity is destroyed.
 - How MediaCodec decodes the server's reference-recovery frames.
