@@ -267,7 +267,7 @@ Paired:      1 headset
 Microphone:  off
 
 Stream:   H.265, 2160x2160 per eye at 90 Hz
-Bitrate:  adaptive, 10 to 50 Mbit/s per eye
+Bitrate:  adaptive, 10 to 60 Mbit/s per eye
 Pacing:   0.25 of the frame interval
 Parity:   0.1 per data shard
 Video:    90.0 fps per eye, 41.2 Mbit/s

@@ -213,6 +213,24 @@ mod tests {
     }
 
     #[test]
+    fn the_steam_frames_panel_keeps_level_5_2_up_to_200_mbit() {
+        let coded = RX_9070_XT.coded(2160, 2160).unwrap();
+        // The session's default at 144 Hz is 96 Mbit/s. Level 5.2 allows
+        // 240 Mbit/s in the high tier.
+        for bitrate in [96_000_000, 200_000_000] {
+            assert_eq!(
+                RX_9070_XT.level_up_to(coded, 90, 144, bitrate),
+                Some(native::StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_5_2),
+                "{bitrate}"
+            );
+            assert_eq!(
+                RX_9070_XT.largest(2160, 2160, 144, bitrate),
+                Some((2160, 2160))
+            );
+        }
+    }
+
+    #[test]
     fn the_coded_height_stops_at_4352() {
         assert!(!RX_9070_XT.allows(2000, 4400, 30, BITRATE));
         let (width, height) = RX_9070_XT.largest(2000, 4400, 30, BITRATE).unwrap();
