@@ -59,6 +59,25 @@ fn encodes_steam_frame_eye() {
 
 #[test]
 #[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
+fn encodes_steam_frame_eye_at_the_session_defaults() {
+    // kestrel-session's defaults at 90 Hz.
+    run(Case {
+        width: 2160,
+        height: 2160,
+        format: vk::Format::R8G8B8A8_UNORM,
+        frames: 3 * FRAME_RATE as usize,
+        bitrate: 60_000_000,
+        rate_control: RateControl {
+            mode: RateControlMode::Cbr,
+            buffer_frames: 2,
+        },
+        quality_level: 1,
+        ..Case::STREAMING
+    });
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
 fn encodes_srgb_bgra_input() {
     run(Case {
         width: 1832,
@@ -81,6 +100,7 @@ fn holds_a_constrained_bitrate() {
         min_bitrate_fraction: 0.9,
         min_mean_psnr_db: 30.0,
         min_frame_psnr_db: 25.0,
+        ..Case::STREAMING
     });
 }
 
@@ -108,8 +128,8 @@ fn recovers_from_an_older_frame() {
             frame_rate: FRAME_RATE,
             max_frame_rate: FRAME_RATE,
             bitrate: case.bitrate.into(),
-            rate_control: RateControl::default(),
-            quality_level: 0,
+            rate_control: case.rate_control,
+            quality_level: case.quality_level,
         },
     )
     .expect("the encoder supports this configuration");
@@ -582,6 +602,28 @@ fn the_limits_say_which_sizes_an_encoder_takes() {
             ));
         }
     }
+    // kestrel-session's defaults for the Steam Frame's panel at 144 Hz, and the most the
+    // bitrate setting takes.
+    for bitrate in [96_000_000, 200_000_000] {
+        assert!(limits.allows(2160, 2160, 144, bitrate), "{bitrate}");
+        Encoder::new(
+            Arc::clone(&device),
+            0,
+            Config {
+                width: 2160,
+                height: 2160,
+                frame_rate: 144,
+                max_frame_rate: 144,
+                bitrate,
+                rate_control: RateControl {
+                    mode: RateControlMode::Cbr,
+                    buffer_frames: 2,
+                },
+                quality_level: 1,
+            },
+        )
+        .expect("the session's defaults encode");
+    }
 }
 
 /// Counts queue submissions.
@@ -647,6 +689,8 @@ struct Case {
     /// drops both well below.
     min_mean_psnr_db: f64,
     min_frame_psnr_db: f64,
+    rate_control: RateControl,
+    quality_level: u32,
 }
 
 impl Case {
@@ -659,6 +703,11 @@ impl Case {
         min_bitrate_fraction: 0.0,
         min_mean_psnr_db: 40.0,
         min_frame_psnr_db: 35.0,
+        rate_control: RateControl {
+            mode: RateControlMode::Cbr,
+            buffer_frames: 1,
+        },
+        quality_level: 0,
     };
 
     fn size(self) -> (usize, usize) {
@@ -695,8 +744,8 @@ fn encode_stream(
             frame_rate: FRAME_RATE,
             max_frame_rate: FRAME_RATE,
             bitrate: case.bitrate.into(),
-            rate_control: RateControl::default(),
-            quality_level: 0,
+            rate_control: case.rate_control,
+            quality_level: case.quality_level,
         },
     )
     .expect("the encoder supports this configuration");
