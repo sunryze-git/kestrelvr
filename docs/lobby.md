@@ -42,7 +42,7 @@ The screens are laid out on 1280 by 800 egui points, one point to a pixel of the
 
 The panel draws only when something changed: the connection, the list, a setting, pointer input, or an animation that is due. The searching rings and the spinner draw every 33 ms, and the pairing countdown once a second. In frames between, the quad keeps showing the image released last. A draw is submitted without waiting for the GPU. The next draw first waits for the previous draw's fence.
 
-With Passthrough on and `XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND` in the runtime's list for the view configuration, frames without the stream use that mode, and the room shows through the panel's 4% transparency and around it. SteamVR on the Frame lists it. Otherwise, and in every frame with the stream, the mode is `OPAQUE`, which composites the panel over black. The quads have `XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT`. Their colours are premultiplied by alpha, so `XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT` is off.
+The panel's background is 90% opaque, at alpha 230 of 255. Its text, rows and controls are opaque. The in-stream menu's card is 93% opaque in the middle, where its shadow lies under it. With Passthrough on and `XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND` in the runtime's list for the view configuration, frames without the stream use that mode, and the room shows through the panel's background and around it. SteamVR on the Frame lists it. Otherwise, and in every frame with the stream, the mode is `OPAQUE`. The background then shows the stream, or black without one. The quads have `XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT`. Their colours are premultiplied by alpha, so `XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT` is off.
 
 Text is DejaVu Sans, DejaVu Sans Bold and DejaVu Sans Mono, read at start from `/usr/share/fonts/truetype/dejavu`, where Steam Linux Runtime 4 ships them (checked in platform 4.0.20261021.265997), or from the directory in `KESTREL_FONT_DIR`. The Nix dev shell sets that variable to its `dejavu_fonts`. egui's own fonts are left out of the build. Without the fonts, lobby mode exits with an error that names the variable.
 
@@ -124,7 +124,7 @@ In lobby mode on the Frame, the client listed `[OPAQUE, ALPHA_BLEND]` as blend m
 - Eye resolution is a stepper with a Native button in place of the four presets ([Advanced, eye resolution](#screens)).
 - The bitrate stepper has a PC Default button ([Settings, bitrate chosen](#screens)).
 - Segments, stepper buttons, switches and the number pad's keys show the hover outline too.
-- The "Default port" hint and the menu's last line use the secondary text colour, #aab1b6. In the design's #80878d they reach only 2.6:1 when a white room or game frame shows through the panel.
+- The "Default port" hint and the menu's last line use the secondary text colour, #aab1b6, in place of the design's #80878d. The panel holds linear colour and blends in linear light, so a white room or game frame behind the panel's background lifts it to mid grey. There, text in #eef0f1 reaches 5.5:1, #aab1b6 2.9:1 and #80878d 1.7:1. Over black they reach 13.5:1, 7.1:1 and 4.3:1. Text on rows and controls keeps its contrast.
 
 ## Not done
 
