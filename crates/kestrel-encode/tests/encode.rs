@@ -9,7 +9,6 @@ use std::{
     io::Write as _,
     path::Path,
     process::{Command, Stdio},
-    slice,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicUsize, Ordering},
@@ -18,11 +17,14 @@ use std::{
     time::Duration,
 };
 
+mod support;
+
 use ash::vk;
 use kestrel_encode::{
-    Config, Device, EncodedFrame, Encoder, Error, FrameType, InputImage, Limits, Queue, QueueLock,
-    RawDevice,
+    Config, Device, EncodedFrame, Encoder, Error, FrameType, Limits, Queue, QueueLock, RateControl,
+    RateControlMode, RawDevice,
 };
+use support::{Upload, to_u8, yuv420};
 
 const FRAME_RATE: u32 = 90;
 /// A per-eye bitrate for streaming. The test content needs far less, so the encoder runs
@@ -106,14 +108,16 @@ fn recovers_from_an_older_frame() {
             frame_rate: FRAME_RATE,
             max_frame_rate: FRAME_RATE,
             bitrate: case.bitrate.into(),
+            rate_control: RateControl::default(),
+            quality_level: 0,
         },
     )
     .expect("the encoder supports this configuration");
     let canvas = Canvas::new(case);
-    let mut upload = Upload::new(&device, case);
+    let mut upload = Upload::new(&device, case.width, case.height, case.format);
     let mut frames = Vec::with_capacity(case.frames);
     for index in 0..case.frames {
-        upload.frame(&canvas, index);
+        canvas.upload(&mut upload, index);
         if index == recovery {
             assert!(encoder.holds(17));
             encoder.request_recovery(17);
@@ -123,8 +127,7 @@ fn recovers_from_an_older_frame() {
             encoder.request_recovery(2);
         }
         // SAFETY: as in `encode_stream`.
-        let frame =
-            unsafe { encoder.encode(&upload.input(case)) }.expect("encoding a frame succeeds");
+        let frame = unsafe { encoder.encode(&upload.input()) }.expect("encoding a frame succeeds");
         assert_eq!(frame.number, index as u64);
         frames.push(frame);
     }
@@ -202,14 +205,16 @@ fn follows_a_bitrate_change_without_a_keyframe() {
             frame_rate: FRAME_RATE,
             max_frame_rate: FRAME_RATE,
             bitrate: high.into(),
+            rate_control: RateControl::default(),
+            quality_level: 0,
         },
     )
     .expect("the encoder supports this configuration");
     let canvas = Canvas::new(case);
-    let mut upload = Upload::new(&device, case);
+    let mut upload = Upload::new(&device, case.width, case.height, case.format);
     let mut frames = Vec::with_capacity(case.frames);
     for index in 0..case.frames {
-        upload.frame(&canvas, index);
+        canvas.upload(&mut upload, index);
         if index == lower_at {
             encoder.set_bitrate(low.into());
         }
@@ -218,8 +223,7 @@ fn follows_a_bitrate_change_without_a_keyframe() {
             assert_eq!(encoder.config().bitrate, u64::from(high));
         }
         // SAFETY: as in `encode_stream`.
-        let frame =
-            unsafe { encoder.encode(&upload.input(case)) }.expect("encoding a frame succeeds");
+        let frame = unsafe { encoder.encode(&upload.input()) }.expect("encoding a frame succeeds");
         frames.push(frame);
     }
 
@@ -272,6 +276,111 @@ fn follows_a_bitrate_change_without_a_keyframe() {
 
 #[test]
 #[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
+fn keeps_the_quality_level_and_vbr_through_a_bitrate_change() {
+    let case = Case {
+        width: 1832,
+        height: 1920,
+        format: vk::Format::R8G8B8A8_UNORM,
+        frames: 3 * FRAME_RATE as usize,
+        ..Case::STREAMING
+    };
+    let (high, low): (u32, u32) = (case.bitrate, 10_000_000);
+    let (lower_at, raise_at) = (FRAME_RATE as usize, 2 * FRAME_RATE as usize);
+    let device = Device::new().expect("a Vulkan device with H.265 encode");
+    let vbr = RateControl {
+        mode: RateControlMode::Vbr { peak_percent: 200 },
+        buffer_frames: 2,
+    };
+    let encode = |rate_control, quality_level| {
+        encode_noise(
+            &device,
+            case,
+            Config {
+                width: case.width,
+                height: case.height,
+                frame_rate: FRAME_RATE,
+                max_frame_rate: FRAME_RATE,
+                bitrate: high.into(),
+                rate_control,
+                quality_level,
+            },
+            |index| {
+                if index == lower_at {
+                    Some(low.into())
+                } else if index == raise_at {
+                    Some(high.into())
+                } else {
+                    None
+                }
+            },
+        )
+    };
+    let default = encode(RateControl::default(), 0);
+    let high_quality = encode(RateControl::default(), 3);
+    let variable = encode(vbr, 0);
+
+    let lowered = lower_at + 10..raise_at;
+    let mean_gpu_ms = |frames: &[EncodedFrame]| {
+        let total: f64 = frames[lowered.clone()]
+            .iter()
+            .map(|frame| {
+                frame
+                    .timing
+                    .gpu_encode
+                    .expect("the encode queue writes timestamps")
+                    .as_secs_f64()
+            })
+            .sum();
+        total * 1000.0 / as_f64(lowered.len())
+    };
+    let largest = |frames: &[EncodedFrame]| {
+        frames[lowered.clone()]
+            .iter()
+            .map(|frame| frame.data.len())
+            .max()
+            .unwrap_or(0)
+    };
+    let (default_ms, high_quality_ms) = (mean_gpu_ms(&default), mean_gpu_ms(&high_quality));
+    let (default_largest, variable_largest) = (largest(&default), largest(&variable));
+    println!(
+        "at {} Mbit/s after lowering it: GPU encode {high_quality_ms:.2} ms at quality level \
+         3, {default_ms:.2} ms at 0; largest frame {variable_largest} B with VBR, \
+         {default_largest} B with CBR",
+        low / 1_000_000
+    );
+    // RADV's high quality preset takes several times as long as its speed preset, and VBR lets
+    // single frames exceed the per-frame share that CBR holds them near.
+    assert!(
+        high_quality_ms > 2.0 * default_ms,
+        "quality level 3 took {high_quality_ms:.2} ms per frame, level 0 {default_ms:.2} ms"
+    );
+    assert!(
+        as_f64(variable_largest) > 1.5 * as_f64(default_largest),
+        "the largest VBR frame is {variable_largest} B, the largest CBR frame {default_largest} B"
+    );
+
+    for (name, frames) in [("quality-level", &high_quality), ("vbr", &variable)] {
+        assert!(
+            frames[1..]
+                .iter()
+                .all(|frame| frame.frame_type == FrameType::P)
+        );
+        let path = std::env::temp_dir().join(format!(
+            "kestrel-encode-{name}-bitrate-change-{}.h265",
+            std::process::id()
+        ));
+        let stream: Vec<u8> = frames
+            .iter()
+            .flat_map(|frame| frame.data.iter().copied())
+            .collect();
+        std::fs::write(&path, &stream).expect("the stream can be written to a temporary file");
+        check_decode(&path, case, case.frames);
+        std::fs::remove_file(&path).expect("the temporary stream can be removed");
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
 fn follows_a_frame_rate_change_without_a_keyframe() {
     let case = Case {
         width: 1832,
@@ -294,20 +403,21 @@ fn follows_a_frame_rate_change_without_a_keyframe() {
             frame_rate: FRAME_RATE,
             max_frame_rate: faster,
             bitrate: bitrate.into(),
+            rate_control: RateControl::default(),
+            quality_level: 0,
         },
     )
     .expect("the encoder supports this configuration");
     let canvas = Canvas::new(case);
-    let mut upload = Upload::new(&device, case);
+    let mut upload = Upload::new(&device, case.width, case.height, case.format);
     let mut frames = Vec::with_capacity(case.frames);
     for index in 0..case.frames {
-        upload.frame(&canvas, index);
+        canvas.upload(&mut upload, index);
         if index == change_at {
             encoder.set_frame_rate(faster);
         }
         // SAFETY: as in `encode_stream`.
-        let frame =
-            unsafe { encoder.encode(&upload.input(case)) }.expect("encoding a frame succeeds");
+        let frame = unsafe { encoder.encode(&upload.input()) }.expect("encoding a frame succeeds");
         frames.push(frame);
     }
     assert!(
@@ -410,6 +520,8 @@ fn rejects_what_the_device_cannot_use() {
         frame_rate: FRAME_RATE,
         max_frame_rate: FRAME_RATE,
         bitrate: STREAMING_BITRATE.into(),
+        rate_control: RateControl::default(),
+        quality_level: 0,
     };
     assert!(matches!(
         Encoder::new(Arc::clone(&owner), 0, config),
@@ -454,6 +566,8 @@ fn the_limits_say_which_sizes_an_encoder_takes() {
                 frame_rate,
                 max_frame_rate: frame_rate,
                 bitrate,
+                rate_control: RateControl::default(),
+                quality_level: 0,
             },
         )
     };
@@ -581,21 +695,22 @@ fn encode_stream(
             frame_rate: FRAME_RATE,
             max_frame_rate: FRAME_RATE,
             bitrate: case.bitrate.into(),
+            rate_control: RateControl::default(),
+            quality_level: 0,
         },
     )
     .expect("the encoder supports this configuration");
-    let mut upload = Upload::new(device, case);
+    let mut upload = Upload::new(device, case.width, case.height, case.format);
 
     let mut frames = Vec::with_capacity(case.frames);
     for index in 0..case.frames {
-        upload.frame(canvas, index);
+        canvas.upload(&mut upload, index);
         if index == case.frames / 2 {
             encoder.request_idr();
         }
         // SAFETY: the upload image is live, in SHADER_READ_ONLY_OPTIMAL with the case's format
         // and size, owned by the compute family, and written by a copy that has completed.
-        let frame =
-            unsafe { encoder.encode(&upload.input(case)) }.expect("encoding a frame succeeds");
+        let frame = unsafe { encoder.encode(&upload.input()) }.expect("encoding a frame succeeds");
         frames.push(frame);
     }
     frames
@@ -866,9 +981,8 @@ struct Canvas {
     width: usize,
     /// Pixels in the channel order of the input format.
     pixels: Vec<u8>,
-    luma: Vec<u8>,
-    /// Interleaved Cb and Cr at half resolution.
-    chroma: Vec<[u8; 2]>,
+    /// The whole canvas as planar YUV 4:2:0.
+    yuv: Vec<u8>,
     case: Case,
 }
 
@@ -884,25 +998,7 @@ impl Canvas {
             }
         }
 
-        let luma = rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|pixel| to_u8(bt709(pixel).0))
-            .collect();
-        let mut chroma = Vec::with_capacity(width * height / 4);
-        for y in (0..height).step_by(2) {
-            for x in (0..width).step_by(2) {
-                let (mut cb, mut cr) = (0.0, 0.0);
-                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                    let offset = ((y + dy) * width + x + dx) * 4;
-                    let (_, pb, pr) = bt709(&rgba[offset..offset + 4]);
-                    cb += pb / 4.0;
-                    cr += pr / 4.0;
-                }
-                chroma.push([to_u8(cb + 128.0 / 255.0), to_u8(cr + 128.0 / 255.0)]);
-            }
-        }
+        let yuv = yuv420(&rgba, width, height);
         if matches!(
             case.format,
             vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
@@ -914,8 +1010,7 @@ impl Canvas {
         Self {
             width,
             pixels: rgba,
-            luma,
-            chroma,
+            yuv,
             case,
         }
     }
@@ -924,14 +1019,15 @@ impl Canvas {
         (PAN.0 * index, PAN.1 * index)
     }
 
-    /// The frame's pixel rows, tightly packed.
-    fn write_pixels(&self, index: usize, out: &mut [u8]) {
+    /// Fills `upload` with frame `index`.
+    fn upload(&self, upload: &mut Upload, index: usize) {
         let (x0, y0) = Self::origin(index);
         let row_bytes = self.case.size().0 * 4;
-        for (row, out_row) in out.chunks_exact_mut(row_bytes).enumerate() {
+        for (row, out_row) in upload.pixels().chunks_exact_mut(row_bytes).enumerate() {
             let start = ((y0 + row) * self.width + x0) * 4;
             out_row.copy_from_slice(&self.pixels[start..start + row_bytes]);
         }
+        upload.copy();
     }
 
     /// The frame as planar YUV 4:2:0, BT.709 full range.
@@ -941,19 +1037,58 @@ impl Canvas {
         let mut yuv = Vec::with_capacity(width * height * 3 / 2);
         for row in 0..height {
             let start = (y0 + row) * self.width + x0;
-            yuv.extend_from_slice(&self.luma[start..start + width]);
+            yuv.extend_from_slice(&self.yuv[start..start + width]);
         }
-        for component in 0..2 {
+        let luma_size = self.yuv.len() * 2 / 3;
+        for plane in [luma_size, luma_size * 5 / 4] {
             for row in 0..height / 2 {
-                let start = (y0 / 2 + row) * (self.width / 2) + x0 / 2;
-                yuv.extend(
-                    self.chroma[start..start + width / 2]
-                        .iter()
-                        .map(|sample| sample[component]),
-                );
+                let start = plane + (y0 / 2 + row) * (self.width / 2) + x0 / 2;
+                yuv.extend_from_slice(&self.yuv[start..start + width / 2]);
             }
         }
         yuv
+    }
+}
+
+/// Encodes `case.frames` frames of [`fill_with_noise`], setting the bitrate `bitrate_at` names
+/// before a frame.
+fn encode_noise(
+    device: &Arc<Device>,
+    case: Case,
+    config: Config,
+    bitrate_at: impl Fn(usize) -> Option<u64>,
+) -> Vec<EncodedFrame> {
+    let mut encoder = Encoder::new(Arc::clone(device), 0, config)
+        .expect("the encoder supports this configuration");
+    let mut upload = Upload::new(device, case.width, case.height, case.format);
+    let mut frames = Vec::with_capacity(case.frames);
+    for index in 0..case.frames {
+        fill_with_noise(upload.pixels(), case.width as usize, index);
+        upload.copy();
+        if let Some(bitrate) = bitrate_at(index) {
+            encoder.set_bitrate(bitrate);
+        }
+        // SAFETY: as in `encode_stream`.
+        let frame = unsafe { encoder.encode(&upload.input()) }.expect("encoding a frame succeeds");
+        frames.push(frame);
+    }
+    frames
+}
+
+/// Fills RGBA rows `width` pixels wide with hashed noise over moving bars, which changes every
+/// frame and needs more than any streaming bitrate, so rate control alone sets frame sizes.
+fn fill_with_noise(pixels: &mut [u8], width: usize, index: usize) {
+    for (offset, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = (offset % width, offset / width);
+        let hash = (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503) ^ (index * 977))
+            .wrapping_mul(2_246_822_519);
+        let noise = hash.to_le_bytes()[2];
+        let bar = if ((x + 3 * index) / 9 + y / 11).is_multiple_of(2) {
+            200
+        } else {
+            0
+        };
+        *pixel = [noise, bar, noise / 2 + bar / 3, 255];
     }
 }
 
@@ -966,267 +1101,4 @@ fn pattern(x: u32, y: u32) -> [u8; 4] {
     let green = 0.5 + 0.3 * (fy / 157.0 + fx / 401.0).cos();
     let blue = if checker { 0.8 } else { 0.25 } + 0.1 * rings;
     [to_u8(red), to_u8(green), to_u8(blue), 255]
-}
-
-/// BT.709 Y', Pb and Pr of an 8-bit RGB pixel, each component in 0..1 or -0.5..0.5.
-fn bt709(pixel: &[u8]) -> (f64, f64, f64) {
-    let [r, g, b] = [pixel[0], pixel[1], pixel[2]].map(|value| f64::from(value) / 255.0);
-    let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    (y, (b - y) / 1.8556, (r - y) / 1.5748)
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the value is clamped to 0..=255 first"
-)]
-fn to_u8(value: f64) -> u8 {
-    (value.clamp(0.0, 1.0) * 255.0).round() as u8
-}
-
-/// A sampled RGBA image on the device and the staging buffer that fills it.
-struct Upload {
-    device: Arc<Device>,
-    image: vk::Image,
-    image_memory: vk::DeviceMemory,
-    staging: vk::Buffer,
-    staging_memory: vk::DeviceMemory,
-    mapping: *mut u8,
-    pool: vk::CommandPool,
-    command_buffer: vk::CommandBuffer,
-    fence: vk::Fence,
-    format: vk::Format,
-    size: usize,
-}
-
-impl Upload {
-    fn new(device: &Arc<Device>, case: Case) -> Self {
-        let vk_device = device.device();
-        let size = case.size().0 * case.size().1 * 4;
-        let extent = vk::Extent3D {
-            width: case.width,
-            height: case.height,
-            depth: 1,
-        };
-        let image_info = vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(case.format)
-            .extent(extent)
-            .mip_levels(1)
-            .array_layers(1)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST);
-        let buffer_info = vk::BufferCreateInfo::default()
-            .size(size as u64)
-            .usage(vk::BufferUsageFlags::TRANSFER_SRC);
-        // SAFETY: valid create infos on a live device; the objects are destroyed in `drop`.
-        unsafe {
-            let image = vk_device
-                .create_image(&image_info, None)
-                .expect("create image");
-            let requirements = vk_device.get_image_memory_requirements(image);
-            let image_memory =
-                allocate(device, requirements, vk::MemoryPropertyFlags::DEVICE_LOCAL);
-            vk_device
-                .bind_image_memory(image, image_memory, 0)
-                .expect("bind image memory");
-
-            let staging = vk_device
-                .create_buffer(&buffer_info, None)
-                .expect("create buffer");
-            let requirements = vk_device.get_buffer_memory_requirements(staging);
-            let staging_memory = allocate(
-                device,
-                requirements,
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            );
-            vk_device
-                .bind_buffer_memory(staging, staging_memory, 0)
-                .expect("bind buffer memory");
-            let mapping = vk_device
-                .map_memory(
-                    staging_memory,
-                    0,
-                    vk::WHOLE_SIZE,
-                    vk::MemoryMapFlags::empty(),
-                )
-                .expect("map staging memory")
-                .cast::<u8>();
-
-            let pool = vk_device
-                .create_command_pool(
-                    &vk::CommandPoolCreateInfo::default()
-                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
-                        .queue_family_index(device.compute_queue().family_index),
-                    None,
-                )
-                .expect("create command pool");
-            let command_buffer = vk_device
-                .allocate_command_buffers(
-                    &vk::CommandBufferAllocateInfo::default()
-                        .command_pool(pool)
-                        .command_buffer_count(1),
-                )
-                .expect("allocate command buffer")[0];
-            let fence = vk_device
-                .create_fence(&vk::FenceCreateInfo::default(), None)
-                .expect("create fence");
-            Self {
-                device: Arc::clone(device),
-                image,
-                image_memory,
-                staging,
-                staging_memory,
-                mapping,
-                pool,
-                command_buffer,
-                fence,
-                format: case.format,
-                size,
-            }
-        }
-    }
-
-    /// Fills the image with frame `index` and waits for the copy.
-    fn frame(&mut self, canvas: &Canvas, index: usize) {
-        // SAFETY: the mapping covers `size` bytes and the previous copy has completed.
-        let staging = unsafe { slice::from_raw_parts_mut(self.mapping, self.size) };
-        canvas.write_pixels(index, staging);
-
-        let device = self.device.device();
-        let range = vk::ImageSubresourceRange {
-            aspect_mask: vk::ImageAspectFlags::COLOR,
-            base_mip_level: 0,
-            level_count: 1,
-            base_array_layer: 0,
-            layer_count: 1,
-        };
-        let to_transfer = vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .dst_stage_mask(vk::PipelineStageFlags2::COPY)
-            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            .old_layout(vk::ImageLayout::UNDEFINED)
-            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-            .image(self.image)
-            .subresource_range(range);
-        let to_shader = vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::COPY)
-            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-            .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
-            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-            .image(self.image)
-            .subresource_range(range);
-        let (width, height) = (canvas.case.width, canvas.case.height);
-        let region = vk::BufferImageCopy::default()
-            .image_subresource(vk::ImageSubresourceLayers {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                mip_level: 0,
-                base_array_layer: 0,
-                layer_count: 1,
-            })
-            .image_extent(vk::Extent3D {
-                width,
-                height,
-                depth: 1,
-            });
-        // SAFETY: the command buffer is idle; the objects are live.
-        unsafe {
-            device
-                .begin_command_buffer(self.command_buffer, &vk::CommandBufferBeginInfo::default())
-                .expect("begin command buffer");
-            device.cmd_pipeline_barrier2(
-                self.command_buffer,
-                &vk::DependencyInfo::default().image_memory_barriers(slice::from_ref(&to_transfer)),
-            );
-            device.cmd_copy_buffer_to_image(
-                self.command_buffer,
-                self.staging,
-                self.image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &[region],
-            );
-            device.cmd_pipeline_barrier2(
-                self.command_buffer,
-                &vk::DependencyInfo::default().image_memory_barriers(slice::from_ref(&to_shader)),
-            );
-            device
-                .end_command_buffer(self.command_buffer)
-                .expect("end command buffer");
-        }
-        let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(self.command_buffer)];
-        let submit = vk::SubmitInfo2::default().command_buffer_infos(&commands);
-        let queue = self.device.compute_queue();
-        let mut result = Ok(());
-        queue.lock.with_queue(&mut || {
-            // SAFETY: the lock is held and the submission's objects are live.
-            result =
-                unsafe { device.queue_submit2(queue.handle, slice::from_ref(&submit), self.fence) };
-        });
-        result.expect("submit upload");
-        // SAFETY: the fence belongs to this device.
-        unsafe {
-            device
-                .wait_for_fences(&[self.fence], true, u64::MAX)
-                .expect("wait for upload");
-            device.reset_fences(&[self.fence]).expect("reset fence");
-        }
-    }
-
-    fn input(&self, case: Case) -> InputImage {
-        InputImage {
-            image: self.image,
-            format: self.format,
-            extent: vk::Extent2D {
-                width: case.width,
-                height: case.height,
-            },
-            array_layer: 0,
-            layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            wait: None,
-        }
-    }
-}
-
-impl Drop for Upload {
-    fn drop(&mut self) {
-        let device = self.device.device();
-        // SAFETY: the last copy was waited for and the encoder has finished reading the image.
-        unsafe {
-            device.destroy_fence(self.fence, None);
-            device.destroy_command_pool(self.pool, None);
-            device.destroy_buffer(self.staging, None);
-            device.free_memory(self.staging_memory, None);
-            device.destroy_image(self.image, None);
-            device.free_memory(self.image_memory, None);
-        }
-    }
-}
-
-fn allocate(
-    device: &Device,
-    requirements: vk::MemoryRequirements,
-    flags: vk::MemoryPropertyFlags,
-) -> vk::DeviceMemory {
-    // SAFETY: the physical device belongs to the instance.
-    let properties = unsafe {
-        device
-            .instance()
-            .get_physical_device_memory_properties(device.physical_device())
-    };
-    let memory_type = (0..properties.memory_type_count)
-        .find(|&index| {
-            requirements.memory_type_bits & (1 << index) != 0
-                && properties.memory_types[index as usize]
-                    .property_flags
-                    .contains(flags)
-        })
-        .expect("a memory type with the requested flags");
-    let info = vk::MemoryAllocateInfo::default()
-        .allocation_size(requirements.size)
-        .memory_type_index(memory_type);
-    // SAFETY: `info` names a memory type of this device.
-    unsafe { device.device().allocate_memory(&info, None) }.expect("allocate memory")
 }

@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ash::vk::{self, TaggedStructure as _};
+use ash::vk::{self, TaggedStructure as _, native};
 use tracing::{debug, info, warn};
 
 use crate::{
@@ -44,9 +44,69 @@ pub struct Config {
     /// The highest frame rate [`Encoder::set_frame_rate`] may set. The stream's level is the
     /// lowest that allows it, or the driver's highest if none does.
     pub max_frame_rate: u32,
-    /// Constant bitrate in bits per second. Clamped to the driver's maximum. It is also the
-    /// most [`Encoder::set_bitrate`] allows, as the stream's level is chosen for it.
+    /// Bitrate in bits per second: the constant bitrate, or the average with
+    /// [`RateControlMode::Vbr`]. Clamped to the driver's maximum. It is also the most
+    /// [`Encoder::set_bitrate`] allows, as the stream's level is chosen for it.
     pub bitrate: u64,
+    /// How rate control spends the bitrate.
+    pub rate_control: RateControl,
+    /// The driver's encode quality level, below its `maxQualityLevels`. Higher levels may
+    /// spend more GPU time for a better picture at the same bitrate. On RADV with VCN 5, as on
+    /// the RX 9070 XT, levels 0 to 3 select VCN's speed, balanced, quality and high quality
+    /// presets.
+    pub quality_level: u32,
+}
+
+/// Rate control settings. The default is constant bitrate with a virtual buffer of one frame
+/// interval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RateControl {
+    /// Constant or variable bitrate.
+    pub mode: RateControlMode,
+    /// Size of the virtual buffer in frame intervals, rounded up to whole milliseconds. A larger
+    /// buffer lets single frames take more than their share of the bitrate.
+    pub buffer_frames: u32,
+}
+
+impl Default for RateControl {
+    fn default() -> Self {
+        Self {
+            mode: RateControlMode::Cbr,
+            buffer_frames: 1,
+        }
+    }
+}
+
+/// The rate control mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RateControlMode {
+    /// Constant bitrate at [`Config::bitrate`].
+    #[default]
+    Cbr,
+    /// Variable bitrate: [`Config::bitrate`] on average, up to `peak_percent` percent of it,
+    /// at least 100.
+    Vbr {
+        /// The most bitrate as a percentage of the average.
+        peak_percent: u32,
+    },
+}
+
+impl RateControlMode {
+    /// The most bitrate for an average of `bitrate`. The stream's level is chosen for it.
+    #[must_use]
+    pub fn peak(self, bitrate: u64) -> u64 {
+        match self {
+            Self::Cbr => bitrate,
+            Self::Vbr { peak_percent } => bitrate.saturating_mul(peak_percent.into()) / 100,
+        }
+    }
+
+    fn flags(self) -> vk::VideoEncodeRateControlModeFlagsKHR {
+        match self {
+            Self::Cbr => vk::VideoEncodeRateControlModeFlagsKHR::CBR,
+            Self::Vbr { .. } => vk::VideoEncodeRateControlModeFlagsKHR::VBR,
+        }
+    }
 }
 
 /// A timeline semaphore value to wait for before reading the input image.
@@ -107,7 +167,7 @@ pub struct Timing {
 ///
 /// Each frame is an IDR picture or a P picture that references one earlier frame: the frame
 /// before it, or after [`request_recovery`](Self::request_recovery) an older one the encoder
-/// still holds. Rate control is constant bitrate with a virtual buffer of about one frame.
+/// still holds. Rate control follows [`Config::rate_control`].
 pub struct Encoder {
     resources: Resources,
     converter: Converter,
@@ -122,9 +182,11 @@ pub struct Encoder {
     /// The frame the next P picture references instead of the last one.
     recover_from: Option<u64>,
     /// The rate control last set on the session, or `None` before the first frame.
-    session_rate: Option<Rate>,
+    session_rate: Option<RateTarget>,
     /// The bitrate the stream's level was chosen for.
     max_bitrate: u64,
+    /// The driver's most bitrate, which caps the peak of variable bitrate.
+    driver_max_bitrate: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -231,9 +293,10 @@ impl Encoder {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Unsupported`] if the device cannot encode H.265 Main 8-bit 4:2:0 with
-    /// CBR rate control at this size, and [`Error::InvalidInput`] for an invalid `config` or an
-    /// `encode_queue` the device does not have.
+    /// Returns [`Error::Unsupported`] if the device cannot encode H.265 Main 8-bit 4:2:0 at
+    /// this size with the configured rate control and quality level, and
+    /// [`Error::InvalidInput`] for an invalid `config` or an `encode_queue` the device does not
+    /// have.
     pub fn new(device: Arc<Device>, encode_queue: usize, config: Config) -> Result<Self, Error> {
         check_config(&config)?;
         let queue = device
@@ -249,6 +312,8 @@ impl Encoder {
         let profile = Profile::new();
         let caps = Capabilities::probe(&device, queue.family_index, &profile)?;
         caps.check()?;
+        check_driver_support(&config, &caps.encode)?;
+        caps::log_quality_level(&device, &profile, config.quality_level)?;
 
         let picture = vk::Extent2D {
             width: config.width,
@@ -272,24 +337,12 @@ impl Encoder {
             );
             config.bitrate = limits.max_bitrate;
         }
-        let level = limits
-            .level_up_to(
-                coded,
-                config.frame_rate,
-                config.max_frame_rate,
-                config.bitrate,
-            )
-            .ok_or_else(|| {
-                Error::Unsupported(format!(
-                    "no H.265 level up to the driver's maximum ({}) allows {}x{} at {} Hz and \
-                     {} bit/s",
-                    limits.max_level_idc,
-                    coded.width,
-                    coded.height,
-                    config.frame_rate,
-                    config.bitrate
-                ))
-            })?;
+        let peak_bitrate = config
+            .rate_control
+            .mode
+            .peak(config.bitrate)
+            .min(limits.max_bitrate);
+        let level = stream_level(&limits, coded, &config, peak_bitrate)?;
         let blocks = BlockSizes::from_capabilities(&caps.h265).ok_or_else(|| {
             Error::Unsupported("the driver lists no H.265 CTB or transform sizes".into())
         })?;
@@ -297,7 +350,7 @@ impl Encoder {
 
         let dpb_slots = caps.video.max_dpb_slots.min(MAX_DPB_SLOTS);
         let mut resources = Resources::new(device, queue, dpb_slots);
-        resources.create(&profile, &caps, coded, &sequence)?;
+        resources.create(&profile, &caps, coded, &sequence, config.quality_level)?;
         let parameter_sets = resources.encoded_parameter_sets()?;
         let device = &resources.device;
         let converter =
@@ -319,6 +372,9 @@ impl Encoder {
             coded_height = coded.height,
             frame_rate = config.frame_rate,
             bitrate = config.bitrate,
+            peak_bitrate,
+            rate_control = ?config.rate_control,
+            quality_level = config.quality_level,
             level,
             "created H.265 encoder"
         );
@@ -335,6 +391,7 @@ impl Encoder {
             recover_from: None,
             session_rate: None,
             max_bitrate: config.bitrate,
+            driver_max_bitrate: limits.max_bitrate,
         })
     }
 
@@ -345,7 +402,8 @@ impl Encoder {
     }
 
     /// Sets the bitrate from the next frame on, at most the bitrate the encoder was created
-    /// with. Rate control keeps its state, so the stream needs no IDR picture.
+    /// with. Rate control keeps its state and mode, and the encoder its quality level, so the
+    /// stream needs no IDR picture.
     pub fn set_bitrate(&mut self, bitrate: u64) {
         self.config.bitrate = bitrate.clamp(1, self.max_bitrate);
     }
@@ -623,9 +681,6 @@ impl Encoder {
             .zip(current_layers.as_ref())
             .map(|(rate, layers)| rate_control(rate, layers));
         let mut current_rate_control_h265 = rate_control_h265();
-        let new_layers = [rate_control_layer(self.rate())];
-        let mut new_rate_control = rate_control(self.rate(), &new_layers);
-        let mut new_rate_control_h265 = rate_control_h265();
 
         let slice_segments = [vk::VideoEncodeH265NaluSliceSegmentInfoKHR::default()
             .std_slice_segment_header(&picture.slice_header)];
@@ -657,19 +712,7 @@ impl Encoder {
                     .push(&mut current_rate_control_h265);
             }
             device.video_queue.cmd_begin_video_coding(cmd, &begin_info);
-            if self.session_rate != Some(self.rate()) {
-                let flags = if self.session_rate.is_none() {
-                    vk::VideoCodingControlFlagsKHR::RESET
-                        | vk::VideoCodingControlFlagsKHR::ENCODE_RATE_CONTROL
-                } else {
-                    vk::VideoCodingControlFlagsKHR::ENCODE_RATE_CONTROL
-                };
-                let control = vk::VideoCodingControlInfoKHR::default()
-                    .flags(flags)
-                    .push(&mut new_rate_control)
-                    .push(&mut new_rate_control_h265);
-                device.video_queue.cmd_control_video_coding(cmd, &control);
-            }
+            self.record_control(cmd);
             vk_device.cmd_begin_query(
                 cmd,
                 resources.feedback_pool,
@@ -688,6 +731,46 @@ impl Encoder {
         }
     }
 
+    /// Records the control command that resets the session on the first frame, or sets a new
+    /// rate control after a change.
+    ///
+    /// # Safety
+    ///
+    /// The command buffer must be recording, inside a video coding scope.
+    unsafe fn record_control(&self, cmd: vk::CommandBuffer) {
+        let flags = if self.session_rate.is_none() {
+            // A reset sets quality level 0. The session parameters were created for the
+            // configured level, which must be the current one when encoding.
+            vk::VideoCodingControlFlagsKHR::RESET
+                | vk::VideoCodingControlFlagsKHR::ENCODE_RATE_CONTROL
+                | vk::VideoCodingControlFlagsKHR::ENCODE_QUALITY_LEVEL
+        } else if self.session_rate != Some(self.rate()) {
+            vk::VideoCodingControlFlagsKHR::ENCODE_RATE_CONTROL
+        } else {
+            return;
+        };
+        let layers = [rate_control_layer(self.rate())];
+        let mut rate_control = rate_control(self.rate(), &layers);
+        let mut rate_control_h265 = rate_control_h265();
+        let mut quality_level =
+            vk::VideoEncodeQualityLevelInfoKHR::default().quality_level(self.config.quality_level);
+        let mut control = vk::VideoCodingControlInfoKHR::default()
+            .flags(flags)
+            .push(&mut rate_control)
+            .push(&mut rate_control_h265);
+        if flags.contains(vk::VideoCodingControlFlagsKHR::ENCODE_QUALITY_LEVEL) {
+            control = control.push(&mut quality_level);
+        }
+        // SAFETY: the caller guarantees the command buffer is recording a video coding scope,
+        // and the structures live until the call returns.
+        unsafe {
+            self.resources
+                .device
+                .video_queue
+                .cmd_control_video_coding(cmd, &control);
+        }
+    }
+
     fn picture_resource(&self, view: vk::ImageView) -> vk::VideoPictureResourceInfoKHR<'static> {
         vk::VideoPictureResourceInfoKHR::default()
             .coded_extent(self.coded)
@@ -695,10 +778,16 @@ impl Encoder {
     }
 
     /// The rate control the configuration asks for.
-    fn rate(&self) -> Rate {
-        Rate {
+    fn rate(&self) -> RateTarget {
+        let control = self.config.rate_control;
+        RateTarget {
             bitrate: self.config.bitrate,
+            peak_bitrate: control
+                .mode
+                .peak(self.config.bitrate)
+                .min(self.driver_max_bitrate),
             frame_rate: self.config.frame_rate,
+            control,
         }
     }
 
@@ -887,31 +976,38 @@ impl Drop for Encoder {
 
 /// What rate control is set up for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Rate {
+struct RateTarget {
     bitrate: u64,
+    peak_bitrate: u64,
     frame_rate: u32,
+    control: RateControl,
 }
 
-fn rate_control_layer(rate: Rate) -> vk::VideoEncodeRateControlLayerInfoKHR<'static> {
+fn rate_control_layer(rate: RateTarget) -> vk::VideoEncodeRateControlLayerInfoKHR<'static> {
     vk::VideoEncodeRateControlLayerInfoKHR::default()
         .average_bitrate(rate.bitrate)
-        .max_bitrate(rate.bitrate)
+        .max_bitrate(rate.peak_bitrate)
         .frame_rate_numerator(rate.frame_rate)
         .frame_rate_denominator(1)
 }
 
-/// Constant bitrate with a virtual buffer of one frame interval, rounded up to whole
-/// milliseconds.
+/// The configured mode with a virtual buffer of whole milliseconds, which starts full.
 fn rate_control<'a>(
-    rate: Rate,
+    rate: RateTarget,
     layers: &'a [vk::VideoEncodeRateControlLayerInfoKHR<'static>],
 ) -> vk::VideoEncodeRateControlInfoKHR<'a> {
-    let buffer_ms = 1000_u32.div_ceil(rate.frame_rate);
+    let buffer_ms = virtual_buffer_ms(rate.control.buffer_frames, rate.frame_rate);
     vk::VideoEncodeRateControlInfoKHR::default()
-        .rate_control_mode(vk::VideoEncodeRateControlModeFlagsKHR::CBR)
+        .rate_control_mode(rate.control.mode.flags())
         .layers(layers)
         .virtual_buffer_size_in_ms(buffer_ms)
         .initial_virtual_buffer_size_in_ms(buffer_ms)
+}
+
+/// `frames` frame intervals at `frame_rate`, rounded up to whole milliseconds.
+fn virtual_buffer_ms(frames: u32, frame_rate: u32) -> u32 {
+    let ms = (u64::from(frames) * 1000).div_ceil(u64::from(frame_rate.max(1)));
+    u32::try_from(ms).unwrap_or(u32::MAX)
 }
 
 /// No reference pattern flag: those require a regular GOP, and IDRs come on request.
@@ -937,6 +1033,63 @@ fn check_config(config: &Config) -> Result<(), Error> {
         return Err(Error::InvalidInput(
             "frame rate and bitrate must be nonzero".into(),
         ));
+    }
+    if config.rate_control.buffer_frames == 0 {
+        return Err(Error::InvalidInput(
+            "the rate control buffer must hold at least one frame".into(),
+        ));
+    }
+    if let RateControlMode::Vbr { peak_percent } = config.rate_control.mode
+        && peak_percent < 100
+    {
+        return Err(Error::InvalidInput(format!(
+            "the variable bitrate peak is {peak_percent}% of the average; it must be at least 100%"
+        )));
+    }
+    Ok(())
+}
+
+/// The level for `coded` pictures at the configured frame rates and `peak_bitrate`.
+fn stream_level(
+    limits: &Limits,
+    coded: vk::Extent2D,
+    config: &Config,
+    peak_bitrate: u64,
+) -> Result<native::StdVideoH265LevelIdc, Error> {
+    limits
+        .level_up_to(
+            coded,
+            config.frame_rate,
+            config.max_frame_rate,
+            peak_bitrate,
+        )
+        .ok_or_else(|| {
+            Error::Unsupported(format!(
+                "no H.265 level up to the driver's maximum ({}) allows {}x{} at {} Hz and {} bit/s",
+                limits.max_level_idc, coded.width, coded.height, config.frame_rate, peak_bitrate
+            ))
+        })
+}
+
+/// Checks the rate control mode and quality level against what the driver offers.
+fn check_driver_support(
+    config: &Config,
+    encode: &vk::VideoEncodeCapabilitiesKHR<'_>,
+) -> Result<(), Error> {
+    let (max_quality_levels, rate_control_modes) =
+        (encode.max_quality_levels, encode.rate_control_modes);
+    if config.quality_level >= max_quality_levels {
+        return Err(Error::Unsupported(format!(
+            "the driver offers encode quality levels 0 to {}; {} is not one of them",
+            max_quality_levels.saturating_sub(1),
+            config.quality_level
+        )));
+    }
+    let mode = config.rate_control.mode.flags();
+    if !rate_control_modes.contains(mode) {
+        return Err(Error::Unsupported(format!(
+            "the driver has no {mode:?} rate control (modes: {rate_control_modes:?})"
+        )));
     }
     Ok(())
 }
@@ -1044,9 +1197,10 @@ impl Resources {
         caps: &Capabilities,
         coded: vk::Extent2D,
         sequence: &Sequence,
+        quality_level: u32,
     ) -> Result<(), Error> {
         self.create_session(profile, caps, coded)?;
-        self.create_parameters(sequence)?;
+        self.create_parameters(sequence, quality_level)?;
         self.create_images(profile, caps, coded)?;
         self.create_bitstream(profile, caps, coded)?;
         self.create_queries(profile, caps)?;
@@ -1112,7 +1266,7 @@ impl Resources {
         .call("vkBindVideoSessionMemoryKHR")
     }
 
-    fn create_parameters(&mut self, sequence: &Sequence) -> Result<(), Error> {
+    fn create_parameters(&mut self, sequence: &Sequence, quality_level: u32) -> Result<(), Error> {
         let device = Arc::clone(&self.device);
         let vps = sequence.vps();
         let sps = sequence.sps();
@@ -1126,9 +1280,12 @@ impl Resources {
             .max_std_sps_count(1)
             .max_std_pps_count(1)
             .parameters_add_info(&add_info);
+        let mut quality_info =
+            vk::VideoEncodeQualityLevelInfoKHR::default().quality_level(quality_level);
         let info = vk::VideoSessionParametersCreateInfoKHR::default()
             .video_session(self.session)
-            .push(&mut h265_info);
+            .push(&mut h265_info)
+            .push(&mut quality_info);
         // SAFETY: `info`, the parameter sets and the sequence they point into are valid.
         self.parameters = unsafe {
             device
@@ -1607,11 +1764,128 @@ impl Drop for Resources {
 
 #[cfg(test)]
 mod tests {
-    use super::Encoder;
+    use super::*;
+
+    const CONFIG: Config = Config {
+        width: 2160,
+        height: 2160,
+        frame_rate: 90,
+        max_frame_rate: 90,
+        bitrate: 50_000_000,
+        rate_control: RateControl {
+            mode: RateControlMode::Cbr,
+            buffer_frames: 1,
+        },
+        quality_level: 0,
+    };
+
+    const MAX_QUALITY_LEVELS: u32 = 4;
+
+    /// What RADV offers on an RX 9070 XT (Mesa 26.3.1).
+    fn radv() -> vk::VideoEncodeCapabilitiesKHR<'static> {
+        vk::VideoEncodeCapabilitiesKHR::default()
+            .max_quality_levels(MAX_QUALITY_LEVELS)
+            .rate_control_modes(
+                vk::VideoEncodeRateControlModeFlagsKHR::DISABLED
+                    | vk::VideoEncodeRateControlModeFlagsKHR::CBR
+                    | vk::VideoEncodeRateControlModeFlagsKHR::VBR,
+            )
+    }
+
+    fn with_rate_control(mode: RateControlMode, buffer_frames: u32) -> Config {
+        Config {
+            rate_control: RateControl {
+                mode,
+                buffer_frames,
+            },
+            ..CONFIG
+        }
+    }
 
     #[test]
     fn encoder_moves_between_threads() {
         fn assert_send<T: Send>() {}
         assert_send::<Encoder>();
+    }
+
+    #[test]
+    fn the_default_rate_control_is_cbr_over_one_frame() {
+        assert_eq!(RateControl::default(), CONFIG.rate_control);
+        assert_eq!(virtual_buffer_ms(1, 90), 12);
+        assert_eq!(virtual_buffer_ms(1, 120), 9);
+    }
+
+    #[test]
+    fn the_buffer_holds_whole_milliseconds_of_frames() {
+        assert_eq!(virtual_buffer_ms(2, 120), 17);
+        assert_eq!(virtual_buffer_ms(4, 90), 45);
+        assert_eq!(virtual_buffer_ms(u32::MAX, 1), u32::MAX);
+    }
+
+    #[test]
+    fn the_peak_is_a_share_of_the_average() {
+        assert_eq!(RateControlMode::Cbr.peak(50_000_000), 50_000_000);
+        let vbr = |peak_percent| RateControlMode::Vbr { peak_percent };
+        assert_eq!(vbr(150).peak(50_000_000), 75_000_000);
+        assert_eq!(vbr(200).peak(50_000_000), 100_000_000);
+        assert_eq!(vbr(200).peak(u64::MAX), u64::MAX / 100);
+    }
+
+    #[test]
+    fn accepts_cbr_and_vbr_with_larger_buffers() {
+        check_config(&CONFIG).unwrap();
+        for buffer_frames in [1, 2, 4] {
+            for mode in [
+                RateControlMode::Cbr,
+                RateControlMode::Vbr { peak_percent: 100 },
+                RateControlMode::Vbr { peak_percent: 200 },
+            ] {
+                let config = with_rate_control(mode, buffer_frames);
+                check_config(&config).unwrap();
+                check_driver_support(&config, &radv()).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_an_empty_buffer() {
+        let config = with_rate_control(RateControlMode::Cbr, 0);
+        assert!(matches!(check_config(&config), Err(Error::InvalidInput(_))));
+    }
+
+    #[test]
+    fn rejects_a_peak_below_the_average() {
+        let config = with_rate_control(RateControlMode::Vbr { peak_percent: 99 }, 2);
+        assert!(matches!(check_config(&config), Err(Error::InvalidInput(_))));
+    }
+
+    #[test]
+    fn takes_only_the_drivers_quality_levels() {
+        for quality_level in 0..MAX_QUALITY_LEVELS {
+            let config = Config {
+                quality_level,
+                ..CONFIG
+            };
+            check_driver_support(&config, &radv()).unwrap();
+        }
+        let config = Config {
+            quality_level: MAX_QUALITY_LEVELS,
+            ..CONFIG
+        };
+        assert!(matches!(
+            check_driver_support(&config, &radv()),
+            Err(Error::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn takes_only_the_drivers_rate_control_modes() {
+        let vbr = with_rate_control(RateControlMode::Vbr { peak_percent: 150 }, 2);
+        let cbr_only = radv().rate_control_modes(vk::VideoEncodeRateControlModeFlagsKHR::CBR);
+        assert!(matches!(
+            check_driver_support(&vbr, &cbr_only),
+            Err(Error::Unsupported(_))
+        ));
+        check_driver_support(&CONFIG, &cbr_only).unwrap();
     }
 }

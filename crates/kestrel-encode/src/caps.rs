@@ -3,6 +3,8 @@ use std::{ffi::c_void, ptr};
 use ash::khr;
 use ash::vk::{self, TaggedStructure as _, native};
 
+use tracing::debug;
+
 use crate::{
     device::{self, Device},
     error::{Error, VkResultExt as _},
@@ -190,6 +192,51 @@ pub(crate) fn video_capabilities(
         ))
     })?;
     Ok((video, encode, h265))
+}
+
+/// Logs the settings the driver prefers at `quality_level`. The encoder uses none of them, as
+/// the stream fixes each one: IDR pictures come on request instead of with a GOP, P pictures
+/// reference one picture, and rate control is CBR or VBR. Their rate control flags are not
+/// used either: on RADV they are `ATTEMPT_HRD_COMPLIANCE`, with which a change of rate control
+/// resets it, and the bitrate changes during a stream.
+pub(crate) fn log_quality_level(
+    device: &Device,
+    profile: &Profile,
+    quality_level: u32,
+) -> Result<(), Error> {
+    let info = vk::PhysicalDeviceVideoEncodeQualityLevelInfoKHR::default()
+        .video_profile(profile.info())
+        .quality_level(quality_level);
+    let mut h265 = vk::VideoEncodeH265QualityLevelPropertiesKHR::default();
+    let mut properties = vk::VideoEncodeQualityLevelPropertiesKHR::default().push(&mut h265);
+    // SAFETY: the profile is valid and the output chain points to live structures.
+    unsafe {
+        device
+            .video_encode_queue_instance
+            .get_physical_device_video_encode_quality_level_properties(
+                device.physical_device(),
+                &info,
+                &mut properties,
+            )
+    }
+    .call("vkGetPhysicalDeviceVideoEncodeQualityLevelPropertiesKHR")?;
+    let (mode, layers) = (
+        properties.preferred_rate_control_mode,
+        properties.preferred_rate_control_layer_count,
+    );
+    debug!(
+        quality_level,
+        ?mode,
+        layers,
+        flags = ?h265.preferred_rate_control_flags,
+        gop_frames = h265.preferred_gop_frame_count,
+        idr_period = h265.preferred_idr_period,
+        b_frames = h265.preferred_consecutive_b_frame_count,
+        sub_layers = h265.preferred_sub_layer_count,
+        l0_references = h265.preferred_max_l0_reference_count,
+        "driver's preferred settings for the quality level"
+    );
+    Ok(())
 }
 
 fn video_format_properties(
