@@ -2166,6 +2166,7 @@ dependencies = [
  "glam",
  "kestrel-audio",
  "kestrel-encode",
+ "kestrel-foveation",
  "kestrel-netsim",
  "kestrel-proto",
  "kestrel-session-link",

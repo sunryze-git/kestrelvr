@@ -32,7 +32,7 @@ The compositor offers apps only the colour formats the encoder reads (8-bit RGBA
 2. `layer_commit` raises the use count of every swapchain image the frame's layers read with `xrt_swapchain_inc_image_use`. If the frame is one projection layer the encoder can read in place, it calls `submit_frame` with each eye's swapchain image. Otherwise it composites the layers into one image per eye and calls `submit_frame` with those ([Layers](#layers)). `submit_frame` takes each eye's `VkImage`, array layer, format, extent, layout, view pose and FOV, and the predicted display time.
 3. `submit_frame` hands each eye to its encoder thread and blocks until both `Encoder::encode` calls have returned. Each call submits the colour conversion to Monado's main queue under Monado's queue mutex and the encode to an encode queue, then waits for the GPU, so the images are no longer read when `submit_frame` returns.
 4. `layer_commit` lowers the use counts. `xrWaitSwapchainImage` reaches `comp_swapchain`'s `wait_image`, which blocks while an image's use count is above zero, so an app that waits on an image the encoder or the compositor is reading blocks until the encode is done.
-5. The encoder threads send the bitstreams. The frame metadata holds the display time converted to the headset's clock with the clock sync offset, the eye pose and FOV the frame was rendered for, the keyframe flag and, for a client of version 1.2 or later, the index of the frame that each other frame references.
+5. The encoder threads send the bitstreams. The frame metadata holds the display time converted to the headset's clock with the clock sync offset, the eye pose and FOV the frame was rendered for, the keyframe flag, for a client of version 1.2 or later the index of the frame that each other frame references, and with [foveation](#foveation) the warp.
 
 Synchronization relies on three things:
 
@@ -115,9 +115,17 @@ The display rate can rise mid-stream, so each encoder's level is the lowest that
 
 RADV in Mesa 26.3.1 on the RX 9070 XT lists coded sizes from 384x128 to 8192x4352, pads pictures to 64x16 and encodes up to level 6.1, which allows 2,139,095,040 luma samples a second. The largest square eye sizes that ask for 4320x4320 (200% of the Steam Frame's panel) are 4320x4320 at 90 Hz, 4206x4206 at 120 Hz and 3840x3840 at 144 Hz. An encoder created at each of those sizes started, and one 64 pixels larger on each side failed (`the_limits_say_which_sizes_an_encoder_takes` in `kestrel-encode`'s tests). With the headless client asking for 4320x4320 at 120 Hz and `hello_xr` rendering, the session logged the lowered size, created both encoders at 4206x4206 (coded 4224x4208), and the client's `Settings` named 4206x4206. Asked for 4320x4320 at 90 Hz, it streamed that size. The desktop client's software decoder took about 12 ms per eye at those sizes, so the client received 45 to 60 fps per eye. Whether the Frame's decoder takes sizes above 2488x2488 has not been tested.
 
+## Foveation
+
+With foveation on, the encoder warps each eye into a picture at a share of its width and height, and a band around the point the eye sees when it looks straight ahead keeps the eye image's resolution ([encode.md](encode.md#foveation)). The share is the one the headset asks for in `Hello` field 11 (protocol 1.6), or else `--foveation`, and at least 0.5. A headset before protocol 1.6 gets the whole eye. The share stays for the session, like the eye size. A headset that replaces the first gets the same picture size, and one before protocol 1.6 gets the eye scaled uniformly to it without the warp, which it shows stretched to the eye.
+
+The band reaches 0.15 of the eye to each side of its center. The center is where the view's forward direction meets the image, from each frame's FOV, moved to the nearest position where the band's pixels map one to one onto encoded pixels, and held within the middle half of the image. Each frame's metadata carries the warp (protocol.md section 5.3), and `Settings` field 11 names the share. The session logs the picture size when it starts.
+
+Foveation is off by default. At 60 Mbit/s and 90 Hz it sharpened the center of text and blurred the edges of every clip ([results/foveation.md](results/foveation.md)).
+
 ## Settings from the headset
 
-The bitrate, bitrate mode, least bitrate, pacing and parity bounds a headset of protocol 1.4 or later asks for apply from the next frame: the encoder takes the new bitrate, the congestion controller keeps the send rate between the new least and most, and each FEC block gets parity within the new bounds. The bitrate a headset asks for is held to at most the bitrate the stream started with, `--bitrate` or its default, because the encoder's H.265 level was chosen for that bitrate. The codec and eye size stay those the session started with, since Monado's HMD keeps them, and the refresh rate follows the headset's display. The answer names the values in effect. The event thread logs each request with the settings now in effect, and sends those settings to kestrel-server, which shows them in its `StreamSettings` property ([server.md](server.md#stream-settings)). They also go there when a headset starts streaming.
+The bitrate, bitrate mode, least bitrate, pacing and parity bounds a headset of protocol 1.4 or later asks for apply from the next frame: the encoder takes the new bitrate, the congestion controller keeps the send rate between the new least and most, and each FEC block gets parity within the new bounds. The bitrate a headset asks for is held to at most the bitrate the stream started with, `--bitrate` or its default, because the encoder's H.265 level was chosen for that bitrate. The codec, eye size and foveation stay those the session started with, since Monado's HMD and the encoders keep them, and the refresh rate follows the headset's display. The answer names the values in effect. The event thread logs each request with the settings now in effect, and sends those settings to kestrel-server, which shows them in its `StreamSettings` property ([server.md](server.md#stream-settings)). They also go there when a headset starts streaming.
 
 ## Controllers
 
@@ -190,6 +198,7 @@ libpipewire finds the PipeWire socket in `$XDG_RUNTIME_DIR`. A session started w
 | `--rate-control MODE` | `KESTREL_RATE_CONTROL` | `cbr`, the default, or `vbr`. With `vbr` each eye's bitrate is the encoder's average, and `--vbr-peak` times it the most ([encode.md](encode.md#stream)). |
 | `--vbr-peak MULTIPLE` | `KESTREL_VBR_PEAK` | The most bitrate as a multiple of the average with `--rate-control vbr`, from 1 to 10 (default 2). |
 | `--rate-buffer FRAMES` | `KESTREL_RATE_BUFFER` | The encoder's rate control buffer in frame intervals (default 2). A larger buffer lets single frames take more than their share of the bitrate, and so more time to send. At 50 Mbit/s and level 1, 2 frames raised the lowest frame's VMAF 4K from 89.5 to 94.1 on text at 120 Hz and added at most 0.11 ms to the p99 send time; 4 frames added little ([results/encoder-quality.md](results/encoder-quality.md)). |
+| `--foveation SHARE` | `KESTREL_FOVEATION` | Encode each eye at this share of its width and height, from 0.5 to 1, through the foveation warp ([Foveation](#foveation)). `light` is 0.8, `strong` is 0.7, and `off`, the default, encodes the whole eye. At 60 Mbit/s and 90 Hz, 0.7 raised the VMAF 4K mean of text's central third from 99.26 to 99.88, cut the GPU encode time per eye from 2.39 to 1.29 ms at p50 and lowered the whole frame's VMAF 4K from 99.16 to 76.84 ([results/foveation.md](results/foveation.md)). A headset of protocol 1.6 or later can ask for another share. |
 | | `KESTREL_CONFIG_DIR` | Key store directory instead of `$XDG_CONFIG_HOME/kestrelvr`. Session and client may share one, since their files differ. |
 
 `--bitrate`, `--bitrate-mode`, `--min-bitrate`, `--pacing`, `--min-parity` and `--max-parity` set what a stream starts with. A headset can change them during the stream ([Settings from the headset](#settings-from-the-headset)). Pacing and parity are rounded to thousandths, as the protocol carries them.
@@ -289,7 +298,8 @@ Both `layers` runs streamed at 90 fps per eye with no missing frames. The eye th
 ## Not done
 
 - A second encode queue where the hardware has one is used, but on RADV both eyes share one, which costs about 1.5 ms per frame.
-- There is no foveation or compute pass of KestrelVR's own. Composited frames are written by Monado's squasher and then converted by the encoder, two passes where section 5 of [architecture.md](architecture.md) plans one.
+- There is no compute pass of KestrelVR's own. Composited frames are written by Monado's squasher and then warped and converted by the encoder, two passes where section 5 of [architecture.md](architecture.md) plans one.
+- The foveation band is fixed. Eye tracking does not move it yet.
 - UNORM swapchains look darker in place than composited ([Composited](#composited)).
 - Cylinder and equirect2 layers have not been tested, and neither has WayVR.
 - A headset that asks for another codec keeps H.265.
