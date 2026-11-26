@@ -60,7 +60,7 @@ Cargo prints the path of the binary, under `target/aarch64-unknown-linux-gnu/rel
   ./kestrel_client-<hash> --ignored --test-threads 1 --nocapture renderer
 ```
 
-All three renderer tests pass on Turnip ([results/frame-client.md](results/frame-client.md)). The same binary holds the lobby's headset test, which draws every lobby screen into a quad layer and reads it back ([lobby.md](lobby.md#tests)). Copy it as `kestrel-client`, so SteamVR applies the client's settings, and run it with `--ignored --exact xr::panel::tests::lobby_screens_on_the_headset --nocapture`. SLR4 and SteamOS 0.5.10 ship no Khronos validation layer, so they ran without one.
+All three renderer tests pass on Turnip ([results/frame-client.md](results/frame-client.md)). The same binary holds the lobby's headset test, which draws every lobby screen into a quad layer and reads it back ([lobby.md](lobby.md#tests)). Copy it as `kestrel-client`, so SteamVR applies the client's settings, and run it with `--ignored --exact xr::panel::tests::headset::lobby_screens_on_the_headset --nocapture`. SLR4 and SteamOS 0.5.10 ship no Khronos validation layer, so they ran without one.
 
 ## Run the probe on the Frame
 
