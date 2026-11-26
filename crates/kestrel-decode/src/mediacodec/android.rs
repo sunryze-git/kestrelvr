@@ -90,6 +90,14 @@ impl MediaCodecDecoder {
         })
     }
 
+    /// Whether the device has a decoder for `codec`'s MIME type. The NDK
+    /// cannot ask a decoder which profiles it takes, so a 10-bit codec counts
+    /// where its 8-bit codec does.
+    #[must_use]
+    pub fn has_decoder(codec: Codec) -> bool {
+        create_decoder(codec).is_some()
+    }
+
     /// The name of the `MediaCodec` component in use.
     #[must_use]
     pub fn component(&self) -> &str {
@@ -157,17 +165,28 @@ fn fail(operation: &'static str) -> impl FnOnce(MediaError) -> DeviceError {
     }
 }
 
+/// The MIME type of `codec` and the Qualcomm low-latency decoder for it.
+/// The 10-bit codecs use the same decoders, which take the bit depth from the
+/// stream.
+fn decoder_names(codec: Codec) -> (&'static str, &'static str) {
+    match codec {
+        Codec::H264 => ("video/avc", "c2.qti.avc.decoder.low_latency"),
+        Codec::H265 | Codec::H265Main10 => ("video/hevc", "c2.qti.hevc.decoder.low_latency"),
+        Codec::Av1 | Codec::Av1TenBit => ("video/av01", "c2.qti.av1.decoder.low_latency"),
+    }
+}
+
+/// A decoder for `codec`: the low-latency one where the device has it, else
+/// the platform's choice for its MIME type.
+fn create_decoder(codec: Codec) -> Option<MediaCodec> {
+    let (mime, low_latency_component) = decoder_names(codec);
+    MediaCodec::from_codec_name(low_latency_component)
+        .or_else(|| MediaCodec::from_decoder_type(mime))
+}
+
 impl NdkDevice {
     fn open(codec: Codec, options: &MediaCodecOptions) -> Result<Self, DecodeError> {
-        let (mime, low_latency_component) = match codec {
-            Codec::H264 => ("video/avc", "c2.qti.avc.decoder.low_latency"),
-            Codec::H265 => ("video/hevc", "c2.qti.hevc.decoder.low_latency"),
-            Codec::H265Main10 | Codec::Av1 | Codec::Av1TenBit => {
-                return Err(DecodeError::Backend(format!(
-                    "the MediaCodec decoder takes H.264 and H.265 Main, not {codec:?}"
-                )));
-            }
-        };
+        let (mime, _) = decoder_names(codec);
         let size_error = || {
             DecodeError::Backend(format!(
                 "a {}x{} picture is too large for MediaCodec",
@@ -193,11 +212,9 @@ impl NdkDevice {
         .map_err(fail("AImageReader_newWithUsage"))?;
         let window = reader.window().map_err(fail("AImageReader_getWindow"))?;
 
-        let media_codec = MediaCodec::from_codec_name(low_latency_component)
-            .or_else(|| MediaCodec::from_decoder_type(mime))
-            .ok_or_else(|| {
-                DecodeError::Backend(format!("this device has no MediaCodec decoder for {mime}"))
-            })?;
+        let media_codec = create_decoder(codec).ok_or_else(|| {
+            DecodeError::Backend(format!("this device has no MediaCodec decoder for {mime}"))
+        })?;
         let component = media_codec.name().map_err(fail("AMediaCodec_getName"))?;
 
         let mut format = MediaFormat::new();

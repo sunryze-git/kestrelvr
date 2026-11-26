@@ -78,7 +78,7 @@ These entries come from WiVRn's manifest and Meta's documentation. The probe APK
   - The runtime offers 72, 80, 90 and 120 Hz and picks the starting rate itself. In both probe runs it switched from 90 Hz to 72 Hz 25 to 27 ms after the session became focused, without a request.
   - The lobby requests the saved rate when it starts. `XrSink` requests it again once the session is focused, and again when `XrEventDataDisplayRefreshRateChangedFB` reports a rate it did not ask for ([client.md](client.md#display-rate)).
   - Hello names the rate that `FrameSink::settled_refresh_millihertz` returns when the lobby connects. `XrSink` reads it with `xrGetDisplayRefreshRateFB` and returns it only while the session is focused and the display runs at the requested rate. Without a settled rate, Hello names the rate the lobby measured from the predicted display period. A stale rate in Hello comes back in the PC's settings, and `Client` would request it again.
-- **Hello.** The client offers `CodecSet::H265`, since the session streams H.265 only. The device name and vendor id are the runtime's system name and vendor id from `xrGetSystemProperties`. The eye size is the base above, scaled by the lobby's eye resolution, and the refresh rates are the runtime's.
+- **Hello.** The client offers H.265 and AV1 where the headset has a MediaCodec decoder for them, and their 10-bit codecs where the renderer imports hardware buffers. The NDK cannot ask a decoder which profiles it takes, so a 10-bit codec counts where its 8-bit codec does, and a 10-bit stream that fails falls back to 8-bit ([client.md](client.md#10-bit-pictures)). The lobby's codec and 10-bit color rows ask the PC for one of them ([lobby.md](lobby.md)). The device name and vendor id are the runtime's system name and vendor id from `xrGetSystemProperties`. The eye size is the base above, scaled by the lobby's eye resolution, and the refresh rates are the runtime's.
 - **Decoder settings.**
   - Each stream opens a `MediaCodecDecoder` per eye, configured for the eye size base. It follows the size in the stream when the PC sends another. Its `FrameStorage::HardwareBuffer` frames go to `XrSink` through `Client`, as dmabuf and CPU frames do on Linux, and the renderer imports them.
   - The decoder is `c2.qti.<codec>.decoder.low_latency`, or the platform's choice, with `vendor.qti-ext-dec-low-latency.enable` set to 1.
@@ -160,7 +160,6 @@ Later connections need no code, since the headset keeps the PC's key in `servers
 
 - **Field of view and IPD.** The session's HMD takes each eye's field of view and the IPD from the headset's Hello (protocol 1.9, [session.md](session.md#views)). A turn of the Quest 3's IPD wheel during a session takes effect only in the next session.
 - **H.265 level at the panel size.** The session chooses the H.265 level for at least 144 fps ([session.md](session.md#eye-size)), so a stream at the panel size is level 5.2 even at 72 Hz. Whether the Quest's decoder accepts level 5.2 is not tested. At 1680x1760 the level is 5.1.
-- **Codec.** The session streams H.265 only. The Quest 3 also decodes AV1 in hardware, at about the same 4 ms per picture as H.265 at 1680x1760.
 - **Hand tracking.** No hand tracking reaches the PC.
 
 ## Open questions
@@ -174,7 +173,8 @@ Later connections need no code, since the headset keeps the PC's key in `servers
 - How MediaCodec decodes the server's reference-recovery frames.
 - Discovery while the app is in the background.
 - Whether the runtime honours a refresh rate request made before the session runs.
+- Any stream other than H.265 8-bit: H.265 10-bit, AV1 8-bit and AV1 10-bit, from the session. The probe decoded H.265 Main 10 and AV1 Main 8-bit test clips on the Quest 3, but not AV1 10-bit ([results/quest3-probe.md](results/quest3-probe.md)).
 - AV1 on the Quest 3S.
 - The Qualcomm decoder's picture-order and software-fence keys. The codec service logs that "early notify" needs them.
 - Decoder threads not attached to the JVM log "Failed to get JNIEnv". Decoding works anyway.
-- The hardware buffer import on a headset: drawing a picture, full-range colours, and the rebuild on an 8-bit to 10-bit switch.
+- The hardware buffer import's rebuild on an 8-bit to 10-bit switch.
