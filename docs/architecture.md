@@ -158,7 +158,7 @@ The user makes KestrelVR the default OpenXR runtime from the dashboard or with `
 - Rate control: CBR with a VBV of about two frames where the driver supports it. On the RX 9070 XT two frames raised the lowest frame's VMAF with no longer send time. VBR stays off, since it doubled or tripled the p99 send time ([results/encoder-quality.md](results/encoder-quality.md)). Probe capabilities at startup and keep a quirk table (for example `maxBitrate == 0`). RADV pads every CBR picture with filler data; `kestrel-encode` drops it, so the bitrate is an upper bound ([encode.md](encode.md)).
 - Reference-frame recovery after a lost frame (protocol 1.2): Vulkan Video has the application manage the decoded picture buffer, so the encoder references the last frame the client decoded, which the client names in its recovery request. On RADV the recovery frame is a P frame ([encode.md](encode.md)). The encoder sends an IDR when it no longer holds that frame or the client's decoder failed. Decoder behavior on each headset must be tested; the Frame's has not been.
 - Intra refresh (`VK_KHR_video_encode_intra_refresh`, exposed by RADV and ANV) spreads a keyframe's cost over several frames. It is not used: the client shows no frame whose reference is missing, so a refresh cycle would freeze the eye for longer than one IDR ([encode.md](encode.md#not-implemented)).
-- 10-bit H.265 where both sides support it.
+- 10-bit H.265 where both sides support it, on by default. The session offers it when the GPU encodes Main 10 from P010 pictures, and a headset when its decoder decodes Main 10 and its renderer draws the result ([session.md](session.md#bit-depth)). On the RX 9070 XT it cost no encode time and cut banding in gradients ([results/ten-bit.md](results/ten-bit.md)).
 
 ### Packetize
 
@@ -235,7 +235,7 @@ One Rust client, built for the Steam Frame. Platform differences sit behind trai
 | OS and packaging | SteamOS, native Linux ARM64 binary built in the Steam Linux Runtime 4 ARM64 SDK, run as a non-Steam game |
 | OpenXR loader | SLR4 arm64 ships only the shared `libopenxr_loader.so.1` (1.1.47), so load it at run time (`openxr` crate `loaded` feature) or build the loader, as WiVRn does ([PR #1130](https://github.com/WiVRn/WiVRn/pull/1130)). It works only inside SLR4; the probe finds SteamVR's runtime there without `PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES` |
 | Decode | Stateful V4L2 M2M (`qcom-iris-decoder`), `VIDIOC_EXPBUF` to dmabuf, imported into Vulkan as NV12 (WiVRn's path). Built and run on a Frame: 1.2 ms median per eye at 1728x1728, and Turnip samples the imported dmabufs the same as a CPU copy ([results](results/frame-client.md)) |
-| Codecs | H.264, H.265 8-bit decoded and verified (H.265). The decoder on SteamOS 0.5.10 (kernel 7.2.0) also lists VP9, AV1 and P010 and Q10C output, not yet exercised ([results](results/frame-probe.md)) |
+| Codecs | H.264, H.265 8-bit decoded and verified (H.265). The decoder on SteamOS 0.5.10 (kernel 7.2.0) also lists VP9, AV1 and P010 and Q10C output, not yet exercised ([results](results/frame-probe.md)). The client offers H.265 10-bit where `V4L2_CID_MPEG_VIDEO_HEVC_PROFILE` lists Main 10, CAPTURE offers P010 and Turnip imports linear P010 dmabufs; none of this has run on a Frame yet ([results](results/ten-bit.md#steam-frame)) |
 | Display | 2160x2160 per eye, 72 to 120 Hz, 144 Hz experimental. SteamVR 2.19.4 recommends 1728x1728 per eye. The client reads the panel's 2160x2160 from DRM and streams at a share of it, 100% by default ([client.md](client.md#eye-size)). It sets the refresh rate per app in its own settings, lists only the rate it displays at, and refused a request for another ([frame.md](frame.md#steamvr-settings-per-binary-name)). The session streams at the headset's display rate and follows it when it changes (protocol 1.5, [session.md](session.md#display-rate)) |
 | Eye tracking | `XR_EXT_eye_gaze_interaction`, `XR_META_foveation_eye_tracked` and `XR_FB_foveation` are present. The client reads the gaze through `XR_EXT_eye_gaze_interaction` and sends it for foveation (protocol 1.7, [client.md](client.md#openxr)); not yet run on the Frame |
 | Hands | `XR_EXT_hand_tracking` and `XR_EXT_hand_tracking_data_source` are present. Controller finger curls only (WiVRn #1130), data source not read |
@@ -475,7 +475,7 @@ Status: eye-tracked foveation is implemented and not yet tried on the Frame. The
 - Wired mode: `adb reverse` TCP for Quest, then native USB without developer mode; the Frame's options are unresearched.
 - Depth and space warp / frame synthesis.
 - QP-map foveation on RADV.
-- 10-bit and AV1 on the Frame once SteamOS supports them.
+- AV1 on the Frame once SteamOS supports it. 10-bit H.265 is implemented on both sides and turns on by itself where the Frame's decoder and GPU report support; it is untested on a Frame ([results/ten-bit.md](results/ten-bit.md#steam-frame)).
 
 ## 15. Testing
 
