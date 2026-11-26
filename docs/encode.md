@@ -31,7 +31,7 @@ nix develop --command glslangValidator --target-env vulkan1.3 \
 
 ## Foveation
 
-`InputImage::foveation` resamples the eye image into the picture through a warp from `kestrel-foveation`. The picture's size is `Config`'s, and the image may then be any size. The warp is separable. On each axis a band around a center keeps one image pixel per picture pixel, and past it each side is compressed more toward its edge, so that the side ends at the same position in both images. With `scale` the picture's length over the image's, `fovea` the band's reach and `t` the distance past it, both as fractions of the image, a distance `d` from the center in the image lands at
+`InputImage::foveation` resamples the eye image into the picture through a warp from `kestrel-foveation`. The picture's size is `Config`'s. On each axis the warp's `scale` must take the image's length to the picture's, or be 1 for a uniform scale, or `encode` returns `InvalidInput`. The warp is separable. On each axis a band around a center keeps one image pixel per picture pixel, and past it each side is compressed more toward its edge, so that the side ends at the same position in both images. With `scale` the picture's length over the image's, `fovea` the band's reach and `t` the distance past it, both as fractions of the image, a distance `d` from the center in the image lands at
 
 ```text
 e = d / scale                                        for d <= fovea

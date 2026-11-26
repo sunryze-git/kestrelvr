@@ -111,6 +111,20 @@ impl Axis {
         }
     }
 
+    /// Whether the axis takes an eye image `source` pixels long to a picture `encoded` pixels
+    /// long: its scale is their ratio, or 1 for a uniform scale.
+    #[must_use]
+    pub fn maps(&self, source: u32, encoded: u32) -> bool {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss,
+            reason = "image sizes are far below 2^24 and the scale is at most 1"
+        )]
+        let scaled = (source as f32 * self.scale).round() as u32;
+        self.scale >= 1.0 || scaled == encoded
+    }
+
     /// Whether every field is finite and within its range.
     #[must_use]
     pub fn is_valid(&self) -> bool {
@@ -362,6 +376,15 @@ mod tests {
             assert!((pair[1] - pair[0] - 1.0).abs() < 2e-3, "{pair:?}");
             assert!((pair[0].fract() - 0.5).abs() < 2e-3, "{pair:?}");
         }
+    }
+
+    #[test]
+    fn an_axis_maps_the_sizes_it_was_made_for() {
+        let axis = Axis::aligned(1832, 1466, 0.5, 0.15);
+        assert!(axis.maps(1832, 1466));
+        assert!(!axis.maps(2160, 1466));
+        assert!(!axis.maps(1832, 1728));
+        assert!(Axis::IDENTITY.maps(2160, 1728));
     }
 
     #[test]

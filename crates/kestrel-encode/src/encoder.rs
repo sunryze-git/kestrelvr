@@ -512,6 +512,16 @@ impl Encoder {
                     "the foveation warp {foveation:?} is outside its ranges"
                 )));
             }
+            Some(foveation)
+                if !foveation.x.maps(input.extent.width, self.config.width)
+                    || !foveation.y.maps(input.extent.height, self.config.height) =>
+            {
+                return Err(Error::InvalidInput(format!(
+                    "the foveation warp {foveation:?} does not map the {}x{} input image to the \
+                     {}x{} picture the encoder was configured for",
+                    input.extent.width, input.extent.height, self.config.width, self.config.height
+                )));
+            }
             None if input.extent.width != self.config.width
                 || input.extent.height != self.config.height =>
             {
