@@ -15,7 +15,7 @@ All of it builds for `aarch64-linux-android` today with the `openxr` and `lobby`
 Android-only parts:
 
 - **`kestrel-client-android`.** A cdylib with a NativeActivity through `android-activity`. It wires the shared pieces together, as `kestrel-client-linux` does for Linux.
-- **OpenXR start-up.** On Android, `Headset::new` passes `xr::AndroidPlatformInfo`, built from the activity's `JavaVM` and `Activity`, to `Entry::load` and `create_instance`. It also enables `XR_KHR_android_create_instance`.
+- **OpenXR start-up.** On Android, `HeadsetOptions::activity` holds an `xr::AndroidActivity` built from the activity's `JavaVM` and `Activity`. `Headset::new` passes it as the `openxr` crate's `AndroidPlatformInfo` to `Entry::load` and `create_instance`, and requires `XR_KHR_android_create_instance` ([client.md](client.md#openxr)).
 - **A `mediacodec` backend in `kestrel-decode`.** It decodes into an `AImageReader` with format `PRIVATE` and usage `GPU_SAMPLED_IMAGE`, and hands out `FrameStorage::HardwareBuffer` frames.
 - **A hardware buffer import in the renderer.** The renderer imports each buffer through `VK_ANDROID_external_memory_android_hardware_buffer` with an external format, and samples it through a YCbCr conversion built from that format.
 - **An AAudio backend in `kestrel-audio`.** It covers playback and the microphone.

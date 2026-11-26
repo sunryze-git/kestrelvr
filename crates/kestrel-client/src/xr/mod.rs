@@ -20,6 +20,8 @@ mod sink;
 use ash::vk;
 use openxr as xr;
 
+#[cfg(target_os = "android")]
+pub use headset::AndroidActivity;
 pub use headset::{Headset, HeadsetOptions};
 pub use input::XrPoses;
 pub use sink::{EyeImage, FrameCounts, XrSink};
