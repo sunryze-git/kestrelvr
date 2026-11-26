@@ -84,7 +84,7 @@ These entries come from WiVRn's manifest and Meta's documentation. The probe APK
   - The client leaves out `operating-rate` and `priority`, which added about 1.4 ms.
 - **YCbCr range.** For the decoded buffers, `vkGetAndroidHardwareBufferPropertiesANDROID` suggests BT.709 narrow range, which matched the limited-range test clips. The KestrelVR encoder writes full range ([encode.md](encode.md)), so the client sets BT.709 full range itself.
 - **Fonts.** The APK ships the DejaVu fonts as assets in `assets/fonts/`, and the client passes their bytes to `lobby::Fonts::from_bytes`.
-- **Config directory.** Keys and `stream-settings.json` live in the app's internal data directory.
+- **Config directory.** Keys and `stream-settings.json` live in `config/` in the app's internal data directory. Android creates that directory with mode 0771, and the key store accepts only a directory no other user can write, so `ClientKeys::open` creates `config/` with mode 0700.
 - **`android-activity`.** The workspace uses 0.6.1, which `winit` already brings in. ALVR pins `=0.6.0` because 0.6.1 froze with one of its dependencies ([research.md](research.md#rust-tooling)). If the Quest client freezes, pinning `=0.6.0` is compatible with `winit`'s requirement of 0.6.0.
 - **Event polling.** The NativeActivity glue in `android-activity` holds the activity's lifecycle callbacks until `android_main` polls for events (`set_activity_state` in `native_activity/glue.rs`), so the frame loop polls them each frame. While the session is not running, the client polls them through `XrSink::wait_frame_with` in place of the sink's 50 ms sleep.
 

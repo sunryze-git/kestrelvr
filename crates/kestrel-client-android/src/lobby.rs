@@ -37,9 +37,12 @@ const NO_STREAMING: &str = "this version of the Quest app cannot stream yet";
 /// ends the session.
 pub fn run(activity: &Activity<'_>) -> anyhow::Result<()> {
     let app = activity.app();
+    // Android creates the internal data directory with mode 0771, which the key store refuses,
+    // so the client keeps its files in a directory the key store creates with mode 0700.
     let config_dir = app
         .internal_data_path()
-        .context("the app has no internal data directory; reinstall the app")?;
+        .context("the app has no internal data directory; reinstall the app")?
+        .join("config");
     let keys = ClientKeys::open(&config_dir)?;
     let fonts = assets::fonts(app)?;
     // SAFETY: `vm_as_ptr` returns the process's `JavaVM`, and `activity_as_ptr` a global
