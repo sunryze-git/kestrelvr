@@ -2062,7 +2062,7 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "needs a V4L2 H.265 decoder and a GPU that imports its dmabufs, as on the Steam Frame"]
     fn samples_v4l2_pictures_like_uploaded_copies() {
-        compare_v4l2_pictures_with_uploads(CLIP, DRM_FORMAT_NV12);
+        compare_v4l2_pictures_with_uploads(CLIP, kestrel_decode::Codec::H265, DRM_FORMAT_NV12);
     }
 
     /// [`samples_v4l2_pictures_like_uploaded_copies`] with a Main 10 clip,
@@ -2075,13 +2075,17 @@ pub(crate) mod tests {
 
         let main_10 = V4l2Decoder::decodes_main_10(&V4l2Options::default());
         eprintln!("the V4L2 decoder reports Main 10 to P010: {main_10:?}");
-        compare_v4l2_pictures_with_uploads(MAIN_10_CLIP, DRM_FORMAT_P010);
+        compare_v4l2_pictures_with_uploads(
+            MAIN_10_CLIP,
+            kestrel_decode::Codec::H265Main10,
+            DRM_FORMAT_P010,
+        );
     }
 
     #[cfg(target_os = "linux")]
-    fn compare_v4l2_pictures_with_uploads(clip: &[u8], fourcc: u32) {
+    fn compare_v4l2_pictures_with_uploads(clip: &[u8], codec: kestrel_decode::Codec, fourcc: u32) {
         use kestrel_decode::v4l2::{V4l2Decoder, V4l2Options};
-        use kestrel_decode::{AccessUnit, Codec, Decoder as _};
+        use kestrel_decode::{AccessUnit, Decoder as _};
 
         let gpu = Gpu::standalone().expect("a Vulkan 1.3 GPU");
         assert!(gpu.imports_dmabufs, "the GPU cannot import dmabufs");
@@ -2094,7 +2098,7 @@ pub(crate) mod tests {
         let test_targets = [0, 1].map(|_| TestTarget::new(&renderer, format, extent));
         let targets = test_targets.each_ref().map(TestTarget::target);
         let mut decoder =
-            V4l2Decoder::open(Codec::H265, &V4l2Options::default()).expect("a V4L2 decoder");
+            V4l2Decoder::open(codec, &V4l2Options::default()).expect("a V4L2 decoder");
         let mut frames = Vec::new();
         let mut held = std::collections::VecDeque::new();
         let mut compared = 0;
