@@ -957,6 +957,21 @@ impl Lobby {
         });
     }
 
+    /// Clears the bitrate choice, so streams start at the PC's bitrate.
+    /// During a stream the PC is asked for the most, which it holds to the
+    /// bitrate its stream started with (protocol.md section 4.9).
+    pub fn use_pc_bitrate(&mut self) {
+        self.choices.bitrate_bps = None;
+        self.commands.push(Command::SaveChoices(self.choices));
+        if self.is_streaming() {
+            self.commands.push(Command::RequestSettings(Settings {
+                bitrate_bps: Some(u64::MAX),
+                ..Settings::default()
+            }));
+        }
+        self.changed = true;
+    }
+
     /// The PC whose encoder streamed a smaller eye size than the headset
     /// asked for, and that size, if the eye size chosen now is larger.
     #[must_use]
@@ -1546,6 +1561,39 @@ mod tests {
         // The codec waits for the next stream, so the page shows the
         // choice.
         assert_eq!(lobby.effective().codec, Some(Codec::H264));
+    }
+
+    #[test]
+    fn pc_default_clears_the_bitrate_choice_and_asks_for_the_pcs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut lobby, mut transport) = lobby(dir.path());
+        let now = Instant::now();
+        assert_eq!(lobby.choices().bitrate_bps, None);
+
+        lobby.step(Setting::Bitrate, -1);
+        assert_eq!(lobby.choices().bitrate_bps, Some(50_000_000));
+        lobby.use_pc_bitrate();
+        transport.step(&mut lobby, now);
+        assert_eq!(lobby.choices().bitrate_bps, None);
+        assert_eq!(transport.saved.last().unwrap().bitrate_bps, None);
+        assert_eq!(transport.requests, []);
+        assert_eq!(lobby.effective().bitrate_bps, Some(60_000_000));
+
+        lobby.step(Setting::Bitrate, -2);
+        transport.script = [State::Streaming(session(4))].into();
+        lobby.connect(0);
+        transport.step(&mut lobby, now);
+        lobby.use_pc_bitrate();
+        transport.step(&mut lobby, now);
+        assert_eq!(transport.saved.last().unwrap().bitrate_bps, None);
+        assert_eq!(
+            transport.requests,
+            [Settings {
+                bitrate_bps: Some(u64::MAX),
+                ..Settings::default()
+            }]
+        );
+        assert_eq!(lobby.bitrate_limit(), None);
     }
 
     #[test]

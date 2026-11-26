@@ -339,6 +339,17 @@ pub fn all(config: &Path, now: Instant) -> Vec<Scene> {
         0.0,
     );
 
+    let mut bitrate_chosen = lobby(config);
+    bitrate_chosen.display_period(11_111_111);
+    bitrate_chosen.step(Setting::Bitrate, -1);
+    bitrate_chosen.show_page(Page::Settings);
+    scene(
+        "4j-settings-bitrate-chosen",
+        bitrate_chosen,
+        Some(design(1048.0, 516.0)),
+        0.0,
+    );
+
     let mut stream = lobby(config);
     stream.display_period(11_111_111);
     stream.connect(0);

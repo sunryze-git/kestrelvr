@@ -41,12 +41,13 @@ enum Control {
         can_step: [bool; 2],
         step: Step,
     },
-    /// The eye size's stepper, with a button left of it that goes back to
-    /// 100%.
-    EyeSize {
+    /// A stepper with a button left of it that returns the setting to its
+    /// default.
+    StepperWithDefault {
         value: String,
         can_step: [bool; 2],
-        reset: &'static str,
+        setting: Setting,
+        default: &'static str,
         can_reset: bool,
     },
     Switch {
@@ -83,7 +84,7 @@ enum Action {
     Choose(Choice, usize),
     Step(Step, i32),
     Toggle(Toggle, bool),
-    ResetEyeSize,
+    UseDefault(Setting),
     Reset,
 }
 
@@ -108,7 +109,9 @@ fn apply(lobby: &mut Lobby, action: Action) {
         Action::Toggle(Toggle::Microphone, on) => lobby.set_microphone(on),
         Action::Toggle(Toggle::Passthrough, on) => lobby.set_passthrough(on),
         Action::Toggle(Toggle::TenBit, on) => lobby.choose_ten_bit(on),
-        Action::ResetEyeSize => lobby.choose_eye_percent(100),
+        Action::UseDefault(Setting::Bitrate) => lobby.use_pc_bitrate(),
+        Action::UseDefault(Setting::EyeSize) => lobby.choose_eye_percent(100),
+        Action::UseDefault(_) => {}
         Action::Reset => lobby.reset_advanced(),
     }
 }
@@ -169,8 +172,8 @@ fn draw_row(kit: &mut Kit<'_>, row: &Row, rect: Rect) -> Option<Action> {
     let sub = (!row.sub.is_empty()).then_some((row.sub.as_str(), TEXT_2));
     let left = rect.left() + 28.0;
     let control_width = match &row.control {
-        Control::EyeSize { value, reset, .. } => {
-            kit.stepper_width(value) + 16.0 + kit.button_width(reset, ButtonKind::Normal, 28.0)
+        Control::StepperWithDefault { value, default, .. } => {
+            kit.stepper_width(value) + 16.0 + kit.button_width(default, ButtonKind::Normal, 28.0)
         }
         _ => 0.0,
     };
@@ -210,29 +213,30 @@ fn draw_row(kit: &mut Kit<'_>, row: &Row, rect: Rect) -> Option<Action> {
             let steps = kit.stepper(control, y, value, *can_step, !row.off, id)?;
             Some(Action::Step(*step, steps))
         }
-        Control::EyeSize {
+        Control::StepperWithDefault {
             value,
             can_step,
-            reset,
+            setting,
+            default,
             can_reset,
         } => {
             let steps = kit.stepper(control, y, value, *can_step, !row.off, id);
-            let width = kit.button_width(reset, ButtonKind::Normal, 28.0);
+            let width = kit.button_width(default, ButtonKind::Normal, 28.0);
             let button = Rect::from_min_size(
                 pos2(control - kit.stepper_width(value) - 16.0 - width, y - 36.0),
                 vec2(width, 72.0),
             );
             let reset = kit.button(
                 button,
-                reset,
+                default,
                 ButtonKind::Normal,
                 *can_reset && !row.off,
-                id.with("reset"),
+                id.with("default"),
             );
             if reset {
-                Some(Action::ResetEyeSize)
+                Some(Action::UseDefault(*setting))
             } else {
-                steps.map(|steps| Action::Step(Step::Setting(Setting::EyeSize), steps))
+                steps.map(|steps| Action::Step(Step::Setting(*setting), steps))
             }
         }
         Control::Switch { on, toggle } => kit
@@ -332,31 +336,13 @@ fn runtime_label(lobby: &Lobby) -> &str {
 
 fn settings_rows(lobby: &Lobby) -> Vec<(&'static str, Vec<Row>)> {
     let prefs = lobby.prefs();
-    let bitrate = lobby.effective().bitrate_bps.unwrap_or(0);
-    let limit = lobby.bitrate_limit();
     let passthrough = lobby.headset().passthrough;
     vec![
         (
             "Stream",
             vec![
                 refresh_row(lobby),
-                Row {
-                    name: "Bitrate",
-                    next_stream: false,
-                    sub: limit.map_or_else(
-                        || "For each eye. The upper limit in adaptive mode.".to_owned(),
-                        |(pc, most)| format!("For each eye. {pc} allows at most {}.", mbits(most)),
-                    ),
-                    off: false,
-                    control: Control::Stepper {
-                        value: mbits(bitrate),
-                        can_step: [
-                            bitrate > *BITRATES_BPS.start(),
-                            bitrate < *BITRATES_BPS.end() && limit.is_none(),
-                        ],
-                        step: Step::Setting(Setting::Bitrate),
-                    },
-                },
+                bitrate_row(lobby),
                 Row {
                     name: "Microphone",
                     next_stream: true,
@@ -389,6 +375,36 @@ fn settings_rows(lobby: &Lobby) -> Vec<(&'static str, Vec<Row>)> {
             }],
         ),
     ]
+}
+
+/// The bitrate: the PC's default until one is chosen here, held to the
+/// PC's limit during a stream.
+fn bitrate_row(lobby: &Lobby) -> Row {
+    let bitrate = lobby.effective().bitrate_bps.unwrap_or(0);
+    let chosen = lobby.choices().bitrate_bps.is_some();
+    let limit = lobby.bitrate_limit();
+    Row {
+        name: "Bitrate",
+        next_stream: false,
+        sub: match limit {
+            Some((pc, most)) => {
+                format!("{pc} allows at most {}.", mbits(most))
+            }
+            None if chosen => "For each eye. The most in adaptive mode.".to_owned(),
+            None => "For each eye. The PC\u{2019}s default.".to_owned(),
+        },
+        off: false,
+        control: Control::StepperWithDefault {
+            value: mbits(bitrate),
+            can_step: [
+                bitrate > *BITRATES_BPS.start(),
+                bitrate < *BITRATES_BPS.end() && limit.is_none(),
+            ],
+            setting: Setting::Bitrate,
+            default: "PC Default",
+            can_reset: chosen,
+        },
+    }
 }
 
 fn mbits(bps: u64) -> String {
@@ -547,7 +563,7 @@ fn video_rows(lobby: &Lobby) -> Vec<Row> {
 fn eye_size_row(lobby: &Lobby) -> Row {
     let eye = lobby.eye_size();
     let percent = lobby.eye_percent();
-    let (reset, at_base, of_base) = match lobby.headset().eye_base.source {
+    let (default, at_base, of_base) = match lobby.headset().eye_base.source {
         EyeBaseSource::Panel => (
             "Native",
             "The panel\u{2019}s native size".to_owned(),
@@ -572,13 +588,14 @@ fn eye_size_row(lobby: &Lobby) -> Row {
         next_stream: true,
         sub,
         off: false,
-        control: Control::EyeSize {
+        control: Control::StepperWithDefault {
             value: format!("{} \u{d7} {}", eye.width, eye.height),
             can_step: [
                 percent > *EYE_PERCENTS.start(),
                 percent < *EYE_PERCENTS.end(),
             ],
-            reset,
+            setting: Setting::EyeSize,
+            default,
             can_reset: lobby.choices().view_size.is_some(),
         },
     }
@@ -754,18 +771,19 @@ mod tests {
         let mut panel = lobby(dir.path(), Vec::new(), "SteamVR/OpenXR");
         let row = eye_size_row(&panel);
         assert_eq!(row.sub, "The panel\u{2019}s native size");
-        let Control::EyeSize {
+        let Control::StepperWithDefault {
             value,
             can_step,
-            reset,
+            default,
             can_reset,
+            ..
         } = row.control
         else {
             panic!("expected the eye size stepper");
         };
         assert_eq!(value, "2160 \u{d7} 2160");
         assert_eq!(
-            (can_step, reset, can_reset),
+            (can_step, default, can_reset),
             ([true, true], "Native", false)
         );
 
@@ -773,9 +791,9 @@ mod tests {
         let row = eye_size_row(&panel);
         assert_eq!(row.sub, "105% of the panel\u{2019}s native size");
         assert!(
-            matches!(&row.control, Control::EyeSize { value, can_reset: true, .. } if value == "2272 \u{d7} 2272")
+            matches!(&row.control, Control::StepperWithDefault { value, can_reset: true, .. } if value == "2272 \u{d7} 2272")
         );
-        apply(&mut panel, Action::ResetEyeSize);
+        apply(&mut panel, Action::UseDefault(Setting::EyeSize));
         assert_eq!(panel.choices().view_size, None);
 
         let mut headset = lobby(dir.path(), Vec::new(), "SteamVR/OpenXR")
@@ -793,11 +811,43 @@ mod tests {
         assert_eq!(row.sub, "50% of the recommended size");
         assert!(matches!(
             row.control,
-            Control::EyeSize {
+            Control::StepperWithDefault {
                 can_step: [false, true],
-                reset: "Recommended",
+                default: "Recommended",
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn pc_default_returns_the_bitrate_to_the_pcs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lobby = lobby(dir.path(), Vec::new(), "SteamVR/OpenXR");
+        lobby.display_period(8_333_333);
+        let row = bitrate_row(&lobby);
+        assert_eq!(row.sub, "For each eye. The PC\u{2019}s default.");
+        assert!(matches!(
+            &row.control,
+            Control::StepperWithDefault { value, default: "PC Default", can_reset: false, .. }
+                if value == "80 Mbit/s"
+        ));
+
+        apply(
+            &mut lobby,
+            Action::Step(Step::Setting(Setting::Bitrate), -3),
+        );
+        let row = bitrate_row(&lobby);
+        assert_eq!(row.sub, "For each eye. The most in adaptive mode.");
+        assert!(matches!(
+            &row.control,
+            Control::StepperWithDefault { value, can_reset: true, .. } if value == "50 Mbit/s"
+        ));
+
+        apply(&mut lobby, Action::UseDefault(Setting::Bitrate));
+        assert_eq!(lobby.choices().bitrate_bps, None);
+        assert!(matches!(
+            &bitrate_row(&lobby).control,
+            Control::StepperWithDefault { value, can_reset: false, .. } if value == "80 Mbit/s"
         ));
     }
 }
