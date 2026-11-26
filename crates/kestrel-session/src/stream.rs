@@ -1,6 +1,7 @@
 //! The network side: the transport session of the headset being streamed to
 //! and the thread that applies its events.
 
+use std::f32::consts::FRAC_PI_2;
 use std::mem;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::num::NonZeroI64;
@@ -20,7 +21,7 @@ use kestrel_proto::control::{
 };
 use kestrel_proto::feedback::{FeedbackRecord, FrameTimes, frame_rate};
 use kestrel_proto::input::{Haptics, InputRecord};
-use kestrel_proto::{DEFAULT_PORT, ViewSize};
+use kestrel_proto::{DEFAULT_PORT, Fov, ViewSize};
 use kestrel_session_link::{FromSession, Headset, SessionLink, SharedServer, StreamSettings};
 use kestrel_transport::{
     ClockOffset, CloseCause, Error, Eye, Incoming, Server, ServerConfig, ServerEvent, ServerKeys,
@@ -28,7 +29,7 @@ use kestrel_transport::{
 };
 use tracing::{debug, info, warn};
 
-use crate::ffi::{HeadsetIdentity, StreamConfig};
+use crate::ffi::{self, HeadsetIdentity, HeadsetViews, StreamConfig};
 use crate::pacing::HeadsetTiming;
 use crate::pose::Motion;
 use crate::telemetry::{self, ClientTimes, LinkState, Telemetry};
@@ -56,6 +57,13 @@ const REFRESH_RANGE_MILLIHERTZ: RangeInclusive<u32> = 10_000..=1_000_000;
 /// Longest headset name Monado's system and device names hold, in bytes,
 /// leaving room for the terminating NUL.
 const MAX_HEADSET_NAME_BYTES: usize = 255;
+
+/// Distance between the eyes when the headset names none or an implausible
+/// one: Monado's default, `OXR_DEBUG_IPD_MM`.
+const DEFAULT_IPD_M: f32 = 0.063;
+
+/// Distances between the eyes a headset may name, in micrometers.
+const IPD_RANGE_MICROMETERS: RangeInclusive<u32> = 30_000..=100_000;
 
 /// Each eye's bitrate when the command line names none.
 const BITRATE_MBPS: u32 = 50;
@@ -303,6 +311,8 @@ struct StreamState {
     options: StreamOptions,
     /// The first headset's, like `config`.
     identity: HeadsetIdentity,
+    /// The first headset's, like `config`.
+    views: HeadsetViews,
     /// The headset is reachable. Frames are not encoded while it is away.
     link_up: AtomicBool,
     /// What the client asked of each eye's next frame.
@@ -351,6 +361,7 @@ impl Stream {
                 })
         });
         let identity = headset_identity(incoming.hello());
+        let views = headset_views(incoming.hello());
         let microphone = wants_microphone(link.as_deref(), options);
         let (session, events) =
             start_streaming(incoming, &config, options, microphone, link.as_deref())?;
@@ -364,6 +375,7 @@ impl Stream {
             config,
             options,
             identity,
+            views,
             link_up: AtomicBool::new(true),
             wanted: Default::default(),
             ending: AtomicBool::new(false),
@@ -390,6 +402,10 @@ impl Stream {
 
     pub fn identity(&self) -> HeadsetIdentity {
         self.state.identity.clone()
+    }
+
+    pub fn views(&self) -> HeadsetViews {
+        self.state.views
     }
 
     /// Encoder settings for each eye, at the most bitrate and the rate the
@@ -712,6 +728,57 @@ fn headset_identity(hello: &Hello) -> HeadsetIdentity {
         vendor_id: hello.vendor_id.unwrap_or_default(),
         has_vendor_id: hello.vendor_id.is_some(),
     }
+}
+
+/// Each eye's field of view and the distance between the eyes, as `Hello`
+/// carries them from protocol 1.6. Values the runtime would reject in a
+/// projection layer, and an IPD outside [`IPD_RANGE_MICROMETERS`], are left
+/// out for Monado's defaults.
+fn headset_views(hello: &Hello) -> HeadsetViews {
+    let fovs = hello.eye_fovs.filter(|fovs| {
+        let valid = fovs.iter().all(fov_is_valid);
+        if !valid {
+            warn!("the headset named fields of view {fovs:?}; using the default 100°");
+        }
+        valid
+    });
+    let ipd_micrometers = hello.ipd_micrometers.filter(|ipd| {
+        let plausible = IPD_RANGE_MICROMETERS.contains(ipd);
+        if !plausible {
+            warn!("the headset named an IPD of {ipd} µm; using 63 mm");
+        }
+        plausible
+    });
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "IPDs in micrometers are far below f32's integer precision"
+    )]
+    let ipd_m = ipd_micrometers.map_or(DEFAULT_IPD_M, |ipd| ipd as f32 / 1_000_000.0);
+    let bridge_fov = |fov: &Fov| ffi::Fov {
+        angle_left: fov.angle_left,
+        angle_right: fov.angle_right,
+        angle_up: fov.angle_up,
+        angle_down: fov.angle_down,
+    };
+    HeadsetViews {
+        fovs: fovs.unwrap_or_default().each_ref().map(bridge_fov),
+        has_fovs: fovs.is_some(),
+        ipd_m,
+    }
+}
+
+/// Whether OpenXR takes `fov` in a projection view: each edge less than a
+/// right angle from the view direction, left of right and below up.
+fn fov_is_valid(fov: &Fov) -> bool {
+    let angles = [
+        fov.angle_left,
+        fov.angle_right,
+        fov.angle_up,
+        fov.angle_down,
+    ];
+    angles.iter().all(|angle| angle.abs() < FRAC_PI_2)
+        && fov.angle_left < fov.angle_right
+        && fov.angle_down < fov.angle_up
 }
 
 /// H.265 at the configured bitrate and mode, and the microphone if the
@@ -1495,6 +1562,58 @@ mod tests {
         };
         let name = headset_identity(&long).name;
         assert_eq!(name.len(), 254, "cut before the two-byte character at 254");
+    }
+
+    #[test]
+    fn views_come_from_hello_or_fall_back_to_monados() {
+        let left = Fov {
+            angle_left: -0.9,
+            angle_right: 0.75,
+            angle_up: 0.8,
+            angle_down: -0.95,
+        };
+        let right = Fov {
+            angle_left: -0.75,
+            angle_right: 0.9,
+            ..left
+        };
+        let views = |eye_fovs, ipd_micrometers| {
+            headset_views(&Hello {
+                eye_fovs,
+                ipd_micrometers,
+                ..hello(2160, 2160)
+            })
+        };
+
+        let sent = views(Some([left, right]), Some(64_500));
+        assert!(sent.has_fovs);
+        assert_eq!(sent.fovs[0].angle_left, -0.9);
+        assert_eq!(sent.fovs[1].angle_right, 0.9);
+        assert!((sent.ipd_m - 0.0645).abs() < 1e-7);
+
+        // A headset of protocol 1.5 or older names neither.
+        let none = views(None, None);
+        assert!(!none.has_fovs);
+        assert_eq!(none.ipd_m, DEFAULT_IPD_M);
+
+        let backwards = Fov {
+            angle_left: 0.75,
+            angle_right: -0.9,
+            ..left
+        };
+        let wide = Fov {
+            angle_up: 1.6,
+            ..left
+        };
+        let unknown = Fov {
+            angle_down: f32::NAN,
+            ..left
+        };
+        for fov in [backwards, wide, unknown] {
+            assert!(!views(Some([left, fov]), None).has_fovs, "{fov:?}");
+        }
+        assert_eq!(views(None, Some(0)).ipd_m, DEFAULT_IPD_M);
+        assert_eq!(views(None, Some(200_000)).ipd_m, DEFAULT_IPD_M);
     }
 
     #[test]

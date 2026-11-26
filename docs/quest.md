@@ -100,10 +100,9 @@ Each step is its own pull request. Each keeps the default build, clippy and test
    - The renderer builds its YCbCr conversion, sampler and pipeline from the buffer's external format, and rebuilds them if it changes.
    - The dmabuf import and its extensions are gated on Linux.
 8. **Per-eye field of view and IPD (protocol 1.6).**
-   - Clients send each eye's field of view from `xrLocateViews` and the IPD in optional Hello fields.
-   - The session's HMD uses them in place of the fixed 100° and 63 mm in `server/monado/hmd.cpp` and `compositor.cpp`.
-   - The Steam Frame client sends them too.
-   - The Quest 3 has a physical IPD wheel. Whether an IPD change during a session needs its own record is decided in this step.
+   - `XrSink` sends each eye's field of view from `xrLocateViews` in Hello field 11 and the IPD in micrometers in field 12 ([client.md](client.md#eye-views)). The Steam Frame client sends them too.
+   - The session's HMD uses them, and without them falls back to a 100° field of view and 63 mm ([session.md](session.md#views)).
+   - An IPD change during a session, such as from the Quest 3's IPD wheel, takes effect only in the next session ([session.md](session.md#not-done)).
 9. **Controllers and haptics.** These already work through `/interaction_profiles/oculus/touch_controller`. The step checks them in a stream.
 10. **Audio and microphone through AAudio.**
 11. **The lobby on the Quest.**
@@ -113,7 +112,7 @@ Each step is its own pull request. Each keeps the default build, clippy and test
 
 ## PC-side gaps
 
-- **Field of view and IPD.** The session's HMD has a fixed symmetric 100° field of view and a 63 mm IPD (`server/monado/hmd.cpp` and `compositor.cpp`). Step 8 of the order of work replaces them with each headset's own values.
+- **Field of view and IPD.** The session's HMD takes each eye's field of view and the IPD from the headset's Hello (protocol 1.6, [session.md](session.md#views)). A turn of the Quest 3's IPD wheel during a session takes effect only in the next session.
 - **H.265 level at the panel size.** The session chooses the H.265 level for at least 144 fps ([session.md](session.md#eye-size)), so a stream at the panel size is level 5.2 even at 72 Hz. Whether the Quest's decoder accepts level 5.2 is not tested. At 1680x1760 the level is 5.1.
 - **Codec.** The session streams H.265 only. The Quest 3 also decodes AV1 in hardware, at about the same 4 ms per picture as H.265 at 1680x1760.
 - **Hand tracking.** No hand tracking reaches the PC.

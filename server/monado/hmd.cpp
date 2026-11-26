@@ -16,7 +16,15 @@ namespace {
 
 constexpr float display_width_m = 0.13F;
 constexpr float display_height_m = 0.07F;
-constexpr float fov_rad = 100.0F * std::numbers::pi_v<float> / 180.0F;
+// The horizontal field of view of each eye of a headset that sends none.
+constexpr float default_fov_rad = 100.0F * std::numbers::pi_v<float> / 180.0F;
+
+struct Hmd {
+    xrt_device base;
+    xrt_vec3 eye_relation;
+};
+
+Hmd &hmd_device(xrt_device *xdev) { return *reinterpret_cast<Hmd *>(xdev); }
 
 xrt_result_t get_tracked_pose(xrt_device * /*xdev*/, xrt_input_name name, int64_t at_timestamp_ns,
                               xrt_space_relation *out_relation) {
@@ -31,15 +39,27 @@ xrt_result_t get_tracked_pose(xrt_device * /*xdev*/, xrt_input_name name, int64_
     return XRT_SUCCESS;
 }
 
+// Monado's state tracker passes its fixed OXR_DEBUG_IPD_MM as the eye relation, so the HMD
+// places the eyes at the headset's IPD instead.
+xrt_result_t get_view_poses(xrt_device *xdev, const xrt_vec3 * /*default_eye_relation*/,
+                            int64_t at_timestamp_ns, xrt_view_type view_type, uint32_t view_count,
+                            xrt_space_relation *out_head_relation, xrt_fov *out_fovs,
+                            xrt_pose *out_poses) {
+    return u_device_get_view_poses(xdev, &hmd_device(xdev).eye_relation, at_timestamp_ns, view_type,
+                                   view_count, out_head_relation, out_fovs, out_poses);
+}
+
 void destroy(xrt_device *xdev) { u_device_free(xdev); }
 
 } // namespace
 
 xrt_device *create_hmd(xrt_tracking_origin *origin, const StreamConfig &config,
-                       const HeadsetIdentity &headset) {
-    xrt_device *hmd = U_DEVICE_ALLOCATE(xrt_device, U_DEVICE_ALLOC_HMD, 1, 0);
+                       const HeadsetIdentity &headset, const HeadsetViews &views) {
+    auto *device = U_DEVICE_ALLOCATE(Hmd, U_DEVICE_ALLOC_HMD, 1, 0);
+    device->eye_relation = {views.ipd_m, 0.0F, 0.0F};
+    xrt_device *hmd = &device->base;
     u_device_populate_function_pointers(hmd, get_tracked_pose, destroy);
-    hmd->get_view_poses = u_device_get_view_poses;
+    hmd->get_view_poses = get_view_poses;
     hmd->get_visibility_mask = u_device_get_visibility_mask;
 
     hmd->name = XRT_DEVICE_GENERIC_HMD;
@@ -63,11 +83,20 @@ xrt_device *create_hmd(xrt_tracking_origin *origin, const StreamConfig &config,
     info.display.h_meters = display_height_m;
     info.lens_horizontal_separation_meters = display_width_m / 2;
     info.lens_vertical_position_meters = display_height_m / 2;
-    info.fov[0] = fov_rad;
-    info.fov[1] = fov_rad;
+    info.fov[0] = default_fov_rad;
+    info.fov[1] = default_fov_rad;
     if (!u_device_setup_split_side_by_side(hmd, &info)) {
         destroy(hmd);
         return nullptr;
+    }
+    if (views.has_fovs) {
+        for (uint32_t eye = 0; eye < 2; ++eye) {
+            const Fov &fov = views.fovs[eye];
+            hmd->hmd->distortion.fov[eye] = {.angle_left = fov.angle_left,
+                                             .angle_right = fov.angle_right,
+                                             .angle_up = fov.angle_up,
+                                             .angle_down = fov.angle_down};
+        }
     }
     u_distortion_mesh_set_none(hmd);
     hmd->hmd->screens[0].nominal_frame_interval_ns =
