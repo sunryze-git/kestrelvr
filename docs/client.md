@@ -194,7 +194,7 @@ The client offers the microphone in `Hello` only with `--microphone`, so the hea
 
 winit runs the event loop on the main thread. The render loop runs on its own thread and draws with softbuffer. The window shows the two eyes side by side, scaled to fit, above a status bar with the connection state, the server address, frames per second, mean decode time, latency and missing frames over the last second. Without frames, the middle of the window says what the client is doing: connecting, showing the pairing code to enter on the PC, waiting for the first keyframe, reconnecting after a lost link, or why it stopped.
 
-NV12 to RGB conversion runs on the CPU (BT.709 full range, the colour space `kestrel-encode` signals). Each window pixel averages a 2x2 luma block at its source position, so the cost follows the window size, and the work is split over up to 8 threads. Release build, Ryzen 7 7800X3D, one 1832x1920 eye:
+NV12 to RGB conversion runs on the CPU (BT.709 full range, the colour space `kestrel-encode` signals). Each window pixel averages a 2x2 luma block at its source position, so the cost follows the window size, and the work is split over up to 8 threads. A foveated frame is shown at the eye size its warp's scales give, with each pixel's source position taken through the inverse of the warp, and `--snapshot` saves it at that size the same way. Release build, Ryzen 7 7800X3D, one 1832x1920 eye:
 
 | Shown at | Median | p95 |
 |---|---|---|
