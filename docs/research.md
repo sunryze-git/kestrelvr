@@ -249,6 +249,17 @@ Community comparisons (unverified, secondary): WiVRn is described as easier and 
 - 1832x1920 per eye, 60 to 120 Hz ([Meta specs](https://www.meta.com/quest/products/quest-2/tech-specs/)). AV1 is not hardware decoded on Quest 2 ([Meta](https://developers.meta.com/horizon/documentation/web/browser-video/)). H.264 and H.265 work in practice (both existing streamers use them); 10-bit is unverified.
 - Horizon OS 2.13 is the final OS for Quest 2 and Quest Pro and rolls out January to March 2027. Quarterly security patches and critical bug fixes continue to the end of 2027, new app submissions close in December 2027, and Meta will not test new OS and SDK releases against these headsets ([UploadVR](https://uploadvr.com/meta-is-winding-down-quest-2-quest-pro-support-next-year)).
 
+### Quest 3 and Quest 3S
+
+- Quest 3: 2064x2208 per eye, 110° horizontal and 96° vertical field of view. Quest 3S: 1832x1920 per eye, 96° by 90°. Both use a Snapdragon XR2 Gen 2 with 8 GB of memory, run Android 14 and reach 120 Hz ([Meta, compare devices](https://developers.meta.com/horizon/essentials/compare-devices), updated 2026-10-23). The page gives only the highest refresh rate. A Quest 3 offered 72, 80, 90 and 120 Hz through `XR_FB_display_refresh_rate` ([results/quest3-probe.md](results/quest3-probe.md)).
+- Both track the head and hands, with no eye tracking listed, and have colour stereo passthrough (same page).
+- Passthrough extensions are offered only to apps whose manifest declares `com.oculus.feature.PASSTHROUGH` ([Meta, passthrough](https://developers.meta.com/horizon/documentation/native/android/mobile-passthrough/)). WiVRn and ALVR declare it with `required="false"` ([WiVRn manifest](https://github.com/WiVRn/WiVRn/blob/2529e0bfa0c71648e3d57b0fd3ac14652bade0d2/AndroidManifest.xml#L59-L61), [ALVR Cargo.toml](https://github.com/alvr-org/ALVR/blob/66ffca3685ebbd614c261a75bd834230e0160cb4/alvr/client_openxr/Cargo.toml#L114-L116)). On a Quest 3, the probe's manifest without it got no `XR_FB_passthrough` and only the opaque blend mode. With it, passthrough worked (same results doc).
+- AV1 decoding "will work on Quest 3 and above only" ([Meta, media requirements](https://developers.meta.com/horizon/documentation/android-apps/media-requirements/)). The page does not say whether that includes the Quest 3S. It lists H.264 and H.265 without per-device detail. A Quest 3 lists hardware H.264, H.265 and AV1 decoders, each with a low-latency variant. It decoded H.264, H.265 8-bit and 10-bit, and AV1 test clips in hardware at about 4 ms per picture (same results doc).
+- MediaCodec settings in the existing clients:
+  - ALVR sets `operating-rate` to `i32::MAX`, `priority` to 0 and `vendor.qti-ext-dec-low-latency.enable` to 1, and leaves `low-latency` commented out ([settings.rs](https://github.com/alvr-org/ALVR/blob/66ffca3685ebbd614c261a75bd834230e0160cb4/alvr/session/src/settings.rs#L1878-L1886)).
+  - WiVRn sets `operating-rate` to the frame rate and `priority` to 0, and leaves the Qualcomm key commented out ([android_decoder.cpp](https://github.com/WiVRn/WiVRn/blob/2529e0bfa0c71648e3d57b0fd3ac14652bade0d2/client/decoder/android/android_decoder.cpp#L139-L144)).
+  - On a Quest 3, neither the low-latency components nor `low-latency` nor the Qualcomm key changed decode latency measurably. ALVR's set added about 1.4 ms (same results doc).
+
 ### Rust tooling
 
 | Piece | State | Source |
@@ -258,7 +269,7 @@ Community comparisons (unverified, secondary): WiVRn is described as easier and 
 | `vulkanalia` | 0.35.0, February 2026 | [crates.io](https://crates.io/crates/vulkanalia) |
 | `ndk` | 0.9.0 (April 2024); MediaCodec, ImageReader and hardware buffers | [docs.rs](https://docs.rs/ndk/latest/ndk/media/media_codec/index.html) |
 | `android-activity` | 0.6.1; ALVR pins `=0.6.0` because 0.6.1 causes freezes with a dependency | [ALVR Cargo.toml](https://github.com/alvr-org/ALVR/blob/master/alvr/client_openxr/Cargo.toml) |
-| `cargo-apk` | Deprecated in favor of `xbuild` | [docs.rs](https://docs.rs/crate/cargo-apk/latest) |
+| `cargo-apk` | Deprecated in favor of `xbuild`. 0.10.0 from nixpkgs still built the Quest 3 probe APK ([results/quest3-probe.md](results/quest3-probe.md)) | [docs.rs](https://docs.rs/crate/cargo-apk/latest) |
 | `v4l2r` | 0.0.8, July 2026; not used, the V4L2 backend uses raw ioctls | [crates.io](https://crates.io/crates/v4l2r) |
 
 - ALVR's Android decoder is pure Rust: `ndk::media::MediaCodec` into `ImageReader`, with `image.hardware_buffer()` passed to the renderer and no JNI ([android.rs](https://github.com/alvr-org/ALVR/blob/master/alvr/client_core/src/video_decoder/android.rs)).
