@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use clap::{ArgGroup, Parser};
+use kestrel_client::xr::PictureMemory;
 use kestrel_client::{Client, DecoderFactory, State, settings};
 #[cfg(feature = "ffmpeg")]
 use kestrel_decode::ffmpeg::FfmpegDecoder;
@@ -186,19 +187,20 @@ fn main() -> anyhow::Result<()> {
         if args.frames.is_some() || args.pair {
             bail!("--frames and --pair need a SERVER; without one, pair and connect in the lobby");
         }
-        let (codecs, decoders) = decoders()?;
         return lobby::run(&lobby::Setup {
             args: &args,
-            codecs,
-            decoders,
+            decoders: decoders()?,
         });
     };
     let target = Target::resolve(server, args.mdns_interface.as_deref(), &keys)?;
-    let (codecs, decoders) = decoders()?;
+    let decoders = decoders()?;
     let telemetry = Telemetry::new(args.stats_json.as_deref(), args.frames)?;
     if args.openxr {
-        return openxr::run(&args, &target, keys, &choices, codecs, decoders, telemetry);
+        return openxr::run(&args, &target, keys, &choices, decoders, telemetry);
     }
+    // The window converts pictures in system memory, and headless mode
+    // draws nothing.
+    let codecs = decoders.codecs(|memory| args.headless || memory == PictureMemory::System);
 
     let clock = XrClock::monotonic();
     let audio = args.audio();
@@ -226,7 +228,7 @@ fn main() -> anyhow::Result<()> {
     );
     config.device_name = Some("Desktop client".into());
     config.clock = clock.clone();
-    let mut client = connect(config, &target, decoders)?;
+    let mut client = connect(config, &target, decoders.factory)?;
     let _playing = play(audio, &mut client, clock.clone());
     let _microphone = args.microphone(&client, clock.clone());
     if args.headless {
@@ -345,23 +347,78 @@ fn connect(
     }
 }
 
-/// The codecs this build decodes and the factory that opens their decoders.
+/// What this build decodes and the factory that opens its decoders.
+#[derive(Clone)]
+struct Decoders {
+    /// The 8-bit codecs.
+    codecs: CodecSet,
+    /// Where the decoder of H.265 Main 10 leaves its pictures, if there is
+    /// one.
+    main_10: Option<PictureMemory>,
+    factory: DecoderFactory,
+}
+
+impl Decoders {
+    /// The codecs to offer for a sink that `draws` pictures from a kind of
+    /// memory: H.265 10-bit too where the sink draws the Main 10 decoder's
+    /// pictures.
+    fn codecs(&self, draws: impl Fn(PictureMemory) -> bool) -> CodecSet {
+        match self.main_10 {
+            Some(memory) if draws(memory) => self.codecs | CodecSet::H265_10BIT,
+            _ => self.codecs,
+        }
+    }
+}
+
 #[cfg(any(feature = "ffmpeg", feature = "v4l2"))]
 #[expect(
     clippy::unnecessary_wraps,
     reason = "a build without a decoder fails here instead"
 )]
-fn decoders() -> anyhow::Result<(CodecSet, DecoderFactory)> {
-    let factory: DecoderFactory = Arc::new(open_decoder);
-    Ok((CodecSet::H264 | CodecSet::H265, factory))
+fn decoders() -> anyhow::Result<Decoders> {
+    let main_10 = main_10_memory();
+    tracing::info!("H.265 Main 10 decoding: {main_10:?}");
+    Ok(Decoders {
+        codecs: CodecSet::H264 | CodecSet::H265,
+        main_10,
+        factory: Arc::new(open_decoder),
+    })
 }
 
 #[cfg(not(any(feature = "ffmpeg", feature = "v4l2")))]
-fn decoders() -> anyhow::Result<(CodecSet, DecoderFactory)> {
+fn decoders() -> anyhow::Result<Decoders> {
     bail!(
         "this kestrel-client was built without a video decoder; build kestrel-client-linux with \
          the ffmpeg or v4l2 feature"
     )
+}
+
+#[cfg(feature = "v4l2")]
+fn v4l2_main_10() -> Result<bool, DecodeError> {
+    V4l2Decoder::decodes_main_10(&V4l2Options::default())
+        .inspect_err(|error| tracing::info!("no V4L2 Main 10 check: {error}"))
+}
+
+#[cfg(all(feature = "v4l2", not(feature = "ffmpeg")))]
+fn main_10_memory() -> Option<PictureMemory> {
+    v4l2_main_10()
+        .is_ok_and(|main_10| main_10)
+        .then_some(PictureMemory::Dmabuf)
+}
+
+#[cfg(all(feature = "ffmpeg", not(feature = "v4l2")))]
+fn main_10_memory() -> Option<PictureMemory> {
+    FfmpegDecoder::decodes_main_10().then_some(PictureMemory::System)
+}
+
+/// The V4L2 decoder's answer where it has one, since [`open_decoder`] opens
+/// it first.
+#[cfg(all(feature = "ffmpeg", feature = "v4l2"))]
+fn main_10_memory() -> Option<PictureMemory> {
+    match v4l2_main_10() {
+        Ok(main_10) => main_10.then_some(PictureMemory::Dmabuf),
+        Err(_) => FfmpegDecoder::decodes_main_10().then_some(PictureMemory::System),
+    }
 }
 
 #[cfg(all(feature = "v4l2", not(feature = "ffmpeg")))]

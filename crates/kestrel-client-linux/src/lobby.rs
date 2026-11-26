@@ -20,17 +20,16 @@ use kestrel_client::lobby::{
 use kestrel_client::xr::panel::{PanelOptions, QuadPose};
 use kestrel_client::xr::{self, Headset, HeadsetOptions, XrPoses, XrSink};
 use kestrel_client::{
-    Client, DecoderFactory, EyeView, FrameOutcome, FrameSink, FrameTiming, PoseSource, SinkError,
-    settings,
+    Client, EyeView, FrameOutcome, FrameSink, FrameTiming, PoseSource, SinkError, settings,
 };
 use kestrel_proto::Hand;
-use kestrel_proto::control::{AudioSet, Capabilities, CodecSet, FecSet, TrackingSet};
+use kestrel_proto::control::{AudioSet, Capabilities, FecSet, TrackingSet};
 use kestrel_proto::input::{Buttons, ControllerInput, Haptics, InputRecord};
 use kestrel_transport::{ClientConfig, ClientKeys, XrClock, keys};
 
 use crate::audio::{Audio, Playing};
 use crate::microphone::Microphone;
-use crate::{Args, play, saved_choices, udp_bind};
+use crate::{Args, Decoders, play, saved_choices, udp_bind};
 
 /// How long a connection tries to reach the PC, from the first attempt or
 /// from losing the link, before the lobby says the PC is not answering.
@@ -90,8 +89,7 @@ impl Session {
 /// What lobby mode needs from the command line and the build.
 pub struct Setup<'a> {
     pub args: &'a Args,
-    pub codecs: CodecSet,
-    pub decoders: DecoderFactory,
+    pub decoders: Decoders,
 }
 
 /// Runs the lobby until the OpenXR runtime ends the session.
@@ -110,7 +108,7 @@ pub fn run(setup: &Setup<'_>) -> anyhow::Result<()> {
             capture: false,
         })
         .context("cannot create the lobby's panel")?;
-    let info = headset_info(&headset, setup.codecs);
+    let info = headset_info(&headset, &setup.decoders);
     let prefs = Prefs::load(&config_dir).unwrap_or_else(|error| {
         tracing::warn!("{error}; the lobby starts with its defaults");
         Prefs::default()
@@ -202,14 +200,14 @@ pub fn run(setup: &Setup<'_>) -> anyhow::Result<()> {
     result
 }
 
-/// What the settings pages need to know about `headset`, which decodes
-/// `codecs`.
-fn headset_info(headset: &Headset, codecs: CodecSet) -> HeadsetInfo {
+/// What the settings pages need to know about `headset`, which decodes with
+/// `decoders`.
+fn headset_info(headset: &Headset, decoders: &Decoders) -> HeadsetInfo {
     HeadsetInfo {
         eye_base: headset.eye_base(),
         refresh_rates_millihertz: headset.refresh_rates_millihertz().to_vec(),
         runtime_name: headset.runtime_name().to_owned(),
-        codecs,
+        codecs: decoders.codecs(|memory| headset.draws_ten_bit(memory)),
         passthrough: headset.sink.has_passthrough(),
         eye_tracking: headset.has_eye_tracking(),
     }
@@ -324,7 +322,7 @@ impl Connector<'_> {
         let mut config = ClientConfig::new(
             pc.address,
             Capabilities {
-                codecs: self.setup.codecs,
+                codecs: headset.codecs,
                 fec: FecSet::REED_SOLOMON_GF16,
                 tracking: self.tracking,
                 audio: Audio::capabilities(audio.as_ref()) | microphone,
@@ -352,7 +350,7 @@ impl Connector<'_> {
             pc.address,
             if pair { " to pair" } else { "" }
         );
-        let mut client = Client::connect(config, self.setup.decoders.clone())
+        let mut client = Client::connect(config, self.setup.decoders.factory.clone())
             .with_context(|| format!("cannot connect to {}", pc.name))?;
         let playing = play(audio, &mut client, self.clock.clone());
         let microphone = offer_microphone
@@ -536,7 +534,7 @@ mod tests {
     use kestrel_client::display::{EyeBase, EyeBaseSource};
     use kestrel_client::lobby::Connection;
     use kestrel_client::lobby::address::Key;
-    use kestrel_proto::control::{BitrateMode, CloseReason, Codec, Settings};
+    use kestrel_proto::control::{BitrateMode, CloseReason, Codec, CodecSet, Settings};
     use kestrel_proto::input::EyeGaze;
     use kestrel_proto::{PoseFlags, ViewSize};
     use kestrel_transport::{CloseCause, Server, ServerConfig, ServerEvent, ServerKeys};
@@ -603,10 +601,10 @@ mod tests {
         let address = server.local_addr();
 
         let args = Args::parse_from(["kestrel-client", "--openxr", "--no-audio"]);
-        let (codecs, decoders) = crate::decoders().unwrap();
+        let decoders = crate::decoders().unwrap();
+        let codecs = decoders.codecs(|_| false);
         let setup = Setup {
             args: &args,
-            codecs,
             decoders,
         };
         let keys = ClientKeys::open(dirs[1].path()).unwrap();
