@@ -140,9 +140,9 @@ In lobby mode on the Frame, the client listed `[OPAQUE, ALPHA_BLEND]` as blend m
 
 ## Not done
 
-- The foveation calibration has not been tried in a headset. The tint, the dot, the lowered panel and eye tracking on the Frame are all unchecked. The renderer test draws the tint on a desktop GPU.
-- Nobody wore the headset, so the panel's size and distance, text legibility, the ray, the pointer and passthrough were not seen in the display, and no click or grip came from a real controller. The scripted rays in the tests go through the same code.
-- Connecting, pairing and streaming from the lobby on the Frame were not tried, since they need a click. The loopback test covers them on the desktop.
+- On a worn Frame, the fovea and the fixed gaze were changed from the calibration during a stream, and the band followed the eyes ([results/frame-worn.md](results/frame-worn.md)). Whether the tint, the dot and the lowered panel look right was not checked. The renderer test draws the tint on a desktop GPU.
+- The panel's size and distance, text legibility, the ray, the pointer and passthrough were not assessed in the one worn run. Clicks from a real controller connected and changed settings there. The grip was not tried. The scripted rays in the tests go through the same code.
+- Connecting and streaming from the lobby worked on the worn Frame. Pairing was not tried there, since the Frame was already paired. The loopback test covers it on the desktop.
 - The haptic tick was not felt; SteamVR ignores vibrations while the session is not focused.
 - PCs paired before but not advertising do not appear in the list; enter them with Add Manually.
 - No screen reader or other accessibility API reaches the panel.
