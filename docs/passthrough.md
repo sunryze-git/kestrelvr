@@ -15,7 +15,7 @@ The Steam Frame on SteamVR 2.19.4 lists `[OPAQUE, ALPHA_BLEND]` for `PRIMARY_STE
 
 ## Alpha band
 
-H.265 has no alpha channel. Each eye's picture carries an alpha band: the picture's alpha at half resolution, stored in the luma of extra rows below the colour, with neutral chroma. Protocol.md section 5.3 gives the layout. It travels in the same stream, frame and FEC blocks as the colour, so it needs no new stream, decoder or synchronization, and recovery, pacing and foveation apply to it unchanged. Each alpha texel is the mean alpha of the picture block it covers, in the picture's coordinates, so the foveation warp maps colour and alpha alike.
+Neither H.265 nor AV1 has an alpha channel. Each eye's picture carries an alpha band: the picture's alpha at half resolution, stored in the luma of extra rows below the colour, with neutral chroma. Protocol.md section 5.3 gives the layout. It travels in the same stream, frame and FEC blocks as the colour, so it needs no new stream, decoder or synchronization, and recovery, pacing and foveation apply to it unchanged. Each alpha texel is the mean alpha of the picture block it covers, in the picture's coordinates, so the foveation warp maps colour and alpha alike.
 
 The band adds a quarter of the picture's rows for the whole session once the headset asks for it, also while apps are opaque. An opaque frame's band is constant at alpha 1 and encodes as skipped blocks after the first frame. The protocol also allows quarter resolution, a sixteenth of the rows, which the session does not use: around text on a transparent background it would darken the room over about two eye pixels.
 
@@ -35,7 +35,7 @@ WiVRn, as forked in frame-shell at `bcd9325` (`server/compositor/compositor.cpp`
 ## Tests
 
 - `kestrel-proto`: the blend set, the alpha format and the band layout.
-- `kestrel-encode`: `writes_the_alpha_band_at_half_resolution`, `writes_the_alpha_band_at_quarter_resolution` and `writes_an_opaque_alpha_band_for_an_opaque_frame` encode a square of alpha 1 and a ramp over alpha 0 and compare the band ffmpeg decodes with each block's mean alpha.
+- `kestrel-encode`: `writes_the_alpha_band_at_half_resolution`, `writes_the_alpha_band_at_quarter_resolution` and `writes_an_opaque_alpha_band_for_an_opaque_frame` encode a square of alpha 1 and a ramp over alpha 0 and compare the band ffmpeg decodes with each block's mean alpha. `writes_the_alpha_band_of_a_foveated_picture` and `writes_the_alpha_band_of_a_foveated_av1_picture` encode a warped checkerboard whose colour luma equals its alpha, in H.265 and AV1, and compare each band texel with the mean of the decoded colour block it covers.
 - On loopback, `layers --alpha-blend` against the session with the headless client and `--passthrough` ([Measurements](#measurements)).
 
 ## Measurements
@@ -51,4 +51,5 @@ On 2026-11-26 on the RX 9070 XT, `kestrel-session` streamed to the headless clie
 
 - Passthrough has not been seen on the Frame. On loopback the headless client saves the band, so `eye.frag`'s alpha and the `ALPHA_BLEND` frames of `XrSink` have not run against a runtime.
 - The headless client does not report the alpha-blend flag. The session sets it from the same value that makes the encoder write the image's alpha into the band, so a band holding the app's alpha implies the flag.
+- On loopback the band has been streamed only in H.265.
 - The encode and decode time the band adds has not been measured on the RX 9070 XT or the Frame.

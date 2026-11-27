@@ -327,7 +327,6 @@ Both `layers` runs streamed at 90 fps per eye with no missing frames. The eye th
 
 - A second encode queue where the hardware has one is used, but on RADV both eyes share one, which costs about 1.5 ms per frame.
 - There is no compute pass of KestrelVR's own. Composited frames are written by Monado's squasher and then warped and converted by the encoder, two passes where section 5 of [architecture.md](architecture.md) plans one.
-- The foveation band is fixed. Eye tracking does not move it yet.
 - UNORM swapchains look darker in place than composited ([Composited](#composited)).
 - Cylinder and equirect2 layers have not been tested.
 - A headset that asks for H.264 gets H.265.
