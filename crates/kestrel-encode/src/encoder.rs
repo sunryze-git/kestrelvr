@@ -637,7 +637,7 @@ impl Encoder {
                 poc,
                 reference.map(|reference| (slot_index(reference.slot), reference.poc)),
             ))),
-            Codec::Av1 => Picture::Av1(Box::new(av1::Picture::new(frame_type))),
+            Codec::Av1 => Picture::Av1(Box::new(av1::Picture::new(frame_type, self.coded))),
         };
         picture.link();
         self.record_encode(&picture, slot, reference)?;

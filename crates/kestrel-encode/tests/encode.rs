@@ -487,6 +487,72 @@ fn foveated_alpha_band(codec: Codec) {
     );
 }
 
+#[test]
+#[ignore = "needs a GPU with Vulkan Video AV1 encode and ffmpeg; run with --run-ignored only"]
+fn encodes_an_av1_picture_larger_than_one_tile() {
+    // A 2704-pixel eye with its alpha band is coded at 2704x3396: 43 by 54 superblocks, more
+    // than one tile holds.
+    const SIZE: u32 = 2704;
+    const FRAMES: usize = 10;
+    let band = AlphaBand {
+        scale: 2,
+        top: (SIZE + 4).next_multiple_of(16),
+        rows: SIZE.div_ceil(2).div_ceil(2).next_multiple_of(2),
+    };
+    for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+        let device = Device::new().expect("a Vulkan device with AV1 encode");
+        let mut encoder = Encoder::new(
+            Arc::clone(&device),
+            0,
+            Config {
+                width: SIZE,
+                height: SIZE,
+                frame_rate: FRAME_RATE,
+                max_frame_rate: FRAME_RATE,
+                bitrate: STREAMING_BITRATE.into(),
+                rate_control: RateControl::default(),
+                quality_level: 0,
+                codec: Codec::Av1,
+                bit_depth,
+                alpha_band: Some(band),
+            },
+        )
+        .expect("the encoder supports this configuration");
+        let mut upload = Upload::new(&device, SIZE, SIZE, vk::Format::R8G8B8A8_UNORM);
+        for (index, pixel) in upload
+            .pixels()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let index = u32::try_from(index).expect("the image has fewer than 2^32 pixels");
+            let shade = u8::try_from((index % SIZE + index / SIZE) / 22).expect("below 256");
+            *pixel = [shade, 255 - shade, shade / 2, 255];
+        }
+        upload.copy();
+        let mut stream = Vec::new();
+        for _ in 0..FRAMES {
+            let input = InputImage {
+                alpha: true,
+                ..upload.input()
+            };
+            // SAFETY: the upload image is live, in SHADER_READ_ONLY_OPTIMAL with its format
+            // and size, owned by the compute family, and written by a copy that has completed.
+            let frame = unsafe { encoder.encode(&input) }.expect("encoding a frame succeeds");
+            stream.extend_from_slice(&frame.data);
+        }
+        let path = std::env::temp_dir().join(format!(
+            "kestrel-encode-av1-tiles-{bit_depth:?}-{}.obu",
+            std::process::id(),
+        ));
+        std::fs::write(&path, &stream).expect("the stream can be written to a temporary file");
+        let height = (band.top + band.rows) as usize;
+        last_luma(&path, Codec::Av1, SIZE as usize, height, FRAMES);
+        std::fs::remove_file(&path).expect("the temporary stream can be removed");
+    }
+}
+
 /// The mean and largest difference between the alpha band in `luma` and `expected` alpha
 /// texels, for a picture `size` pixels square in rows `width` wide.
 fn band_error(
