@@ -4,6 +4,10 @@ User-visible changes to KestrelVR. The format follows [Keep a Changelog](https:/
 
 ## [Unreleased]
 
+### Fixed
+
+- The session's `foveation encodes each eye as` log line names the size the encoder gets.
+
 ## [26.11] - 2026-11-27
 
 ### Added

@@ -714,6 +714,7 @@ impl StreamState {
             Encoding {
                 options,
                 foveation,
+                picture,
                 codec,
                 alpha,
             },
@@ -1116,11 +1117,13 @@ fn next_headset(state: &Weak<StreamState>) -> Result<Option<(Incoming, Codec)>> 
 }
 
 /// How the encoders run: the stream's options, the foveation share, the
-/// codec and the alpha band a headset that asks for one gets.
+/// encoded picture's size, the codec and the alpha band a headset that asks
+/// for one gets.
 #[derive(Debug, Clone, Copy)]
 struct Encoding {
     options: StreamOptions,
     foveation: Thousandths,
+    picture: (u32, u32),
     codec: Codec,
     alpha: Option<AlphaFormat>,
 }
@@ -1174,6 +1177,7 @@ fn start_streaming(
     let Encoding {
         options,
         foveation,
+        picture,
         codec,
         alpha,
     } = encoding;
@@ -1191,9 +1195,7 @@ fn start_streaming(
         f64::from(config.refresh_millihertz) / 1000.0
     );
     if foveation < Thousandths::ONE {
-        let (width, height) =
-            foveation::picture_size((config.eye_width, config.eye_height), foveation);
-        info!("foveation encodes each eye as {width}x{height}");
+        info!("foveation encodes each eye as {}x{}", picture.0, picture.1);
     }
     if let Some(alpha) = alpha {
         info!(
