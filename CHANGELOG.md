@@ -11,7 +11,7 @@ User-visible changes to KestrelVR. The format follows [Keep a Changelog](https:/
 - `kestrel-session`, an OpenXR runtime built on Monado that streams OpenXR apps, and OpenVR apps through xrizer, including Steam games inside pressure-vessel without launch options. It streams every layer apps submit, so overlays such as WayVR stream alone or over a game.
 - H.265 and AV1 encoding with Vulkan Video on AMD GPUs with RADV, at 8 or 10 bits, with fixed or eye-tracked foveation.
 - Wire protocol 1.8: pairing with a code, authentication and encryption, error correction, paced sending, adaptive bitrate and recovery from lost frames without a keyframe.
-- The PC's audio on the headset, and the headset's microphone as a PipeWire source.
+- The PC's audio on the headset, and the headset's microphone as a PipeWire source. Both PipeWire devices stay while headsets disconnect and reconnect.
 - A Nix flake package for the PC side, and an archive of the Steam Frame client.
 - The Steam Frame client: hardware decoding of H.265 and AV1, a lobby to find, pair with and connect to PCs and change stream settings, a menu during a stream, controllers with haptics, eye tracking for foveation, and passthrough for apps that blend their frames with the room.
 
