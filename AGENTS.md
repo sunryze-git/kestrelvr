@@ -15,6 +15,7 @@ Run everything inside the dev shell, `nix develop --command <cmd>`:
 | Test | `cargo nextest run --workspace` |
 | Dependency policy | `cargo deny check` |
 | Steam Frame build | `cargo xtask frame-build` |
+| Release | `cargo xtask release 26.11`, then `git push origin HEAD v26.11` ([CONTRIBUTING.md](CONTRIBUTING.md#releases)) |
 | Session server (C++ and Monado) | `cmake -S server/monado -B build/session -G Ninja` then `cmake --build build/session`; format C++ with `clang-format` |
 
 CI runs format, lint, test and dependency checks. It also checks C++ formatting and builds the session server.
