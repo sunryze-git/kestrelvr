@@ -30,6 +30,8 @@ jobs:
         run: nix develop --command cargo nextest run -p kestrel-decode --features ffmpeg --run-ignored all
       - name: Dependencies
         run: nix develop --command cargo deny check
+      - name: Changelog
+        run: nix develop --command cargo xtask release-notes Unreleased > /dev/null
 
   monado:
     runs-on: ubuntu-latest
