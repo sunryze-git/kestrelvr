@@ -2,7 +2,7 @@
 
 This is the wire format between `kestrel-session` on the PC (server) and the headset client (client). The design behind it is in [architecture.md](architecture.md) section 6, and the threat model in [security.md](security.md).
 
-This document is version 1.7, which `kestrel-proto` and `kestrel-transport` implement. The TCP-only wired mode is not part of it.
+This document is version 1.8, which `kestrel-proto` and `kestrel-transport` implement. The TCP-only wired mode is not part of it.
 
 ## 1. Conventions
 
@@ -173,7 +173,7 @@ Field 11 is from version 1.6. The client leaves it out to let the server choose.
 
 Field 13 is from version 1.8. Bit 0 means the headset shows the room behind frames that an app alpha-blends (`XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND`). Other bits are reserved. A client leaves the field out when the set is empty. A server of version 1.8 or later that streams alpha to such a headset sets `Settings` field 14.
 
-Field 12 has no protocol version of its own. The client leaves it out to let the server choose, and sets it to ask for a codec of the shared codec set, such as H.265 8-bit or 10-bit. A server whose own codec set holds a 10-bit codec streams the asked codec when both sides support it. Older servers skip the field as an unknown tag and have no 10-bit codec, so a client learns from `Welcome`'s codec set whether the server reads it, and from `Settings` field 1 which codec it streams.
+Field 12 has no protocol version of its own. The client leaves it out to let the server choose, and sets it to ask for a codec of the shared codec set, such as H.265 or AV1, 8-bit or 10-bit. A server whose own codec set holds a 10-bit codec streams the asked codec when both sides support it. `kestrel-session` streams an asked H.265 or AV1 codec and chooses for itself when asked for H.264. Older servers skip the field as an unknown tag and have no 10-bit codec, so a client learns from `Welcome`'s codec set whether the server reads it, and from `Settings` field 1 which codec it streams.
 
 Fields 2 to 4 and 6 of `Welcome` hold the bitwise AND of both sides' sets; an absent audio field is an empty set. Unknown bits are kept, so a newer peer's bits pass through an older one unchanged.
 

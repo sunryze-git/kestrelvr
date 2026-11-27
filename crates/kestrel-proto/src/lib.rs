@@ -1,4 +1,4 @@
-//! KestrelVR wire protocol 1.7, as specified in `docs/protocol.md`: types
+//! KestrelVR wire protocol 1.8, as specified in `docs/protocol.md`: types
 //! and their encoding, without I/O. Encryption is up to the caller:
 //! [`control::Sealed`] carries an encrypted inner message, and datagram
 //! bodies are encrypted after their header.
