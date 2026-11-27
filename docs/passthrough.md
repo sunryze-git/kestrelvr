@@ -47,9 +47,10 @@ On 2026-11-26 on the RX 9070 XT, `kestrel-session` streamed to the headless clie
 - `layers` without `--alpha-blend`: the band held 254 to 255 everywhere.
 - `layers --alpha-blend` with a client without `--passthrough`: the session logged no alpha band, and the app stopped with `the runtime offers the blend modes [OPAQUE], without ALPHA_BLEND`.
 
+On a worn Steam Frame the same day, WayVR's panels showed over the room in H.265 and AV1 streams at 2704x2704 per eye, foveated and not ([results/frame-worn-2.md](results/frame-worn-2.md)).
+
 ## Not done
 
-- Passthrough has not been seen on the Frame. On loopback the headless client saves the band, so `eye.frag`'s alpha and the `ALPHA_BLEND` frames of `XrSink` have not run against a runtime.
+- On the Frame the lobby shows the room only while SteamVR's Room View is on ([results/frame-worn-2.md](results/frame-worn-2.md#passthrough-in-the-lobby)).
 - The headless client does not report the alpha-blend flag. The session sets it from the same value that makes the encoder write the image's alpha into the band, so a band holding the app's alpha implies the flag.
-- On loopback the band has been streamed only in H.265.
 - The encode and decode time the band adds has not been measured on the RX 9070 XT or the Frame.

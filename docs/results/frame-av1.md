@@ -58,5 +58,5 @@ Both eyes ran at 119.2 to 120.1 fps. Loss was 0.03% in one window and 0 in the o
 
 ## Not tested
 
-- How AV1 pictures look in the headset: the stream above was not worn. They are P010 dmabufs like H.265 Main 10 pictures, which the renderer tests draw on the Frame.
+- How AV1 pictures look in the headset: the stream above was not worn. A later worn run checked it ([frame-worn-2.md](frame-worn-2.md#av1)).
 - 8-bit AV1 through `kestrel-decode`, a resolution change in an AV1 stream, and packet loss in a live AV1 stream.

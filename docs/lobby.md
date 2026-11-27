@@ -124,7 +124,7 @@ The panel at 1600 by 1000 pixels was not measured on the Frame. On the desktop, 
 
 `kestrel-client` for the Frame, stripped with `llvm-strip`: 6,756,616 bytes before the lobby and 9,769,800 with it (+3,013,184).
 
-In lobby mode on the Frame, the client listed `[OPAQUE, ALPHA_BLEND]` as blend modes, ran 25 s with Passthrough on, so with `ALPHA_BLEND` in each `xrEndFrame`, and logged no error. It found a PC advertising on the LAN 0.15 s after the OpenXR session was synchronized.
+In lobby mode on the Frame, the client listed `[OPAQUE, ALPHA_BLEND]` as blend modes, ran 25 s with Passthrough on, so with `ALPHA_BLEND` in each `xrEndFrame`, and logged no error. It found a PC advertising on the LAN 0.15 s after the OpenXR session was synchronized. On a worn Frame the room showed behind the lobby only while SteamVR's Room View was on, and the background was black with it off ([results/frame-worn-2.md](results/frame-worn-2.md#passthrough-in-the-lobby)).
 
 ## Differences from the design renders
 

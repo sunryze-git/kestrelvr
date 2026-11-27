@@ -486,7 +486,7 @@ Not done: opt-in latency reports, and Flatpak and AUR packages. Nothing has run 
 Status: eye-tracked foveation is implemented. On a worn Frame the band followed the gaze, and at a share of 0.8 the wearer did not notice foveation ([results/frame-worn.md](results/frame-worn.md)). The client reads the gaze through the cross-vendor `XR_EXT_eye_gaze_interaction` and sends it with the head pose (protocol 1.7). The session filters it, predicts it to each frame's display time and centers each eye's band where it meets that eye's image, falling back to a fixed center the headset chooses when no tracked gaze comes ([session.md](session.md#foveation)). The headset lobby sets the band's size and the fixed center, and tints the band in the stream while it does ([lobby.md](lobby.md#foveation-calibration)). On loopback, a scripted gaze circling 14 degrees moved the left eye's band center between 0.40 and 0.60 of the image.
 
 - Eye-tracked foveation on the Frame.
-- Passthrough during a stream: apps that alpha-blend their frames show the room, with each frame's alpha in a band below its picture (protocol 1.8, [passthrough.md](passthrough.md)). Tested on loopback; not yet seen on the Frame.
+- Passthrough during a stream: apps that alpha-blend their frames show the room, with each frame's alpha in a band below its picture (protocol 1.8, [passthrough.md](passthrough.md)). On a worn Frame, WayVR's panels showed over the room, alone and over a game ([results/frame-worn-2.md](results/frame-worn-2.md)).
 - Hand tracking on Quest.
 - NVIDIA (Vulkan Video and NVENC) once hardware or a regular tester is available.
 - More headsets as testers appear: Quest 2, Quest 3/3S, Pico 4, Galaxy XR. This brings the Android client with its `mediacodec` decoder and APK packaging.
@@ -497,7 +497,7 @@ Status: eye-tracked foveation is implemented. On a worn Frame the band followed 
 - Wired mode: `adb reverse` TCP for Quest, then native USB without developer mode; the Frame's options are unresearched.
 - Depth and space warp / frame synthesis.
 - QP-map foveation on RADV.
-- AV1 streams to the Frame: the client decodes AV1 8-bit and 10-bit ([results/frame-av1.md](results/frame-av1.md)), and the session encodes it where the GPU does ([encode.md](encode.md#av1)). An AV1 10-bit stream from the session decoded on a Frame that was not worn, so how it looks is unchecked ([results](results/frame-av1.md#stream-from-kestrel-session)). 10-bit H.265 is implemented on both sides and turns on by itself where the Frame's decoder and GPU report support. On a worn Frame, 10-bit video looked good ([results/frame-worn.md](results/frame-worn.md)).
+- AV1 streams to the Frame: the client decodes AV1 8-bit and 10-bit ([results/frame-av1.md](results/frame-av1.md)), and the session encodes it where the GPU does ([encode.md](encode.md#av1)). On a worn Frame, AV1 10-bit at 2704x2704 per eye with the alpha band streamed for 76 minutes and looked much like H.265 ([results/frame-worn-2.md](results/frame-worn-2.md#av1)). 10-bit H.265 is implemented on both sides and turns on by itself where the Frame's decoder and GPU report support. On a worn Frame, 10-bit video looked good ([results/frame-worn.md](results/frame-worn.md)).
 
 ## 15. Testing
 
