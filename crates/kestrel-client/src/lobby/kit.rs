@@ -348,6 +348,19 @@ impl<'a> Kit<'a> {
                 self.icon_path(rect, &[[12.0, 9.5], [17.0, 14.5]], 1.9, color);
                 self.icon_path(rect, &[[17.0, 9.5], [12.0, 14.5]], 1.9, color);
             }
+            Icon::Play => {
+                self.painter.circle_stroke(
+                    rect.center(),
+                    9.5 * scale,
+                    Stroke::new(1.8 * scale, color),
+                );
+                self.icon_path(
+                    rect,
+                    &[[10.0, 8.5], [16.0, 12.0], [10.0, 15.5], [10.0, 8.5]],
+                    1.8,
+                    color,
+                );
+            }
         }
     }
 
@@ -661,6 +674,7 @@ pub enum Icon {
     Plus,
     Alert,
     Backspace,
+    Play,
 }
 
 /// A text format for paragraphs.

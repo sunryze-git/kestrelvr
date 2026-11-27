@@ -1,6 +1,6 @@
 # Headset lobby
 
-The lobby is what the headset shows before and around a stream: the PCs on the network, pairing, connecting, the stream settings and, during a stream, a menu. `kestrel-client --openxr` without a server starts in it ([client.md](client.md#lobby)). The screens follow design direction A2, whose renders are in [images/lobby](images/lobby).
+The lobby is what the headset shows before and around a stream: the PCs on the network, pairing, connecting, the stream settings and, during a stream, a menu and the apps the PC can start. `kestrel-client --openxr` without a server starts in it ([client.md](client.md#lobby)). The screens follow design direction A2, whose renders are in [images/lobby](images/lobby).
 
 ## Screens
 
@@ -24,7 +24,8 @@ The lobby is what the headset shows before and around a stream: the PCs on the n
 | Advanced, eye resolution | test renders `4f-advanced-eye-size-limit`, `4g-advanced-recommended-size`, `4h-advanced-below-native` | The eye resolution row shows the pixels per eye in a stepper that moves in 5% steps from 50% to 200% of the base. Once another size is chosen, Native appears to its left and returns to 100%. The base is the panel's native size, or the runtime's recommended size where the client cannot read the panel ([client.md](client.md#eye-size)); the button then says Recommended. The line under the name gives the share and the base, such as "115% of the panel's native size". Each side is rounded to a multiple of 8 pixels. If the PC last streamed a smaller size than the headset asked for, because its encoder takes no more at that refresh rate, and the size chosen now is also larger, the line says "*PC* encodes at most *width* × *height*" instead. |
 | Foveation region | [8](images/lobby/8-foveation-region.png), [8b](images/lobby/8b-foveation-region-before-stream.png) | [Foveation calibration](#foveation-calibration): "Look at the dot, then change the size until the shaded area covers what you see sharply.", a line on eye tracking and what the page can show, then Size, Up and down, Left and right, and Reset. |
 | Add Manually | [6](images/lobby/6-add-manually.png), [6b](images/lobby/6b-add-manually-invalid.png) | IP address and port fields, a number pad with a dot, backspace, Clear and Next Field, and Connect. The fields start with the address entered last. A part over 255, a fifth part or a port outside 1 to 65535 turns the field red, names the rule and disables Connect. An empty port is 9770. |
-| In-stream menu | [5-in-stream](images/lobby/5-in-stream.png) | "Streaming from *PC*", the median time over the last second from a frame's first packet reaching the headset to its display, the display's refresh rate as the render loop measures it, and the bitrate, then Disconnect, Settings and Resume. During a stream, Settings has a back button to the menu instead of the PCs and Settings switcher. |
+| In-stream menu | [5-in-stream](images/lobby/5-in-stream.png) | "Streaming from *PC*", the median time over the last second from a frame's first packet reaching the headset to its display, the display's refresh rate as the render loop measures it, and the bitrate, then Disconnect, Apps where the PC offers apps (test render `5b-in-stream-apps`), Settings and Resume. During a stream, Settings has a back button to the menu instead of the PCs and Settings switcher. |
+| Apps | test renders `9-apps`, `9b-apps-starting`, `9c-apps-failed`, `9d-apps-empty` | [Apps](#apps): "Apps on *PC*" with a Menu back button, a line on what runs, and a row per app with its name, "Steam game" or "App", and Start. While an app starts, its row says "Starting…". A failed start shows the PC's reason in red above the list. Without apps, one row says "No apps found" and how to add one. |
 
 Settings marked "Next stream" apply when the next stream starts: codec, 10-bit color, eye resolution, microphone and audio buffer. The other stream settings, apart from the refresh rate, are asked for at once during a stream ([protocol.md](protocol.md) section 4.9), and the page then shows the PC's answer. A row the PC cannot take stays, dimmed, with the reason: "Needs a newer KestrelVR on *PC*" for a PC of protocol 1.3, "*PC* supports only H.265" under the codec, "Adaptive mode only" for the minimum bitrate in fixed mode. The PC the settings pages describe is the one streaming, or else the one streamed from last. Before the first stream, no row is dimmed for a PC. A bitrate nobody chose shows the PC's default for the display's refresh rate: 60 Mbit/s at 90 Hz and 80 at 120 Hz. Raising the minimum error correction above the maximum raises the maximum with it, and the other way round.
 
@@ -37,6 +38,10 @@ A PC on two of the headset's networks, such as the router's and the Steam Frame'
 With Fastest selected, Connect takes the link with the lowest response time. A link the user chooses is saved for that PC by its network interface, because addresses change. While that link is not there, Connect takes the fastest. A running stream stays on the link it started on.
 
 A PC entered by address is matched to a paired PC as [security.md](security.md#keys-on-disk) describes, so a new address shows no code.
+
+## Apps
+
+A PC of protocol 1.12 or later sends the apps it can start ([protocol.md](protocol.md) section 4.13, [server.md](server.md#apps)). While no app runs on the PC, the Apps page takes the place of the empty stream, so the headset shows what to start instead of black. Start asks the PC for the app. Once an app connects, the page goes and the app shows. The page's Menu button opens the in-stream menu, whose Resume returns to the page while nothing runs. The menu's Apps button opens the page at any time, to start another app, such as WayVR over a game. Opened from the menu, it closes when a new app connects. While the page shows, the PC sees the controllers at rest, as with the menu.
 
 ## Foveation calibration
 
@@ -91,7 +96,7 @@ Unknown keys are ignored and missing ones take the default.
 |---|---|
 | State: the connection, the list, the choices and the commands for the application | `crates/kestrel-client/src/lobby/model.rs` |
 | A PC's links and which one Connect takes, their response times | `lobby/pc.rs`, `lobby/meter.rs` |
-| Screens, laid out at the design's pixel positions | `lobby/screens/`, with colours and controls in `lobby/kit.rs` |
+| Screens, laid out at the design's pixel positions | `lobby/screens/`, with colours and controls in `lobby/kit.rs`. The Apps page is `screens/apps.rs` |
 | Rays to panel points, the pointer's owner, scrolling, moving the panel, the ray's quad | `lobby/input.rs` |
 | egui frames: when to draw, the pointer dot, the hover tick | `lobby/ui.rs` |
 | Address entry, `lobby.json`, fonts | `lobby/address.rs`, `lobby/prefs.rs`, `lobby/fonts.rs` |
@@ -112,7 +117,7 @@ The painter is the spike's ([spikes/headset-lobby.md](spikes/headset-lobby.md)).
 nix develop --command cargo nextest run -p kestrel-client --features lobby,openxr lobby
 ```
 
-- The state machine runs against a stand-in transport that carries out the lobby's commands and reports scripted connection states: pairing to streaming to Disconnect, a PC that does not answer, one that refuses the headset, a lost link that resumes, settings changed during a stream, and an older PC.
+- The state machine runs against a stand-in transport that carries out the lobby's commands and reports scripted connection states: pairing to streaming to Disconnect, a PC that does not answer, one that refuses the headset, a lost link that resumes, settings changed during a stream, an older PC, and the Apps page showing while no app runs, starting an app, and closing when one connects.
 - `every_screen_renders_to_a_png` runs each screen of the design through the egui frames with a scripted controller ray, draws the output with a CPU rasterizer that blends as the painter does, and checks the panel's fill and its clear corners. With `KESTREL_LOBBY_SHOTS=DIR` it keeps the PNGs.
 - The ray tests cover hits, misses, turned panels, the panel facing the head, trigger hysteresis, the owner hand, scrolling and the ray's quad. Address, `lobby.json` and driver tests cover the rest.
 - The driver's connector carries the lobby's commands to a transport server on loopback: an address typed on the pad pairs with the code the lobby shows, the session starts, and Disconnect ends it on the PC.

@@ -338,6 +338,7 @@ fn follow_ten_bit_failure<A: StreamAudio>(session: Option<&Session<A>>, lobby: &
 /// Shows `session`'s state and numbers in the lobby.
 fn follow_session<A: StreamAudio>(session: &mut Session<A>, lobby: &mut Lobby, now: Instant) {
     lobby.client_state(session.client.state(), now);
+    lobby.apps_changed(session.client.apps());
     lobby.stream_stats(session.stats(now));
 }
 
@@ -486,6 +487,13 @@ impl<A: StreamAudio> Connector<A> {
                     && let Err(error) = session.client.request_settings(settings)
                 {
                     tracing::warn!("settings not asked for: {error}");
+                }
+            }
+            Command::StartApp(id) => {
+                if let Some(session) = session
+                    && let Err(error) = session.client.start_app(&id)
+                {
+                    tracing::warn!("{id} not started: {error}");
                 }
             }
             Command::SetRefreshRate(millihertz) => sink.set_refresh_rate(millihertz),

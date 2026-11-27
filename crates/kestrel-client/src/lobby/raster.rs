@@ -334,7 +334,9 @@ mod tests {
             // (200, 450) on the menu and (20, 700) elsewhere, and the
             // rounded corners are clear. The menu's shadow shows through
             // its fill.
-            let (x, y, fill) = if scene.name == "5-in-stream" {
+            let (x, y, fill) = if scene.name.starts_with("5-in-stream")
+                || scene.name.starts_with("5b-in-stream")
+            {
                 (250, 562, [36, 39, 43, 246])
             } else {
                 (25, 875, [36, 39, 43, 242])
@@ -343,6 +345,6 @@ mod tests {
             assert_eq!(canvas.srgba(2, 2)[3], 0, "{}", scene.name);
             names.push(scene.name);
         }
-        assert_eq!(names.len(), 26);
+        assert_eq!(names.len(), 31);
     }
 }

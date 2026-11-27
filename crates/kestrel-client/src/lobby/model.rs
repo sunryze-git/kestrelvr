@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use kestrel_proto::control::{
-    CloseReason, Codec, CodecSet, ProtocolVersion, Settings, Thousandths, TrackingSet,
+    Apps, CloseReason, Codec, CodecSet, ProtocolVersion, Settings, Thousandths, TrackingSet,
 };
 use kestrel_proto::feedback;
 use kestrel_proto::{PROTOCOL_MAJOR, PROTOCOL_MINOR, ViewSize};
@@ -56,6 +56,8 @@ pub enum Command {
     SaveChoices(Settings),
     /// Save the lobby's own choices.
     SavePrefs(Prefs),
+    /// Ask the PC to start the app with this id.
+    StartApp(String),
 }
 
 /// What the headset offers, for the settings pages.
@@ -157,6 +159,8 @@ pub enum Page {
     /// The foveation band's size and fixed center, shown in the stream.
     Calibration,
     Menu,
+    /// The apps the PC can start, shown in the stream.
+    Apps,
 }
 
 /// What the panel shows.
@@ -171,6 +175,9 @@ pub enum Screen {
     Advanced,
     Calibration,
     Menu,
+    /// The apps the PC can start: from the menu, or by itself while no
+    /// app runs.
+    Apps,
     /// The stream plays without the panel.
     Hidden,
 }
@@ -317,6 +324,8 @@ pub struct Lobby {
     keys: ClientKeys,
     last_session: Option<LastSession>,
     stats: StreamStats,
+    /// What the streaming PC last said about its apps.
+    apps: Option<Apps>,
     commands: Vec<Command>,
     changed: bool,
 }
@@ -359,6 +368,7 @@ impl Lobby {
             keys,
             last_session: None,
             stats: StreamStats::default(),
+            apps: None,
             commands,
             changed: true,
         }
@@ -371,7 +381,13 @@ impl Lobby {
             Connection::Connecting { .. } | Connection::Reconnecting { .. } => Screen::Connecting,
             Connection::Pairing { .. } => Screen::Pairing,
             Connection::Failed { .. } => Screen::Failed,
-            Connection::Streaming { .. } if !self.menu_open => Screen::Hidden,
+            Connection::Streaming { .. } if !self.menu_open => {
+                if self.apps.as_ref().is_some_and(|apps| apps.running == 0) {
+                    Screen::Apps
+                } else {
+                    Screen::Hidden
+                }
+            }
             Connection::Idle | Connection::Streaming { .. } => match self.page {
                 Page::Pcs => Screen::Pcs,
                 Page::AddManually => Screen::AddManually,
@@ -379,6 +395,7 @@ impl Lobby {
                 Page::Advanced => Screen::Advanced,
                 Page::Calibration => Screen::Calibration,
                 Page::Menu => Screen::Menu,
+                Page::Apps => Screen::Apps,
             },
         }
     }
@@ -641,9 +658,43 @@ impl Lobby {
             (connection, _) => (connection, false),
         };
         self.connection = next;
+        if !matches!(
+            self.connection,
+            Connection::Streaming { .. } | Connection::Reconnecting { .. }
+        ) {
+            self.apps = None;
+        }
         if changed {
             self.changed = true;
         }
+    }
+
+    /// Follows what the streaming PC says about its apps. Once another app
+    /// connects, the menu closes if it showed the apps, so the app shows.
+    pub fn apps_changed(&mut self, apps: Option<&Apps>) {
+        if self.apps.as_ref() == apps {
+            return;
+        }
+        let running = |apps: Option<&Apps>| apps.map_or(0, |apps| apps.running);
+        if running(apps) > running(self.apps.as_ref()) && self.menu_open && self.page == Page::Apps
+        {
+            self.menu_open = false;
+        }
+        self.apps = apps.cloned();
+        self.changed = true;
+    }
+
+    /// What the streaming PC last said about its apps, from a PC of
+    /// protocol 1.12 or later.
+    #[must_use]
+    pub fn apps(&self) -> Option<&Apps> {
+        self.apps.as_ref()
+    }
+
+    /// Start on the apps page.
+    pub fn start_app(&mut self, id: &str) {
+        self.commands.push(Command::StartApp(id.to_owned()));
+        self.changed = true;
     }
 
     fn stream_started(&mut self, pc: &Pc, info: &SessionInfo) {
@@ -672,6 +723,7 @@ impl Lobby {
         };
         self.page = Page::Pcs;
         self.menu_open = false;
+        self.apps = None;
         self.connection = Connection::Failed {
             failure: Failure::Other {
                 title: format!("Cannot stream from {}", pc.name),
@@ -770,6 +822,10 @@ impl Lobby {
             (Screen::Advanced, _) => self.page = Page::Settings,
             (Screen::Calibration, _) => self.page = Page::Advanced,
             (Screen::Settings, true) => self.page = Page::Menu,
+            (Screen::Apps, _) => {
+                self.menu_open = true;
+                self.page = Page::Menu;
+            }
             (Screen::AddManually, _) => self.page = Page::Pcs,
             (Screen::Pairing | Screen::Connecting | Screen::Failed, _) => self.cancel(),
             _ => {}
@@ -807,6 +863,7 @@ impl Lobby {
             self.commands.push(Command::Disconnect);
         }
         self.connection = Connection::Idle;
+        self.apps = None;
         self.page = Page::Pcs;
         self.menu_open = false;
         self.changed = true;
@@ -1577,6 +1634,8 @@ mod tests {
         saved: Vec<Settings>,
         /// Refresh rates the display was switched to.
         switched: Vec<u32>,
+        /// Apps the lobby asked the PC to start.
+        started: Vec<String>,
     }
 
     impl FakeTransport {
@@ -1588,6 +1647,7 @@ mod tests {
                 requests: Vec::new(),
                 saved: Vec::new(),
                 switched: Vec::new(),
+                started: Vec::new(),
             }
         }
 
@@ -1604,6 +1664,7 @@ mod tests {
                     Command::SetRefreshRate(rate) => self.switched.push(rate),
                     Command::SaveChoices(choices) => self.saved.push(choices),
                     Command::SavePrefs(_) => {}
+                    Command::StartApp(id) => self.started.push(id),
                 }
             }
             if let Some(state) = self.script.pop_front() {
@@ -1971,6 +2032,60 @@ mod tests {
         transport.step(&mut lobby, now);
         assert_eq!(lobby.screen(), Screen::Pcs);
         assert_eq!(lobby.connection(), &Connection::Idle);
+    }
+
+    fn apps(running: u16) -> Apps {
+        Apps {
+            running,
+            apps: vec![kestrel_proto::control::App {
+                id: "wayvr".into(),
+                name: "WayVR".into(),
+                source: kestrel_proto::control::AppSource::Other,
+                starting: false,
+            }],
+            error: None,
+        }
+    }
+
+    #[test]
+    fn the_apps_show_while_no_app_runs_and_the_menu_opens_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut lobby, mut transport) = lobby(dir.path());
+        let now = Instant::now();
+        transport.script = [State::Streaming(session(12))].into();
+        lobby.connect(0);
+        transport.step(&mut lobby, now);
+        assert_eq!(lobby.screen(), Screen::Hidden, "an older PC sends no apps");
+
+        lobby.apps_changed(Some(&apps(0)));
+        assert_eq!(lobby.screen(), Screen::Apps);
+        lobby.start_app("wayvr");
+        transport.step(&mut lobby, now);
+        assert_eq!(transport.started, ["wayvr"]);
+        lobby.apps_changed(Some(&apps(1)));
+        assert_eq!(lobby.screen(), Screen::Hidden, "the app shows once it runs");
+
+        lobby.menu_button();
+        lobby.show_page(Page::Apps);
+        assert_eq!(lobby.screen(), Screen::Apps);
+        lobby.back();
+        assert_eq!(lobby.screen(), Screen::Menu);
+        lobby.show_page(Page::Apps);
+        lobby.apps_changed(Some(&apps(2)));
+        assert_eq!(lobby.screen(), Screen::Hidden, "a new app closes the menu");
+
+        lobby.apps_changed(Some(&apps(0)));
+        assert_eq!(lobby.screen(), Screen::Apps, "the app quit");
+        lobby.back();
+        assert_eq!(
+            lobby.screen(),
+            Screen::Menu,
+            "the apps' back button opens the menu"
+        );
+        lobby.resume();
+        assert_eq!(lobby.screen(), Screen::Apps);
+        lobby.cancel();
+        assert_eq!(lobby.apps(), None);
     }
 
     #[test]

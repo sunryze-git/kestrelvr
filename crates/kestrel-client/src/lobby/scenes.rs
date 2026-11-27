@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use egui::{Pos2, Rect, pos2};
 use kestrel_proto::ViewSize;
 use kestrel_proto::control::{
-    AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, GazeOffset, ProtocolVersion,
-    Settings, Thousandths, TrackingSet,
+    App, AppSource, Apps, AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, GazeOffset,
+    ProtocolVersion, Settings, Thousandths, TrackingSet,
 };
 use kestrel_proto::discovery::{Advertisement, Fingerprint};
 use kestrel_transport::{ClientKeys, PublicKey, SessionInfo};
@@ -174,6 +174,37 @@ fn after_session(lobby: &mut Lobby, minor: u16, mode: BitrateMode, now: Instant)
     lobby.client_state(&State::Streaming(session(minor, mode)), now);
     lobby.cancel();
     lobby.take_commands();
+}
+
+/// What desk-pc can start, with `running` apps running.
+fn desk_pc_apps(running: u16) -> Apps {
+    let app = |id: &str, name: &str, source| App {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        source,
+        starting: false,
+    };
+    Apps {
+        running,
+        apps: vec![
+            app("steam:620980", "Beat Saber", AppSource::Steam),
+            app("steam:438100", "VRChat", AppSource::Steam),
+            app("wayvr", "WayVR", AppSource::Other),
+            app("added:xr-desktop", "XR Desktop", AppSource::Other),
+        ],
+        error: None,
+    }
+}
+
+/// Streams from desk-pc of protocol 1.12, which sent `apps`.
+fn streaming_apps(config: &Path, now: Instant, apps: &Apps) -> Lobby {
+    let mut lobby = lobby(config);
+    lobby.display_period(11_111_111);
+    lobby.connect(0);
+    lobby.client_state(&State::Streaming(session(12, BitrateMode::Adaptive)), now);
+    lobby.apps_changed(Some(apps));
+    lobby.take_commands();
+    lobby
 }
 
 fn design(x: f32, y: f32) -> Pos2 {
@@ -411,6 +442,18 @@ pub fn all(config: &Path, now: Instant) -> Vec<Scene> {
     });
     scene("5-in-stream", stream, Some(design(545.0, 698.0)), 0.0);
 
+    let mut stream_apps = streaming_apps(config, now, &desk_pc_apps(1));
+    stream_apps.menu_button();
+    stream_apps.stream_stats(StreamStats {
+        latency: Some(Duration::from_millis(38)),
+    });
+    scene(
+        "5b-in-stream-apps",
+        stream_apps,
+        Some(design(928.0, 704.0)),
+        0.0,
+    );
+
     let mut manual = lobby(config);
     manual.show_page(Page::AddManually);
     for key in "192.168.1.42".chars() {
@@ -470,6 +513,45 @@ pub fn all(config: &Path, now: Instant) -> Vec<Scene> {
         "8b-foveation-region-before-stream",
         before_stream,
         Some(design(1062.0, 560.0)),
+        0.0,
+    );
+
+    scene(
+        "9-apps",
+        streaming_apps(config, now, &desk_pc_apps(0)),
+        Some(design(1448.0, 450.0)),
+        0.0,
+    );
+    let mut starting = desk_pc_apps(0);
+    starting.apps[0].starting = true;
+    scene(
+        "9b-apps-starting",
+        streaming_apps(config, now, &starting),
+        None,
+        0.0,
+    );
+    let failed = Apps {
+        error: Some(
+            "VRChat did not connect to KestrelVR within 2 minutes. Check that KestrelVR is the \
+             default OpenXR runtime."
+                .to_owned(),
+        ),
+        ..desk_pc_apps(0)
+    };
+    scene(
+        "9c-apps-failed",
+        streaming_apps(config, now, &failed),
+        None,
+        0.0,
+    );
+    let none = Apps {
+        apps: Vec::new(),
+        ..desk_pc_apps(0)
+    };
+    scene(
+        "9d-apps-empty",
+        streaming_apps(config, now, &none),
+        None,
         0.0,
     );
 

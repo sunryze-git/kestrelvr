@@ -3,6 +3,7 @@
 //!
 //! [docs/lobby.md]: ../../../../docs/lobby.md
 
+mod apps;
 mod connection;
 mod manual;
 mod menu;
@@ -13,6 +14,7 @@ use std::time::Instant;
 
 use egui::{Align2, Color32, Id, Pos2, Rect, pos2, vec2};
 
+use self::apps::apps;
 use self::connection::{connecting, failed, pairing};
 use self::manual::add_manually;
 use self::menu::{card, menu};
@@ -90,6 +92,10 @@ pub fn draw(
         Screen::Calibration => {
             panel(kit);
             foveation_region(kit, lobby);
+        }
+        Screen::Apps => {
+            panel(kit);
+            apps(kit, lobby, state);
         }
     }
     if screen != Screen::Hidden && lobby.runtime_has_controllers() {

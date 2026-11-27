@@ -63,16 +63,29 @@ pub(super) fn menu(kit: &mut Kit<'_>, lobby: &mut Lobby) {
         Id::unique("resume"),
     );
     let settings_width = kit.button_width("Settings", ButtonKind::Normal, 36.0);
+    let settings_rect = Rect::from_min_size(
+        pos2(resume_rect.left() - 16.0 - settings_width, actions_top),
+        vec2(settings_width, 72.0),
+    );
     let open_settings = kit.button(
-        Rect::from_min_size(
-            pos2(resume_rect.left() - 16.0 - settings_width, actions_top),
-            vec2(settings_width, 72.0),
-        ),
+        settings_rect,
         "Settings",
         ButtonKind::Normal,
         true,
         Id::unique("menu settings"),
     );
+    let apps_width = kit.button_width("Apps", ButtonKind::Normal, 36.0);
+    let open_apps = lobby.apps().is_some()
+        && kit.button(
+            Rect::from_min_size(
+                pos2(settings_rect.left() - 16.0 - apps_width, actions_top),
+                vec2(apps_width, 72.0),
+            ),
+            "Apps",
+            ButtonKind::Normal,
+            true,
+            Id::unique("menu apps"),
+        );
     kit.text(
         pos2(rect.center().x, rect.bottom() - 40.0),
         Align2::CENTER_BOTTOM,
@@ -84,6 +97,8 @@ pub(super) fn menu(kit: &mut Kit<'_>, lobby: &mut Lobby) {
         lobby.resume();
     } else if open_settings {
         lobby.show_page(Page::Settings);
+    } else if open_apps {
+        lobby.show_page(Page::Apps);
     }
 }
 
