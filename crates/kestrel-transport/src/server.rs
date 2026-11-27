@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 use kestrel_fec::ReusableEncoder;
 use kestrel_proto::clock::ClockSync;
 use kestrel_proto::control::{
-    AudioSet, AuthMessage, BitrateMode, Capabilities, CloseReason, ControlMessage, FecSet,
+    Apps, AudioSet, AuthMessage, BitrateMode, Capabilities, CloseReason, ControlMessage, FecSet,
     GazeOffset, Hello, PairStart, ProtocolVersion, SessionAccept, SessionRequest, SessionToken,
-    Settings, Thousandths, Welcome,
+    Settings, StartApp, Thousandths, Welcome,
 };
 use kestrel_proto::datagram::{Header, ShardHeader, StreamId, TAG_LEN};
 use kestrel_proto::feedback::{self, FeedbackRecord};
@@ -38,8 +38,8 @@ use crate::seal::{DatagramOpener, DatagramSealer, Direction, Dropped};
 use crate::time::{self, monotonic_ns};
 use crate::udp::{self, RecvBatch, SEND_BATCH_SIZE};
 use crate::{
-    CloseCause, Error, Eye, HANDSHAKE_TIMEOUT, LINK_TIMEOUT, MAX_BLOCK_SHARDS, MAX_SHARD_PAYLOAD,
-    PAIRING_TIMEOUT, UDP_CHECK_TIMEOUT, is_complete, lock, spawn,
+    APPS_MINOR, CloseCause, Error, Eye, HANDSHAKE_TIMEOUT, LINK_TIMEOUT, MAX_BLOCK_SHARDS,
+    MAX_SHARD_PAYLOAD, PAIRING_TIMEOUT, UDP_CHECK_TIMEOUT, is_complete, lock, spawn,
 };
 
 /// Events queued for the application before new ones are dropped.
@@ -496,6 +496,7 @@ impl Incoming {
             last_datagram_ns: AtomicU64::new(0),
             settings: Mutex::new(settings),
             start_bitrate_bps,
+            apps: Mutex::new(None),
             max_bitrate_bps,
             generations: AtomicU64::new(0),
             congestion: Mutex::new(Congestion::new()),
@@ -549,6 +550,9 @@ pub enum ServerEvent {
     /// The user changed a setting on the headset. Answer with
     /// [`ServerSession::send_settings`].
     SettingsRequested(Settings),
+    /// The user chose an app on the headset, by its id in the last
+    /// [`ServerSession::send_apps`].
+    StartAppRequested(String),
     /// No control frame, or no datagram from the client, for 2 s. Frames
     /// are dropped until the client resumes or the grace period ends.
     LinkLost,
@@ -834,6 +838,30 @@ impl ServerSession {
         Ok(next)
     }
 
+    /// Tells a client of protocol 1.12 or later which apps the PC can start
+    /// and whether one runs, and tells it again when it resumes. Does
+    /// nothing for an older client.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the session has ended.
+    pub fn send_apps(&self, apps: Apps) -> Result<(), Error> {
+        let session = &self.core;
+        if session.minor < APPS_MINOR {
+            return Ok(());
+        }
+        let state = session.state();
+        match &*state {
+            LinkState::Closed => return Err(Error::SessionClosed),
+            LinkState::Connected {
+                link, ready: true, ..
+            } => link.send(ControlMessage::Apps(apps.clone())),
+            LinkState::Connected { .. } | LinkState::Lost { .. } => {}
+        }
+        *lock(&session.apps) = Some(apps);
+        Ok(())
+    }
+
     /// The settings in effect, every field set.
     #[must_use]
     pub fn settings(&self) -> Settings {
@@ -988,6 +1016,8 @@ struct SessionCore {
     settings: Mutex<Settings>,
     /// The bitrate the session started with.
     start_bitrate_bps: u64,
+    /// The apps last sent, which a resumed client gets too.
+    apps: Mutex<Option<Apps>>,
     /// The most bitrate a client may ask for.
     max_bitrate_bps: u64,
     /// Numbers control connections, so a late report from a replaced one
@@ -1136,6 +1166,9 @@ impl SessionCore {
         link.send(ControlMessage::Settings(
             lock(&self.settings).for_minor(self.minor),
         ));
+        if let Some(apps) = &*lock(&self.apps) {
+            link.send(ControlMessage::Apps(apps.clone()));
+        }
         *ready = true;
         self.link_changed.notify_all();
         // The first connection starts the session and every later one resumes
@@ -1206,6 +1239,11 @@ impl SessionCore {
                 }
                 LinkEvent::Message(ControlMessage::SettingsRequest(settings)) => {
                     self.send_event(ServerEvent::SettingsRequested(settings));
+                }
+                LinkEvent::Message(ControlMessage::StartApp(StartApp { id }))
+                    if self.minor >= APPS_MINOR =>
+                {
+                    self.send_event(ServerEvent::StartAppRequested(id));
                 }
                 LinkEvent::Message(ControlMessage::Close(close)) => {
                     if close.reason == CloseReason::NORMAL {

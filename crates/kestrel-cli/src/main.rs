@@ -10,7 +10,7 @@ use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use futures_util::StreamExt;
 use kestrel_dbus::{BUS_NAME, Device, OBJECT_PATH, ServerProxy};
 use zbus::Connection;
@@ -92,6 +92,15 @@ enum ServerCommand {
         #[command(subcommand)]
         action: Option<DevicesCommand>,
     },
+    /// List the VR apps the headset can start, or start, add or remove one,
+    /// or choose which start when a headset connects.
+    Apps {
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<AppsCommand>,
+    },
     /// Read or change settings. Changes apply to the next session.
     Config {
         #[command(subcommand)]
@@ -108,6 +117,41 @@ enum ServerCommand {
         #[command(subcommand)]
         action: Option<RuntimeCommand>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum AppsCommand {
+    /// Start an app on this PC.
+    Start {
+        /// The app's id, as kestrel apps lists it.
+        id: String,
+    },
+    /// Add an app that the headset can start.
+    Add {
+        /// The name the headset shows.
+        name: String,
+        /// The command that starts it, run with /bin/sh -c and with
+        /// `XR_RUNTIME_JSON` set to KestrelVR's runtime.
+        command: String,
+    },
+    /// Remove an app that kestrel apps add added.
+    Remove {
+        /// The app's id, as kestrel apps lists it.
+        id: String,
+    },
+    /// Turn an app's autostart on or off. Autostart apps start when a
+    /// headset connects and no app runs.
+    Autostart {
+        /// The app's id, as kestrel apps lists it.
+        id: String,
+        state: Switch,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Switch {
+    On,
+    Off,
 }
 
 #[derive(Debug, Subcommand)]
@@ -280,6 +324,7 @@ async fn run(command: ServerCommand) -> Result<(), Failure> {
             server.revoke_device(&found.public_key).await?;
             println!("Unpaired {}.", output::device_name(&found.name));
         }
+        ServerCommand::Apps { json, action } => apps(&server, json, action).await?,
         ServerCommand::Config { action } => config(&server, action).await?,
         ServerCommand::Disconnect => server.stop_session().await?,
         ServerCommand::Runtime { json, action: None } => {
@@ -305,6 +350,47 @@ async fn run(command: ServerCommand) -> Result<(), Failure> {
         }
     }
     Ok(())
+}
+
+async fn apps(
+    server: &ServerProxy<'_>,
+    json: bool,
+    action: Option<AppsCommand>,
+) -> Result<(), Failure> {
+    match action {
+        None => print!("{}", output::apps(&server.app_list().await?, json)),
+        Some(AppsCommand::Start { id }) => {
+            server.start_app(&id).await?;
+            println!("Starting {}.", app_name(server, &id).await?);
+        }
+        Some(AppsCommand::Add { name, command }) => {
+            let id = server.add_app(&name, &command).await?;
+            println!("Added {} as {id}.", name.trim());
+        }
+        Some(AppsCommand::Remove { id }) => {
+            let name = app_name(server, &id).await?;
+            server.remove_app(&id).await?;
+            println!("Removed {name}.");
+        }
+        Some(AppsCommand::Autostart { id, state }) => {
+            server.set_autostart(&id, state == Switch::On).await?;
+            let name = app_name(server, &id).await?;
+            match state {
+                Switch::On => println!("{name} starts when a headset connects and no app runs."),
+                Switch::Off => println!("{name} no longer starts by itself."),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The name of the app with `id`, or the id if there is none.
+async fn app_name(server: &ServerProxy<'_>, id: &str) -> Result<String, Failure> {
+    let apps = server.app_list().await?;
+    Ok(apps
+        .into_iter()
+        .find(|app| app.id == id)
+        .map_or_else(|| id.to_owned(), |app| app.name))
 }
 
 async fn read_status(server: &ServerProxy<'_>) -> Result<output::Status, Failure> {

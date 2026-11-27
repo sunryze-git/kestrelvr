@@ -51,7 +51,8 @@ impl RuntimeSwitch {
         }
     }
 
-    fn kestrel_manifest(&self) -> Option<&Path> {
+    /// KestrelVR's manifest: the first candidate that exists.
+    pub fn kestrel_manifest(&self) -> Option<&Path> {
         self.candidates
             .iter()
             .map(PathBuf::as_path)

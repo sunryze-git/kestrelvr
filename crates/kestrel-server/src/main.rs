@@ -3,6 +3,7 @@
 //! settings and session status on the session bus (docs/server.md).
 
 mod advertise;
+mod apps;
 mod daemon;
 mod runtime;
 mod service;
@@ -11,7 +12,7 @@ mod supervisor;
 
 use std::io::IsTerminal;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -27,7 +28,8 @@ use zbus::Connection;
 use zbus::fdo::{RequestNameFlags, RequestNameReply};
 
 use crate::advertise::Advertiser;
-use crate::daemon::{Command, Daemon};
+use crate::apps::{Catalog, Choices};
+use crate::daemon::{AppFiles, Command, Daemon};
 use crate::runtime::RuntimeSwitch;
 use crate::service::ServerInterface;
 
@@ -62,6 +64,10 @@ struct Args {
 /// changes made by other programs.
 const RUNTIME_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
+/// How often the daemon looks for apps again, to notice those installed or
+/// removed.
+const APPS_POLL_INTERVAL: Duration = Duration::from_secs(10);
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -75,6 +81,12 @@ async fn main() -> anyhow::Result<()> {
     let keys = ServerKeys::open(&dir)?;
     let settings_path = dir.join("settings.json");
     let settings = settings::load(&settings_path)?;
+    let choices_path = dir.join("apps.json");
+    let app_files = AppFiles {
+        catalog: Arc::new(Mutex::new(Catalog::from_env())),
+        choices: Choices::load(&choices_path)?,
+        choices_path,
+    };
     let (commands, receiver) = mpsc::unbounded_channel();
     let daemon = Arc::new(Daemon::new(
         keys,
@@ -83,6 +95,7 @@ async fn main() -> anyhow::Result<()> {
         commands.clone(),
         Advertiser::new(args.mdns_port),
         RuntimeSwitch::new(&dir, args.runtime_manifest, &session),
+        app_files,
     ));
 
     let connection = zbus::connection::Builder::session()
@@ -100,11 +113,15 @@ async fn main() -> anyhow::Result<()> {
         bail!(already_running());
     }
     daemon.set_connection(connection.clone());
+    // Before the session starts, so a headset that connects at once finds
+    // its autostart apps.
+    daemon.refresh_apps().await;
     tokio::spawn(close_pairing_of_departed_clients(
         connection.clone(),
         Arc::clone(&daemon),
     ));
     tokio::spawn(follow_openxr_runtime(Arc::clone(&daemon)));
+    tokio::spawn(follow_apps(Arc::clone(&daemon)));
     info!("serving {BUS_NAME}; sessions run {}", session.display());
 
     let mut supervisor = tokio::spawn(supervisor::run(Arc::clone(&daemon), session, receiver));
@@ -138,6 +155,14 @@ async fn follow_openxr_runtime(daemon: Arc<Daemon>) {
     loop {
         interval.tick().await;
         daemon.refresh_openxr_runtime().await;
+    }
+}
+
+async fn follow_apps(daemon: Arc<Daemon>) {
+    let mut interval = tokio::time::interval(APPS_POLL_INTERVAL);
+    loop {
+        interval.tick().await;
+        daemon.refresh_apps().await;
     }
 }
 

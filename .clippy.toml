@@ -1,2 +1,2 @@
 allow-unwrap-in-tests = true
-doc-valid-idents = ["AAudio", "CPace", "FlatBuffers", "KestrelVR", "OpenXR", "OpenVR", "PipeWire", "SlimeVR", "SolarXR", "SteamVR", "WiVRn", ".."]
+doc-valid-idents = ["AAudio", "CPace", "FlatBuffers", "KestrelVR", "OpenXR", "OpenVR", "PipeWire", "SlimeVR", "SolarXR", "SteamVR", "WayVR", "WiVRn", ".."]

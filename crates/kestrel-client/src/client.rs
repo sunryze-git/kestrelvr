@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use kestrel_decode::{DecodeError, Decoder};
-use kestrel_proto::control::{Codec, CodecSet, Settings};
+use kestrel_proto::control::{Apps, Codec, CodecSet, Settings};
 use kestrel_proto::feedback::{AudioCapture, AudioPlayback, DisplayTiming};
 use kestrel_proto::input::InputRecord;
 use kestrel_transport::{
@@ -75,6 +75,8 @@ pub struct Client {
     codecs: CodecSet,
     /// Why 10-bit video failed, after which the client offers 8-bit only.
     ten_bit_failure: Option<String>,
+    /// The apps the PC can start, as it last said in this session.
+    apps: Option<Apps>,
     /// Predicted display time of the previous present.
     last_display_time: Option<i64>,
     /// Reusable buffer for frames finished since the last `take_records` /
@@ -213,6 +215,7 @@ impl Client {
             decoder_failure: None,
             codecs,
             ten_bit_failure: None,
+            apps: None,
             last_display_time: None,
             records: Vec::with_capacity(16),
             superseded: [
@@ -254,6 +257,23 @@ impl Client {
     /// Fails if the client has stopped.
     pub fn request_settings(&self, settings: Settings) -> Result<(), Error> {
         Ok(self.transport.request_settings(settings)?)
+    }
+
+    /// The apps the PC can start and whether one runs, from a PC of
+    /// protocol 1.12 or later, as a later [`run_frame`](Self::run_frame)
+    /// received them. `None` until the PC sends them in this session.
+    #[must_use]
+    pub fn apps(&self) -> Option<&Apps> {
+        self.apps.as_ref()
+    }
+
+    /// Asks the PC to start the app with `id` from [`apps`](Self::apps).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the client has stopped.
+    pub fn start_app(&self, id: &str) -> Result<(), Error> {
+        Ok(self.transport.start_app(id)?)
     }
 
     /// The bound UDP address.
@@ -495,6 +515,9 @@ impl Client {
                     {
                         self.start_decoders(info.settings.codec)?;
                     }
+                    if !resumed {
+                        self.apps = None;
+                    }
                     self.state = State::Streaming(info);
                 }
                 ClientEvent::PairingCode(code) => self.state = State::Pairing(code),
@@ -506,6 +529,7 @@ impl Client {
                     self.state = State::Connecting;
                 }
                 ClientEvent::Settings(settings) => self.apply_settings(settings, sink)?,
+                ClientEvent::Apps(apps) => self.apps = Some(apps),
                 ClientEvent::Haptics(haptics) => poses.haptics(&haptics),
                 ClientEvent::LinkLost => {
                     tracing::info!("link lost; reconnecting");

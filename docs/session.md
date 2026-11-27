@@ -101,6 +101,10 @@ With `XRT_COMPOSITOR_LOG=debug` the session logs the mean and largest CPU and GP
 
 Every bridge function catches panics and returns them as errors. The C++ layer catches `rust::Error` and logs it; `submit_frame` errors are logged once. `predicted_head_motion` and `predict_frame` log the error themselves and answer with the stationary head and a frame one 90 Hz period away.
 
+### Apps
+
+kestrel-server's last `app-list` message ([server.md](server.md#link)) and the number of apps connected to Monado go to the headset as `Apps` ([protocol.md](protocol.md) section 4.13). The event thread checks both after each event and at least every 500 ms, and sends `Apps` when one has changed. The transport sends the last one again when the headset resumes. At most 200 apps go to the headset, with names and the error cut to 120 bytes and apps with longer ids left out, so `Apps` stays within a control frame. `StartAppRequested` goes to kestrel-server as `start-app` if the list has the app. Without kestrel-server the session sends no `Apps`.
+
 ## Pacing
 
 `comp_multi`'s thread asks the target for each frame's wake-up and display time, sleeps until the wake-up time and commits the app's layers. The target's `predict_frame` asks the Rust core's pacer (`pacing.rs`), which places frames so that both eyes are decoded just before the headset takes them:

@@ -161,6 +161,53 @@ pub struct OpenXrRuntime {
     pub can_restore: bool,
 }
 
+/// An app the headset can start, as the `AppList` property lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct App {
+    /// What `StartApp`, `RemoveApp` and `SetAutostart` name it by.
+    pub id: String,
+    pub name: String,
+    /// An [`AppSource`] name.
+    pub source: String,
+    /// Whether it starts when a headset connects and no app runs.
+    pub autostart: bool,
+    /// Whether it was started and has not connected to the session yet.
+    pub starting: bool,
+}
+
+/// Where an app comes from, in the order `AppList` has them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AppSource {
+    /// A VR game installed in Steam.
+    Steam,
+    /// A program whose desktop entry says it is a VR app.
+    Installed,
+    /// A command the user added with `AddApp`.
+    Added,
+}
+
+impl AppSource {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Steam => "steam",
+            Self::Installed => "installed",
+            Self::Added => "added",
+        }
+    }
+}
+
+impl FromStr for AppSource {
+    type Err = UnknownState;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        [Self::Steam, Self::Installed, Self::Added]
+            .into_iter()
+            .find(|source| source.as_str() == text)
+            .ok_or_else(|| UnknownState(text.to_owned()))
+    }
+}
+
 /// The session's SlimeVR client, as the `SlimeVR` property shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct SlimeVr {
@@ -442,6 +489,8 @@ pub enum Error {
     /// Unknown setting, or a value it does not take.
     InvalidSetting(String),
     InvalidArgument(String),
+    /// No app has this id, or none that can be removed.
+    NoSuchApp(String),
     /// No earlier OpenXR runtime is saved, or the runtime changed since.
     NothingToRestore(String),
     Failed(String),
@@ -462,6 +511,7 @@ impl Error {
             | Self::NoSuchDevice(message)
             | Self::InvalidSetting(message)
             | Self::InvalidArgument(message)
+            | Self::NoSuchApp(message)
             | Self::NothingToRestore(message)
             | Self::Failed(message) => message.clone(),
         }
@@ -504,6 +554,20 @@ pub trait Server {
     /// running.
     fn stop_session(&self) -> Result<(), Error>;
 
+    /// Starts the app with `id`. Does nothing while it is starting.
+    fn start_app(&self, id: &str) -> Result<(), Error>;
+
+    /// Adds an app that runs `command` with `/bin/sh -c`, and returns its
+    /// id.
+    fn add_app(&self, name: &str, command: &str) -> Result<String, Error>;
+
+    /// Removes an app that `AddApp` added.
+    fn remove_app(&self, id: &str) -> Result<(), Error>;
+
+    /// Sets whether the app with `id` starts when a headset connects and no
+    /// app runs.
+    fn set_autostart(&self, id: &str, on: bool) -> Result<(), Error>;
+
     /// Points the user's active OpenXR runtime at KestrelVR's manifest and
     /// keeps the one it replaces.
     fn make_default_runtime(&self) -> Result<(), Error>;
@@ -535,6 +599,10 @@ pub trait Server {
     /// The number of OpenXR apps connected to the session.
     #[zbus(property)]
     fn apps(&self) -> zbus::Result<u32>;
+
+    /// The apps the headset can start.
+    #[zbus(property)]
+    fn app_list(&self) -> zbus::Result<Vec<App>>;
 
     /// Why the last session or listener failed, empty if it did not.
     #[zbus(property)]

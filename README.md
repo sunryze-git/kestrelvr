@@ -8,7 +8,7 @@ KestrelVR is early in development. It streams OpenXR apps, including Beat Saber 
 
 - [Architecture](docs/architecture.md): design, roadmap and open questions
 - [Research](docs/research.md): WiVRn, ALVR, the Linux VR stack and headset platforms, with sources
-- [Protocol](docs/protocol.md): wire protocol 1.9
+- [Protocol](docs/protocol.md): wire protocol 1.12
 - [Server](docs/server.md) and [dashboard](docs/dashboard.md): the daemon, the `kestrel` CLI and the desktop GUI
 - [Steam Frame builds](docs/frame.md): cross-building and running on the headset
 - [Quest client](docs/quest.md): plan for the Android client on the Quest 3 and 3S

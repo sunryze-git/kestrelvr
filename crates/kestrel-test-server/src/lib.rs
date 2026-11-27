@@ -420,7 +420,8 @@ impl Stream<'_> {
                 ServerEvent::Input(_)
                 | ServerEvent::Feedback(_)
                 | ServerEvent::Microphone(_)
-                | ServerEvent::SettingsRequested(_) => {}
+                | ServerEvent::SettingsRequested(_)
+                | ServerEvent::StartAppRequested(_) => {}
             }
         }
         None

@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, UdpSocket};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -494,6 +494,206 @@ async fn a_restart_waits_until_no_app_runs() {
     })
     .await;
     assert_eq!(proxy.last_error().await.expect("error"), "");
+    server.stop();
+}
+
+/// A session program that sends what a test appends to `reports` in `dir`,
+/// and appends the daemon's messages to `link` there.
+fn scripted_session(dir: &Path) -> std::path::PathBuf {
+    let reports = dir.join("reports");
+    fs::write(&reports, encode(&FromSession::Waiting)).expect("file written");
+    let script = dir.join("session");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             tail -n +1 -s 0.05 -f '{}' --pid=$$ >&4 &\n\
+             exec cat <&4 >> '{}'\n",
+            reports.display(),
+            dir.join("link").display(),
+        ),
+    )
+    .expect("script written");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("executable");
+    script
+}
+
+/// Sends `messages` from [`scripted_session`].
+fn report(dir: &Path, messages: &[FromSession]) {
+    let mut reports = fs::OpenOptions::new()
+        .append(true)
+        .open(dir.join("reports"))
+        .expect("the session's reports");
+    let lines: Vec<u8> = messages.iter().flat_map(encode).collect();
+    reports.write_all(&lines).expect("reports written");
+}
+
+fn a_headset() -> FromSession {
+    FromSession::Streaming {
+        headset: Headset {
+            name: Some("Steam Frame".into()),
+            address: "127.0.0.1:41000".parse().expect("address"),
+            public_key: PublicKey([0x33; 32]),
+        },
+    }
+}
+
+/// The names of the apps that are starting.
+async fn starting(proxy: &ServerProxy<'_>) -> Vec<String> {
+    let apps = proxy.app_list().await.expect("apps");
+    let starting = apps.into_iter().filter(|app| app.starting);
+    starting.map(|app| app.name).collect()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_headset_starts_listed_apps_and_hears_why_a_start_failed() {
+    let bus = PrivateBus::start();
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let server = Server::start(&bus, &scripted_session(dir.path()));
+    let connection = bus.connect().await;
+    let proxy = proxy(&connection).await;
+    let manifest = server.xdg.path().join("openxr_kestrel.json");
+    write_manifest(&manifest, "KestrelVR", "libopenxr_kestrel.so");
+
+    let applications = server.xdg.path().join("share/applications");
+    fs::create_dir_all(&applications).expect("folder created");
+    fs::write(
+        applications.join("viewer.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Viewer\nExec=false\nCategories=X-WiVRn-VR;\n",
+    )
+    .expect("entry written");
+    let starts = dir.path().join("app-starts");
+    let command = format!("echo \"$XR_RUNTIME_JSON\" >> '{}'", starts.display());
+    // Adding an app looks for the others again too.
+    let id = proxy.add_app(" Marker ", &command).await.expect("added");
+    assert_eq!(id, "added:marker");
+    let app = |id: &str, name: &str, source: &str| kestrel_dbus::App {
+        id: id.into(),
+        name: name.into(),
+        source: source.into(),
+        autostart: false,
+        starting: false,
+    };
+    assert_eq!(
+        proxy.app_list().await.expect("apps"),
+        [
+            app("desktop:viewer", "Viewer", "installed"),
+            app(&id, "Marker", "added"),
+        ]
+    );
+    assert!(matches!(
+        proxy.start_app("steam:1").await,
+        Err(Error::NoSuchApp(_))
+    ));
+
+    let start = |id: &str| FromSession::StartApp { id: id.into() };
+    report(dir.path(), &[a_headset(), start("steam:1"), start(&id)]);
+    wait_until("the headset's start", || async {
+        starting(&proxy).await == ["Marker"] && !read(&starts).is_empty()
+    })
+    .await;
+    assert_eq!(read(&starts), format!("{}\n", manifest.display()));
+    let link = read(&dir.path().join("link"));
+    assert!(
+        link.contains(
+            "{\"id\":\"added:marker\",\"name\":\"Marker\",\"steam\":false,\"starting\":true}"
+        ),
+        "{link}"
+    );
+    proxy.start_app(&id).await.expect("it is starting already");
+    report(dir.path(), &[FromSession::Apps { count: 1 }]);
+    wait_until("the app to connect", || async {
+        starting(&proxy).await.is_empty()
+    })
+    .await;
+    assert_eq!(read(&starts).lines().count(), 1);
+
+    report(dir.path(), &[start("desktop:viewer")]);
+    let failure = "Viewer exited with status 1 before it connected.";
+    wait_until("the failed start", || async {
+        proxy.last_error().await.expect("error") == failure
+    })
+    .await;
+    wait_until("the headset to hear of it", || async {
+        read(&dir.path().join("link")).contains(&format!("\"error\":\"{failure}\""))
+    })
+    .await;
+
+    assert!(matches!(
+        proxy.remove_app("desktop:viewer").await,
+        Err(Error::NoSuchApp(_))
+    ));
+    proxy.remove_app(&id).await.expect("removed");
+    assert_eq!(proxy.app_list().await.expect("apps").len(), 1);
+    server.stop();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn autostart_apps_start_for_a_new_headset_while_no_app_runs() {
+    let bus = PrivateBus::start();
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let server = Server::start(&bus, &scripted_session(dir.path()));
+    let connection = bus.connect().await;
+    let proxy = proxy(&connection).await;
+    let starts = dir.path().join("app-starts");
+    for name in ["One", "Two", "Other"] {
+        let command = format!("echo {name} >> '{}'", starts.display());
+        proxy.add_app(name, &command).await.expect("added");
+    }
+    assert!(matches!(
+        proxy.set_autostart("steam:1", true).await,
+        Err(Error::NoSuchApp(_))
+    ));
+    for id in ["added:one", "added:two"] {
+        proxy.set_autostart(id, true).await.expect("set");
+    }
+    let stored = read(&server.config.path().join("apps.json"));
+    assert!(stored.contains("\"added:two\""), "{stored}");
+    let started = || {
+        let mut names: Vec<String> = read(&starts).lines().map(str::to_owned).collect();
+        names.sort();
+        names
+    };
+    let settle = || tokio::time::sleep(Duration::from_millis(400));
+
+    report(dir.path(), &[a_headset()]);
+    wait_until("both apps", || async { started() == ["One", "Two"] }).await;
+    assert_eq!(starting(&proxy).await, ["One", "Two"]);
+
+    // A link that resumes, and a headset that connects while they start or
+    // run, start nothing.
+    report(
+        dir.path(),
+        &[
+            FromSession::LinkLost,
+            FromSession::LinkUp,
+            FromSession::Waiting,
+            a_headset(),
+            FromSession::Apps { count: 2 },
+            FromSession::Waiting,
+            a_headset(),
+        ],
+    );
+    wait_until("the apps to connect", || async {
+        starting(&proxy).await.is_empty()
+    })
+    .await;
+    settle().await;
+    assert_eq!(started(), ["One", "Two"]);
+
+    proxy.set_autostart("added:two", false).await.expect("set");
+    report(
+        dir.path(),
+        &[
+            FromSession::Waiting,
+            FromSession::Apps { count: 0 },
+            a_headset(),
+        ],
+    );
+    wait_until("the app left on", || async {
+        started() == ["One", "One", "Two"]
+    })
+    .await;
     server.stop();
 }
 

@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 
 use kestrel_proto::clock::ClockSync;
 use kestrel_proto::control::{
-    AudioSet, AuthMessage, BlendSet, Capabilities, Close, CloseReason, CodecSet, ControlMessage,
-    Hello, ProtocolVersion, RecoveryRequest, SessionAccept, SessionRequest, SessionToken, Settings,
-    Welcome,
+    Apps, AudioSet, AuthMessage, BlendSet, Capabilities, Close, CloseReason, CodecSet,
+    ControlMessage, Hello, ProtocolVersion, RecoveryRequest, SessionAccept, SessionRequest,
+    SessionToken, Settings, StartApp, Welcome,
 };
 use kestrel_proto::datagram::{Header, StreamId};
 use kestrel_proto::feedback::{
@@ -35,8 +35,8 @@ use crate::seal::{DatagramOpener, DatagramSealer, Direction, Dropped, Key};
 use crate::time::{XrClock, monotonic_ns};
 use crate::udp::{self, RecvBatch};
 use crate::{
-    CloseCause, Error, Eye, HANDSHAKE_TIMEOUT, LINK_TIMEOUT, PAIRING_TIMEOUT, is_complete, lock,
-    spawn,
+    APPS_MINOR, CloseCause, Error, Eye, HANDSHAKE_TIMEOUT, LINK_TIMEOUT, PAIRING_TIMEOUT,
+    is_complete, lock, spawn,
 };
 
 /// Pause between connection attempts.
@@ -214,6 +214,9 @@ pub enum ClientEvent {
     },
     /// The server changed settings. Fields left out are unchanged.
     Settings(Settings),
+    /// The apps the PC can start and whether one runs, from a server of
+    /// protocol 1.12 or later. Each one replaces the last.
+    Apps(Apps),
     Haptics(Haptics),
     /// The control connection went silent or closed. The client reconnects
     /// in the background.
@@ -470,6 +473,28 @@ impl Client {
             if !sent.is_empty() {
                 active.control.send(ControlMessage::SettingsRequest(sent));
             }
+        }
+        Ok(())
+    }
+
+    /// Asks the server to start the app with `id` from the last
+    /// [`ClientEvent::Apps`]. The answer is the next `Apps`. Nothing is
+    /// sent while the link is down or to a server older than protocol 1.12.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the client has stopped.
+    pub fn start_app(&self, id: &str) -> Result<(), Error> {
+        let core = &self.core;
+        if core.closed.load(Ordering::Relaxed) {
+            return Err(Error::SessionClosed);
+        }
+        if let Some(active) = &*core.link()
+            && active.minor >= APPS_MINOR
+        {
+            active
+                .control
+                .send(ControlMessage::StartApp(StartApp { id: id.to_owned() }));
         }
         Ok(())
     }
@@ -1181,29 +1206,8 @@ impl ClientCore {
                 }
                 Err(RecvTimeoutError::Disconnected) => LinkEvent::Lost(LinkLoss::Closed),
             };
-            match event {
-                LinkEvent::Message(ControlMessage::Heartbeat) => {}
-                LinkEvent::Message(ControlMessage::Settings(settings)) => {
-                    self.apply_microphone(microphone_agreed, settings.microphone);
-                    self.send_event(ClientEvent::Settings(settings));
-                }
-                LinkEvent::Message(ControlMessage::Close(close)) => {
-                    break close_end(close);
-                }
-                LinkEvent::Message(message) | LinkEvent::Greeting(message, _) => {
-                    tracing::warn!("unexpected control message from the server: {message:?}");
-                    if let Some(active) = &*self.link() {
-                        active.control.close(
-                            CloseReason::PROTOCOL_ERROR,
-                            Some("unexpected message during the session"),
-                        );
-                    }
-                    break SessionEnd::Lost(CloseCause::LinkLost);
-                }
-                LinkEvent::Lost(loss) => {
-                    tracing::info!("control link lost: {loss:?}");
-                    break SessionEnd::Lost(CloseCause::LinkLost);
-                }
+            if let Some(end) = self.apply_link_event(event, microphone_agreed, minor) {
+                break end;
             }
         };
         self.microphone.store(false, Ordering::Relaxed);
@@ -1233,6 +1237,43 @@ impl ClientCore {
             }
             other => refused(&active.control, other),
         })
+    }
+
+    /// Handles one event of a running session's control link, and returns
+    /// how the session ends if it does.
+    fn apply_link_event(
+        &self,
+        event: LinkEvent,
+        microphone_agreed: bool,
+        minor: u16,
+    ) -> Option<SessionEnd> {
+        match event {
+            LinkEvent::Message(ControlMessage::Heartbeat) => None,
+            LinkEvent::Message(ControlMessage::Settings(settings)) => {
+                self.apply_microphone(microphone_agreed, settings.microphone);
+                self.send_event(ClientEvent::Settings(settings));
+                None
+            }
+            LinkEvent::Message(ControlMessage::Apps(apps)) if minor >= APPS_MINOR => {
+                self.send_event(ClientEvent::Apps(apps));
+                None
+            }
+            LinkEvent::Message(ControlMessage::Close(close)) => Some(close_end(close)),
+            LinkEvent::Message(message) | LinkEvent::Greeting(message, _) => {
+                tracing::warn!("unexpected control message from the server: {message:?}");
+                if let Some(active) = &*self.link() {
+                    active.control.close(
+                        CloseReason::PROTOCOL_ERROR,
+                        Some("unexpected message during the session"),
+                    );
+                }
+                Some(SessionEnd::Lost(CloseCause::LinkLost))
+            }
+            LinkEvent::Lost(loss) => {
+                tracing::info!("control link lost: {loss:?}");
+                Some(SessionEnd::Lost(CloseCause::LinkLost))
+            }
+        }
     }
 
     /// Answers clock queries, rebuilds frames and sends feedback until the

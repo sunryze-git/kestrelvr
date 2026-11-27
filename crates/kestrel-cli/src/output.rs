@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 use kestrel_dbus::{
-    Device, Headset, OpenXrRuntime, PairingRequest, SessionState, SlimeVr, SlimeVrState,
-    stream_settings, telemetry,
+    App, AppSource, Device, Headset, OpenXrRuntime, PairingRequest, SessionState, SlimeVr,
+    SlimeVrState, stream_settings, telemetry,
 };
 use serde_json::{Value, json};
 
@@ -412,6 +412,63 @@ pub fn devices_json(devices: &[Device]) -> String {
     line(&Value::Array(devices))
 }
 
+/// The apps the headset can start.
+pub fn apps(apps: &[App], json: bool) -> String {
+    if json {
+        apps_json(apps)
+    } else {
+        apps_text(apps)
+    }
+}
+
+fn apps_text(apps: &[App]) -> String {
+    if apps.is_empty() {
+        return "No VR apps found. Install one, or add one with kestrel apps add NAME COMMAND.\n"
+            .into();
+    }
+    let source = |app: &App| match app.source.parse() {
+        Ok(AppSource::Steam) => "Steam".to_owned(),
+        Ok(AppSource::Installed) => "Installed".to_owned(),
+        Ok(AppSource::Added) => "Added".to_owned(),
+        Err(_) => app.source.clone(),
+    };
+    let width = apps
+        .iter()
+        .map(|app| app.name.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("NAME".len());
+    let mut text = format!("{:width$}  {:9}  AUTOSTART  ID\n", "NAME", "SOURCE");
+    for app in apps {
+        let _ = writeln!(
+            text,
+            "{:width$}  {:9}  {:9}  {}{}",
+            app.name,
+            source(app),
+            if app.autostart { "on" } else { "off" },
+            app.id,
+            if app.starting { " (starting)" } else { "" },
+        );
+    }
+    text
+}
+
+fn apps_json(apps: &[App]) -> String {
+    let apps: Vec<Value> = apps
+        .iter()
+        .map(|app| {
+            json!({
+                "id": app.id,
+                "name": app.name,
+                "source": app.source,
+                "autostart": app.autostart,
+                "starting": app.starting,
+            })
+        })
+        .collect();
+    line(&Value::Array(apps))
+}
+
 pub fn settings_text(settings: &HashMap<String, String>) -> String {
     let mut rows: Vec<(String, String)> = settings
         .iter()
@@ -763,6 +820,31 @@ mod tests {
                 "0f".repeat(32)
             )
         );
+    }
+
+    #[test]
+    fn apps_list_sources_autostart_and_ids() {
+        let app = |id: &str, name: &str, source: &str, autostart, starting| App {
+            id: id.into(),
+            name: name.into(),
+            source: source.into(),
+            autostart,
+            starting,
+        };
+        let list = [
+            app("steam:620980", "Beat Saber", "steam", false, true),
+            app("desktop:wayvr", "WayVR", "installed", true, false),
+        ];
+        assert_eq!(
+            apps(&list, false),
+            "NAME        SOURCE     AUTOSTART  ID\n\
+             Beat Saber  Steam      off        steam:620980 (starting)\n\
+             WayVR       Installed  on         desktop:wayvr\n"
+        );
+        assert!(apps(&[], false).starts_with("No VR apps found."));
+        let value: Value = serde_json::from_str(&apps(&list, true)).unwrap();
+        assert_eq!(value[0]["starting"], true);
+        assert_eq!(value[1]["autostart"], true);
     }
 
     #[test]

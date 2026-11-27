@@ -6,6 +6,7 @@ User-visible changes to KestrelVR. The format follows [Keep a Changelog](https:/
 
 ### Added
 
+- `kestrel apps` lists the PC's VR apps from Steam and the application menu, starts them, adds others by command, and chooses which start by themselves when a headset connects.
 - A PC that the headset reaches over two networks, such as the router and the Steam Frame's own Wi-Fi, shows both links with their response times. Connect uses the fastest one, or the one you choose.
 
 ### Changed

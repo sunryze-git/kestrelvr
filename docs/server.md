@@ -1,6 +1,6 @@
 # Server
 
-`kestrel-server` is the long-lived daemon of [architecture.md](architecture.md) section 4. It listens for headsets, advertises itself over mDNS if the user turns that on, keeps `kestrel-session`, the OpenXR runtime, running for them, owns pairing, the list of paired headsets and the settings, tracks the session's state, and makes KestrelVR the default OpenXR runtime when the user asks. All of it is on a D-Bus API on the session bus. The `kestrel` CLI and the dashboard ([dashboard.md](dashboard.md)) are clients of that API. The daemon holds no Vulkan device and links neither Monado nor an encoder.
+`kestrel-server` is the long-lived daemon of [architecture.md](architecture.md) section 4. It listens for headsets, advertises itself over mDNS if the user turns that on, keeps `kestrel-session`, the OpenXR runtime, running for them, owns pairing, the list of paired headsets and the settings, tracks the session's state, starts VR apps, and makes KestrelVR the default OpenXR runtime when the user asks. All of it is on a D-Bus API on the session bus. The `kestrel` CLI and the dashboard ([dashboard.md](dashboard.md)) are clients of that API. The daemon holds no Vulkan device and links neither Monado nor an encoder.
 
 | Crate | Job |
 |---|---|
@@ -130,9 +130,11 @@ Each side writes one JSON object per line. The daemon's first message is always 
 | Daemon | `finger-tracking` | `on` | Give apps the hand joints the headset sends with its controllers, or stop |
 | Daemon | `stream` | `bitrate_mbps` (`null` for `auto`), `foveation`, `ten_bit` | The `bitrate`, `foveation` and `ten-bit` settings for the next headset |
 | Daemon | `disconnect` | | End the streaming headset's connection |
+| Daemon | `app-list` | `apps`, each with `id`, `name`, `steam` and `starting`; `error` | The apps the headset can start and why the last start failed ([Apps](#apps)). Sent when the session starts and whenever one of them changes |
 | Session | `pairing` | `on` | Pairing is on or off as the daemon's last `pairing` message said. `StartPairing` waits up to 2 s for it, so a headset that connects at once finds pairing on. |
 | Session | `waiting` | | Listening, no headset streams. Sent at start and after each headset's connection ends. |
 | Session | `apps` | `count` | The number of OpenXR apps connected to Monado, sent when it changes |
+| Session | `start-app` | `id` | The headset asked to start an app of the last `app-list` |
 | Session | `display-changed` | | The streaming headset's display differs from the one Monado's system was created for |
 | Session | `pairing-request` | `request`, `name`, `address` | A headset asked to pair. `request` numbers requests within the session. |
 | Session | `pairing-result` | `request`, `outcome` | How a request ended, except for one the daemon rejected. `outcome.result` is `paired`, `wrong-code`, `timed-out`, `disconnected` or `failed` with `outcome.detail` |
@@ -164,6 +166,26 @@ KestrelVR's manifest is the first of these that exists:
 2. `openxr_kestrel-dev.json` in the directory of the session program. The session build writes it to `build/session/` with the library's absolute path in the build tree, so a daemon started with `--session build/session/kestrel-session` selects the dev build.
 3. `openxr/1/openxr_kestrel.json` in `$XDG_DATA_HOME` (or `~/.local/share`) and `XDG_DATA_DIRS` (or `/usr/local/share:/usr/share`), where Monado's install rules put the manifest of an installed build.
 
+## Apps
+
+The daemon finds the VR apps on the PC and starts them for the headset, the dashboard and the CLI. It looks for apps when it starts, every 10 s, and after `AddApp` and `RemoveApp`. `AppList` has them in this order, each source sorted by name:
+
+| Source | Id | Found in | Started with |
+|---|---|---|---|
+| `steam` | `steam:` and the Steam app id | Installed apps, from the `apps` blocks of `steamapps/libraryfolders.vdf`, that `config/steamapps.vrmanifest` lists or whose `openvrsupport` or `openxrsupport` is set in Steam's app cache | `steam` and the manifest's `steam://` address, or `steam://launch/ID/VR` |
+| `installed` | `desktop:` and the desktop file id | Desktop entries with the category `X-WiVRn-VR`, such as WayVR's, in `applications` of `$XDG_DATA_HOME` and `XDG_DATA_DIRS`. Entries with `Hidden` or `NoDisplay` are left out | `X-XR-Plugin-Exec`, or `Exec` without it, in the folder `Path` names |
+| `added` | `added:` and the name in lowercase, with hyphens for other characters than letters and digits | `apps.json` in the key directory | `/bin/sh -c` and the command |
+
+The Steam installations are `~/.local/share/Steam`, `~/.steam/steam` and the Steam Flatpak's, whose games start with `flatpak run com.valvesoftware.Steam`. Steam writes `steamapps.vrmanifest` for SteamVR. The app cache also marks games installed since. It is `appcache/appinfo.vdf` in versions 40 and 41, and a folder of shards, `appcache/appinfo/`, in version 42. The daemon reads it again only when it or the set of installed apps has changed. WiVRn finds apps in the same places.
+
+An app can start whenever a session runs, with or without a headset. It runs in its own process group with its output discarded, and `XR_RUNTIME_JSON` names KestrelVR's manifest ([Runtime switching](#runtime-switching)), so it finds the session also while another runtime is the default. Steam starts its games in its own environment, so they find KestrelVR only as the default runtime. In the [PC Flatpak](flatpak.md) the daemon starts apps on the host with `flatpak-spawn --host`.
+
+An app's `starting` flag is set until the session reports one more connected app. With several starting, the one started first counts as connected, since the session does not tell which app it was. A start fails when the process exits with a status other than 0 before that, or when no app connects within 2 minutes. `LastError` then says why, and so does the headset's list.
+
+`SetAutostart` chooses apps that start by themselves. All of them start when a headset connects, unless an app is connected or starting. A link that resumes starts nothing. An autostart app that is not installed is skipped and keeps its place in `apps.json`.
+
+The headset can name only the id of a listed app. It cannot add apps or send a command.
+
 ## Pairing
 
 The transport runs pairing on the connection that then streams ([protocol.md](protocol.md) section 9), so the session process runs CPace and stores the headset's key. The daemon decides when pairing is on and which code is used:
@@ -194,6 +216,10 @@ Bus name `io.github.sunryze_git.KestrelVR`, object `/io/github/sunryze_git/Kestr
 | `SetSetting` | `s key`, `s value` | `InvalidSetting`, `Failed` |
 | `ResetSetting` | `s key` | `InvalidSetting`, `Failed` |
 | `StopSession` | | |
+| `StartApp` | `s id` | `NoSuchApp`, `Failed` |
+| `AddApp` | `s name`, one line of 1 to 100 bytes, `s command`; returns `s id` | `InvalidArgument`, `Failed` |
+| `RemoveApp` | `s id` of an added app | `NoSuchApp`, `Failed` |
+| `SetAutostart` | `s id`, `b on` | `NoSuchApp`, `Failed` |
 | `MakeDefaultRuntime` | | `Failed` |
 | `RestorePreviousRuntime` | | `NothingToRestore`, `Failed` |
 
@@ -210,8 +236,9 @@ All are read-only and announce changes with `PropertiesChanged`, except `Version
 | `Address` | `s` | The address headsets connect to, such as `0.0.0.0:9770`; empty while the daemon cannot listen |
 | `State` | `s` | `idle` (no session runs: it cannot start, or the daemon starts it again), `starting`, `waiting` (the session runs and no headset streams), `streaming` or `link-lost` |
 | `Apps` | `u` | The number of OpenXR apps connected to the session |
+| `AppList` | `a(sssbb)` | Id, name, source (`steam`, `installed` or `added`), whether it starts by itself, and whether it is starting, of each app the headset can start ([Apps](#apps)) |
 | `Headset` | `(sss)` | Name, address and public key of the headset the session streams to; all empty without one |
-| `LastError` | `s` | Why the listener or the last session failed; empty if neither did, and cleared when a headset streams |
+| `LastError` | `s` | Why the listener, the last session or the last start of an app failed; empty if none did, and cleared when a headset streams |
 | `Pairing` | `b` | Whether a pairing window is open |
 | `PairingRequests` | `a(tss)` | Id, device name and address of each request that waits for a code |
 | `Devices` | `a(sss)` | Public key, device name and pairing time (RFC 3339, UTC) of each paired headset, read from `headsets.json` |
@@ -303,6 +330,11 @@ The daemon keeps the settings that were set in `settings.json` in the key direct
 | `kestrel pair reject ID` | Turns away a request, by the number `kestrel status` shows |
 | `kestrel devices [--json]` | Lists paired headsets with their pairing time and key |
 | `kestrel devices revoke DEVICE` | Unpairs a headset named by its name, its key or at least 8 leading digits of its key |
+| `kestrel apps [--json]` | Lists the VR apps the headset can start, with their source, autostart and id |
+| `kestrel apps start ID` | Starts an app |
+| `kestrel apps add NAME COMMAND` | Adds an app that runs `COMMAND` with `/bin/sh -c` |
+| `kestrel apps remove ID` | Removes an app that `kestrel apps add` added |
+| `kestrel apps autostart ID on\|off` | Chooses whether an app starts when a headset connects and no app runs |
 | `kestrel config get [KEY] [--json]` | Prints every setting, or one value |
 | `kestrel config set KEY VALUE` | Changes a setting |
 | `kestrel config reset KEY` | Returns a setting to its default |
@@ -371,6 +403,7 @@ The checks run in the `kestrel` process, in the `kestrel-doctor` crate, so they 
 ## Tests
 
 - `crates/kestrel-server/tests/dbus.rs` starts `kestrel-server` on a private bus from `dbus-daemon` (in the dev shell), with its home and XDG directories in a temporary directory, and checks settings, devices, the pairing window, code checks, a session program that cannot start, that the session starts with the daemon and gets the stream settings and `disconnect` over the link, that it starts again for a `name` or `udp-port` change only once no app is connected, the `SlimeVR` property a session reports, a second daemon, the mDNS advertisement, browsed on a port of its own, and making KestrelVR the default OpenXR runtime and restoring the earlier one.
+- Two more tests in `dbus.rs` have a scripted session. In one the headset starts an added app, names an app that is not listed, and hears why another failed. In the other two autostart apps start for a new headset, and not after a resumed link or while an app runs. `crates/kestrel-server/src/apps` tests the Steam files, desktop entries and commands against generated files in temporary directories, including damaged app caches.
 - `crates/kestrel-cli/tests/end_to_end.rs` runs `kestrel-server`, `kestrel pair` and `kestrel-client --pair` as separate processes on loopback and a private bus, then lists, inspects and revokes the headset with `kestrel`, which disconnects it while the session keeps running. The daemon's session program is the test binary itself, which pairs and accepts headsets one after another through `kestrel-session-link` and `kestrel-transport`, answers its settings requests and reports the stream's settings, but streams nothing, so the test needs no GPU. It needs the workspace's binaries built, as `cargo nextest run --workspace` does.
 - `crates/kestrel-cli/tests/end_to_end.rs` also runs `kestrel doctor --json` without and with a daemon on a private bus and mDNS port, and checks the `mdns` check. `crates/kestrel-doctor` tests the other checks against files in temporary directories.
 - `crates/kestrel-cli/tests/end_to_end.rs` runs `kestrel runtime`, `make-default` and `restore` against a daemon with temporary XDG directories, and checks that `kestrel doctor` then passes `openxr-runtime`. `crates/kestrel-runtime` tests the loader's search order, relative library paths, and replacing and restoring a file, a symbolic link and a missing file.
@@ -380,6 +413,8 @@ The checks run in the `kestrel` process, in the `kestrel-doctor` crate, so they 
 
 - The OpenVR runtime. WiVRn (`server/active_runtime.cpp`) rewrites `~/.config/openvr/openvrpaths.vrpath` while a headset is connected, with `runtime` set to an xrizer or OpenComposite directory from its settings or a build-time search path, and puts the old file back on disconnect. KestrelVR has no setting for where xrizer is installed yet, and a lasting switch like `MakeDefaultRuntime` would send OpenVR games to xrizer also when the user plays through SteamVR. The plan is an `xrizer` setting and the same record and restore as for OpenXR.
 - A D-Bus activation file.
+- Stopping an app from the headset or the dashboard. An app the daemon started keeps running when the headset disconnects.
+- Games added to Steam by hand, and desktop entries that only the host's system Flatpaks export when KestrelVR runs as a Flatpak, are not found. Add them with `kestrel apps add`.
 - A choice of interfaces for the mDNS advertisement. With `listen` on `0.0.0.0` it goes out on every IPv4 interface; `listen` on one address limits it to that interface.
 - `kestrel doctor` checks no encode profile apart from H.265 Main 8-bit, so AV1 and H.265 Main 10 go unchecked. It does not check the NVIDIA driver version and power profile or the pressure-vessel variables of architecture.md section 13, and cannot read nftables, iptables or ufw rules without root.
 - A restart for a setting or a new display waits for every app to quit. Nothing tells the user that one is pending.

@@ -91,6 +91,10 @@ const MAX_DATAGRAM: usize = 65_507;
 /// within it whole.
 const MAX_SHARD_PAYLOAD: usize = 1400;
 
+/// The protocol minor version that adds `Apps` and `StartApp`
+/// (protocol.md section 4.13).
+const APPS_MINOR: u16 = 12;
+
 /// The video stream of one eye.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Eye {

@@ -71,6 +71,27 @@ pub enum ToSession {
     /// End the connection to the headset streaming now. Monado and its apps
     /// keep running.
     Disconnect,
+    /// The apps the headset can start. Sent when the session starts and
+    /// whenever the list, the apps being started or the last error changes.
+    AppList(AppList),
+}
+
+/// The apps the daemon can start for the headset.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppList {
+    pub apps: Vec<App>,
+    /// Why the last start failed.
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct App {
+    pub id: String,
+    pub name: String,
+    /// Whether it is a game in the Steam library.
+    pub steam: bool,
+    /// Whether the daemon started it and waits for it to connect.
+    pub starting: bool,
 }
 
 /// The headset eye the VR View shows ([docs/view.md](../../../docs/view.md)).
@@ -171,6 +192,8 @@ pub enum FromSession {
         /// Trackers apps get a pose from now.
         trackers: u32,
     },
+    /// The headset asked to start the app with `id`.
+    StartApp { id: String },
 }
 
 /// The settings a stream runs with.
@@ -437,6 +460,8 @@ pub struct SessionLink {
     stream: Mutex<Option<StreamDefaults>>,
     /// The daemon asked to end the headset's connection.
     disconnect: AtomicBool,
+    /// The apps the daemon sent last.
+    app_list: Mutex<Option<Arc<AppList>>>,
 }
 
 impl SessionLink {
@@ -486,6 +511,7 @@ impl SessionLink {
             finger_tracking: Mutex::new(None),
             stream: Mutex::new(None),
             disconnect: AtomicBool::new(false),
+            app_list: Mutex::new(None),
         })
     }
 
@@ -526,6 +552,13 @@ impl SessionLink {
     /// last call.
     pub fn take_disconnect(&self) -> bool {
         self.disconnect.swap(false, Ordering::Relaxed)
+    }
+
+    /// The apps the daemon sent last, or `None` if it has sent none since
+    /// the session started. Each list the daemon sends is a new `Arc`.
+    #[must_use]
+    pub fn app_list(&self) -> Option<Arc<AppList>> {
+        lock(&self.app_list).clone()
     }
 
     /// Tells the daemon `message`. A daemon that went away is logged, not
@@ -671,6 +704,7 @@ impl Pairing {
             ToSession::FingerTracking { on } => *lock(&self.link.finger_tracking) = Some(on),
             ToSession::Stream(defaults) => *lock(&self.link.stream) = Some(defaults),
             ToSession::Disconnect => self.link.disconnect.store(true, Ordering::Relaxed),
+            ToSession::AppList(apps) => *lock(&self.link.app_list) = Some(Arc::new(apps)),
         }
     }
 

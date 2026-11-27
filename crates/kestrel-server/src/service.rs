@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use kestrel_dbus::{Device, Error, Headset, OpenXrRuntime, PairingRequest, SlimeVr};
+use kestrel_dbus::{App, Device, Error, Headset, OpenXrRuntime, PairingRequest, SlimeVr};
 use zbus::interface;
 use zbus::message::Header;
 use zbus::object_server::SignalEmitter;
@@ -70,6 +70,22 @@ impl ServerInterface {
         self.daemon.stop_session();
     }
 
+    async fn start_app(&self, id: &str) -> Result<(), Error> {
+        self.daemon.start_app(id).await
+    }
+
+    async fn add_app(&self, name: &str, command: &str) -> Result<String, Error> {
+        self.daemon.add_app(name, command).await
+    }
+
+    async fn remove_app(&self, id: &str) -> Result<(), Error> {
+        self.daemon.remove_app(id).await
+    }
+
+    async fn set_autostart(&self, id: &str, on: bool) -> Result<(), Error> {
+        self.daemon.set_autostart(id, on).await
+    }
+
     async fn make_default_runtime(&self) -> Result<(), Error> {
         self.daemon.make_default_runtime().await
     }
@@ -109,6 +125,11 @@ impl ServerInterface {
     #[zbus(property)]
     fn apps(&self) -> u32 {
         self.daemon.apps()
+    }
+
+    #[zbus(property)]
+    fn app_list(&self) -> Vec<App> {
+        self.daemon.app_list()
     }
 
     #[zbus(property)]

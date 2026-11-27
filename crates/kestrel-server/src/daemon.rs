@@ -2,6 +2,8 @@
 //! D-Bus interface and the supervisor change it through [`Daemon`], which
 //! announces each change on the bus.
 
+mod launch;
+
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -22,7 +24,10 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 use zbus::Connection;
 
+pub use self::launch::AppFiles;
+use self::launch::Launcher;
 use crate::advertise::Advertiser;
+use crate::apps::Catalog;
 use crate::runtime::RuntimeSwitch;
 use crate::service::ServerInterface;
 use crate::settings::{self, Settings};
@@ -57,6 +62,8 @@ pub struct Daemon {
     connection: OnceLock<Connection>,
     advertiser: Mutex<Advertiser>,
     runtime: RuntimeSwitch,
+    catalog: Arc<Mutex<Catalog>>,
+    choices_path: PathBuf,
 }
 
 #[derive(Debug)]
@@ -89,6 +96,7 @@ struct State {
     /// The session's SlimeVR client and how many tracker roles apps get a
     /// pose for.
     slimevr: (SlimeVrState, u32),
+    launcher: Launcher,
 }
 
 #[derive(Debug)]
@@ -116,6 +124,7 @@ enum Change {
     State,
     Headset,
     Apps,
+    AppList,
     LastError,
     Pairing,
     PairingRequests,
@@ -169,6 +178,7 @@ impl Daemon {
         commands: mpsc::UnboundedSender<Command>,
         advertiser: Advertiser,
         runtime: RuntimeSwitch,
+        app_files: AppFiles,
     ) -> Self {
         Self {
             state: Mutex::new(State {
@@ -189,6 +199,7 @@ impl Daemon {
                 stream_settings: HashMap::new(),
                 openxr_runtime: runtime.status(),
                 slimevr: (SlimeVrState::Off, 0),
+                launcher: Launcher::new(app_files.choices),
             }),
             keys,
             settings_path,
@@ -196,6 +207,8 @@ impl Daemon {
             connection: OnceLock::new(),
             advertiser: Mutex::new(advertiser),
             runtime,
+            catalog: app_files.catalog,
+            choices_path: app_files.choices_path,
         }
     }
 
@@ -239,11 +252,11 @@ impl Daemon {
         self.state().apps
     }
 
-    /// Whether the session runs with no app and no headset, so that it can
-    /// start again without anyone noticing.
+    /// Whether the session runs with no app, none starting and no headset, so
+    /// that it can start again without anyone noticing.
     pub fn is_session_unused(&self) -> bool {
         let state = self.state();
-        state.session == SessionState::Waiting && state.apps == 0
+        state.session == SessionState::Waiting && state.apps == 0 && !state.launcher.is_starting()
     }
 
     pub fn last_error(&self) -> String {
@@ -650,6 +663,7 @@ impl Daemon {
             let _ = to_session.send(ToSession::FingerTracking {
                 on: state.settings.finger_tracking(),
             });
+            let _ = to_session.send(state.launcher.for_session());
             state.to_session = Some(to_session);
             state.set_session(SessionState::Starting, None, &mut announcements);
         }
@@ -667,6 +681,14 @@ impl Daemon {
                     state.set_session(SessionState::Waiting, None, &mut announcements);
                 }
                 FromSession::Apps { count } => state.set_apps(count, &mut announcements),
+                FromSession::StartApp { id } => {
+                    let daemon = Arc::clone(self);
+                    tokio::spawn(async move {
+                        if let Err(error) = daemon.start_app(&id).await {
+                            warn!("the headset asked for {id}: {}", error.message());
+                        }
+                    });
+                }
                 FromSession::Pairing { on } => {
                     if on {
                         for applied in std::mem::take(&mut state.pairing_applied) {
@@ -685,6 +707,7 @@ impl Daemon {
                         headset.address
                     );
                     state.set_session(SessionState::Streaming, Some(headset), &mut announcements);
+                    self.autostart(&mut state, &mut announcements);
                 }
                 FromSession::LinkLost => {
                     let headset = state.headset.take();
@@ -780,6 +803,7 @@ impl Daemon {
             state.pairing_applied.clear();
             state.set_session(SessionState::Idle, None, &mut announcements);
             state.set_apps(0, &mut announcements);
+            state.forget_starts(&mut announcements);
             state.set_slimevr(SlimeVrState::Off, 0, &mut announcements);
             for request in std::mem::take(&mut state.requests) {
                 announcements.change(Change::PairingRequests);
@@ -842,6 +866,7 @@ impl Daemon {
                 Change::State => interface.state_changed(emitter).await,
                 Change::Headset => interface.headset_changed(emitter).await,
                 Change::Apps => interface.apps_changed(emitter).await,
+                Change::AppList => interface.app_list_changed(emitter).await,
                 Change::LastError => interface.last_error_changed(emitter).await,
                 Change::Pairing => interface.pairing_changed(emitter).await,
                 Change::PairingRequests => interface.pairing_requests_changed(emitter).await,
@@ -892,13 +917,6 @@ impl State {
         if session == SessionState::Streaming && !self.last_error.is_empty() {
             self.last_error.clear();
             announcements.change(Change::LastError);
-        }
-    }
-
-    fn set_apps(&mut self, count: u32, announcements: &mut Announcements) {
-        if self.apps != count {
-            self.apps = count;
-            announcements.change(Change::Apps);
         }
     }
 
@@ -1200,6 +1218,7 @@ mod tests {
     use kestrel_session_link::{Stage, StageLatency, ViewEye};
 
     use super::*;
+    use crate::apps::Choices;
 
     #[test]
     fn stream_settings_are_shown_in_the_units_of_kestrel_session() {
@@ -1289,6 +1308,11 @@ mod tests {
             // The advertise setting is off, so nothing binds this port.
             Advertiser::new(0),
             RuntimeSwitch::new(dir.path(), None, Path::new("kestrel-session")),
+            AppFiles {
+                catalog: Arc::new(Mutex::new(Catalog::from_env())),
+                choices_path: dir.path().join("apps.json"),
+                choices: Choices::default(),
+            },
         );
         daemon
             .set_setting(settings::MICROPHONE, "on")

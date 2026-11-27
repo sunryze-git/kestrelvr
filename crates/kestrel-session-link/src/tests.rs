@@ -396,3 +396,32 @@ fn the_daemon_sets_the_next_stream_and_ends_the_connection() {
         b"{\"type\":\"apps\",\"count\":2}\n"
     );
 }
+
+#[test]
+fn the_session_keeps_the_apps_the_daemon_sent_last() {
+    let mut fixture = Fixture::new(false);
+    assert_eq!(fixture.link.app_list(), None);
+    let list = AppList {
+        apps: vec![App {
+            id: "steam:620980".into(),
+            name: "Beat Saber".into(),
+            steam: true,
+            starting: true,
+        }],
+        error: None,
+    };
+    fixture.send(&ToSession::AppList(list.clone()));
+    fixture.send(&ToSession::Code {
+        request: 1,
+        code: "000000".into(),
+    });
+    assert!(matches!(
+        fixture.receive(),
+        FromSession::PairingResult { .. }
+    ));
+    assert_eq!(fixture.link.app_list().as_deref(), Some(&list));
+    assert_eq!(
+        encode(&FromSession::StartApp { id: "wayvr".into() }),
+        b"{\"type\":\"start-app\",\"id\":\"wayvr\"}\n"
+    );
+}

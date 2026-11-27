@@ -6,7 +6,7 @@ use std::mem;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::num::NonZeroI64;
 use std::ops::{ControlFlow, RangeInclusive};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 use std::thread;
@@ -18,15 +18,15 @@ use clap::{ArgAction, Parser, ValueEnum};
 use kestrel_encode::{BitDepth, Limits, QpRamp, RateControl, RateControlMode};
 use kestrel_foveation::Level;
 use kestrel_proto::control::{
-    AlphaFormat, AudioSet, BitrateMode, BlendSet, Capabilities, Codec, CodecSet, FecSet,
-    GazeOffset, Hello, Settings, Thousandths, TrackingSet,
+    AlphaFormat, App, AppSource, Apps, AudioSet, BitrateMode, BlendSet, Capabilities, Codec,
+    CodecSet, FecSet, GazeOffset, Hello, Settings, Thousandths, TrackingSet,
 };
 use kestrel_proto::feedback::{FeedbackRecord, FrameTimes, frame_rate};
 use kestrel_proto::frame::{AlphaBand, Foveation};
 use kestrel_proto::input::{Haptics, InputRecord};
 use kestrel_proto::{DEFAULT_PORT, Fov, ViewSize};
 use kestrel_session_link::{
-    FromSession, Headset, SessionLink, SharedServer, StreamSettings, ViewEye,
+    AppList, FromSession, Headset, SessionLink, SharedServer, StreamSettings, ViewEye,
 };
 use kestrel_solarxr::FedDevice;
 use kestrel_transport::{
@@ -106,6 +106,13 @@ const IPD_RANGE_MICROMETERS: RangeInclusive<u32> = 30_000..=100_000;
 const IDLE_POLL: Duration = Duration::from_millis(500);
 /// How often the event thread checks for a headset while none streams.
 const ACCEPT_POLL: Duration = Duration::from_millis(20);
+
+/// Most apps the headset is told it can start.
+const MAX_APPS: usize = 200;
+
+/// Longest app name and id the headset is told, in bytes. With
+/// [`MAX_APPS`] apps, `Apps` stays well within a control frame.
+const MAX_APP_TEXT: usize = 120;
 /// Recovery requests kept per eye while no frame is encoded. A newer
 /// request names the same or a later reference, so the oldest can go.
 const MAX_PENDING_REQUESTS: usize = 64;
@@ -598,6 +605,8 @@ struct StreamState {
     link_up: AtomicBool,
     /// Optional process-wide atomic mirror for `is_head_tracked`.
     link_up_mirror: Option<&'static AtomicBool>,
+    /// Apps connected to Monado.
+    apps: AtomicU32,
     /// The process is ending on Monado's request.
     ending: AtomicBool,
     /// The SlimeVR client's state as kestrel-server last heard it.
@@ -608,6 +617,14 @@ impl Drop for StreamState {
     fn drop(&mut self) {
         self.set_link_up(false);
     }
+}
+
+/// The apps a headset was last told it can start.
+#[derive(Debug)]
+struct SentApps {
+    list: Arc<AppList>,
+    /// The number of running apps it was told.
+    running: u32,
 }
 
 /// One headset's connection, and what the encoders and the event thread
@@ -632,6 +649,8 @@ pub struct Connection {
     wanted: [Mutex<Wanted>; 2],
     /// Whether the headset was last told to stream its microphone.
     microphone: AtomicBool,
+    /// What the headset was last told about the apps it can start.
+    apps_sent: Mutex<Option<SentApps>>,
     telemetry: Mutex<Telemetry>,
     gaze: Mutex<Gaze>,
     /// Why the stream cannot go on, for the headset. The event thread ends
@@ -731,6 +750,7 @@ impl Stream {
             link_up: AtomicBool::new(false),
             link_up_mirror,
             ending: AtomicBool::new(false),
+            apps: AtomicU32::new(0),
             slimevr: Mutex::new(StateReport::default()),
         });
         state.report_slimevr();
@@ -787,6 +807,7 @@ impl Stream {
 
     /// Tells kestrel-server how many apps are connected to Monado.
     pub fn report_apps(&self, count: u32) {
+        self.state.apps.store(count, Ordering::Relaxed);
         report(self.state.link.as_deref(), &FromSession::Apps { count });
     }
 
@@ -898,6 +919,7 @@ impl StreamState {
             link_up: AtomicBool::new(true),
             wanted: Default::default(),
             microphone,
+            apps_sent: Mutex::new(None),
             telemetry: Mutex::new(Telemetry::new(monotonic_ns())),
             gaze: Mutex::default(),
             failure: OnceLock::new(),
@@ -1243,6 +1265,77 @@ impl Connection {
             }
             Err(error) => warn!("cannot change the headset's microphone: {error}"),
         }
+    }
+
+    /// Tells the headset which apps it can start when kestrel-server's list
+    /// or the number of running apps has changed.
+    fn follow_apps(&self, running: u32) {
+        let Some(list) = self.link.as_deref().and_then(SessionLink::app_list) else {
+            return;
+        };
+        let mut sent = self
+            .apps_sent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if sent
+            .as_ref()
+            .is_some_and(|sent| sent.running == running && Arc::ptr_eq(&sent.list, &list))
+        {
+            return;
+        }
+        if let Err(error) = self.session.send_apps(headset_apps(&list, running)) {
+            debug!("cannot tell the headset which apps it can start: {error}");
+            return;
+        }
+        *sent = Some(SentApps { list, running });
+    }
+
+    /// Passes the headset's request to start the app `id` to
+    /// kestrel-server, if its list has that app.
+    fn start_app(&self, id: &str) {
+        let listed = self.link.as_deref().and_then(SessionLink::app_list);
+        if listed.is_some_and(|listed| listed.apps.iter().any(|app| app.id == id)) {
+            info!("the headset asked to start {id}");
+            report(
+                self.link.as_deref(),
+                &FromSession::StartApp { id: id.to_owned() },
+            );
+        } else {
+            warn!("the headset asked to start {id:?}, which kestrel-server does not list");
+        }
+    }
+}
+
+/// The apps of kestrel-server's list as the headset gets them: at most
+/// [`MAX_APPS`], with names cut to [`MAX_APP_TEXT`] bytes and apps with
+/// longer ids left out, so that `Apps` fits a control frame.
+fn headset_apps(listed: &AppList, running: u32) -> Apps {
+    let text = |text: &str| {
+        let mut end = text.len().min(MAX_APP_TEXT);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text[..end].to_owned()
+    };
+    Apps {
+        running: u16::try_from(running).unwrap_or(u16::MAX),
+        apps: listed
+            .apps
+            .iter()
+            .filter(|app| app.id.len() <= MAX_APP_TEXT)
+            .take(MAX_APPS)
+            .map(|app| App {
+                id: app.id.clone(),
+                name: text(&app.name),
+                source: if app.steam {
+                    AppSource::Steam
+                } else {
+                    AppSource::Other
+                },
+                starting: app.starting,
+            })
+            .collect(),
+        error: listed.error.as_deref().map(text),
     }
 }
 
@@ -1693,6 +1786,7 @@ fn handle_events(events: &Receiver<ServerEvent>, state: &Weak<StreamState>) {
             return;
         }
         connection.follow_microphone(state.options);
+        connection.follow_apps(state.apps.load(Ordering::Relaxed));
         slimevr::expire_stale_poses();
         state.report_slimevr();
         let now_ns = monotonic_ns();
@@ -1851,6 +1945,7 @@ fn handle_event(event: &ServerEvent, state: &StreamState, connection: &Connectio
             report(connection.link.as_deref(), &FromSession::LinkUp);
         }
         ServerEvent::SettingsRequested(request) => connection.answer_settings_request(*request),
+        ServerEvent::StartAppRequested(id) => connection.start_app(id),
         ServerEvent::Feedback(_) | ServerEvent::Closed(_) => {}
     }
 }
@@ -2006,6 +2101,42 @@ mod tests {
     }
 
     static REPLACED_STOPPED: AtomicBool = AtomicBool::new(false);
+
+    #[test]
+    fn the_headset_gets_cut_names_no_long_ids_and_a_list_that_fits_a_frame() {
+        let app = |id: String, name: String| kestrel_session_link::App {
+            id,
+            name,
+            steam: true,
+            starting: true,
+        };
+        let listed = AppList {
+            apps: vec![
+                app("steam:1".into(), "\u{e9}".repeat(100)),
+                app("x".repeat(MAX_APP_TEXT + 1), "Long id".into()),
+            ],
+            error: Some("e".repeat(500)),
+        };
+        let apps = headset_apps(&listed, 70_000);
+        assert_eq!(apps.running, u16::MAX);
+        assert_eq!(apps.apps.len(), 1);
+        assert_eq!(apps.apps[0].name, "\u{e9}".repeat(MAX_APP_TEXT / 2));
+        assert_eq!(apps.apps[0].source, AppSource::Steam);
+        assert_eq!(apps.error.map(|error| error.len()), Some(MAX_APP_TEXT));
+
+        let largest = AppList {
+            apps: (0..=MAX_APPS)
+                .map(|_| app("i".repeat(MAX_APP_TEXT), "n".repeat(MAX_APP_TEXT)))
+                .collect(),
+            error: Some("e".repeat(MAX_APP_TEXT)),
+        };
+        let apps = headset_apps(&largest, 0);
+        assert_eq!(apps.apps.len(), MAX_APPS);
+        let mut inner = Vec::new();
+        kestrel_proto::control::ControlMessage::Apps(apps)
+            .encode_inner(&mut inner)
+            .expect("the apps fit a sealed control frame");
+    }
 
     #[test]
     fn pending_requests_keep_the_newest() {
