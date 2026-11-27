@@ -4,6 +4,10 @@ User-visible changes to KestrelVR. The format follows [Keep a Changelog](https:/
 
 ## [Unreleased]
 
+### Fixed
+
+- An eye resolution above 100% is shown on the headset at its full size instead of scaled down to the 100% size.
+
 ## [26.11] - 2026-11-27
 
 ### Added

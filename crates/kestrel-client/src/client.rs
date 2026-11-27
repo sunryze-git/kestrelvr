@@ -309,20 +309,22 @@ impl Client {
         let latch_time = self.shared.clock.now();
         let new = [0, 1].map(|index| self.take_due(index, &timing));
         self.count_refresh(&timing, &new);
-        let alpha = match &self.state {
-            State::Streaming(info) => info.settings.alpha,
-            _ => None,
+        let (alpha, eye_size) = match &self.state {
+            State::Streaming(info) => (info.settings.alpha, info.settings.view_size),
+            _ => (None, None),
         };
         let views = [0, 1].map(|index| match &new[index] {
             Some(frame) => Some(EyeView {
                 frame,
                 is_new: true,
                 alpha,
+                eye_size,
             }),
             None => self.eyes[index].shown.as_ref().map(|frame| EyeView {
                 frame,
                 is_new: false,
                 alpha,
+                eye_size,
             }),
         });
         let composited = match sink.present(&timing, views) {

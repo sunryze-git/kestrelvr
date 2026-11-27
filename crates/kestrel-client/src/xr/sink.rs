@@ -7,10 +7,12 @@ use std::fmt;
 use std::thread;
 use std::time::Duration;
 
+use ash::vk;
 use kestrel_proto::frame::{FrameFlags, FrameMetadata};
-use kestrel_proto::{Fov, feedback};
+use kestrel_proto::{Fov, ViewSize, feedback};
 use openxr as xr;
 
+use super::headset::{create_swapchain, eye_swapchain_size};
 use super::input::to_posef;
 #[cfg(feature = "lobby")]
 use super::panel::Panel;
@@ -71,6 +73,7 @@ pub struct XrSink {
     /// Show the room behind the lobby where the runtime can.
     passthrough: bool,
     swapchains: [EyeSwapchain; 2],
+    eye_swapchain_format: EyeSwapchainFormat,
     renderer: Renderer,
     #[cfg(feature = "lobby")]
     panel: Option<Panel>,
@@ -90,6 +93,18 @@ pub(crate) struct EyeSwapchain {
     pub swapchain: xr::Swapchain<xr::Vulkan>,
     pub targets: Vec<Target>,
     pub device: ash::Device,
+    /// The width and height of its images.
+    pub size: (u32, u32),
+}
+
+/// What the eye swapchains are created with, to create them again at
+/// another size.
+pub(crate) struct EyeSwapchainFormat {
+    pub device: ash::Device,
+    pub format: vk::Format,
+    pub usage: xr::SwapchainUsageFlags,
+    /// The runtime's largest image size per eye.
+    pub max_size: (u32, u32),
 }
 
 #[derive(Debug, Default)]
@@ -111,6 +126,7 @@ pub(crate) struct SinkParts {
     pub space: xr::Space,
     pub blend_modes: Vec<xr::EnvironmentBlendMode>,
     pub swapchains: [EyeSwapchain; 2],
+    pub eye_swapchain_format: EyeSwapchainFormat,
     pub renderer: Renderer,
     pub capture: bool,
 }
@@ -126,6 +142,7 @@ impl XrSink {
             blend_modes: parts.blend_modes,
             passthrough: false,
             swapchains: parts.swapchains,
+            eye_swapchain_format: parts.eye_swapchain_format,
             renderer: parts.renderer,
             #[cfg(feature = "lobby")]
             panel: None,
@@ -384,6 +401,9 @@ impl XrSink {
         eyes: [EyeView<'_>; 2],
         alpha_blended: bool,
     ) -> Result<[Target; 2], Error> {
+        if let Some(eye_size) = eyes[0].eye_size {
+            self.fit_swapchains(eye_size)?;
+        }
         let [left, right] = &mut self.swapchains;
         let targets = [left.acquire()?, right.acquire()?];
         let pictures = eyes.map(|view| {
@@ -410,6 +430,38 @@ impl XrSink {
             self.capture = Capture::Done(images);
         }
         Ok(targets)
+    }
+
+    /// Creates the eye swapchains again at the stream's `eye_size`, within
+    /// the runtime's largest, where theirs differs. A stream larger than the
+    /// eye size base would otherwise be scaled down to the base.
+    fn fit_swapchains(&mut self, eye_size: ViewSize) -> Result<(), Error> {
+        let format = &self.eye_swapchain_format;
+        let size = eye_swapchain_size(eye_size, format.max_size);
+        if self.swapchains.iter().all(|eye| eye.size == size) {
+            return Ok(());
+        }
+        let create = || {
+            create_swapchain(
+                &format.device,
+                &self.session,
+                format.format,
+                format.usage,
+                size,
+            )
+        };
+        let swapchains = [create()?, create()?];
+        // Monado's client compositor destroys a swapchain without waiting for
+        // the command buffer it submitted on xrReleaseSwapchainImage, as in
+        // `Drop for XrSink`.
+        self.renderer.wait_idle();
+        self.swapchains = swapchains;
+        tracing::info!(
+            "eye swapchains are {}x{}, the stream's eye size",
+            size.0,
+            size.1
+        );
+        Ok(())
     }
 }
 
