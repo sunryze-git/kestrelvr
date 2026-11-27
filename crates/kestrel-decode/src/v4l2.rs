@@ -31,7 +31,7 @@ pub use self::ioctl::DeviceInfo;
 use self::ioctl::IoctlDevice;
 use crate::{
     AccessUnit, Codec, DRM_FORMAT_MOD_LINEAR, DecodeError, DecodedFrame, Decoder, Dmabuf,
-    DmabufPlane, FrameStorage, contains_keyframe,
+    DmabufPlane, FrameStorage, contains_keyframe, h265_sps,
 };
 
 /// Bitstream buffers. Decoding is synchronous, so one is in flight at a time
@@ -243,6 +243,8 @@ struct Machine<D: Device> {
     /// A picture went wrong since the last call; reported as
     /// [`DecodeError::NeedKeyframe`].
     failure: Option<(u64, String)>,
+    /// The visible size of the latest H.265 sequence parameter set.
+    stream_visible: Option<(u32, u32)>,
 }
 
 struct CaptureQueue {
@@ -352,6 +354,7 @@ impl<D: Device> Machine<D> {
             resolution_change: false,
             drained: false,
             failure: None,
+            stream_visible: None,
         })
     }
 
@@ -388,6 +391,11 @@ impl<D: Device> Machine<D> {
         }
         if unit.data.is_empty() {
             return Err(self.recover(unit.frame_id, "empty access unit".to_owned()));
+        }
+        if matches!(self.codec, Codec::H265 | Codec::H265Main10)
+            && let Some(size) = h265_sps::visible_size(unit.data)
+        {
+            self.stream_visible = Some(size);
         }
         // Iris on SteamOS 0.5.10 (kernel 7.2) sometimes corrupts the first
         // AV1 keyframe it decodes before the CAPTURE queue exists, and every
@@ -698,10 +706,17 @@ impl<D: Device> Machine<D> {
                 format.num_planes, format.bytes_per_line
             )));
         }
-        let (width, height) = self.device.visible_size().unwrap_or_else(|error| {
+        let reported = self.device.visible_size().unwrap_or_else(|error| {
             tracing::debug!("{error}; using the coded size");
             (format.width, format.height)
         });
+        // Iris on SteamOS 0.5.10 reports H.265's coded size as the visible
+        // one, ignoring the SPS conformance window, so the stream's own size
+        // wins where it fits.
+        let (width, height) = self
+            .stream_visible
+            .filter(|&(width, height)| width <= format.width && height <= format.height)
+            .unwrap_or(reported);
         let min_buffers = self.device.min_capture_buffers().unwrap_or_else(|error| {
             tracing::debug!("{error}; assuming {DEFAULT_MIN_CAPTURE_BUFFERS}");
             DEFAULT_MIN_CAPTURE_BUFFERS

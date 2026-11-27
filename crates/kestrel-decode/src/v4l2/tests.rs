@@ -99,6 +99,22 @@ fn keyframe_configures_capture_and_returns_a_dmabuf() {
 }
 
 #[test]
+fn the_sps_crop_wins_over_a_coded_size_reported_as_visible() {
+    let mut machine = machine(FakeDevice {
+        format: nv12(2168, 2168),
+        visible: (2168, 2176),
+        capture_length: 2176 * 2176 * 3 / 2,
+        ..FakeDevice::default()
+    });
+    let mut keyframe = vec![0, 0, 0, 1];
+    keyframe.extend_from_slice(&crate::h265_sps::tests::CROPPED_SPS);
+    keyframe.extend_from_slice(&IDR);
+    let mut output = Vec::new();
+    machine.decode(&unit(1, &keyframe), &mut output).unwrap();
+    assert_eq!((output[0].width, output[0].height), (2164, 2162));
+}
+
+#[test]
 fn each_access_unit_returns_its_own_frame() {
     let mut machine = machine(FakeDevice::default());
     assert_eq!(decode(&mut machine, 1, &IDR), [1]);

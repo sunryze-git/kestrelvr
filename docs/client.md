@@ -153,7 +153,7 @@ Only 8-bit RGBA and BGRA swapchain formats are supported.
 
 ### Passthrough
 
-The headset sets the alpha-blend bit of `Hello`'s blend set when the runtime lists `XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND` for the view configuration, and in the lobby when its Passthrough switch is on. A PC of protocol 1.8 then puts each frame's alpha in an alpha band below the picture ([passthrough.md](passthrough.md)). For a frame with the alpha-blend flag, `eye.frag` reads the band at the same picture position as the colour, filters it bilinearly across the band's strips, and writes the colour with that alpha. The projection layer gets `XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT`, and `xrEndFrame` uses `ALPHA_BLEND`. Other frames are opaque.
+The headset sets the alpha-blend bit of `Hello`'s blend set when the runtime lists `XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND` for the view configuration and passthrough is asked for: with `--passthrough`, or in the lobby with its Passthrough switch on. A PC of protocol 1.8 then puts each frame's alpha in an alpha band below the picture ([passthrough.md](passthrough.md)). For a frame with the alpha-blend flag, `eye.frag` reads the band at the same picture position as the colour, filters it bilinearly across the band's strips, and writes the colour with that alpha. The projection layer gets `XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT`, and `xrEndFrame` uses `ALPHA_BLEND`. Other frames are opaque.
 
 ### Foveation
 

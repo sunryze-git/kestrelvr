@@ -1,5 +1,5 @@
-//! `kestrel-server`: the KestrelVR daemon. It listens for headsets, starts
-//! `kestrel-session` when one connects, and serves pairing, paired devices,
+//! `kestrel-server`: the KestrelVR daemon. It listens for headsets, keeps
+//! `kestrel-session` running for them, and serves pairing, paired devices,
 //! settings and session status on the session bus (docs/server.md).
 
 mod advertise;

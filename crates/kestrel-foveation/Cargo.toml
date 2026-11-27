@@ -1,6 +1,6 @@
 [package]
 name = "kestrel-foveation"
-version = "0.0.0"
+version.workspace = true
 description = "The foveation warp between an eye image and its smaller encoded picture"
 edition.workspace = true
 license.workspace = true

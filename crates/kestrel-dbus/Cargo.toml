@@ -1,6 +1,6 @@
 [package]
 name = "kestrel-dbus"
-version = "0.1.0"
+version.workspace = true
 description = "The D-Bus API of kestrel-server: names, types, errors and a client proxy"
 edition.workspace = true
 license.workspace = true

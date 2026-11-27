@@ -347,7 +347,13 @@ fn alpha_band(scale: u32, from_source: bool) {
     ));
     std::fs::write(&path, &stream).expect("the stream can be written to a temporary file");
     let width = SIZE as usize;
-    let last = last_luma(&path, width, (band.top + band.rows) as usize, FRAMES);
+    let last = last_luma(
+        &path,
+        Codec::H265,
+        width,
+        (band.top + band.rows) as usize,
+        FRAMES,
+    );
     std::fs::remove_file(&path).expect("the temporary stream can be removed");
 
     let expected = |texel_x: u32, texel_y: u32| {
@@ -370,6 +376,181 @@ fn alpha_band(scale: u32, from_source: bool) {
         largest_error <= 24,
         "a band texel is off by {largest_error} codes"
     );
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
+fn writes_the_alpha_band_of_a_foveated_picture() {
+    foveated_alpha_band(Codec::H265);
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video AV1 encode and ffmpeg; run with --run-ignored only"]
+fn writes_the_alpha_band_of_a_foveated_av1_picture() {
+    foveated_alpha_band(Codec::Av1);
+}
+
+fn foveated_alpha_band(codec: Codec) {
+    // White squares premultiplied by their alpha, so the colour's luma is its alpha, warped
+    // around a center off the middle of both axes.
+    const EYE: u32 = 2160;
+    // A multiple of 8, since AV1 cannot crop a picture's width.
+    const PICTURE: u32 = 1400;
+    const FRAMES: usize = 10;
+    let alpha_of = |x: u32, y: u32| -> u8 {
+        if (x / 120 + y / 120).is_multiple_of(2) {
+            255
+        } else {
+            0
+        }
+    };
+    let foveation = Foveation {
+        x: Axis::aligned(EYE, PICTURE, 0.4, 0.1),
+        y: Axis::aligned(EYE, PICTURE, 0.35, 0.1),
+    };
+    let band = AlphaBand {
+        scale: 2,
+        top: (PICTURE + 4).next_multiple_of(16),
+        rows: PICTURE.div_ceil(2).div_ceil(2).next_multiple_of(2),
+    };
+    let device = Device::new().expect("a Vulkan device with H.265 encode");
+    let mut encoder = Encoder::new(
+        Arc::clone(&device),
+        0,
+        Config {
+            width: PICTURE,
+            height: PICTURE,
+            frame_rate: FRAME_RATE,
+            max_frame_rate: FRAME_RATE,
+            bitrate: STREAMING_BITRATE.into(),
+            rate_control: RateControl::default(),
+            quality_level: 0,
+            codec,
+            bit_depth: BitDepth::Eight,
+            alpha_band: Some(band),
+        },
+    )
+    .expect("the encoder supports this configuration");
+    let mut upload = Upload::new(&device, EYE, EYE, vk::Format::R8G8B8A8_UNORM);
+    for (index, pixel) in upload
+        .pixels()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let index = u32::try_from(index).expect("the image has fewer than 2^32 pixels");
+        let alpha = alpha_of(index % EYE, index / EYE);
+        *pixel = [alpha, alpha, alpha, alpha];
+    }
+    upload.copy();
+    let mut stream = Vec::new();
+    for _ in 0..FRAMES {
+        let input = InputImage {
+            foveation: Some(foveation),
+            alpha: true,
+            ..upload.input()
+        };
+        // SAFETY: the upload image is live, in SHADER_READ_ONLY_OPTIMAL with its format and
+        // size, owned by the compute family, and written by a copy that has completed.
+        let frame = unsafe { encoder.encode(&input) }.expect("encoding a frame succeeds");
+        stream.extend_from_slice(&frame.data);
+    }
+    let path = std::env::temp_dir().join(format!(
+        "kestrel-encode-foveated-alpha-{}.{}",
+        std::process::id(),
+        if codec == Codec::Av1 { "obu" } else { "h265" },
+    ));
+    std::fs::write(&path, &stream).expect("the stream can be written to a temporary file");
+    let width = PICTURE as usize;
+    let last = last_luma(&path, codec, width, (band.top + band.rows) as usize, FRAMES);
+    std::fs::remove_file(&path).expect("the temporary stream can be removed");
+
+    let colour = |x: u32, y: u32| u32::from(last[y as usize * width + x as usize]);
+    let expected = |texel_x: u32, texel_y: u32| {
+        let block = (0..2).flat_map(|dy| (0..2).map(move |dx| (dx, dy)));
+        let sum: u32 = block
+            .map(|(dx, dy)| {
+                colour(
+                    (texel_x * 2 + dx).min(PICTURE - 1),
+                    (texel_y * 2 + dy).min(PICTURE - 1),
+                )
+            })
+            .sum();
+        (sum + 2) / 4
+    };
+    let (mean_error, largest_error) = band_error(&last, width, band, PICTURE, expected);
+    println!("foveated alpha band: mean error {mean_error:.2}, largest {largest_error}");
+    assert!(
+        mean_error < 3.0,
+        "the band's mean error against the colour is {mean_error:.2} codes"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video AV1 encode and ffmpeg; run with --run-ignored only"]
+fn encodes_an_av1_picture_larger_than_one_tile() {
+    // A 2704-pixel eye with its alpha band is coded at 2704x3396: 43 by 54 superblocks, more
+    // than one tile holds.
+    const SIZE: u32 = 2704;
+    const FRAMES: usize = 10;
+    let band = AlphaBand {
+        scale: 2,
+        top: (SIZE + 4).next_multiple_of(16),
+        rows: SIZE.div_ceil(2).div_ceil(2).next_multiple_of(2),
+    };
+    for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+        let device = Device::new().expect("a Vulkan device with AV1 encode");
+        let mut encoder = Encoder::new(
+            Arc::clone(&device),
+            0,
+            Config {
+                width: SIZE,
+                height: SIZE,
+                frame_rate: FRAME_RATE,
+                max_frame_rate: FRAME_RATE,
+                bitrate: STREAMING_BITRATE.into(),
+                rate_control: RateControl::default(),
+                quality_level: 0,
+                codec: Codec::Av1,
+                bit_depth,
+                alpha_band: Some(band),
+            },
+        )
+        .expect("the encoder supports this configuration");
+        let mut upload = Upload::new(&device, SIZE, SIZE, vk::Format::R8G8B8A8_UNORM);
+        for (index, pixel) in upload
+            .pixels()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let index = u32::try_from(index).expect("the image has fewer than 2^32 pixels");
+            let shade = u8::try_from((index % SIZE + index / SIZE) / 22).expect("below 256");
+            *pixel = [shade, 255 - shade, shade / 2, 255];
+        }
+        upload.copy();
+        let mut stream = Vec::new();
+        for _ in 0..FRAMES {
+            let input = InputImage {
+                alpha: true,
+                ..upload.input()
+            };
+            // SAFETY: the upload image is live, in SHADER_READ_ONLY_OPTIMAL with its format
+            // and size, owned by the compute family, and written by a copy that has completed.
+            let frame = unsafe { encoder.encode(&input) }.expect("encoding a frame succeeds");
+            stream.extend_from_slice(&frame.data);
+        }
+        let path = std::env::temp_dir().join(format!(
+            "kestrel-encode-av1-tiles-{bit_depth:?}-{}.obu",
+            std::process::id(),
+        ));
+        std::fs::write(&path, &stream).expect("the stream can be written to a temporary file");
+        let height = (band.top + band.rows) as usize;
+        last_luma(&path, Codec::Av1, SIZE as usize, height, FRAMES);
+        std::fs::remove_file(&path).expect("the temporary stream can be removed");
+    }
 }
 
 /// The mean and largest difference between the alpha band in `luma` and `expected` alpha
@@ -402,11 +583,17 @@ fn band_error(
     (f64::from(error_sum) / f64::from(texels), largest_error)
 }
 
-/// The luma plane of the last of `frames` 8-bit pictures of `width` by `height` in the H.265
+/// The luma plane of the last of `frames` 8-bit pictures of `width` by `height` in the `codec`
 /// stream at `path`.
-fn last_luma(path: &Path, width: usize, height: usize, frames: usize) -> Vec<u8> {
+fn last_luma(path: &Path, codec: Codec, width: usize, height: usize, frames: usize) -> Vec<u8> {
+    let decoder: &[&str] = match codec {
+        Codec::H265 => &[],
+        Codec::Av1 => &["-c:v", "libdav1d"],
+    };
     let output = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
+        .args(["-v", "error"])
+        .args(decoder)
+        .arg("-i")
         .arg(path)
         .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
         .output()

@@ -112,9 +112,9 @@ impl Session {
             }
         });
         let end = gtk::Button::builder()
-            .label("E_nd Session")
+            .label("_Disconnect")
             .use_underline(true)
-            .tooltip_text("Disconnect the headset. A new session starts when it connects again.")
+            .tooltip_text("Disconnect the headset. Apps keep running, and it can connect again.")
             .css_classes(["pill"])
             .build();
         end.connect_clicked({
@@ -161,7 +161,10 @@ impl Session {
             }
         }
         let pair = snapshot.devices.is_empty() && !snapshot.pairing;
-        let end = state.is_some_and(|state| state != SessionState::Idle);
+        let end = matches!(
+            state,
+            Some(SessionState::Streaming | SessionState::LinkLost)
+        );
         self.pair.set_visible(pair);
         self.end.set_visible(end);
         self.actions.set_visible(pair || end);

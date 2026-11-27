@@ -1,0 +1,21 @@
+# Changelog
+
+User-visible changes to KestrelVR. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions are the year and month of the release, such as `26.11`, with a third number for a bugfix release in the same month.
+
+## [Unreleased]
+
+## [26.11] - 2026-11-27
+
+### Added
+
+- `kestrel-server`, a user service that pairs headsets, keeps settings, advertises the PC over mDNS, makes KestrelVR the default OpenXR runtime and keeps the streaming session running while it runs, so OpenXR apps can start before a headset connects and keep running while headsets disconnect and reconnect. It serves all of this on a D-Bus API.
+- The `kestrel` command line client and the `kestrel-dashboard` desktop app, with the same controls: session status and statistics, pairing, paired headsets, settings and runtime switching. `kestrel doctor` checks GPU encoding, the firewall, mDNS, PipeWire and the OpenXR and OpenVR runtimes.
+- `kestrel-session`, an OpenXR runtime built on Monado that streams OpenXR apps, and OpenVR apps through xrizer, including Steam games inside pressure-vessel without launch options. It streams every layer apps submit, so overlays such as WayVR stream alone or over a game.
+- H.265 and AV1 encoding with Vulkan Video on AMD GPUs with RADV, at 8 or 10 bits, with fixed or eye-tracked foveation.
+- Wire protocol 1.8: pairing with a code, authentication and encryption, error correction, paced sending, adaptive bitrate and recovery from lost frames without a keyframe.
+- The PC's audio on the headset, and the headset's microphone as a PipeWire source. Both PipeWire devices stay while headsets disconnect and reconnect.
+- A Nix flake package for the PC side, and an archive of the Steam Frame client.
+- The Steam Frame client: hardware decoding of H.265 and AV1, a lobby to find, pair with and connect to PCs and change stream settings, a menu during a stream, controllers with haptics, eye tracking for foveation, and passthrough for apps that blend their frames with the room.
+
+[Unreleased]: https://github.com/sunryze-git/kestrelvr/compare/v26.11...HEAD
+[26.11]: https://github.com/sunryze-git/kestrelvr/releases/tag/v26.11

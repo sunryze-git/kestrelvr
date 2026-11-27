@@ -90,15 +90,28 @@ pub fn session_headline(snapshot: &Snapshot) -> (String, String) {
             format!("Lost the link to {headset}"),
             "The session waits for the headset to come back.".to_owned(),
         ),
-        Ok(SessionState::Starting) => ("Starting a session".to_owned(), listening),
-        Ok(SessionState::Waiting) => ("Waiting for a headset".to_owned(), listening),
-        Ok(SessionState::Idle) if snapshot.devices.is_empty() => (
+        Ok(SessionState::Starting) => ("Starting the session".to_owned(), listening),
+        Ok(SessionState::Waiting) if snapshot.devices.is_empty() => (
             "No headset paired".to_owned(),
             "Pair a headset to stream to it from this PC.".to_owned(),
         ),
+        Ok(SessionState::Waiting) => {
+            let apps = match snapshot.apps {
+                0 => String::new(),
+                1 => " 1 app runs and streams once one does.".to_owned(),
+                count => format!(" {count} apps run and stream once one does."),
+            };
+            (
+                "Waiting for a headset".to_owned(),
+                format!("{listening}{apps}"),
+            )
+        }
+        Ok(SessionState::Idle) if snapshot.last_error.is_empty() => {
+            ("Starting the session".to_owned(), listening)
+        }
         Ok(SessionState::Idle) => (
-            "Ready".to_owned(),
-            format!("{listening} A session starts when one does."),
+            "Session not running".to_owned(),
+            "See the error below.".to_owned(),
         ),
         Err(_) => (snapshot.state.clone(), listening),
     }
@@ -303,15 +316,26 @@ mod tests {
             )
         );
         assert_eq!(
-            headline(&snapshot("idle")),
+            headline(&Snapshot {
+                apps: 2,
+                ..snapshot("waiting")
+            }),
             (
-                "Ready".into(),
-                "Headsets connect to this PC on port 9770. A session starts when one does.".into()
+                "Waiting for a headset".into(),
+                "Headsets connect to this PC on port 9770. 2 apps run and stream once one does."
+                    .into()
             )
+        );
+        assert_eq!(
+            headline(&Snapshot {
+                last_error: "kestrel-session exited with status 1".into(),
+                ..snapshot("idle")
+            }),
+            ("Session not running".into(), "See the error below.".into())
         );
         let unpaired = Snapshot {
             devices: Vec::new(),
-            ..snapshot("idle")
+            ..snapshot("waiting")
         };
         assert_eq!(headline(&unpaired).0, "No headset paired");
         let unbound = Snapshot {

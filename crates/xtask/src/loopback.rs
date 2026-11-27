@@ -37,7 +37,7 @@ const STARTUP: Duration = Duration::from_secs(60);
 const EXIT_GRACE: Duration = Duration::from_secs(10);
 
 /// Monado's IPC socket in `$XDG_RUNTIME_DIR`.
-const IPC_SOCKET: &str = "kestrel_comp_ipc";
+const IPC_SOCKET: &str = "monado_comp_ipc";
 
 #[derive(Debug, Parser)]
 #[command(

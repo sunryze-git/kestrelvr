@@ -1,6 +1,6 @@
 [package]
 name = "kestrel-session-link"
-version = "0.1.0"
+version.workspace = true
 description = "Private channel between kestrel-server and the session process it starts: the listening socket, pairing and status"
 edition.workspace = true
 license.workspace = true

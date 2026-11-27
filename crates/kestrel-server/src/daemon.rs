@@ -31,15 +31,19 @@ use crate::settings::{self, Settings};
 /// it (protocol.md section 9.3).
 const PAIRING_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// How long `StartPairing` waits for a running session to turn pairing on.
+const PAIRING_APPLIED_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Longest pairing window `StartPairing` opens.
 pub const MAX_PAIRING_SECONDS: u32 = 3600;
 
 /// What the supervisor is asked to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
-    /// The listen address changed: bind it once no session runs.
-    Rebind,
-    StopSession,
+    /// Start the session again once no app and no headset uses it, to apply
+    /// settings it reads at start or the last headset's display. `rebind`
+    /// binds the listen address again first.
+    Restart { rebind: bool },
     /// Stop the session and return.
     Shutdown,
 }
@@ -60,6 +64,8 @@ struct State {
     address: Option<SocketAddr>,
     session: SessionState,
     headset: Option<Headset>,
+    /// OpenXR apps connected to the session.
+    apps: u32,
     last_error: String,
     settings: Settings,
     pairing: Option<PairingWindow>,
@@ -69,6 +75,8 @@ struct State {
     last_request: u64,
     /// Messages for the running session.
     to_session: Option<mpsc::UnboundedSender<ToSession>>,
+    /// Calls waiting for the running session to turn pairing on.
+    pairing_applied: Vec<oneshot::Sender<()>>,
     /// The `Telemetry` property.
     telemetry: HashMap<String, f64>,
     /// The `StreamSettings` property.
@@ -101,6 +109,7 @@ enum Change {
     Address,
     State,
     Headset,
+    Apps,
     LastError,
     Pairing,
     PairingRequests,
@@ -159,6 +168,7 @@ impl Daemon {
                 address: None,
                 session: SessionState::Idle,
                 headset: None,
+                apps: 0,
                 last_error: String::new(),
                 settings,
                 pairing: None,
@@ -166,6 +176,7 @@ impl Daemon {
                 requests: Vec::new(),
                 last_request: 0,
                 to_session: None,
+                pairing_applied: Vec::new(),
                 telemetry: HashMap::new(),
                 stream_settings: HashMap::new(),
                 openxr_runtime: runtime.status(),
@@ -213,6 +224,17 @@ impl Daemon {
                 address: headset.address.to_string(),
                 public_key: headset.public_key.to_string(),
             })
+    }
+
+    pub fn apps(&self) -> u32 {
+        self.state().apps
+    }
+
+    /// Whether the session runs with no app and no headset, so that it can
+    /// start again without anyone noticing.
+    pub fn is_session_unused(&self) -> bool {
+        let state = self.state();
+        state.session == SessionState::Waiting && state.apps == 0
     }
 
     pub fn last_error(&self) -> String {
@@ -309,16 +331,22 @@ impl Daemon {
             )));
         }
         let mut announcements = Announcements::default();
-        let number = {
+        let (number, applied) = {
             let mut state = self.state();
             state.pairing_windows += 1;
             let number = state.pairing_windows;
+            let mut applied = None;
             if state.pairing.is_none() {
                 announcements.change(Change::Pairing);
+                if state.to_session.is_some() {
+                    let (sender, receiver) = oneshot::channel();
+                    state.pairing_applied.push(sender);
+                    applied = Some(receiver);
+                }
                 state.send(ToSession::Pairing { on: true });
             }
             state.pairing = Some(PairingWindow { number, owner });
-            number
+            (number, applied)
         };
         info!("pairing is on for {seconds} s");
         let daemon = Arc::clone(self);
@@ -331,6 +359,15 @@ impl Daemon {
             }
         });
         self.announce(announcements).await;
+        // A session that ends first, or one that does not answer, gets pairing
+        // with its next start.
+        if let Some(applied) = applied
+            && tokio::time::timeout(PAIRING_APPLIED_TIMEOUT, applied)
+                .await
+                .is_err()
+        {
+            warn!("the session did not confirm that pairing is on");
+        }
         Ok(())
     }
 
@@ -444,8 +481,8 @@ impl Daemon {
             .as_ref()
             .is_some_and(|headset| headset.public_key == key);
         if streaming {
-            info!("ending the session of the unpaired headset");
-            self.command(Command::StopSession);
+            info!("disconnecting the unpaired headset");
+            self.state().send(ToSession::Disconnect);
         }
         let mut announcements = Announcements::default();
         announcements.change(Change::Devices);
@@ -477,17 +514,25 @@ impl Daemon {
             }
             settings::save(&self.settings_path, &settings)
                 .map_err(|error| Error::Failed(format!("{error:#}.")))?;
-            if key == settings::MICROPHONE {
-                state.send(ToSession::Microphone {
+            match key {
+                settings::MICROPHONE => state.send(ToSession::Microphone {
                     on: settings.microphone(),
-                });
+                }),
+                settings::BITRATE | settings::FOVEATION | settings::TEN_BIT => {
+                    state.send(ToSession::Stream(settings.stream_defaults()));
+                }
+                _ => {}
             }
             state.settings = settings;
         }
         info!("setting {key} changed");
         self.advertise();
-        if key == settings::LISTEN {
-            self.command(Command::Rebind);
+        match key {
+            settings::LISTEN => self.command(Command::Restart { rebind: true }),
+            settings::UDP_PORT | settings::ADVERTISED_UDP_PORT | settings::NAME => {
+                self.command(Command::Restart { rebind: false });
+            }
+            _ => {}
         }
         let mut announcements = Announcements::default();
         announcements.change(Change::Settings);
@@ -495,8 +540,9 @@ impl Daemon {
         Ok(())
     }
 
+    /// Ends the streaming headset's connection. The session keeps running.
     pub fn stop_session(&self) {
-        self.command(Command::StopSession);
+        self.state().send(ToSession::Disconnect);
     }
 
     fn command(&self, command: Command) {
@@ -578,6 +624,18 @@ impl Daemon {
             match message {
                 FromSession::Waiting => {
                     state.set_session(SessionState::Waiting, None, &mut announcements);
+                }
+                FromSession::Apps { count } => state.set_apps(count, &mut announcements),
+                FromSession::Pairing { on } => {
+                    if on {
+                        for applied in std::mem::take(&mut state.pairing_applied) {
+                            let _ = applied.send(());
+                        }
+                    }
+                }
+                FromSession::DisplayChanged => {
+                    info!("the headset's display differs from the session's");
+                    self.command(Command::Restart { rebind: false });
                 }
                 FromSession::Streaming { headset } => {
                     info!(
@@ -674,7 +732,9 @@ impl Daemon {
         {
             let mut state = self.state();
             state.to_session = None;
+            state.pairing_applied.clear();
             state.set_session(SessionState::Idle, None, &mut announcements);
+            state.set_apps(0, &mut announcements);
             for request in std::mem::take(&mut state.requests) {
                 announcements.change(Change::PairingRequests);
                 announcements.finished(
@@ -735,6 +795,7 @@ impl Daemon {
                 Change::Address => interface.address_changed(emitter).await,
                 Change::State => interface.state_changed(emitter).await,
                 Change::Headset => interface.headset_changed(emitter).await,
+                Change::Apps => interface.apps_changed(emitter).await,
                 Change::LastError => interface.last_error_changed(emitter).await,
                 Change::Pairing => interface.pairing_changed(emitter).await,
                 Change::PairingRequests => interface.pairing_requests_changed(emitter).await,
@@ -784,6 +845,13 @@ impl State {
         if session == SessionState::Streaming && !self.last_error.is_empty() {
             self.last_error.clear();
             announcements.change(Change::LastError);
+        }
+    }
+
+    fn set_apps(&mut self, count: u32, announcements: &mut Announcements) {
+        if self.apps != count {
+            self.apps = count;
+            announcements.change(Change::Apps);
         }
     }
 

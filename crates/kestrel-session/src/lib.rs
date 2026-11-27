@@ -1,4 +1,5 @@
-//! Rust core of the per-connection `kestrel-session` process.
+//! Rust core of the `kestrel-session` process, the OpenXR runtime that
+//! streams to one headset after another.
 //!
 //! The C++ Monado layer in `server/monado/` links this crate as a static
 //! library and calls it through the `cxx` bridge below. Every bridge function
@@ -7,7 +8,7 @@
 use std::any::Any;
 use std::io::{self, IsTerminal};
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use anyhow::{Context, Result, anyhow};
@@ -21,6 +22,7 @@ use tracing_subscriber::EnvFilter;
 
 mod audio;
 pub mod controller;
+mod display;
 mod encode;
 mod foveation;
 mod gaze;
@@ -34,6 +36,7 @@ pub mod vulkan;
 
 use audio::AudioOutput;
 use controller::Controllers;
+use display::{Display, DisplayFile};
 use encode::EyeEncoders;
 use microphone::MicrophoneSource;
 use pacing::FramePacer;
@@ -223,21 +226,28 @@ mod ffi {
     }
 
     extern "Rust" {
-        /// Sets up logging, listens for a headset and waits until one starts
-        /// a session. Monado calls this once, when it creates the instance.
+        /// Sets up logging, starts listening for headsets and returns the
+        /// display Monado's system is created for, the last headset's.
+        /// Monado calls this once, when it creates the instance.
         fn start_session() -> Result<StreamConfig>;
 
-        /// The streamed headset's name and vendor id. Valid after
-        /// `start_session` returned.
+        /// The name and vendor id of Monado's system, the last headset's.
+        /// Valid after `start_session` returned.
         fn headset_identity() -> Result<HeadsetIdentity>;
 
-        /// The streamed headset's fields of view and IPD. Valid after
-        /// `start_session` returned.
+        /// The fields of view and IPD of Monado's system, the last
+        /// headset's. Valid after `start_session` returned.
         fn headset_views() -> Result<HeadsetViews>;
 
-        /// Makes a running or later `start_session` fail instead of waiting
-        /// for a headset. Safe to call from any thread.
-        fn cancel_session_start();
+        /// Whether a headset is connected and reachable, so that its head
+        /// pose is tracked. Safe to call from any thread.
+        fn is_head_tracked() -> bool;
+
+        /// Counts an app that connected to Monado, for kestrel-server.
+        fn app_connected();
+
+        /// Counts an app that disconnected from Monado.
+        fn app_disconnected();
 
         /// The Vulkan instance and device that Monado's compositor and the
         /// encoders share, which `start_session` created.
@@ -253,8 +263,8 @@ mod ffi {
 
         /// Encodes both eyes of `frame` and returns once the GPU has read
         /// the images; sending happens afterwards. The images must stay
-        /// unmodified until this returns. Does nothing while the headset is
-        /// away.
+        /// unmodified until this returns. Does nothing while no headset is
+        /// reachable.
         fn submit_frame(frame: &Frame) -> Result<()>;
 
         /// The compositor's next frame after `now_ns`, placed so that both
@@ -304,10 +314,11 @@ static STREAM: Mutex<Weak<Stream>> = Mutex::new(Weak::new());
 /// thread feeds it and Monado's compositor thread asks it.
 static FRAME_PACER: Mutex<FramePacer> = Mutex::new(FramePacer::new());
 
-/// Set when the process is asked to stop before a headset has connected.
-static START_CANCELLED: AtomicBool = AtomicBool::new(false);
+/// Apps connected to Monado.
+static APPS: AtomicU32 = AtomicU32::new(0);
 
-/// The process serves one headset, so the bridge functions share one session.
+/// The process runs one Monado instance, so the bridge functions share one
+/// session.
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
 /// Everything the session owns. Fields drop in order: the encoders before
@@ -317,7 +328,8 @@ struct Session {
     encoders: Option<EyeEncoders>,
     vulkan: Option<Vulkan>,
     stream: Arc<Stream>,
-    /// The PipeWire sink, removed when the session ends.
+    /// The PipeWire sink, removed when the session ends. It stays while
+    /// headsets connect and disconnect.
     _audio: Option<AudioOutput>,
     /// The PipeWire source, removed when the session ends.
     _microphone: Option<MicrophoneSource>,
@@ -338,11 +350,23 @@ fn start_session() -> Result<ffi::StreamConfig> {
                 | MicrophoneSource::capabilities(microphone.as_ref()),
             vulkan.encode_limits()?,
         )?;
-        let stream = Stream::start(listening, options, &START_CANCELLED, stop_monado)?;
+        let display_file = kestrel_transport::keys::default_dir()
+            .map(|dir| DisplayFile::in_dir(&dir))
+            .ok();
+        let saved = display_file.as_ref().and_then(|file| {
+            file.load()
+                .inspect_err(|error| warn!("{error:#}"))
+                .ok()
+                .flatten()
+        });
+        let display = saved.unwrap_or_else(|| {
+            info!("no headset's display is saved; apps see the default one");
+            Display::default()
+        });
+        let stream = Stream::start(listening, options, &display, display_file, stop_monado)?;
         let config = stream.config();
         let stream = Arc::new(stream);
         *STREAM.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&stream);
-        frame_pacer().set_stream_rate(config.refresh_millihertz);
         *session() = Some(Session {
             encoders: None,
             vulkan: Some(vulkan),
@@ -370,8 +394,36 @@ fn headset_views() -> Result<ffi::HeadsetViews> {
     })
 }
 
-fn cancel_session_start() {
-    START_CANCELLED.store(true, Ordering::Relaxed);
+fn is_head_tracked() -> bool {
+    guarded(|| Ok(stream().is_some_and(|stream| stream.is_link_up()))).unwrap_or(false)
+}
+
+fn app_connected() {
+    report_apps(APPS.fetch_add(1, Ordering::Relaxed) + 1);
+}
+
+fn app_disconnected() {
+    report_apps(APPS.fetch_sub(1, Ordering::Relaxed).saturating_sub(1));
+}
+
+fn report_apps(count: u32) {
+    let reported = guarded(|| {
+        if let Some(stream) = stream() {
+            stream.report_apps(count);
+        }
+        Ok(())
+    });
+    if let Err(error) = reported {
+        error!("{error:#}");
+    }
+}
+
+/// The session's stream, once `start_session` has returned.
+fn stream() -> Option<Arc<Stream>> {
+    STREAM
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .upgrade()
 }
 
 fn vulkan_device() -> Result<ffi::VulkanDevice> {
@@ -497,11 +549,7 @@ fn controller_input(hand: ffi::ControllerHand) -> ffi::ControllerInput {
 
 fn send_haptics(hand: ffi::ControllerHand, duration_ns: i64, frequency_hz: f32, amplitude: f32) {
     let sent = guarded(|| {
-        let stream = STREAM
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .upgrade();
-        if let Some(stream) = stream {
+        if let Some(stream) = stream() {
             stream.send_haptics(&haptics(
                 controller_hand(hand)?,
                 duration_ns,

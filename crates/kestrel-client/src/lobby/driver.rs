@@ -496,7 +496,7 @@ impl<A: StreamAudio> Connector<A> {
             config.ipd_micrometers = views.ipd_micrometers;
         }
         config.clock = self.clock.clone();
-        settings::configure(&mut config, &settings::headset_defaults(*lobby.choices()));
+        settings::configure(&mut config, &lobby.connection_settings());
         tracing::info!(
             "connecting to {} at {}{}",
             pc.name,

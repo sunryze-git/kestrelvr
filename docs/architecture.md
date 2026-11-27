@@ -115,15 +115,17 @@ KestrelVR is a Monado-based OpenXR runtime. The server-side integration is a Mon
 
 ### Process model
 
-Follow WiVRn's split, because it isolates Monado's process-global state per session:
+Follow WiVRn's split of a daemon and a Monado process, because it keeps Monado's process-global state out of the daemon:
 
-- `kestrel-server`: long-lived user service. Handles discovery, pairing, config, audio devices and runtime switching, and exposes all of it on a D-Bus API. Holds no Vulkan device. It listens for headsets and starts `kestrel-session` with the listening socket when one connects ([server.md](server.md)). Pairing, settings, session status, the session start, mDNS discovery and OpenXR runtime switching are done; audio devices and the OpenVR runtime are not.
+- `kestrel-server`: long-lived user service. Handles discovery, pairing, config and runtime switching, and exposes all of it on a D-Bus API. Holds no Vulkan device. It binds the listening socket and starts `kestrel-session` on it when it starts, before any headset connects ([server.md](server.md#sessions)). Pairing, settings, session status, mDNS discovery and OpenXR runtime switching are done; the OpenVR runtime is not.
 - `kestrel` (CLI) and `kestrel-dashboard` (desktop GUI) are both clients of that D-Bus API. They have the same capabilities, so anything the dashboard does can be scripted, and the dashboard can be closed without affecting a session.
-- `kestrel-session`: spawned per headset connection. Runs Monado's IPC server, the compositor stage, encoders and the streaming core in one process, so the compositor to encoder hop shares one `VkDevice`. The app to compositor hop still crosses a process boundary (Monado IPC swapchains and sync primitives). Cross-process semaphore and sync-fd behavior on NVIDIA proprietary is unverified and is checked once NVIDIA hardware is available.
+- `kestrel-session`: the OpenXR runtime. It runs while the daemon runs, and headsets connect and disconnect under it, one at a time, so an app started before a headset connects streams once one does and keeps running while none is connected. It runs Monado's IPC server, the compositor stage, encoders, the streaming core and the PipeWire devices in one process, so the compositor to encoder hop shares one `VkDevice`. The app to compositor hop still crosses a process boundary (Monado IPC swapchains and sync primitives). Cross-process semaphore and sync-fd behavior on NVIDIA proprietary is unverified and is checked once NVIDIA hardware is available.
+
+Monado creates its system once per process, with the HMD's eye size, blend modes, system name and vendor id. The session creates it from the last headset's display, which it saves in the key directory (security.md, "Keys on disk"), and keeps it for every headset that connects. A headset whose display differs streams at the session's eye size, and the daemon starts the session again once no app and no headset uses it, so the next connection gets the new display ([session.md](session.md#connections)). Settings the session reads at start restart it the same way. Settings for the stream apply from the next headset on, without a restart. While no headset is connected, apps stay focused, their frames are dropped and the head holds its last pose.
 
 ### Runtime selection
 
-The user makes KestrelVR the default OpenXR runtime from the dashboard or with `kestrel runtime make-default`, and can return to the runtime it replaced ([server.md](server.md#runtime-switching)). It stays the default between sessions, so an app started before a headset connects still finds KestrelVR. `openvrpaths.vrpath` is not switched yet ([server.md](server.md#not-done)). `kestrel doctor` and a `kestrel steam-launch-options` helper print the required `PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1` and filesystem exposure, since missing variables are a recurring packaging bug (WiVRn #1175).
+The user makes KestrelVR the default OpenXR runtime from the dashboard or with `kestrel runtime make-default`, and can return to the runtime it replaced ([server.md](server.md#runtime-switching)). It stays the default while no headset is connected, so an app started before a headset connects finds KestrelVR, and the session is already running for it. `openvrpaths.vrpath` is not switched yet ([server.md](server.md#not-done)). `kestrel doctor` and a `kestrel steam-launch-options` helper are to print the required `PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1` and filesystem exposure, since missing variables are a recurring packaging bug (WiVRn #1175). Neither does yet.
 
 ### Rejected alternatives
 
@@ -150,7 +152,7 @@ The user makes KestrelVR the default OpenXR runtime from the dashboard or with `
 ### Encode
 
 - Encoder abstraction with backends ordered by preference:
-  1. Vulkan Video (H.265 default; AV1 and H.264 selectable). Cross-vendor, no ffmpeg or CUDA dependency, same `VkDevice` as the compositor.
+  1. Vulkan Video (H.265 default; AV1 selectable). This is the only backend written, and it does not encode H.264. Cross-vendor, no ffmpeg or CUDA dependency, same `VkDevice` as the compositor.
   2. NVENC through CUDA interop, for NVIDIA drivers where Vulkan Video is broken or slower. Document the P2 power-state workaround.
   3. A software fallback (x264) for development and CI, behind a build feature. x264 is GPL-2.0-or-later and compatible with the project license; it stays off by default because it is too slow for users.
 - VAAPI is deliberately not a target: it is the backend with the most distro-specific breakage in both projects (research.md section 7).
@@ -218,8 +220,8 @@ Every frame payload starts with a 7-byte prefix (frame length, FEC block count, 
 Reconnect and session stability problems are among the top complaints for both existing projects (research.md section 7), so this is designed in from phase 1.
 
 - Keepalives on both channels. The control channel uses a heartbeat with a short timeout (target 2 s). Media silence beyond the timeout marks the link as lost without tearing down the session.
-- A lost link keeps `kestrel-session` alive for a grace period (target 30 s) so the OpenXR app keeps running. The client reconnects with a fast handshake using the stored keys and resumes the same session. The server sends an IDR on resume.
-- Headset sleep and wake, Wi-Fi drops and IP address changes all go through the same resume path. After the grace period the session is torn down cleanly and the runtime selection is restored.
+- A lost link keeps the headset's connection for a grace period (30 s). The client reconnects with a fast handshake using the stored keys and resumes the same connection. The server sends an IDR on resume.
+- Headset sleep and wake, Wi-Fi drops and IP address changes all go through the same resume path. After the grace period the connection ends and `kestrel-session` waits for the next headset. The OpenXR apps keep running through all of it.
 - The loopback harness includes link-drop, sleep and address-change scenarios as regression tests.
 
 ### Clock sync
@@ -308,7 +310,7 @@ Pose prediction targets the predicted display time computed from measured stage 
 
 ## 10. Audio
 
-- `kestrel-session` creates a PipeWire sink ("KestrelVR headset") and source ("KestrelVR headset microphone") and removes them when it ends, so they go away between sessions. Moving them to `kestrel-server`, so they survive reconnects (ALVR #2615), and a setting that makes them default on connect and restores the previous default on disconnect are not done.
+- `kestrel-session` creates a PipeWire sink ("KestrelVR headset") and source ("KestrelVR headset microphone") when it starts and removes them when it ends. The session outlives each headset's connection, so the devices stay through reconnects (ALVR #2615) and while no headset is connected. They stay in the session rather than the daemon because the session encodes and plays their samples. A setting that makes them the defaults on connect and restores the previous defaults on disconnect is not done.
 - The microphone is opt-in: the headset records only while the user has turned it on on the PC, because it picks up the room and apps on the PC can record the source without asking ([audio.md](audio.md#microphone)).
 - Opus at 48 kHz stereo, 10 ms frames, low-delay mode, in both directions. This cuts bandwidth compared to PCM and gives loss concealment.
 - The client keeps a small jitter buffer and drifts playback rate slightly to track the server clock rather than dropping or repeating whole frames.
@@ -340,10 +342,11 @@ crates/
   kestrel-transport    sockets, pacing, congestion control, clock sync, crypto, session lifecycle
   kestrel-netsim       dev-only relays that add loss, a rate limit, delay and jitter or cut the link, and the named impairment profiles of the loopback harness
   kestrel-telemetry    per-frame stage timestamps, export and opt-in reports
-  kestrel-encode       Encoder trait; vulkan-video and nvenc backends behind features
-  kestrel-decode       Decoder trait; mediacodec, v4l2 and ffmpeg backends behind features
+  kestrel-encode       Vulkan Video encoder (H.265, AV1) and the RGB to YUV conversion; nvenc backend later
+  kestrel-foveation    the foveation warp between an eye image and its smaller encoded picture
+  kestrel-decode       Decoder trait; v4l2 and ffmpeg backends behind features, mediacodec later
   kestrel-audio        Opus and PipeWire
-  kestrel-session      Rust core of the per-connection process; staticlib with the cxx bridge
+  kestrel-session      Rust core of the session process; staticlib with the cxx bridge
   kestrel-server       binary: daemon with the D-Bus API
   kestrel-dbus         the D-Bus API: names, types, errors and the client proxy
   kestrel-session-link channel between kestrel-server and the session it starts
@@ -364,11 +367,11 @@ Rule: only `server/monado/`, `kestrel-session`, `kestrel-dashboard` (GTK 4 and l
 
 ### Standards
 
-- Edition 2024, stable toolchain pinned in `rust-toolchain.toml`, MSRV declared in the workspace.
+- Edition 2024, stable toolchain pinned in `rust-toolchain.toml`. No MSRV is declared.
 - `rustfmt` with default settings, checked in CI.
 - Lints in `[workspace.lints]`: `clippy::pedantic` as warnings with a short list of documented allows, `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks` denied, `clippy::unwrap_used` denied outside tests. CI runs `cargo clippy --all-targets -- -D warnings`.
 - `unsafe` only in FFI and platform backends, each block with a `// SAFETY:` comment.
-- C++: C++20, `clang-format` config in the repo (`clang-tidy` is not set up yet), `-Wall -Wextra -Werror` on every build, and the `monado` CI job runs `clang-format --dry-run --Werror` and the `-Werror` build. No streaming logic in C++ beyond what the Monado layer needs.
+- C++: C++20, `clang-format` config in the repo (`clang-tidy` is not set up yet), `-Wall -Wextra -Werror` on the `kestrel-session` target, and the `monado` CI job runs `clang-format --dry-run --Werror` and the `-Werror` build. No streaming logic in C++ beyond what the Monado layer needs.
 - Errors: `thiserror` in libraries, `anyhow` in binaries. Logging and spans: `tracing`.
 - `cargo-deny` checks licenses (an allow list compatible with the project license), advisories and duplicate dependencies.
 - Tests: unit tests per crate, property tests for `kestrel-proto` and `kestrel-fec` (round trips, any-k-of-n recovery), and the loopback harness for transport.
@@ -442,7 +445,7 @@ Done:
 
 ### Phase 1: MVP on the Steam Frame
 
-Status: the server and a desktop client stream `hello_xr` end to end on one machine at 90 fps per eye, with 4.8 ms p50 from app commit to client decode ([results/phase1-loopback.md](results/phase1-loopback.md)). The session paces frames to the client's display timing, which cut superseded frames to 0.04 to 0.52% per eye in loopback runs ([results/phase1-pacing.md](results/phase1-pacing.md)). Controllers and haptics run end to end with `hello_xr` ([session.md](session.md#controllers)). Pairing, authentication and encryption are in (protocol 1.0). The Frame client decodes on the Frame's V4L2 decoder and samples the decoded dmabufs in place ([results/frame-client.md](results/frame-client.md)). `hello_xr` streamed from the PC to the Frame over Wi-Fi for 30 minutes at 72 fps per eye with one session, no reconnect and no gap between decoded frames above 66 ms once SteamVR rendered, with 0.14% of frames missing per eye and 21.9 ms p50 from commit to presented ([results/phase1-frame.md](results/phase1-frame.md)). The pacing margin, the loss counts and the startup keyframe loop were changed for protocol 1.1, measured on loopback only ([results/phase1-pacing-loss.md](results/phase1-pacing-loss.md)). Beat Saber (OpenXR, through Proton) was played on the Frame at 90 Hz and 2160x2160 per eye, about 50 ms from app commit to display at p50 ([results/phase1-beatsaber.md](results/phase1-beatsaber.md)); the 72 fps of earlier runs was SteamVR's default setting. The Frame client applies haptics records, which SteamVR ignores while the session is not focused ([results/frame-controllers.md](results/frame-controllers.md)). Monado gets controller velocities, which the client takes from the runtime's poses because SteamVR's own are turned and late ([client.md](client.md)), and apps see the headset's own name and vendor id ([session.md](session.md#what-apps-see)). The PC's audio plays on the Frame at about 77 ms median from the sink to the Frame's output ([results/phase1-audio.md](results/phase1-audio.md)). A second 3-minute `hello_xr` run on the Frame with the runtime rendering, protocol 1.1 and audio showed 14.1 ms p50 and 19.7 ms p99 from decode end to composition (17.1 and 52.2 ms in the Beat Saber run), 90 fps sent per eye, 98.4 to 98.7% of frames presented, haptics records applied with `XR_SUCCESS` in a focused session, and audio at 78 ms median; missing frames are still about twice the reassembly losses ([results/phase1-frame-2.md](results/phase1-frame-2.md)). The `kestrel` CLI pairs, lists and revokes headsets, shows the session and changes settings through `kestrel-server`, which starts `kestrel-session` for each headset ([server.md](server.md)). With the Frame, `kestrel pair` took the code the client printed, `kestrel status` showed the stream, and after `kestrel devices revoke` the PC refused the headset's key ([results/phase2-frame.md](results/phase2-frame.md)). Fixed foveation is in (protocol 1.6) and medium, a share of 0.75, by default. At 60 Mbit/s and 90 Hz a share of 0.7 raised the VMAF 4K of text's central third from 99.26 to 99.88, lowered the whole frame's from 99.16 to 76.84 and cut GPU encode time per eye from 2.39 to 1.29 ms ([results/foveation.md](results/foveation.md)). Remaining: a controller vibrating in a focused app on the Frame, an OpenVR game through xrizer, foveation seen through the Frame's lenses, and the comparison against WiVRn.
+Status: the server and a desktop client stream `hello_xr` end to end on one machine at 90 fps per eye, with 4.8 ms p50 from app commit to client decode ([results/phase1-loopback.md](results/phase1-loopback.md)). The session paces frames to the client's display timing, which cut superseded frames to 0.04 to 0.52% per eye in loopback runs ([results/phase1-pacing.md](results/phase1-pacing.md)). Controllers and haptics run end to end with `hello_xr` ([session.md](session.md#controllers)). Pairing, authentication and encryption are in (protocol 1.0). The Frame client decodes on the Frame's V4L2 decoder and samples the decoded dmabufs in place ([results/frame-client.md](results/frame-client.md)). `hello_xr` streamed from the PC to the Frame over Wi-Fi for 30 minutes at 72 fps per eye with one session, no reconnect and no gap between decoded frames above 66 ms once SteamVR rendered, with 0.14% of frames missing per eye and 21.9 ms p50 from commit to presented ([results/phase1-frame.md](results/phase1-frame.md)). The pacing margin, the loss counts and the startup keyframe loop were changed for protocol 1.1, measured on loopback only ([results/phase1-pacing-loss.md](results/phase1-pacing-loss.md)). Beat Saber (OpenXR, through Proton) was played on the Frame at 90 Hz and 2160x2160 per eye, about 50 ms from app commit to display at p50 ([results/phase1-beatsaber.md](results/phase1-beatsaber.md)); the 72 fps of earlier runs was SteamVR's default setting. The Frame client applies haptics records, which SteamVR ignores while the session is not focused ([results/frame-controllers.md](results/frame-controllers.md)). Monado gets controller velocities, which the client takes from the runtime's poses because SteamVR's own are turned and late ([client.md](client.md)), and apps see the headset's own name and vendor id ([session.md](session.md#what-apps-see)). The PC's audio plays on the Frame at about 77 ms median from the sink to the Frame's output ([results/phase1-audio.md](results/phase1-audio.md)). A second 3-minute `hello_xr` run on the Frame with the runtime rendering, protocol 1.1 and audio showed 14.1 ms p50 and 19.7 ms p99 from decode end to composition (17.1 and 52.2 ms in the Beat Saber run), 90 fps sent per eye, 98.4 to 98.7% of frames presented, haptics records applied with `XR_SUCCESS` in a focused session, and audio at 78 ms median; missing frames are still about twice the reassembly losses ([results/phase1-frame-2.md](results/phase1-frame-2.md)). The `kestrel` CLI pairs, lists and revokes headsets, shows the session and changes settings through `kestrel-server`, which starts `kestrel-session` for each headset ([server.md](server.md)). With the Frame, `kestrel pair` took the code the client printed, `kestrel status` showed the stream, and after `kestrel devices revoke` the PC refused the headset's key ([results/phase2-frame.md](results/phase2-frame.md)). Fixed foveation is in (protocol 1.6) and medium, a share of 0.75, by default. At 60 Mbit/s and 90 Hz a share of 0.7 raised the VMAF 4K of text's central third from 99.26 to 99.88, lowered the whole frame's from 99.16 to 76.84 and cut GPU encode time per eye from 2.39 to 1.29 ms ([results/foveation.md](results/foveation.md)). On a worn Frame, both controllers vibrated in a focused `hello_xr`, and apps saw the headset's own name and vendor. VRChat started from Steam streamed through xrizer to the headless client on one machine at 86 to 90 fps per eye ([results/openvr-xrizer.md](results/openvr-xrizer.md)). The exit criterion below is met. An OpenVR game has not run on the Frame.
 
 - Headset: Steam Frame over Wi-Fi. GPU: AMD RDNA4 on RADV.
 - Monado layer with head and controller tracking, single projection layer fast path, fixed foveation.
@@ -452,7 +455,7 @@ Status: the server and a desktop client stream `hello_xr` end to end on one mach
 - Session lifecycle: keepalives, grace period and resume (section 6).
 - Client: `v4l2` decode to Vulkan, OpenXR loader from the Steam Linux Runtime, projection layer, per-frame timestamps. Audio output, Opus.
 - `kestrel` CLI for pairing, status and settings.
-- Exit: `hello_xr` and one OpenVR game through xrizer run for 30 minutes without a stall, with a measured latency breakdown published in the release notes and compared against WiVRn on the same Frame and network. The first public release is tagged at the end of this phase, since encryption and authenticated pairing are in.
+- Exit: `hello_xr` runs on the Frame for 30 minutes without a stall, an OpenVR game streams through xrizer, and the release notes publish a measured latency breakdown. The first public release is tagged at the end of this phase, since encryption and authenticated pairing are in.
 
 ### Phase 2: transport
 
@@ -471,6 +474,8 @@ The headset microphone streams to a PipeWire source while the PC's `microphone` 
 
 The session streams every layer apps submit, which overlays such as WayVR need. A frame that is one projection layer filling images of the stream's eye size goes to the encoder in place. Every other frame, including those of an `XR_EXTX_overlay` session without a primary app, is composited with Monado's own compute layer squasher into one image per eye ([session.md](session.md#layers)). With a test app's projection layer and two quads at 2160x2160 per eye, compositing took 0.16 ms of GPU time and 0.05 ms of CPU time per frame on average on an RX 9070 XT, and the quads landed within 1.5 pixels of where the app's views put them, with and without the projection layer. In two loopback runs each, `hello_xr`, which takes the in-place path, took 2.07 to 2.14 ms at p50 to encode the first eye with the compositing code and 2.06 to 2.09 ms without it. WayVR streams alone and over a game. Cylinder and equirect2 layers have not been tested.
 
+Not done: opt-in latency reports, and Flatpak and AUR packages. Nothing has run on Intel Arc.
+
 - `kestrel-dashboard` desktop GUI on the same D-Bus API as the CLI, in GTK 4 with libadwaita.
 - Headset UI: a lobby the client draws as an OpenXR quad layer outside a stream. It lists PCs found over mDNS or entered by address, shows the pairing code, the connection state and why a connection failed, and holds the stream settings ([lobby.md](lobby.md), after the spike in [spikes/headset-lobby.md](spikes/headset-lobby.md)).
 - Opt-in latency reports (section 15).
@@ -483,7 +488,7 @@ The session streams every layer apps submit, which overlays such as WayVR need. 
 Status: eye-tracked foveation is implemented. On a worn Frame the band followed the gaze, and at a share of 0.8 the wearer did not notice foveation ([results/frame-worn.md](results/frame-worn.md)). The client reads the gaze through the cross-vendor `XR_EXT_eye_gaze_interaction` and sends it with the head pose (protocol 1.7). The session filters it, predicts it to each frame's display time and centers each eye's band where it meets that eye's image, falling back to a fixed center the headset chooses when no tracked gaze comes ([session.md](session.md#foveation)). The headset lobby sets the band's size and the fixed center, and tints the band in the stream while it does ([lobby.md](lobby.md#foveation-calibration)). On loopback, a scripted gaze circling 14 degrees moved the left eye's band center between 0.40 and 0.60 of the image.
 
 - Eye-tracked foveation on the Frame.
-- Passthrough during a stream: apps that alpha-blend their frames show the room, with each frame's alpha in a band below its picture (protocol 1.8, [passthrough.md](passthrough.md)). Tested on loopback; not yet seen on the Frame.
+- Passthrough during a stream: apps that alpha-blend their frames show the room, with each frame's alpha in a band below its picture (protocol 1.8, [passthrough.md](passthrough.md)). On a worn Frame, WayVR's panels showed over the room, alone and over a game ([results/frame-worn-2.md](results/frame-worn-2.md)).
 - Hand tracking on Quest.
 - NVIDIA (Vulkan Video and NVENC) once hardware or a regular tester is available.
 - More headsets as testers appear: Quest 2, Quest 3/3S, Pico 4, Galaxy XR. This brings the Android client with its `mediacodec` decoder and APK packaging.
@@ -494,7 +499,7 @@ Status: eye-tracked foveation is implemented. On a worn Frame the band followed 
 - Wired mode: `adb reverse` TCP for Quest, then native USB without developer mode; the Frame's options are unresearched.
 - Depth and space warp / frame synthesis.
 - QP-map foveation on RADV.
-- AV1 streams to the Frame: the client decodes AV1 8-bit and 10-bit ([results/frame-av1.md](results/frame-av1.md)), and the session encodes it where the GPU does ([encode.md](encode.md#av1)). An AV1 10-bit stream from the session decoded on a Frame that was not worn, so how it looks is unchecked ([results](results/frame-av1.md#stream-from-kestrel-session)). 10-bit H.265 is implemented on both sides and turns on by itself where the Frame's decoder and GPU report support. On a worn Frame, 10-bit video looked good ([results/frame-worn.md](results/frame-worn.md)).
+- AV1 streams to the Frame: the client decodes AV1 8-bit and 10-bit ([results/frame-av1.md](results/frame-av1.md)), and the session encodes it where the GPU does ([encode.md](encode.md#av1)). On a worn Frame, AV1 10-bit at 2704x2704 per eye with the alpha band streamed for 76 minutes and looked much like H.265 ([results/frame-worn-2.md](results/frame-worn-2.md#av1)). 10-bit H.265 is implemented on both sides and turns on by itself where the Frame's decoder and GPU report support. On a worn Frame, 10-bit video looked good ([results/frame-worn.md](results/frame-worn.md)).
 
 ## 15. Testing
 

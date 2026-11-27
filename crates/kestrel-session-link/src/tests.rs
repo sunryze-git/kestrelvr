@@ -129,7 +129,7 @@ impl Fixture {
         let link = SessionLink::new(session);
         link.serve_pairing(Arc::clone(&server)).unwrap();
         let lines = BufReader::new(daemon.try_clone().unwrap());
-        Self {
+        let mut fixture = Self {
             daemon,
             lines,
             link,
@@ -137,7 +137,9 @@ impl Fixture {
             server_keys,
             client_keys,
             _dirs: dirs,
-        }
+        };
+        assert_eq!(fixture.receive(), FromSession::Pairing { on });
+        fixture
     }
 
     fn send(&mut self, message: &ToSession) {
@@ -234,18 +236,7 @@ fn the_daemon_pairs_a_headset_through_the_link() {
 fn turning_pairing_off_turns_headsets_away() {
     let mut fixture = Fixture::new(true);
     fixture.send(&ToSession::Pairing { on: false });
-    // Messages are applied in order, so this answer means pairing is off.
-    fixture.send(&ToSession::Code {
-        request: 9,
-        code: "000000".into(),
-    });
-    assert_eq!(
-        fixture.receive(),
-        FromSession::PairingResult {
-            request: 9,
-            outcome: PairingOutcome::Disconnected
-        }
-    );
+    assert_eq!(fixture.receive(), FromSession::Pairing { on: false });
     let (_client, events) = fixture.pairing_client();
     let detail = next_event(&events, |event| match event {
         ClientEvent::Closed(CloseCause::Peer { detail, .. }) => Some(detail),
@@ -275,5 +266,38 @@ fn the_daemon_turns_the_microphone_on_and_off() {
     assert_eq!(
         encode(&ToSession::Microphone { on: true }),
         b"{\"type\":\"microphone\",\"on\":true}\n"
+    );
+}
+
+#[test]
+fn the_daemon_sets_the_next_stream_and_ends_the_connection() {
+    let mut fixture = Fixture::new(false);
+    assert_eq!(fixture.link.stream_defaults(), None);
+    assert!(!fixture.link.take_disconnect());
+    let defaults = StreamDefaults {
+        bitrate_mbps: Some(70),
+        foveation: "light".into(),
+        ten_bit: false,
+    };
+    fixture.send(&ToSession::Stream(defaults.clone()));
+    fixture.send(&ToSession::Disconnect);
+    fixture.send(&ToSession::Code {
+        request: 1,
+        code: "000000".into(),
+    });
+    assert!(matches!(
+        fixture.receive(),
+        FromSession::PairingResult { .. }
+    ));
+    assert_eq!(fixture.link.stream_defaults(), Some(defaults.clone()));
+    assert!(fixture.link.take_disconnect());
+    assert!(!fixture.link.take_disconnect());
+    assert_eq!(
+        encode(&ToSession::Stream(defaults)),
+        b"{\"type\":\"stream\",\"bitrate_mbps\":70,\"foveation\":\"light\",\"ten_bit\":false}\n"
+    );
+    assert_eq!(
+        encode(&FromSession::Apps { count: 2 }),
+        b"{\"type\":\"apps\",\"count\":2}\n"
     );
 }

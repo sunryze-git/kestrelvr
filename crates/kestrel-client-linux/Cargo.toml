@@ -1,6 +1,6 @@
 [package]
 name = "kestrel-client-linux"
-version = "0.1.0"
+version.workspace = true
 description = "KestrelVR client for Linux: an OpenXR client for the Steam Frame, and a desktop window or headless runner for development and CI"
 edition.workspace = true
 license.workspace = true

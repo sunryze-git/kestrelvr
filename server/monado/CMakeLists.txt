@@ -55,7 +55,8 @@ monado_set_options(
         OPENXR_FEATURES
 )
 set(GIT_DESC ${MONADO_REV})
-set(XRT_IPC_MSG_SOCK_FILENAME kestrel_comp_ipc CACHE STRING "" FORCE)
+# Steam's pressure-vessel shares only monado_comp_ipc and wivrn/comp_ipc into a game's container.
+set(XRT_IPC_MSG_SOCK_FILENAME monado_comp_ipc CACHE STRING "" FORCE)
 set(XRT_IPC_SERVICE_PID_FILENAME kestrel.pid CACHE STRING "" FORCE)
 set(XRT_OXR_RUNTIME_SUFFIX kestrel CACHE STRING "" FORCE)
 add_subdirectory(${monado_SOURCE_DIR} ${monado_BINARY_DIR} EXCLUDE_FROM_ALL SYSTEM)

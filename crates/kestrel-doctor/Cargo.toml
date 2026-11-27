@@ -1,6 +1,6 @@
 [package]
 name = "kestrel-doctor"
-version = "0.1.0"
+version.workspace = true
 description = "Checks that a PC can run KestrelVR: GPU encode, firewall, mDNS, PipeWire and the OpenXR and OpenVR runtimes"
 edition.workspace = true
 license.workspace = true

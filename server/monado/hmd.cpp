@@ -32,10 +32,14 @@ xrt_result_t get_tracked_pose(xrt_device * /*xdev*/, xrt_input_name name, int64_
         return XRT_ERROR_INPUT_UNSUPPORTED;
     }
 
-    *out_relation = to_xrt_relation(
-        predicted_head_motion(at_timestamp_ns),
-        XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_POSITION_VALID_BIT |
-            XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT | XRT_SPACE_RELATION_POSITION_TRACKED_BIT);
+    // Without a headset the head holds its last pose, valid but not tracked.
+    unsigned flags =
+        XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_POSITION_VALID_BIT;
+    if (is_head_tracked()) {
+        flags |=
+            XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT | XRT_SPACE_RELATION_POSITION_TRACKED_BIT;
+    }
+    *out_relation = to_xrt_relation(predicted_head_motion(at_timestamp_ns), flags);
     return XRT_SUCCESS;
 }
 

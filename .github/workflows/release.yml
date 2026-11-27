@@ -1,0 +1,75 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  frame:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - uses: actions/cache@v4
+        with:
+          path: target/steamrt4-sdk-arm64
+          key: steamrt4-sdk-arm64-${{ hashFiles('crates/xtask/src/frame.rs') }}
+      - name: Build
+        run: nix develop --command cargo xtask frame-build
+      - name: Package
+        run: |
+          archive="kestrelvr-frame-${GITHUB_REF_NAME#v}-arm64.tar.gz"
+          tar -czf "$archive" -C target/aarch64-unknown-linux-gnu/release kestrel-client kestrel-probe
+          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frame
+          path: ${{ env.ARCHIVE }}
+
+  nix:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - name: Build the flake package
+        run: nix build .#default -L
+
+  publish:
+    needs: [frame, nix]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - uses: actions/download-artifact@v4
+        with:
+          name: frame
+      - name: Check the version
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          workspace=$(nix develop --command cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "kestrel-server") | .version')
+          case "$version" in
+            *.*.*) expected="$version" ;;
+            *) expected="$version.0" ;;
+          esac
+          if [ "$workspace" != "$expected" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME but the workspace version is $workspace. Tag with cargo xtask release."
+            exit 1
+          fi
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          nix develop --command cargo xtask release-notes "$version" > notes.md
+          gh release create "$GITHUB_REF_NAME" --title "KestrelVR $version" --notes-file notes.md \
+            kestrelvr-frame-*-arm64.tar.gz

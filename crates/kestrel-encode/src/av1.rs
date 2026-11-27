@@ -24,7 +24,14 @@ impl_zeroed!(
     native::StdVideoAV1CDEF,
     native::StdVideoAV1LoopRestoration,
     native::StdVideoAV1GlobalMotion,
+    native::StdVideoAV1TileInfo,
 );
+
+/// Superblocks in a tile at most: `MAX_TILE_AREA` of AV1 section 3 over 64x64 superblocks.
+const MAX_TILE_AREA_SB: u32 = 4096 * 2304 / (64 * 64);
+
+/// Superblocks across a tile at most: `MAX_TILE_WIDTH` of AV1 section 3.
+const MAX_TILE_WIDTH_SB: u32 = 4096 / 64;
 
 /// `primary_ref_frame` value for no primary reference: a frame starts from default CDFs.
 const PRIMARY_REF_NONE: u8 = 7;
@@ -252,12 +259,13 @@ pub(crate) struct Picture {
     cdef: native::StdVideoAV1CDEF,
     loop_restoration: native::StdVideoAV1LoopRestoration,
     global_motion: native::StdVideoAV1GlobalMotion,
+    tile_info: Option<native::StdVideoAV1TileInfo>,
 }
 
 impl Picture {
     /// Syntax for a key frame, or an inter frame that predicts from `LAST_FRAME` and loads its
-    /// entropy coding state from it.
-    pub(crate) fn new(frame_type: FrameType) -> Self {
+    /// entropy coding state from it, for a frame of `coded` size.
+    pub(crate) fn new(frame_type: FrameType, coded: vk::Extent2D) -> Self {
         let mut info = native::StdVideoEncodeAV1PictureInfo::zeroed();
         info.flags.set_show_frame(1);
         info.flags
@@ -279,6 +287,7 @@ impl Picture {
             cdef: Zeroed::zeroed(),
             loop_restoration: Zeroed::zeroed(),
             global_motion: Zeroed::zeroed(),
+            tile_info: tile_info(coded),
         }
     }
 
@@ -290,6 +299,9 @@ impl Picture {
         self.info.pCDEF = &raw const self.cdef;
         self.info.pLoopRestoration = &raw const self.loop_restoration;
         self.info.pGlobalMotion = &raw const self.global_motion;
+        if let Some(tile_info) = &self.tile_info {
+            self.info.pTileInfo = tile_info;
+        }
     }
 
     pub(crate) fn prediction_mode(&self) -> vk::VideoEncodeAV1PredictionModeKHR {
@@ -307,6 +319,45 @@ impl Picture {
             vk::VideoEncodeAV1RateControlGroupKHR::PREDICTIVE
         }
     }
+}
+
+/// Uniformly spaced tiles for a frame of `coded` size that one tile cannot cover, or `None`
+/// where one tile can. With no tile info, RADV (Mesa 26.3.1) codes one tile even where AV1
+/// needs more, such as at 2704x3396, and the stream does not decode.
+fn tile_info(coded: vk::Extent2D) -> Option<native::StdVideoAV1TileInfo> {
+    let (columns, rows) = uniform_tiles(coded);
+    if columns == 1 && rows == 1 {
+        return None;
+    }
+    let mut info = native::StdVideoAV1TileInfo::zeroed();
+    info.flags.set_uniform_tile_spacing_flag(1);
+    info.TileCols = columns;
+    info.TileRows = rows;
+    // Four-byte tile sizes, which hold any tile.
+    info.tile_size_bytes_minus_1 = 3;
+    Some(info)
+}
+
+/// The fewest uniformly spaced tile columns and rows that keep each tile within AV1's limits
+/// on tile width and area (AV1 section 5.9.15 and annex A.3).
+fn uniform_tiles(coded: vk::Extent2D) -> (u8, u8) {
+    let sb_columns = coded.width.div_ceil(64);
+    let sb_rows = coded.height.div_ceil(64);
+    let mut columns_log2 = 0;
+    while sb_columns.div_ceil(1 << columns_log2) > MAX_TILE_WIDTH_SB {
+        columns_log2 += 1;
+    }
+    let tile_width = sb_columns.div_ceil(1 << columns_log2);
+    let mut rows_log2 = 0;
+    while tile_width * sb_rows.div_ceil(1 << rows_log2) > MAX_TILE_AREA_SB {
+        rows_log2 += 1;
+    }
+    // Uniform spacing makes tiles of `div_ceil` superblocks, so fewer may remain than the
+    // power of two asked for.
+    let count = |sbs: u32, log2: u32| {
+        u8::try_from(sbs.div_ceil(sbs.div_ceil(1 << log2))).unwrap_or(u8::MAX)
+    };
+    (count(sb_columns, columns_log2), count(sb_rows, rows_log2))
 }
 
 /// The DPB slot of each reference name: `reference_slot` as `LAST_FRAME`, the others unused.
@@ -388,6 +439,20 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_larger_than_one_tile_is_cut_into_uniform_tiles() {
+        // 43 superblocks across: 53 rows fit one tile of at most 2304 superblocks, 54 do not.
+        assert_eq!(uniform_tiles(extent(2704, 3392)), (1, 1));
+        assert!(tile_info(extent(2704, 3392)).is_none());
+        assert_eq!(uniform_tiles(extent(2704, 3396)), (1, 2));
+        assert_eq!(uniform_tiles(extent(2048, 2540)), (1, 1));
+        // 128 superblocks across need two columns of 64, and 68 rows two rows of 34.
+        assert_eq!(uniform_tiles(extent(8192, 4352)), (2, 2));
+        let info = tile_info(extent(2704, 3396)).expect("two tiles");
+        assert_eq!((info.TileCols, info.TileRows), (1, 2));
+        assert_eq!(info.flags.uniform_tile_spacing_flag(), 1);
+    }
+
+    #[test]
     fn level_follows_sample_rate_and_bitrate() {
         let frame = extent(2160, 2160);
         assert_eq!(
@@ -447,12 +512,22 @@ mod tests {
     #[test]
     fn every_frame_refreshes_every_slot() {
         for frame_type in [FrameType::Idr, FrameType::P] {
-            let picture = Picture::new(frame_type);
+            let picture = Picture::new(frame_type, extent(2160, 2160));
             assert_eq!(picture.info.refresh_frame_flags, 0xFF);
             assert_eq!(picture.info.flags.show_frame(), 1);
         }
-        assert_eq!(Picture::new(FrameType::Idr).info.primary_ref_frame, 7);
-        assert_eq!(Picture::new(FrameType::P).info.primary_ref_frame, 0);
+        assert_eq!(
+            Picture::new(FrameType::Idr, extent(2160, 2160))
+                .info
+                .primary_ref_frame,
+            7
+        );
+        assert_eq!(
+            Picture::new(FrameType::P, extent(2160, 2160))
+                .info
+                .primary_ref_frame,
+            0
+        );
         assert_eq!(reference_name_slots(Some(3))[0], 3);
         assert!(
             reference_name_slots(Some(3))[1..]

@@ -1,6 +1,6 @@
 [package]
 name = "kestrel-transport"
-version = "0.1.0"
+version.workspace = true
 description = "KestrelVR session transport: pairing, encrypted TCP control and UDP media with FEC, clock sync and resume"
 edition.workspace = true
 license.workspace = true

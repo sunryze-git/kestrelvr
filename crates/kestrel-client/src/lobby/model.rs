@@ -21,7 +21,7 @@ use super::prefs::{AUDIO_BUFFER_MS, Prefs};
 use crate::State;
 use crate::discovery::{DiscoveredServer, MAX_SERVERS};
 use crate::display::EyeBase;
-use crate::settings::{DEFAULT_FOVEATION, Setting};
+use crate::settings::{DEFAULT_FOVEATION, Setting, headset_defaults};
 
 /// How long a pairing code stays valid on the PC (protocol.md section 9.3).
 pub const PAIRING_TIME: Duration = Duration::from_secs(120);
@@ -475,6 +475,25 @@ impl Lobby {
     #[must_use]
     pub fn choices(&self) -> &Settings {
         &self.choices
+    }
+
+    /// What a new connection asks for: the choices with the headset's
+    /// defaults, with the 8-bit form of a 10-bit codec once 10-bit video
+    /// failed on this headset.
+    #[must_use]
+    pub fn connection_settings(&self) -> Settings {
+        let settings = headset_defaults(self.choices);
+        if !self.headset.ten_bit_failed {
+            return settings;
+        }
+        Settings {
+            codec: settings.codec.map(|codec| match codec {
+                Codec::H265TenBit => Codec::H265,
+                Codec::Av1TenBit => Codec::Av1,
+                other => other,
+            }),
+            ..settings
+        }
     }
 
     #[must_use]
@@ -1910,6 +1929,34 @@ mod tests {
             Prefs::default(),
         );
         assert_eq!(without.eye_tracking(), EyeTracking::Unavailable);
+    }
+
+    #[test]
+    fn a_connection_after_ten_bit_failed_asks_for_the_same_codec_in_eight_bit() {
+        let dir = tempfile::tempdir().unwrap();
+        for (chosen, asked) in [
+            (Some(Codec::Av1TenBit), Codec::Av1),
+            (Some(Codec::H265TenBit), Codec::H265),
+            (None, Codec::H265),
+            (Some(Codec::Av1), Codec::Av1),
+        ] {
+            let mut lobby = Lobby::new(
+                ClientKeys::open(dir.path()).unwrap(),
+                headset(),
+                Settings {
+                    codec: chosen,
+                    ..Settings::default()
+                },
+                Prefs::default(),
+            );
+            assert_eq!(
+                lobby.connection_settings().codec,
+                Some(chosen.unwrap_or(Codec::H265TenBit))
+            );
+            lobby.ten_bit_failed();
+            assert_eq!(lobby.connection_settings().codec, Some(asked), "{chosen:?}");
+            assert_eq!(lobby.choices().codec, chosen);
+        }
     }
 
     #[test]

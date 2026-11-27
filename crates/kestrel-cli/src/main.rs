@@ -77,8 +77,8 @@ enum ServerCommand {
         #[command(subcommand)]
         action: ConfigCommand,
     },
-    /// End the session. A streaming headset disconnects, and a new session
-    /// starts when a headset connects again.
+    /// Disconnect the streaming headset. The session and its apps keep
+    /// running, and the headset can connect again.
     Disconnect,
     /// Show whether KestrelVR is the default OpenXR runtime, or change it.
     Runtime {
@@ -286,6 +286,7 @@ async fn read_status(server: &ServerProxy<'_>) -> Result<output::Status, Failure
         fingerprint: server.fingerprint().await?,
         state: server.state().await?,
         headset: server.headset().await?,
+        apps: server.apps().await?,
         last_error: server.last_error().await?,
         pairing: server.pairing().await?,
         pairing_requests: server.pairing_requests().await?,
