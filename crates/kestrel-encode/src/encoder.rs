@@ -75,8 +75,8 @@ pub struct Config {
     pub bit_depth: BitDepth,
     /// Rows below the picture that carry its alpha, or `None` for a picture of colour alone.
     pub alpha_band: Option<AlphaBand>,
-    /// Take a [`QpRamp`] with each frame ([`InputImage::qp_ramp`]). H.265 only, on a device
-    /// with [`Device::quantization_map`].
+    /// Take a [`QpRamp`] with each frame ([`InputImage::qp_ramp`]), on a device with
+    /// [`Device::quantization_map`].
     pub qp_ramp: bool,
 }
 
@@ -1462,7 +1462,10 @@ struct QpOffsets {
     extent: vk::Extent2D,
     /// The size of a block in pixels.
     block: vk::Extent2D,
-    max_qp_drop: i16,
+    /// The codec's offset steps per QP step of a ramp, and the largest offset below rate
+    /// control's that the driver takes.
+    steps_per_qp: i16,
+    max_drop: i16,
     /// The image's memory, `row_pitch` bytes per row of blocks.
     mapping: NonNull<i16>,
     row_pitch: usize,
@@ -1500,7 +1503,7 @@ impl QpOffsets {
                     block_row,
                     (self.block.width, self.block.height),
                     picture,
-                    self.max_qp_drop,
+                    ramp.region_drop(self.steps_per_qp, self.max_drop),
                 ),
                 None => row.fill(0),
             }
@@ -1904,7 +1907,11 @@ impl Resources {
             view: vk::ImageView::null(),
             extent,
             block: map.texel_size,
-            max_qp_drop: map.max_qp_drop,
+            steps_per_qp: match profile.codec() {
+                Codec::H265 => 1,
+                Codec::Av1 => av1::Q_INDEX_PER_QP,
+            },
+            max_drop: map.max_drop,
             mapping: NonNull::dangling(),
             row_pitch: 0,
             written: None,

@@ -6,7 +6,8 @@ use kestrel_foveation::Foveation;
 /// spends more of a frame's bits on the region. The region is a rectangle, as the
 /// full-resolution band of a foveation warp is. Its blocks get a QP `most` below rate
 /// control's, and the offset shrinks to 0 with a block's distance from the region. A frame
-/// that needs less than the bitrate then loses nothing outside the region.
+/// that needs less than the bitrate then loses nothing outside the region. In AV1 a QP step
+/// counts as a number of quantizer index steps.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QpRamp {
     /// The region's center, as fractions of the picture's width and height.
@@ -17,7 +18,8 @@ pub struct QpRamp {
     /// The distance past the region, as a fraction of the picture, over which the offset
     /// shrinks to 0. Above 0.
     pub length: f32,
-    /// How far below rate control's QP the region is coded. Held to what the driver takes.
+    /// How far below rate control's QP the region is coded, in H.265 QP steps. Held to what
+    /// the driver takes.
     pub most: u8,
 }
 
@@ -69,10 +71,16 @@ impl QpRamp {
         -offset
     }
 
-    /// Writes the offset of each block into `row`, the map's row `block_row`. Blocks are
-    /// `block` pixels wide and high and the picture's colour is `picture` pixels. The driver
-    /// takes offsets down to `-largest`. Blocks below the colour, where an alpha band lies,
-    /// are coded as finely as the region.
+    /// The region's offset below rate control's, in the codec's steps: `steps_per_qp` for
+    /// each QP step, held to the `largest` the driver takes.
+    pub(crate) fn region_drop(&self, steps_per_qp: i16, largest: i16) -> i16 {
+        (i16::from(self.most) * steps_per_qp).min(largest)
+    }
+
+    /// Writes the offset of each block into `row`, the map's row `block_row`, where the
+    /// region's is `-most`. Blocks are `block` pixels wide and high and the picture's colour
+    /// is `picture` pixels. Blocks below the colour, where an alpha band lies, are coded as
+    /// finely as the region.
     #[expect(
         clippy::cast_precision_loss,
         reason = "picture sizes are far below f32's integer precision"
@@ -83,9 +91,8 @@ impl QpRamp {
         block_row: u32,
         block: (u32, u32),
         picture: (u32, u32),
-        largest: i16,
+        most: i16,
     ) {
-        let most = i16::from(self.most).min(largest);
         let center = |index: u32, block: u32, picture: u32| {
             (index as f32 + 0.5) * block as f32 / picture as f32
         };
@@ -113,7 +120,8 @@ mod tests {
 
     fn row(block_row: u32, largest: i16) -> Vec<i16> {
         let mut row = vec![1; 16];
-        RAMP.write_row(&mut row, block_row, (64, 64), (1024, 1024), largest);
+        let most = RAMP.region_drop(1, largest);
+        RAMP.write_row(&mut row, block_row, (64, 64), (1024, 1024), most);
         row
     }
 
@@ -139,6 +147,16 @@ mod tests {
         let row = row(3, 5);
         assert_eq!(row[6..10], [-5; 4]);
         assert!(row.iter().all(|offset| (-5..=0).contains(offset)));
+    }
+
+    #[test]
+    fn a_qp_step_counts_as_several_steps_of_another_codec() {
+        assert_eq!(RAMP.region_drop(6, 255), 48);
+        assert_eq!(RAMP.region_drop(6, 40), 40);
+        let mut row = vec![1; 16];
+        RAMP.write_row(&mut row, 3, (64, 64), (1024, 1024), 48);
+        assert_eq!(row[6..10], [-48; 4]);
+        assert_eq!(row[..2], [0; 2]);
     }
 
     #[test]

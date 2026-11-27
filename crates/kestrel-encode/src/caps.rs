@@ -203,7 +203,7 @@ impl Capabilities {
         encode_family_index: u32,
         profile: &Profile,
     ) -> Result<Self, Error> {
-        let (video, encode, codec, max_qp_drop) = video_capabilities(
+        let (video, encode, codec, max_drop) = video_capabilities(
             &device.video_queue_instance,
             device.physical_device(),
             profile,
@@ -226,7 +226,7 @@ impl Capabilities {
         })?;
 
         let quantization_map =
-            quantization_map(video_queue, physical_device, profile, &encode, max_qp_drop)?;
+            quantization_map(video_queue, physical_device, profile, &encode, max_drop)?;
 
         let families = device::queue_families(device.instance(), device.physical_device());
         let compute_family = &families[device.compute_queue().family_index as usize];
@@ -293,21 +293,22 @@ pub(crate) struct QuantizationMap {
     pub format: vk::VideoFormatPropertiesKHR<'static>,
     /// The size of the block one texel stands for.
     pub texel_size: vk::Extent2D,
-    /// How far below rate control's QP an offset may go.
-    pub max_qp_drop: i16,
+    /// How far below rate control's an offset may go: in QP steps for H.265, in steps of the
+    /// quantizer index for AV1.
+    pub max_drop: i16,
 }
 
 /// The format of QP offset maps for `profile` that the host can write, if the driver has one:
-/// `encode` and `max_qp_drop` are what [`video_capabilities`] returned for the profile.
+/// `encode` and `max_drop` are what [`video_capabilities`] returned for the profile.
 pub(crate) fn quantization_map(
     video_queue: &khr::video_queue::Instance,
     physical_device: vk::PhysicalDevice,
     profile: &Profile,
     encode: &vk::VideoEncodeCapabilitiesKHR<'_>,
-    max_qp_drop: Option<i32>,
+    max_drop: Option<i32>,
 ) -> Result<Option<QuantizationMap>, Error> {
     let delta_maps = vk::VideoEncodeCapabilityFlagsKHR::QUANTIZATION_DELTA_MAP;
-    let Some(max_qp_drop) = max_qp_drop.filter(|_| encode.flags.contains(delta_maps)) else {
+    let Some(max_drop) = max_drop.filter(|_| encode.flags.contains(delta_maps)) else {
         return Ok(None);
     };
     let mut profiles = profile.list();
@@ -348,13 +349,13 @@ pub(crate) fn quantization_map(
                 ..format
             },
             texel_size: map.quantization_map_texel_size,
-            max_qp_drop: i16::try_from(max_qp_drop.max(0)).unwrap_or(i16::MAX),
+            max_drop: i16::try_from(max_drop.max(0)).unwrap_or(i16::MAX),
         }))
 }
 
 /// The video, encode and codec capabilities of `physical_device` for `profile`, and with
-/// `quantization_maps`, for H.265, how far below rate control's QP a quantization map's
-/// offsets may go.
+/// `quantization_maps`, how far below rate control's a quantization map's offsets may go, in
+/// the codec's steps.
 pub(crate) fn video_capabilities(
     video_queue: &khr::video_queue::Instance,
     physical_device: vk::PhysicalDevice,
@@ -374,11 +375,12 @@ pub(crate) fn video_capabilities(
     let mut h265 = vk::VideoEncodeH265CapabilitiesKHR::default();
     let mut av1 = vk::VideoEncodeAV1CapabilitiesKHR::default();
     let mut h265_map = vk::VideoEncodeH265QuantizationMapCapabilitiesKHR::default();
+    let mut av1_map = vk::VideoEncodeAV1QuantizationMapCapabilitiesKHR::default();
     let mut encode = vk::VideoEncodeCapabilitiesKHR::default();
     let mut video = vk::VideoCapabilitiesKHR::default();
-    let h265_maps = quantization_maps && profile.codec() == Codec::H265;
-    if h265_maps {
+    if quantization_maps {
         h265.p_next = ptr::from_mut(&mut h265_map).cast::<c_void>();
+        av1.p_next = ptr::from_mut(&mut av1_map).cast::<c_void>();
     }
     encode.p_next = match profile.codec() {
         Codec::H265 => ptr::from_mut(&mut h265).cast::<c_void>(),
@@ -396,22 +398,18 @@ pub(crate) fn video_capabilities(
     video.p_next = ptr::null_mut();
     encode.p_next = ptr::null_mut();
     h265.p_next = ptr::null_mut();
+    av1.p_next = ptr::null_mut();
     result.map_err(|result| {
         Error::Unsupported(format!(
             "the GPU cannot encode {} (vkGetPhysicalDeviceVideoCapabilitiesKHR returned {result})",
             profile.name()
         ))
     })?;
-    let codec = match profile.codec() {
-        Codec::H265 => CodecCapabilities::H265(h265),
-        Codec::Av1 => CodecCapabilities::Av1(av1),
+    let (codec, max_drop) = match profile.codec() {
+        Codec::H265 => (CodecCapabilities::H265(h265), -h265_map.min_qp_delta),
+        Codec::Av1 => (CodecCapabilities::Av1(av1), -av1_map.min_q_index_delta),
     };
-    Ok((
-        video,
-        encode,
-        codec,
-        h265_maps.then_some(-h265_map.min_qp_delta),
-    ))
+    Ok((video, encode, codec, quantization_maps.then_some(max_drop)))
 }
 
 /// Logs the settings the driver prefers at `quality_level`. The encoder uses none of them, as

@@ -194,6 +194,10 @@ struct Args {
     /// looks. 0 leaves every block to rate control.
     #[arg(long, env = "KESTREL_QP_RAMP", default_value_t = QP_RAMP, value_parser = clap::value_parser!(u8).range(..=20))]
     qp_ramp: u8,
+    /// The same for a foveated AV1 frame. It is off unless set, because it
+    /// made the largest frames of content below the bitrate larger.
+    #[arg(long, env = "KESTREL_AV1_QP_RAMP", default_value_t = 0, value_parser = clap::value_parser!(u8).range(..=20))]
+    av1_qp_ramp: u8,
 }
 
 /// `--rate-control`.
@@ -285,6 +289,8 @@ pub struct StreamOptions {
     pub ten_bit: bool,
     /// See `--qp-ramp`.
     pub qp_ramp: u8,
+    /// See `--av1-qp-ramp`.
+    pub av1_qp_ramp: u8,
 }
 
 impl StreamOptions {
@@ -361,6 +367,7 @@ impl Default for StreamOptions {
             foveation: FOVEATION,
             ten_bit: true,
             qp_ramp: QP_RAMP,
+            av1_qp_ramp: 0,
         }
     }
 }
@@ -405,6 +412,7 @@ pub fn bind(audio: AudioSet, encoder_limits: Limits) -> Result<(Listening, Strea
             foveation: args.foveation.unwrap_or(FOVEATION),
             ten_bit: args.ten_bit,
             qp_ramp: args.qp_ramp,
+            av1_qp_ramp: args.av1_qp_ramp,
         },
     ))
 }
@@ -851,33 +859,34 @@ impl Connection {
                     rows: band.rows,
                 }
             }),
-            qp_ramp: self.ramps_qp(),
+            qp_ramp: self.qp_ramp_most() > 0,
         }
     }
 
-    /// Whether frames carry a QP ramp around their band: in a foveated H.265
-    /// stream on a GPU that takes one, unless `--qp-ramp` is 0.
-    fn ramps_qp(&self) -> bool {
-        let foveated = self.picture != (self.config.eye_width, self.config.eye_height);
-        let h265 = matches!(
-            self.session.settings().codec,
-            Some(Codec::H265 | Codec::H265TenBit)
-        );
-        let takes_ramps = self
-            .options
-            .encoder_limits
-            .is_some_and(|limits| limits.qp_ramp());
-        foveated && h265 && takes_ramps && self.options.qp_ramp > 0
+    /// How far the QP drops inside the band of this stream's frames: `--qp-ramp`
+    /// or `--av1-qp-ramp` in a foveated stream on a GPU whose encoder for the
+    /// codec takes a ramp, else 0.
+    fn qp_ramp_most(&self) -> u8 {
+        if self.picture == (self.config.eye_width, self.config.eye_height) {
+            return 0;
+        }
+        let limits = self.options.encoder_limits;
+        match self.session.settings().codec {
+            Some(Codec::H265 | Codec::H265TenBit) if limits.is_some_and(|l| l.qp_ramp()) => {
+                self.options.qp_ramp
+            }
+            Some(Codec::Av1 | Codec::Av1TenBit) if limits.is_some_and(|l| l.av1_qp_ramp()) => {
+                self.options.av1_qp_ramp
+            }
+            _ => 0,
+        }
     }
 
     /// The QP ramp of a frame encoded through `warp`.
     pub fn qp_ramp(&self, warp: Option<&Foveation>) -> Option<QpRamp> {
-        let warp = warp.filter(|_| self.ramps_qp())?;
-        Some(QpRamp::around_band(
-            warp,
-            QP_RAMP_LENGTH,
-            self.options.qp_ramp,
-        ))
+        let most = self.qp_ramp_most();
+        let warp = warp.filter(|_| most > 0)?;
+        Some(QpRamp::around_band(warp, QP_RAMP_LENGTH, most))
     }
 
     /// The warp of `eye`'s frame with `fov`, displayed at server time

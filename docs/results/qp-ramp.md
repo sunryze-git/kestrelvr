@@ -7,7 +7,7 @@
 - RX 9070 XT, Mesa 26.3.1 (RADV), kernel 7.3.5-zen1. The Steam client was open and idle. No `kestrel-session` ran.
 - The tool is `crates/kestrel-encode/examples/quality.rs` with `--qp-ramp OFFSET`, built with `--release` from `e199902` with this change. ffmpeg 9.0.2 (nixpkgs `ffmpeg-full`) decodes the stream and libvmaf 3.0.0 scores it, as in [foveation.md](foveation.md). Foveated frames are sampled back to 2160x2160 with the headset's Catmull-Rom filter ([reconstruction.md](reconstruction.md)).
 - The clips are the text and film clips of [foveation.md](foveation.md): 2160x2160 at 90 fps, the first 300 frames.
-- CBR with a 2-frame buffer and quality level 1, at 30 and 60 Mbit/s. H.265, 8-bit.
+- CBR with a 2-frame buffer and quality level 1, at 30 and 60 Mbit/s. 8-bit. H.265, except in the [AV1](#av1) section.
 - Share 0.75 encodes 1620x1620 through the warp, with the band 0.15 of the eye to each side of the center. The ramp's rectangle is that band in the picture. Without foveation the rectangle reaches 0.15 of the frame to each side of the center. The offset shrinks to 0 over a quarter of the picture.
 - The center is the frame's central third, 720x720 pixels, which holds the band.
 - GPU encode is the encoder's timestamp query around one eye's encode. Send time is a P frame's bits over the bitrate. Each setting ran once.
@@ -53,14 +53,37 @@ VMAF 4K is `vmaf_4k_v0.6.1`. Mean and lowest percentile (p1) over the frames.
 - The p99 P frame send time changed by 0.3 ms or less on text. On film the largest frames grew in two of the four settings: at 60 Mbit/s with foveation it went from 8.4 to 10.6 ms, and at 30 Mbit/s without foveation from 13.3 to 15.1 ms. A frame interval is 11.1 ms.
 - An earlier form of the ramp raised the QP outside the rectangle by up to 8 and left the rectangle at rate control's QP. It gave text the same center scores. On film at 30 Mbit/s with foveation it lowered the whole frame's mean from 97.41 to 97.18 and the stream from 19.2 to 16.4 Mbit/s, because blocks were coded more coarsely although bitrate was left over. Its runs are not in the JSON file.
 
+## AV1
+
+The same runs in AV1 with `--av1`, at 30 Mbit/s. AV1 cannot encode 1620 pixels across, so the share is 0.8, 1728x1728. A QP step of the ramp counts as 6 steps of AV1's quantizer index.
+
+| Clip | Share | Ramp | VMAF 4K center, mean / p1 | VMAF 4K whole, mean / p1 | GPU encode ms p50 | p99 P frame send ms | Mbit/s sent |
+|---|---|---|---|---|---|---|---|
+| text | 0.8 | 0 | 99.23 / 97.28 | 85.82 / 81.32 | 1.48 | 17.4 | 30.9 |
+| text | 0.8 | 4 | 99.62 / 98.30 | 85.84 / 81.56 | 1.51 | 17.6 | 30.9 |
+| text | 0.8 | 8 | 99.81 / 98.95 | 85.81 / 81.66 | 1.51 | 16.8 | 30.8 |
+| text | 0.8 | 12 | 99.92 / 99.43 | 85.73 / 81.46 | 1.51 | 17.1 | 30.8 |
+| text | off | 0 | 98.52 / 94.57 | 98.11 / 94.94 | 2.26 | 23.9 | 31.2 |
+| text | off | 4 | 99.15 / 96.60 | 98.22 / 95.31 | 2.32 | 23.4 | 31.2 |
+| text | off | 8 | 99.59 / 98.03 | 98.29 / 95.52 | 2.32 | 23.5 | 31.2 |
+| text | off | 12 | 99.82 / 98.94 | 98.30 / 95.59 | 2.32 | 23.2 | 31.2 |
+| film | 0.8 | 0 | 98.46 / 96.02 | 97.14 / 94.60 | 1.49 | 13.1 | 18.1 |
+| film | 0.8 | 4 | 99.11 / 97.34 | 97.04 / 95.17 | 1.52 | 19.2 | 24.3 |
+| film | 0.8 | 8 | 98.90 / 97.50 | 96.79 / 94.49 | 1.52 | 30.9 | 24.5 |
+| film | 0.8 | 12 | 98.98 / 97.39 | 96.69 / 93.96 | 1.52 | 40.6 | 25.7 |
+
+- On text a ramp of 8 raised the center's mean from 99.23 to 99.81 with foveation and from 98.52 to 99.59 without it, about what it did in H.265. The stream's size and its p99 send time stayed.
+- On film the ramp made the large frames larger. Without a ramp every other frame of the film stream was already more than twice the median frame. With a ramp of 8 the p99 P frame went from 50 to 116 kB, 13.1 to 30.9 ms of send time, and the stream from 18.1 to 24.5 Mbit/s. A frame's share of 30 Mbit/s at 90 Hz is 42 kB. The whole frame's mean fell from 97.14 to 96.79.
+- At 2 Mbit/s on the GPU test's content, an AV1 stream with a ramp of 10 was 514 kB a second against 362 kB without one. H.265 held 253 and 256 kB.
+
 ## Default
 
-The session uses a ramp of 8 on foveated H.265 streams ([session.md](../session.md#foveation)). It gave text most of the gain measured here, and the film clip lost nothing.
+The session uses a ramp of 8 on foveated H.265 streams ([session.md](../session.md#foveation)). It gave text most of the gain measured here, and the film clip lost nothing. AV1 streams get a ramp only with `--av1-qp-ramp`, since RADV's AV1 rate control let frames grow past their share of the bitrate with one.
 
 ## Not measured
 
 - How the ramp looks in the headset, with the band following the eyes.
 - Ramps above 8 in this form, and other lengths than a quarter of the picture.
 - Game content, 10-bit and 120 Hz.
-- AV1, which the encoder does not ramp.
+- AV1 at 60 Mbit/s, at other shares, and with another count of quantizer index steps per QP step.
 - Repeated runs.

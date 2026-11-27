@@ -3,7 +3,7 @@
 //! ffmpeg decodes each frame of `--source` to RGBA. The frame is uploaded, converted to NV12, or
 //! P010 with `--ten-bit`, by the encoder's compute pass and encoded with Vulkan Video, as in
 //! `kestrel-session`. The tool
-//! writes the H.265 stream and each frame's size and GPU times, decodes the stream with ffmpeg
+//! writes the H.265 stream, or the AV1 one with `--av1`, and each frame's size and GPU times, decodes the stream with ffmpeg
 //! and scores it with libvmaf against the source converted to YUV 4:2:0 as the conversion
 //! shader does, so the scores measure compression alone. libvmaf runs the 4K model
 //! (`vmaf_4k_v0.6.1`), the default model (`vmaf_v0.6.1`), PSNR, SSIM and the CAMBI banding
@@ -28,7 +28,7 @@
 //! ```
 //!
 //! `--out` receives `frames.csv` (frame type, bytes and GPU times per frame), `vmaf.csv` and
-//! `vmaf-center.csv` (libvmaf's per-frame scores) and `summary.json`. `stream.h265` is removed after scoring
+//! `vmaf-center.csv` (libvmaf's per-frame scores) and `summary.json`. `stream.h265` or `stream.obu` is removed after scoring
 //! unless `--keep-stream` is given. `RUST_LOG=kestrel_encode=debug` logs the encoder's settings
 //! and the ones the driver prefers for the quality level.
 
@@ -58,6 +58,10 @@ use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
 #[command(about = "Encode a lossless clip as kestrel-session does and score it with libvmaf")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is an independent command-line flag"
+)]
 struct Args {
     /// Lossless video to encode, decoded by ffmpeg.
     #[arg(long)]
@@ -84,7 +88,7 @@ struct Args {
     /// Directory for the results.
     #[arg(long)]
     out: PathBuf,
-    /// Keep stream.h265 after scoring.
+    /// Keep the stream after scoring.
     #[arg(long)]
     keep_stream: bool,
     /// The ffmpeg to run, built with libvmaf. ffprobe is taken from the same directory.
@@ -98,6 +102,9 @@ struct Args {
     /// as a share of the frame's width and height.
     #[arg(long, default_value_t = 0.1)]
     fovea: f32,
+    /// Encode AV1. ffmpeg decodes it with libdav1d.
+    #[arg(long)]
+    av1: bool,
     /// Encode H.265 Main 10 from P010 pictures.
     #[arg(long)]
     ten_bit: bool,
@@ -114,6 +121,24 @@ struct Args {
 }
 
 impl Args {
+    fn codec(&self) -> Codec {
+        if self.av1 { Codec::Av1 } else { Codec::H265 }
+    }
+
+    /// The stream's file, named so that ffmpeg picks its demuxer.
+    fn stream(&self) -> PathBuf {
+        self.out.join(if self.av1 {
+            "stream.obu"
+        } else {
+            "stream.h265"
+        })
+    }
+
+    /// ffmpeg's options for the decoder. Its own AV1 decoder needs a hardware decoder.
+    fn decoder(&self) -> &'static [&'static str] {
+        if self.av1 { &["-c:v", "libdav1d"] } else { &[] }
+    }
+
     fn bit_depth(&self) -> BitDepth {
         if self.ten_bit {
             BitDepth::Ten
@@ -197,7 +222,7 @@ fn main() -> Result<()> {
     )?;
     println!("{}", serde_json::to_string_pretty(&summary)?);
     if !args.keep_stream {
-        fs::remove_file(args.out.join("stream.h265"))?;
+        fs::remove_file(args.stream())?;
     }
     Ok(())
 }
@@ -289,7 +314,7 @@ fn encode(args: &Args, width: u32, height: u32) -> Result<Vec<FrameRecord>> {
                 buffer_frames: args.rate_buffer,
             },
             quality_level: args.quality_level,
-            codec: Codec::H265,
+            codec: args.codec(),
             bit_depth: args.bit_depth(),
             alpha_band: None,
             qp_ramp: args.qp_ramp.is_some(),
@@ -298,7 +323,7 @@ fn encode(args: &Args, width: u32, height: u32) -> Result<Vec<FrameRecord>> {
     let qp_ramp = args.qp_ramp(foveation.as_ref().map(|(foveation, _, _)| foveation));
     let mut upload = Upload::new(&device, width, height, vk::Format::R8G8B8A8_UNORM);
     let (mut decoder, mut source) = decode_source(args)?;
-    let mut stream = BufWriter::new(File::create(args.out.join("stream.h265"))?);
+    let mut stream = BufWriter::new(File::create(args.stream())?);
     let mut records = Vec::new();
     while args.frames.is_none_or(|frames| records.len() < frames)
         && read_frame(&mut source, upload.pixels())?
@@ -411,7 +436,7 @@ fn score(args: &Args, width: u32, height: u32, frames: usize) -> Result<()> {
         scorer.args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", &size, "-i"]);
         scorer.arg(&fifo);
     } else {
-        scorer.arg("-i").arg(args.out.join("stream.h265"));
+        scorer.args(args.decoder()).arg("-i").arg(args.stream());
     }
     let mut scorer = scorer
         .args(["-f", "rawvideo", "-pix_fmt", pix_fmt, "-s", &size])
@@ -463,8 +488,10 @@ fn score(args: &Args, width: u32, height: u32, frames: usize) -> Result<()> {
 /// Decodes the stream to planar YUV 4:2:0 frames of `width` by `height` on stdout.
 fn decode_stream(args: &Args, width: u32, height: u32) -> Result<(Child, ChildStdout)> {
     let mut child = Command::new(&args.ffmpeg)
-        .args(["-v", "error", "-nostdin", "-i"])
-        .arg(args.out.join("stream.h265"))
+        .args(["-v", "error", "-nostdin"])
+        .args(args.decoder())
+        .arg("-i")
+        .arg(args.stream())
         .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s"])
         .arg(format!("{width}x{height}"))
         .arg("-")
