@@ -4,7 +4,7 @@
 
 Wireless PC VR streaming for Linux. KestrelVR runs OpenXR games, and OpenVR games through xrizer, on a Linux PC and streams them to a standalone headset over Wi-Fi.
 
-KestrelVR is early in development. It streams OpenXR apps, including Beat Saber through Proton, from a PC to a Steam Frame over Wi-Fi ([results](docs/results/phase1-beatsaber.md)). No OpenVR game has run through xrizer yet. The target is the Steam Frame with an AMD GPU.
+KestrelVR is early in development. It streams OpenXR apps, including Beat Saber through Proton, from a PC to a Steam Frame over Wi-Fi ([results](docs/results/phase1-beatsaber.md)). OpenVR games run through xrizer ([results](docs/results/openvr-xrizer.md)). The target is the Steam Frame with an AMD GPU.
 
 - [Architecture](docs/architecture.md): design, roadmap and open questions
 - [Research](docs/research.md): WiVRn, ALVR, the Linux VR stack and headset platforms, with sources
