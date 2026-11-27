@@ -2,7 +2,7 @@
 
 This is the wire format between `kestrel-session` on the PC (server) and the headset client (client). The design behind it is in [architecture.md](architecture.md) section 6, and the threat model in [security.md](security.md).
 
-This document is version 1.11, which `kestrel-proto` and `kestrel-transport` implement. The TCP-only wired mode is not part of it.
+This document is version 1.12, which `kestrel-proto` and `kestrel-transport` implement. The TCP-only wired mode is not part of it.
 
 ## 1. Conventions
 
@@ -35,6 +35,7 @@ The protocol version is a major and a minor number, both `u16`.
 | 9 | the headset's eyes: each eye's field of view and the IPD in `Hello` (section 4.5) |
 | 10 | hand joints: their bit in the tracking set (section 4.5) and the hand joints record (section 6) |
 | 11 | the UDP check before the first `Settings` (section 4.8), and the close reasons `STOPPED` and `UDP_BLOCKED` (section 4.12) |
+| 12 | apps: `Apps` and `StartApp` (section 4.13) |
 
 These parts are frozen across all major versions, so any two builds can recognize a mismatch: the control framing (section 4.1), message types `0x0001` to `0x0003`, field 1 of `Hello` and `Welcome`, and fields 1 to 3 of `Close`.
 
@@ -108,6 +109,8 @@ A peer that receives a malformed frame, or a message it does not expect in the c
 | `0x0041` | `SettingsRequest` | client to server |
 | `0x0050` | `Heartbeat` | either |
 | `0x0060` | `RecoveryRequest` | client to server |
+| `0x0070` | `Apps` | server to client |
+| `0x0071` | `StartApp` | client to server |
 
 ### 4.4 Connection flow
 
@@ -133,10 +136,10 @@ client                               server
                                      UDP check
                     <-------------   Settings, or Close(UDP_BLOCKED)
 
-  streaming: Heartbeat, Settings, SettingsRequest, RecoveryRequest, Close
+  streaming: Heartbeat, Settings, SettingsRequest, RecoveryRequest, Apps, StartApp, Close
 ```
 
-Before `AuthResponse`, only `Hello`, `Welcome`, `Close`, the pairing messages, `AuthInit` and `Heartbeat` are valid, in plaintext frames. Any other message in that state is a protocol error. After `AuthResponse`, every frame in both directions is `Sealed` and carries `SessionRequest`, `SessionAccept`, `Settings`, `SettingsRequest`, `Heartbeat`, `RecoveryRequest` or `Close` inside (section 9.5). The server seals every frame it sends after `AuthResponse`. The client seals every frame from its first `Sealed` frame on, which it sends once `AuthResponse` has arrived. Until that frame arrives, the server also accepts plaintext `Heartbeat` frames.
+Before `AuthResponse`, only `Hello`, `Welcome`, `Close`, the pairing messages, `AuthInit` and `Heartbeat` are valid, in plaintext frames. Any other message in that state is a protocol error. After `AuthResponse`, every frame in both directions is `Sealed` and carries `SessionRequest`, `SessionAccept`, `Settings`, `SettingsRequest`, `Heartbeat`, `RecoveryRequest`, `Apps`, `StartApp` or `Close` inside (section 9.5). The server seals every frame it sends after `AuthResponse`. The client seals every frame from its first `Sealed` frame on, which it sends once `AuthResponse` has arrived. Until that frame arrives, the server also accepts plaintext `Heartbeat` frames.
 
 A client may open a connection and close it without sending `Hello`, to time how fast an address answers. The server treats that as no connection.
 
@@ -363,6 +366,39 @@ A server of version 1.2 or later ignores a request whose field 2 names a frame s
 | 7 | `UDP_BLOCKED` | The UDP check of section 4.8 failed, from version 1.11. |
 
 Inside a session only `NORMAL` ends it. A `Close` with any other reason ends the connection and counts as a lost link (section 4.10), so the server keeps the session for the grace period and the client may reconnect. A client of version 1.10 treats `STOPPED` this way too. A receiver shows an unknown reason as its number. The sender closes the TCP connection after `Close`. Before `AuthResponse` a `Close` ends only its connection, since that connection belongs to no session yet; after it, `Close` is only accepted inside `Sealed`.
+
+### 4.13 Apps
+
+From version 1.12, the server can tell the client which apps the PC can start, and the client can ask for one. The user picks an app on the headset while no app runs, so the headset does not stay on an empty stream.
+
+`Apps`:
+
+| Tag | Field | Type | Required |
+|---|---|---|---|
+| 1 | running: OpenXR apps connected to the PC's runtime | `u16` | yes |
+| 2 | apps: a record list (section 3) with one record of tag 1 per app, whose value is the app's field set below | `bytes` | yes |
+| 3 | why the PC's last start failed, a sentence for the user | `string` | no |
+
+An app's field set:
+
+| Tag | Field | Type | Required |
+|---|---|---|---|
+| 1 | id | `string` | yes |
+| 2 | name | `string` | yes |
+| 3 | source: 0 a game in the PC's Steam library, 1 any other app; other values read as 1 | `u8` | yes |
+| 4 | the PC started the app and waits for it to connect | `bool`, false if left out | no |
+
+Records of other tags in field 2 are skipped, so a later version can add to the list.
+
+`StartApp`:
+
+| Tag | Field | Type | Required |
+|---|---|---|---|
+| 1 | the id of an app in the last `Apps` | `string` | yes |
+
+The server sends `Apps` after the session's `Settings` when it has apps to offer, and again whenever one of its fields changes. A client that resumes gets the last `Apps` again after `Settings`. Each `Apps` replaces the last. A server that sends none offers no apps, and the client shows no list.
+
+The client sends `StartApp` when the user chooses an app. For an app in its list, the server answers with an `Apps` that marks the app as starting. A later `Apps` clears the mark once an app connects, or when the start failed, with field 3 saying why. Several apps can be starting at once. The server ignores an id it did not list. A side sends neither message to a peer older than 1.12.
 
 ## 5. Datagrams
 

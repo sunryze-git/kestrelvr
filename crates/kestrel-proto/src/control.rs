@@ -7,7 +7,10 @@
 
 use bitflags::bitflags;
 
-use crate::codec::{FieldReader, FieldValue, FieldWriter, Put, exact, exact_ref, validate_records};
+use crate::codec::{
+    FieldReader, FieldValue, FieldWriter, Put, Records, exact, exact_ref, put_record,
+    validate_records,
+};
 use crate::datagram::StreamId;
 use crate::error::{DecodeError, EncodeError};
 use crate::frame::AlphaBand;
@@ -606,6 +609,60 @@ pub struct RecoveryRequest {
     pub reference: Option<u32>,
 }
 
+/// Where an app in [`Apps`] comes from. Values this version does not know
+/// read as [`AppSource::Other`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AppSource {
+    /// A game in the PC's Steam library that supports VR.
+    Steam,
+    /// Any other app the PC can start.
+    Other,
+}
+
+impl FieldValue for AppSource {
+    fn decode(value: &[u8]) -> Result<Self, DecodeError> {
+        Ok(match u8::decode(value)? {
+            0 => Self::Steam,
+            _ => Self::Other,
+        })
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.put_u8(match self {
+            Self::Steam => 0,
+            Self::Other => 1,
+        });
+    }
+}
+
+/// An app the PC can start for the headset.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct App {
+    /// What [`StartApp`] names it by.
+    pub id: String,
+    pub name: String,
+    pub source: AppSource,
+    /// The PC started it and waits for it to connect.
+    pub starting: bool,
+}
+
+/// Server to client, from minor version 12: the apps the PC can start and
+/// whether one runs.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Apps {
+    /// OpenXR apps connected to the PC's runtime.
+    pub running: u16,
+    pub apps: Vec<App>,
+    /// Why the last start failed.
+    pub error: Option<String>,
+}
+
+/// Client to server, from minor version 12: start an app from [`Apps`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartApp {
+    pub id: String,
+}
+
 /// Field layout of one message body.
 trait Body: Sized {
     fn write(&self, fields: &mut FieldWriter<'_>) -> Result<(), EncodeError>;
@@ -866,6 +923,73 @@ impl Body for RecoveryRequest {
     }
 }
 
+impl Apps {
+    /// The record tag of each app in field 2.
+    const APP: u16 = 1;
+}
+
+impl Body for App {
+    fn write(&self, fields: &mut FieldWriter<'_>) -> Result<(), EncodeError> {
+        fields.put(1, &self.id)?;
+        fields.put(2, &self.name)?;
+        fields.put(3, &self.source)?;
+        fields.put_opt(4, self.starting.then_some(&true))
+    }
+
+    fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            id: fields.required(1)?,
+            name: fields.required(2)?,
+            source: fields.required(3)?,
+            starting: fields.optional(4)?.unwrap_or_default(),
+        })
+    }
+}
+
+impl Body for Apps {
+    fn write(&self, fields: &mut FieldWriter<'_>) -> Result<(), EncodeError> {
+        let mut list = Vec::new();
+        for app in &self.apps {
+            let mut body = Vec::new();
+            app.write(&mut FieldWriter::new(&mut body))?;
+            put_record(&mut list, Self::APP, |out| out.extend_from_slice(&body))?;
+        }
+        fields.put(1, &self.running)?;
+        fields.put(2, &list)?;
+        fields.put_opt(3, self.error.as_ref())
+    }
+
+    fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError> {
+        let list: Vec<u8> = fields.required(2)?;
+        let apps = Records::new(&list)
+            .filter_map(|record| match record {
+                Ok((Self::APP, body)) => {
+                    Some(FieldReader::new(body).and_then(|app| App::read(&app)))
+                }
+                Ok(_) => None,
+                Err(error) => Some(Err(error)),
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            running: fields.required(1)?,
+            apps,
+            error: fields.optional(3)?,
+        })
+    }
+}
+
+impl Body for StartApp {
+    fn write(&self, fields: &mut FieldWriter<'_>) -> Result<(), EncodeError> {
+        fields.put(1, &self.id)
+    }
+
+    fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            id: fields.required(1)?,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ControlMessage {
     Hello(Hello),
@@ -890,6 +1014,10 @@ pub enum ControlMessage {
     /// 500 ms.
     Heartbeat,
     RecoveryRequest(RecoveryRequest),
+    /// Server to client, from minor version 12.
+    Apps(Apps),
+    /// Client to server, from minor version 12.
+    StartApp(StartApp),
 }
 
 /// A frame taken off the control stream.
@@ -917,6 +1045,8 @@ impl ControlMessage {
     const SETTINGS_REQUEST: u16 = 0x0041;
     const HEARTBEAT: u16 = 0x0050;
     const RECOVERY_REQUEST: u16 = 0x0060;
+    const APPS: u16 = 0x0070;
+    const START_APP: u16 = 0x0071;
 
     fn message_type(&self) -> u16 {
         match self {
@@ -936,6 +1066,8 @@ impl ControlMessage {
             Self::SettingsRequest(_) => Self::SETTINGS_REQUEST,
             Self::Heartbeat => Self::HEARTBEAT,
             Self::RecoveryRequest(_) => Self::RECOVERY_REQUEST,
+            Self::Apps(_) => Self::APPS,
+            Self::StartApp(_) => Self::START_APP,
         }
     }
 
@@ -955,6 +1087,8 @@ impl ControlMessage {
             Self::Settings(body) | Self::SettingsRequest(body) => body.write(fields),
             Self::Heartbeat => Ok(()),
             Self::RecoveryRequest(body) => body.write(fields),
+            Self::Apps(body) => body.write(fields),
+            Self::StartApp(body) => body.write(fields),
         }
     }
 
@@ -980,6 +1114,8 @@ impl ControlMessage {
                 Self::Heartbeat
             }
             Self::RECOVERY_REQUEST => Self::RecoveryRequest(RecoveryRequest::read(&fields()?)?),
+            Self::APPS => Self::Apps(Apps::read(&fields()?)?),
+            Self::START_APP => Self::StartApp(StartApp::read(&fields()?)?),
             other => return Ok(Received::Unknown(other)),
         };
         Ok(Received::Message(message))
@@ -1329,7 +1465,90 @@ mod tests {
                     })
                 }
             ),
+            apps().prop_map(ControlMessage::Apps),
+            text().prop_map(|id| ControlMessage::StartApp(StartApp { id })),
         ]
+    }
+
+    fn apps() -> impl Strategy<Value = Apps> {
+        (
+            any::<u16>(),
+            proptest::collection::vec(app(), 0..6),
+            proptest::option::of(text()),
+        )
+            .prop_map(|(running, apps, error)| Apps {
+                running,
+                apps,
+                error,
+            })
+    }
+
+    fn app() -> impl Strategy<Value = App> {
+        (
+            text(),
+            text(),
+            prop_oneof![Just(AppSource::Steam), Just(AppSource::Other)],
+            any::<bool>(),
+        )
+            .prop_map(|(id, name, source, starting)| App {
+                id,
+                name,
+                source,
+                starting,
+            })
+    }
+
+    #[test]
+    fn apps_layout() {
+        let apps = ControlMessage::Apps(Apps {
+            running: 0,
+            apps: vec![App {
+                id: "wayvr".into(),
+                name: "WayVR".into(),
+                source: AppSource::Other,
+                starting: true,
+            }],
+            error: None,
+        });
+        #[rustfmt::skip]
+        let expected = [
+            44, 0, 0, 0, 0x70, 0,
+            1, 0, 2, 0, 0, 0,
+            2, 0, 32, 0,
+            1, 0, 28, 0,
+            1, 0, 5, 0, b'w', b'a', b'y', b'v', b'r',
+            2, 0, 5, 0, b'W', b'a', b'y', b'V', b'R',
+            3, 0, 1, 0, 1,
+            4, 0, 1, 0, 1,
+        ];
+        assert_eq!(encode(&apps), expected);
+    }
+
+    #[test]
+    fn an_unknown_app_source_reads_as_other_and_unknown_list_records_are_skipped() {
+        let mut app = Vec::new();
+        let mut fields = FieldWriter::new(&mut app);
+        fields.put(1, &"x".to_owned()).unwrap();
+        fields.put(2, &"X".to_owned()).unwrap();
+        fields.put(3, &7u8).unwrap();
+        let mut list = Vec::new();
+        put_record(&mut list, 9, |out| out.push(0)).unwrap();
+        put_record(&mut list, Apps::APP, |out| out.extend_from_slice(&app)).unwrap();
+        let mut body = Vec::new();
+        let mut fields = FieldWriter::new(&mut body);
+        fields.put(1, &1u16).unwrap();
+        fields.put(2, &list).unwrap();
+        let apps = Apps::read(&FieldReader::new(&body).unwrap()).unwrap();
+        assert_eq!(apps.running, 1);
+        assert_eq!(
+            apps.apps,
+            [App {
+                id: "x".into(),
+                name: "X".into(),
+                source: AppSource::Other,
+                starting: false,
+            }]
+        );
     }
 
     fn encode(message: &ControlMessage) -> Vec<u8> {
