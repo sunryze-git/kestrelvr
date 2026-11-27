@@ -702,6 +702,11 @@ impl StreamState {
             foveation::picture_size((config.eye_width, config.eye_height), foveation),
             options.picture_multiple(),
         );
+        let picture = if alpha_for(alpha_band(&config, picture), incoming.hello()).is_some() {
+            fit_alpha_band(picture, options.picture_multiple())
+        } else {
+            picture
+        };
         let alpha = alpha_for(alpha_band(&config, picture), incoming.hello());
         let microphone = wants_microphone(self.link.as_deref(), self.options);
         if let Some(link) = &self.link {
@@ -1043,6 +1048,24 @@ fn alpha_band(config: &StreamConfig, picture: (u32, u32)) -> Option<AlphaFormat>
             picture_height: u16::try_from(picture.1).unwrap_or(u16::MAX),
         })
         .filter(|alpha| alpha.band(picture.0).is_some())
+}
+
+/// The tallest picture no taller than `picture` whose height, alone and with
+/// its alpha band, is a multiple of `multiple`'s height. The encoded picture
+/// includes the band, and AV1 cannot crop it. `picture` stays as it is where
+/// no height fits.
+fn fit_alpha_band(picture: (u32, u32), multiple: (u32, u32)) -> (u32, u32) {
+    let (width, tallest) = picture;
+    let fits = |height: &u32| {
+        AlphaBand::new(AlphaBand::DEFAULT_SCALE, width, *height)
+            .is_some_and(|band| band.picture_height().is_multiple_of(multiple.1))
+    };
+    let height = (1..=tallest / multiple.1)
+        .rev()
+        .map(|multiples| multiples * multiple.1)
+        .find(fits)
+        .unwrap_or(tallest);
+    (width, height)
 }
 
 /// Accepts headsets one after another until the process ends. Breaks if
@@ -1774,6 +1797,17 @@ mod tests {
         assert_eq!(round_down((2160, 2160), (8, 2)), (2160, 2160));
         assert_eq!(round_down((2164, 2164), (2, 2)), (2164, 2164));
         assert_eq!(round_down((4, 2), (8, 2)), (8, 2));
+    }
+
+    #[test]
+    fn pictures_with_an_alpha_band_keep_the_picture_multiple() {
+        // 1632 rows with their band are 2056, which is not a multiple of 16.
+        assert_eq!(fit_alpha_band((1536, 1632), (64, 16)), (1536, 1600));
+        let band = AlphaBand::new(AlphaBand::DEFAULT_SCALE, 1536, 1600).expect("scale 2 is valid");
+        assert_eq!(band.picture_height(), 2016);
+        assert_eq!(fit_alpha_band((1536, 1600), (64, 16)), (1536, 1600));
+        assert_eq!(fit_alpha_band((2704, 2704), (8, 2)), (2704, 2704));
+        assert_eq!(fit_alpha_band((64, 48), (64, 16)), (64, 48));
     }
 
     #[test]

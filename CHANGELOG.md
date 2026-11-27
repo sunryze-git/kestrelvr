@@ -6,6 +6,7 @@ User-visible changes to KestrelVR. The format follows [Keep a Changelog](https:/
 
 ### Fixed
 
+- AV1 with Passthrough on now streams on GPUs whose AV1 encoder needs picture heights in multiples of more than 2. The eye's encoder failed to start there, and that eye showed nothing.
 - The session's `foveation encodes each eye as` log line names the size the encoder gets.
 
 ## [26.11] - 2026-11-27
