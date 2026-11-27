@@ -238,7 +238,7 @@ The daemon keeps the settings that were set in `settings.json` in the key direct
 
 | Command | Effect |
 |---|---|
-| `kestrel status [--json] [--watch]` | Session state, listening address, key fingerprint, pairing with each waiting request, the number of paired headsets, whether the `microphone` setting is on and, while a headset streams, the stream's settings and statistics. `--watch` prints it again on each change, about once a second while a headset streams; with `--json`, one object per line |
+| `kestrel status [--json] [--watch]` | Session state, listening address, key fingerprint, pairing with each waiting request, the number of paired headsets, whether the `microphone` setting is on, the last error if there is one and, while a headset streams, the stream's settings and statistics. `--watch` prints it again on each change, about once a second while a headset streams; with `--json`, one object per line |
 | `kestrel pair [--timeout SECONDS]` | Turns pairing on (5 minutes by default), prompts for the code of each request and exits once a headset has paired |
 | `kestrel pair stop` | Turns pairing off and turns away the waiting requests |
 | `kestrel pair reject ID` | Turns away a request, by the number `kestrel status` shows |
@@ -275,13 +275,14 @@ Pairing:     off
 Paired:      1 headset
 Microphone:  off
 
-Stream:   H.265 10-bit, 2160x2160 per eye at 90 Hz
-Bitrate:  adaptive, 10 to 60 Mbit/s per eye
-Pacing:   0.25 of the frame interval
-Parity:   0.1 per data shard
-Video:    90.0 fps per eye, 41.2 Mbit/s
-Network:  43.0 Mbit/s received, 0.50% loss, parity 0.10, rate lowered once
-Recovery: 3 requests, 1 recovery frame, 2 keyframes
+Stream:    H.265 10-bit, 2160x2160 per eye at 90 Hz
+Bitrate:   adaptive, 10 to 60 Mbit/s per eye
+Pacing:    0.25 of the frame interval
+Parity:    0.1 per data shard
+Foveation: eye-tracked, 0.75 of each eye, full detail over 0.3 of its width and height
+Video:     90.0 fps per eye, 41.2 Mbit/s
+Network:   43.0 Mbit/s received, 0.50% loss, parity 0.10, rate lowered once
+Recovery:  3 requests, 1 recovery frame, 2 keyframes
 
 Latency                p50 ms    p99 ms
 encode                   1.60      3.10
@@ -318,5 +319,5 @@ The checks run in the `kestrel` process, in the `kestrel-doctor` crate, so they 
 - The PipeWire sink and microphone source belong to the session, not the daemon, so they go away between sessions.
 - A D-Bus activation file.
 - A choice of interfaces for the mDNS advertisement. With `listen` on `0.0.0.0` it goes out on every IPv4 interface; `listen` on one address limits it to that interface.
-- `kestrel doctor` does not check Mesa codec builds apart from H.265 encode, the NVIDIA driver version and power profile, or the pressure-vessel variables of architecture.md section 13, and cannot read nftables, iptables or ufw rules without root.
+- `kestrel doctor` checks no encode profile apart from H.265 Main 8-bit, so AV1 and H.265 Main 10 go unchecked. It does not check the NVIDIA driver version and power profile or the pressure-vessel variables of architecture.md section 13, and cannot read nftables, iptables or ufw rules without root.
 - A session that started for a headset that did not pair keeps waiting for the next headset; the daemon does not stop idle sessions.
