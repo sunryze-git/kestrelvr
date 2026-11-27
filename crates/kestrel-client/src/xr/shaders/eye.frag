@@ -1,7 +1,8 @@
 // Samples the decoded NV12 picture through its Y'CbCr conversion, undoing the foveation warp, with
-// a Catmull-Rom filter where that enlarges the picture, and writes linear colour, premultiplied by the alpha of the picture's alpha band where the frame is
-// alpha-blended (protocol.md section 5.3). While the lobby calibrates foveation, it also tints the warp's
-// full-resolution band and marks its center with a dot. Rebuild eye.frag.spv after editing; the command is in src/xr/renderer.rs.
+// a Catmull-Rom filter where that enlarges the picture, and writes linear colour, premultiplied by
+// the alpha of the picture's alpha band where the frame is alpha-blended (protocol.md section 5.3).
+// While the lobby calibrates foveation, it also tints the warp's full-resolution band and marks its
+// center with a dot. Rebuild eye.frag.spv after editing; the command is in src/xr/renderer.rs.
 
 #version 460
 
