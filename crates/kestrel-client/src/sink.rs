@@ -63,9 +63,6 @@ pub struct EyeView<'a> {
     /// `Settings`. Frames with `FrameFlags::ALPHA_BLEND` hold their alpha
     /// there.
     pub alpha: Option<AlphaFormat>,
-    /// The stream's eye size, from the session's `Settings`. A foveated
-    /// picture is smaller, and its warp undoes to this size.
-    pub eye_size: Option<ViewSize>,
 }
 
 /// Where decoded eye images are shown: an OpenXR swapchain on a headset, a
@@ -73,6 +70,10 @@ pub struct EyeView<'a> {
 pub trait FrameSink {
     /// Called when the session's display refresh rate is known or changes.
     fn set_refresh_rate(&mut self, _millihertz: u32) {}
+
+    /// Called when the size of the eye images the session streams is known
+    /// or changes.
+    fn set_eye_size(&mut self, _size: ViewSize) {}
 
     /// The eyes' views as the display shows them now, or `None` if the sink
     /// does not know them.

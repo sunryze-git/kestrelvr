@@ -90,22 +90,17 @@ fn which(program: &str) -> PathBuf {
         .unwrap_or_else(|| panic!("{program} is not on PATH; run the test in the dev shell"))
 }
 
-/// The width and height of a binary PPM.
-fn ppm_size(path: &Path) -> (usize, usize) {
-    let bytes = fs::read(path).expect("the snapshot exists");
-    let mut header = bytes.splitn(4, u8::is_ascii_whitespace);
+/// A binary PPM's width and height.
+fn size(ppm: &[u8]) -> (usize, usize) {
+    let mut header = ppm.splitn(4, u8::is_ascii_whitespace);
     assert_eq!(header.next(), Some(&b"P6"[..]));
     (parse(header.next()), parse(header.next()))
 }
 
 /// The mean of each colour channel of a binary PPM.
-fn mean_rgb(path: &Path) -> [f64; 3] {
-    let bytes = fs::read(path).expect("the snapshot exists");
-    let mut header = bytes.splitn(4, u8::is_ascii_whitespace);
-    assert_eq!(header.next(), Some(&b"P6"[..]));
-    let width: usize = parse(header.next());
-    let height: usize = parse(header.next());
-    let pixels = &bytes[bytes.len() - width * height * 3..];
+fn mean_rgb(ppm: &[u8]) -> [f64; 3] {
+    let (width, height) = size(ppm);
+    let pixels = &ppm[ppm.len() - width * height * 3..];
     let mut sums = [0.0; 3];
     for pixel in pixels.as_chunks::<3>().0 {
         for (sum, value) in sums.iter_mut().zip(pixel) {
@@ -148,8 +143,12 @@ fn presents_the_stream_through_openxr() {
         .expect("headset stored");
     let server_public_key = server_keys.public_key();
     let (addresses, server_address) = mpsc::channel();
+    let (widths, eye_width) = mpsc::channel();
     let server = thread::spawn(move || {
         let config = Config::new(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0), server_keys);
+        widths
+            .send(config.width as usize)
+            .expect("the test waits for the width");
         let mut server = TestServer::bind(config).expect("a GPU with H.265 encode");
         addresses
             .send(server.local_addr())
@@ -208,15 +207,17 @@ fn presents_the_stream_through_openxr() {
         "no controller poses reached the server"
     );
 
-    // The swapchains take the stream's 1832 pixels across in place of the
-    // simulated headset's 320. Its largest image height is below the
-    // stream's 1920.
-    assert_eq!(ppm_size(&snapshots.join("left.ppm")).0, 1832);
-
     // The test server tints the left eye red-ward and the right eye blue-ward;
     // the snapshots are read back from the swapchains.
-    let [left_red, _, left_blue] = mean_rgb(&snapshots.join("left.ppm"));
-    let [right_red, _, right_blue] = mean_rgb(&snapshots.join("right.ppm"));
+    let [left, right] = ["left.ppm", "right.ppm"]
+        .map(|name| fs::read(snapshots.join(name)).expect("the snapshot exists"));
+    // The simulated headset recommends 320x240 and allows the stream's width, but not its
+    // height.
+    let eye_width = eye_width.recv().expect("the server sent its eye width");
+    assert_eq!(size(&left).0, eye_width, "the left swapchain's width");
+    assert_eq!(size(&right), size(&left));
+    let [left_red, _, left_blue] = mean_rgb(&left);
+    let [right_red, _, right_blue] = mean_rgb(&right);
     eprintln!("left mean red {left_red:.1} blue {left_blue:.1}");
     eprintln!("right mean red {right_red:.1} blue {right_blue:.1}");
     assert!(

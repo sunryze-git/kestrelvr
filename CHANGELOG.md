@@ -4,9 +4,18 @@ User-visible changes to KestrelVR. The format follows [Keep a Changelog](https:/
 
 ## [Unreleased]
 
+### Added
+
+- Foveated H.265 streams spend more of their bitrate where the eye looks, on GPUs with `VK_KHR_video_encode_quantization_map`. `kestrel-session --qp-ramp` sets how much, and 0 turns it off. AV1 streams do the same with `--av1-qp-ramp`, which is off unless set.
+
+### Changed
+
+- The headset draws each eye at the stream's eye resolution. An eye resolution above 100% was scaled down to the panel's size before the headset's lens correction.
+- The headset enlarges the outer part of a foveated picture with a Catmull-Rom filter, which keeps edges sharper than the bilinear filter it used. It goes back to the bilinear filter while drawing does not fit the display's refresh interval.
+- With the PC's `bitrate` setting on `auto`, a headset can choose up to 200 Mbit/s per eye. Streams still start at the default for their refresh rate.
+
 ### Fixed
 
-- An eye resolution above 100% is shown on the headset at its full size instead of scaled down to the 100% size.
 - AV1 with Passthrough on now streams on GPUs whose AV1 encoder needs picture heights in multiples of more than 2. The eye's encoder failed to start there, and that eye showed nothing.
 - The session's `foveation encodes each eye as` log line names the size the encoder gets.
 

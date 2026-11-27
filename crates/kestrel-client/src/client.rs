@@ -309,22 +309,20 @@ impl Client {
         let latch_time = self.shared.clock.now();
         let new = [0, 1].map(|index| self.take_due(index, &timing));
         self.count_refresh(&timing, &new);
-        let (alpha, eye_size) = match &self.state {
-            State::Streaming(info) => (info.settings.alpha, info.settings.view_size),
-            _ => (None, None),
+        let alpha = match &self.state {
+            State::Streaming(info) => info.settings.alpha,
+            _ => None,
         };
         let views = [0, 1].map(|index| match &new[index] {
             Some(frame) => Some(EyeView {
                 frame,
                 is_new: true,
                 alpha,
-                eye_size,
             }),
             None => self.eyes[index].shown.as_ref().map(|frame| EyeView {
                 frame,
                 is_new: false,
                 alpha,
-                eye_size,
             }),
         });
         let composited = match sink.present(&timing, views) {
@@ -467,6 +465,9 @@ impl Client {
                     if let Some(refresh) = info.settings.refresh_millihertz {
                         sink.set_refresh_rate(refresh);
                     }
+                    if let Some(size) = info.settings.view_size {
+                        sink.set_eye_size(size);
+                    }
                     // A resumed session continues the same streams, and the
                     // transport passes on frames from the resumed stream's
                     // keyframe before this event is handled. Restarting the
@@ -516,6 +517,11 @@ impl Client {
             && current.refresh_millihertz != Some(refresh)
         {
             sink.set_refresh_rate(refresh);
+        }
+        if let Some(size) = settings.view_size
+            && current.view_size != Some(size)
+        {
+            sink.set_eye_size(size);
         }
         let codec_changed = settings.codec.is_some() && settings.codec != current.codec;
         *current = current.merged(settings);

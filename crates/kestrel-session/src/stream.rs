@@ -15,7 +15,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::builder::BoolishValueParser;
 use clap::{ArgAction, Parser, ValueEnum};
-use kestrel_encode::{BitDepth, Limits, RateControl, RateControlMode};
+use kestrel_encode::{BitDepth, Limits, QpRamp, RateControl, RateControlMode};
 use kestrel_foveation::Level;
 use kestrel_proto::control::{
     AlphaFormat, AudioSet, BitrateMode, BlendSet, Capabilities, Codec, CodecSet, FecSet,
@@ -75,6 +75,13 @@ const LEVEL_1_ENCODE_PS_PER_PIXEL: u64 = 490;
 /// none. On text at 120 Hz two frames raised the lowest frame's VMAF 4K
 /// from 89.5 to 94.1 without a longer send time (results/encoder-quality.md).
 const RATE_BUFFER_FRAMES: u32 = 2;
+
+/// `--qp-ramp` unless set (results/qp-ramp.md).
+const QP_RAMP: u8 = 8;
+
+/// The distance past the band, as a share of the picture, over which the QP
+/// returns to rate control's.
+const QP_RAMP_LENGTH: f32 = 0.25;
 
 /// The share of each eye's width and height encoded when neither the
 /// command line nor the headset names one.
@@ -189,6 +196,15 @@ struct Args {
         value_parser = BoolishValueParser::new()
     )]
     ten_bit: bool,
+    /// How far a foveated H.265 frame's QP drops inside its full-resolution
+    /// band, from 0 to 20, so that more of the bitrate goes to where the eye
+    /// looks. 0 leaves every block to rate control.
+    #[arg(long, env = "KESTREL_QP_RAMP", default_value_t = QP_RAMP, value_parser = clap::value_parser!(u8).range(..=20))]
+    qp_ramp: u8,
+    /// The same for a foveated AV1 frame. It is off unless set, because it
+    /// made the largest frames of content below the bitrate larger.
+    #[arg(long, env = "KESTREL_AV1_QP_RAMP", default_value_t = 0, value_parser = clap::value_parser!(u8).range(..=20))]
+    av1_qp_ramp: u8,
 }
 
 /// `--rate-control`.
@@ -278,6 +294,10 @@ pub struct StreamOptions {
     pub foveation: Thousandths,
     /// See `--ten-bit`.
     pub ten_bit: bool,
+    /// See `--qp-ramp`.
+    pub qp_ramp: u8,
+    /// See `--av1-qp-ramp`.
+    pub av1_qp_ramp: u8,
 }
 
 impl StreamOptions {
@@ -285,6 +305,13 @@ impl StreamOptions {
     fn bitrate_at(&self, frame_rate: u32) -> u64 {
         self.bitrate_bps
             .unwrap_or_else(|| default_bitrate_bps(frame_rate))
+    }
+
+    /// The most each eye's bitrate can become during a stream: `--bitrate`,
+    /// or without it the most a headset asks for. The encoder's level is
+    /// chosen for it.
+    fn most_bitrate(&self) -> u64 {
+        self.bitrate_bps.unwrap_or(MOST_ASKED_BITRATE_BPS)
     }
 
     /// The encoder's quality level for `width` by `height` pictures at
@@ -327,6 +354,10 @@ fn default_bitrate_bps(frame_rate: u32) -> u64 {
     u64::from(frame_rate) * 2_000_000 / 3
 }
 
+/// The most a headset asks for: the top of its lobby's bitrate stepper and
+/// of kestrel-server's `bitrate` setting.
+const MOST_ASKED_BITRATE_BPS: u64 = 200_000_000;
+
 impl Default for StreamOptions {
     fn default() -> Self {
         Self {
@@ -342,6 +373,8 @@ impl Default for StreamOptions {
             encoder_limits: None,
             foveation: FOVEATION,
             ten_bit: true,
+            qp_ramp: QP_RAMP,
+            av1_qp_ramp: 0,
         }
     }
 }
@@ -385,6 +418,8 @@ pub fn bind(audio: AudioSet, encoder_limits: Limits) -> Result<(Listening, Strea
             encoder_limits: Some(encoder_limits),
             foveation: args.foveation.unwrap_or(FOVEATION),
             ten_bit: args.ten_bit,
+            qp_ramp: args.qp_ramp,
+            av1_qp_ramp: args.av1_qp_ramp,
         },
     ))
 }
@@ -708,10 +743,6 @@ impl StreamState {
             refresh_millihertz,
             ..self.config
         };
-        let options = StreamOptions {
-            bitrate_bps: Some(options.bitrate_at(frame_rate(refresh_millihertz))),
-            ..options
-        };
         let foveation = foveation::share(incoming.hello(), options.foveation);
         let picture = round_down(
             foveation::picture_size((config.eye_width, config.eye_height), foveation),
@@ -826,7 +857,7 @@ impl Connection {
             height,
             frame_rate,
             max_frame_rate: frame_rate.max(LEVEL_FRAME_RATE),
-            bitrate: self.options.bitrate_at(frame_rate),
+            bitrate: self.options.most_bitrate(),
             rate_control: self.options.rate_control,
             quality_level: self.options.quality_level(width, height, frame_rate),
             codec: match codec {
@@ -844,7 +875,34 @@ impl Connection {
                     rows: band.rows,
                 }
             }),
+            qp_ramp: self.qp_ramp_most() > 0,
         }
+    }
+
+    /// How far the QP drops inside the band of this stream's frames: `--qp-ramp`
+    /// or `--av1-qp-ramp` in a foveated stream on a GPU whose encoder for the
+    /// codec takes a ramp, else 0.
+    fn qp_ramp_most(&self) -> u8 {
+        if self.picture == (self.config.eye_width, self.config.eye_height) {
+            return 0;
+        }
+        let limits = self.options.encoder_limits;
+        match self.session.settings().codec {
+            Some(Codec::H265 | Codec::H265TenBit) if limits.is_some_and(|l| l.qp_ramp()) => {
+                self.options.qp_ramp
+            }
+            Some(Codec::Av1 | Codec::Av1TenBit) if limits.is_some_and(|l| l.av1_qp_ramp()) => {
+                self.options.av1_qp_ramp
+            }
+            _ => 0,
+        }
+    }
+
+    /// The QP ramp of a frame encoded through `warp`.
+    pub fn qp_ramp(&self, warp: Option<&Foveation>) -> Option<QpRamp> {
+        let most = self.qp_ramp_most();
+        let warp = warp.filter(|_| most > 0)?;
+        Some(QpRamp::around_band(warp, QP_RAMP_LENGTH, most))
     }
 
     /// The warp of `eye`'s frame with `fov`, displayed at server time
@@ -1043,10 +1101,7 @@ fn monado_display(display: &Display, options: StreamOptions) -> (StreamConfig, H
         options
             .encoder_limits
             .map_or(Some((width, height)), |limits| {
-                let peak = options
-                    .rate_control
-                    .mode
-                    .peak(options.bitrate_at(frame_rate));
+                let peak = options.rate_control.mode.peak(options.most_bitrate());
                 limits.largest(width, height, frame_rate, peak)
             })
             .map(|size| round_down(size, options.picture_multiple()))
@@ -1253,6 +1308,7 @@ fn start_streaming(
         .contains(AudioSet::MICROPHONE)
         .then_some(microphone);
     let started = incoming
+        .with_max_bitrate(options.most_bitrate())
         .accept(settings(
             config, options, foveation, codec, microphone, alpha,
         ))
@@ -2158,21 +2214,20 @@ mod tests {
         assert!((reported.max_parity - 0.4).abs() < 1e-9);
     }
 
-    #[test]
-    fn the_headset_asks_for_a_bitrate_up_to_the_sessions() {
+    /// Starts a stream with `options` and returns the connection and a
+    /// function that asks for a bitrate and returns the one in effect.
+    fn bitrate_asker(options: StreamOptions) -> (Arc<Connection>, impl Fn(u64) -> Option<u64>) {
         let keys = paired_keys();
         let server =
             Server::bind(server_config(loopback(), keys.server.clone())).expect("server binds");
         let (client, receivers) =
             Client::connect(client_config(server.local_addr(), &keys)).expect("client starts");
-        let options = StreamOptions {
-            bitrate_bps: Some(40_000_000),
-            ..StreamOptions::default()
-        };
         let stream = start(unlinked(server), options);
         wait_for_connected(&receivers);
         let connection = connected(&stream);
-        let ask = |bitrate_bps| {
+        let ask = move |bitrate_bps| {
+            // The stream ends with the server, which must outlive the asking.
+            let _stream = &stream;
             client
                 .request_settings(Settings {
                     bitrate_bps: Some(bitrate_bps),
@@ -2189,9 +2244,28 @@ mod tests {
                 }
             }
         };
+        (connection, ask)
+    }
+
+    #[test]
+    fn the_headset_asks_for_a_bitrate_up_to_the_sessions() {
+        let (connection, ask) = bitrate_asker(StreamOptions {
+            bitrate_bps: Some(40_000_000),
+            ..StreamOptions::default()
+        });
         assert_eq!(ask(90_000_000), Some(40_000_000));
         assert_eq!(ask(30_000_000), Some(30_000_000));
         assert_eq!(connection.encoder_config().bitrate, 40_000_000);
+    }
+
+    #[test]
+    fn without_a_bitrate_the_headset_asks_for_more_than_the_default() {
+        let (connection, ask) = bitrate_asker(StreamOptions::default());
+        let default = connection.session().settings().bitrate_bps;
+        assert_eq!(default, Some(60_000_000));
+        assert_eq!(ask(150_000_000), Some(150_000_000));
+        assert_eq!(ask(u64::MAX), default);
+        assert_eq!(connection.encoder_config().bitrate, MOST_ASKED_BITRATE_BPS);
     }
 
     #[test]

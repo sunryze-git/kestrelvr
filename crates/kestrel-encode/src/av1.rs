@@ -48,6 +48,10 @@ const OBU_PADDING: u8 = 15;
 /// A temporal delimiter OBU with its size field, which starts every temporal unit.
 pub(crate) const TEMPORAL_DELIMITER: [u8; 2] = [0x12, 0x00];
 
+/// Quantizer index steps that count as one H.265 QP step in a [`QpRamp`](crate::QpRamp)
+/// (results/qp-ramp.md).
+pub(crate) const Q_INDEX_PER_QP: i16 = 6;
+
 /// AV1 levels from 5.0 up, with their limits from the AV1 specification, annex A.3:
 /// `MaxPicSize`, `MaxHSize`, `MaxVSize`, `MaxDisplayRate`, `MaxDecodeRate` and the high tier
 /// `HighMbps`.

@@ -19,11 +19,11 @@ use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use kestrel_proto::Hand;
 use kestrel_proto::control::{
     AudioSet, BlendSet, Capabilities, CodecSet, FecSet, Settings, TrackingSet,
 };
 use kestrel_proto::input::{Buttons, ControllerInput, Haptics, InputRecord};
+use kestrel_proto::{Hand, ViewSize};
 use kestrel_transport::{ClientConfig, ClientKeys, XrClock};
 
 use super::{
@@ -607,6 +607,10 @@ impl FrameSink for LobbyFrames<'_, '_> {
         self.sink.set_refresh_rate(millihertz);
     }
 
+    fn set_eye_size(&mut self, size: ViewSize) {
+        self.sink.set_eye_size(size);
+    }
+
     fn wait_frame(&mut self) -> Result<FrameTiming, SinkError> {
         let poll_events = &mut *self.poll_events;
         let timing = self.sink.wait_frame_with(|interval| {
@@ -715,9 +719,9 @@ mod tests {
     use std::sync::Arc;
 
     use kestrel_decode::{AccessUnit, DecodeError, DecodedFrame, Decoder};
+    use kestrel_proto::PoseFlags;
     use kestrel_proto::control::{BitrateMode, CloseReason, Codec};
     use kestrel_proto::input::EyeGaze;
-    use kestrel_proto::{PoseFlags, ViewSize};
     use kestrel_transport::{CloseCause, Server, ServerConfig, ServerEvent, ServerKeys};
 
     use super::*;

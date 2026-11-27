@@ -8,6 +8,7 @@ use kestrel_client::display::{DrmPanels, PanelSource as _};
 use kestrel_client::settings;
 use kestrel_client::xr::{self, Headset, HeadsetOptions, XrSink};
 use kestrel_client::{EyeView, FrameSink, FrameTiming, SinkError};
+use kestrel_proto::ViewSize;
 use kestrel_proto::control::{BlendSet, Capabilities, FecSet, Settings};
 use kestrel_transport::{ClientKeys, Eye};
 
@@ -26,6 +27,10 @@ struct CapturingSink<'a> {
 impl FrameSink for CapturingSink<'_> {
     fn set_refresh_rate(&mut self, millihertz: u32) {
         self.sink.set_refresh_rate(millihertz);
+    }
+
+    fn set_eye_size(&mut self, size: ViewSize) {
+        self.sink.set_eye_size(size);
     }
 
     fn wait_frame(&mut self) -> Result<FrameTiming, SinkError> {

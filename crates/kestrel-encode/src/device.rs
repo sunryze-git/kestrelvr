@@ -25,6 +25,54 @@ pub const REQUIRED_DEVICE_EXTENSIONS: [&CStr; 3] = [
 /// [`encodes_av1`] says the device has both.
 pub const AV1_DEVICE_EXTENSION: &CStr = khr::video_encode_av1::NAME;
 
+/// The device extension for per-block QP offsets ([`QpRamp`](crate::QpRamp)). Callers that
+/// bring their own device enable it, with the `videoEncodeQuantizationMap` feature of
+/// `VkPhysicalDeviceVideoEncodeQuantizationMapFeaturesKHR`, where [`takes_quantization_maps`]
+/// says the device has both.
+pub const QUANTIZATION_MAP_DEVICE_EXTENSION: &CStr = khr::video_encode_quantization_map::NAME;
+
+/// Whether `physical_device` lists the device extension `name`.
+///
+/// # Safety
+///
+/// `physical_device` must belong to `instance`.
+unsafe fn lists_extension(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    name: &CStr,
+) -> bool {
+    // SAFETY: the caller guarantees the handles belong together.
+    let extensions = unsafe { instance.enumerate_device_extension_properties(physical_device) };
+    extensions.is_ok_and(|extensions| {
+        extensions
+            .iter()
+            .any(|extension| extension.extension_name_as_c_str() == Ok(name))
+    })
+}
+
+/// Whether `physical_device` has [`QUANTIZATION_MAP_DEVICE_EXTENSION`] and its
+/// `videoEncodeQuantizationMap` feature.
+///
+/// # Safety
+///
+/// `physical_device` must belong to `instance`, which must have Vulkan 1.1 or
+/// `VK_KHR_get_physical_device_properties2`.
+#[must_use]
+pub unsafe fn takes_quantization_maps(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+) -> bool {
+    // SAFETY: the caller guarantees the handles belong together.
+    if !unsafe { lists_extension(instance, physical_device, QUANTIZATION_MAP_DEVICE_EXTENSION) } {
+        return false;
+    }
+    let mut maps = vk::PhysicalDeviceVideoEncodeQuantizationMapFeaturesKHR::default();
+    let mut features = vk::PhysicalDeviceFeatures2::default().push(&mut maps);
+    // SAFETY: as above, and the device lists the extension that defines the chained structure.
+    unsafe { instance.get_physical_device_features2(physical_device, &mut features) };
+    maps.video_encode_quantization_map == vk::TRUE
+}
+
 /// Whether `physical_device` has [`AV1_DEVICE_EXTENSION`] and its `videoEncodeAV1` feature.
 ///
 /// # Safety
@@ -34,13 +82,7 @@ pub const AV1_DEVICE_EXTENSION: &CStr = khr::video_encode_av1::NAME;
 #[must_use]
 pub unsafe fn encodes_av1(instance: &ash::Instance, physical_device: vk::PhysicalDevice) -> bool {
     // SAFETY: the caller guarantees the handles belong together.
-    let extensions = unsafe { instance.enumerate_device_extension_properties(physical_device) };
-    let listed = extensions.is_ok_and(|extensions| {
-        extensions
-            .iter()
-            .any(|extension| extension.extension_name_as_c_str() == Ok(AV1_DEVICE_EXTENSION))
-    });
-    if !listed {
+    if !unsafe { lists_extension(instance, physical_device, AV1_DEVICE_EXTENSION) } {
         return false;
     }
     let mut av1 = vk::PhysicalDeviceVideoEncodeAV1FeaturesKHR::default();
@@ -127,6 +169,9 @@ pub struct RawDevice {
     /// Whether `device` was created with [`AV1_DEVICE_EXTENSION`] and its `videoEncodeAV1`
     /// feature.
     pub av1: bool,
+    /// Whether `device` was created with [`QUANTIZATION_MAP_DEVICE_EXTENSION`] and its
+    /// `videoEncodeQuantizationMap` feature.
+    pub quantization_map: bool,
 }
 
 /// A Vulkan device the encoder runs on, with the function tables it needs.
@@ -150,6 +195,7 @@ pub struct Device {
     compute_queue: Queue,
     encode_queues: Vec<Queue>,
     av1: bool,
+    quantization_map: bool,
     owned: bool,
 }
 
@@ -201,6 +247,7 @@ impl Device {
             false,
         );
         device.av1 = raw.av1;
+        device.quantization_map = raw.quantization_map;
         Ok(Arc::new(device))
     }
 
@@ -249,6 +296,7 @@ impl Device {
                     true,
                 );
                 device.av1 = created.av1;
+                device.quantization_map = created.quantization_map;
                 Ok(Arc::new(device))
             }
             Err(error) => {
@@ -284,8 +332,16 @@ impl Device {
             compute_queue,
             encode_queues,
             av1: false,
+            quantization_map: false,
             owned,
         }
+    }
+
+    /// Whether the device was created with [`QUANTIZATION_MAP_DEVICE_EXTENSION`] and its
+    /// `videoEncodeQuantizationMap` feature.
+    #[must_use]
+    pub fn quantization_map(&self) -> bool {
+        self.quantization_map
     }
 
     /// Whether the device was created with [`AV1_DEVICE_EXTENSION`] and its `videoEncodeAV1`
@@ -390,6 +446,7 @@ struct Created {
     /// Zero when the encode family is the compute family and the encoders share its queue.
     encode_queue_count: u32,
     av1: bool,
+    quantization_map: bool,
 }
 
 fn create_device(instance: &ash::Instance) -> Result<(Created, ash::Device), Error> {
@@ -435,9 +492,12 @@ fn create_device(instance: &ash::Instance) -> Result<(Created, ash::Device), Err
     }
     // SAFETY: the physical device was enumerated from `instance`, which has Vulkan 1.3.
     let av1 = unsafe { encodes_av1(instance, chosen.physical_device) };
+    // SAFETY: as above.
+    let quantization_map = unsafe { takes_quantization_maps(instance, chosen.physical_device) };
     let extensions: Vec<_> = REQUIRED_DEVICE_EXTENSIONS
         .iter()
         .chain(av1.then_some(&AV1_DEVICE_EXTENSION))
+        .chain(quantization_map.then_some(&QUANTIZATION_MAP_DEVICE_EXTENSION))
         .map(|name| name.as_ptr())
         .collect();
     let mut vulkan12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
@@ -452,6 +512,11 @@ fn create_device(instance: &ash::Instance) -> Result<(Created, ash::Device), Err
     if av1 {
         device_info = device_info.push(&mut av1_features);
     }
+    let mut map_features = vk::PhysicalDeviceVideoEncodeQuantizationMapFeaturesKHR::default()
+        .video_encode_quantization_map(true);
+    if quantization_map {
+        device_info = device_info.push(&mut map_features);
+    }
     // SAFETY: `device_info` and what it points to live until the call returns.
     let device = unsafe { instance.create_device(chosen.physical_device, &device_info, None) }
         .call("vkCreateDevice")?;
@@ -462,6 +527,7 @@ fn create_device(instance: &ash::Instance) -> Result<(Created, ash::Device), Err
             encode_family: chosen.encode_family,
             encode_queue_count,
             av1,
+            quantization_map,
         },
         device,
     ))

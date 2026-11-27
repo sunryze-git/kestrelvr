@@ -1,7 +1,8 @@
-// Samples the decoded NV12 picture through its Y'CbCr conversion, undoing the foveation warp, and
-// writes linear colour, premultiplied by the alpha of the picture's alpha band where the frame is
-// alpha-blended (protocol.md section 5.3). While the lobby calibrates foveation, it also tints the warp's
-// full-resolution band and marks its center with a dot. Rebuild eye.frag.spv after editing; the command is in src/xr/renderer.rs.
+// Samples the decoded NV12 picture through its Y'CbCr conversion, undoing the foveation warp, with
+// a Catmull-Rom filter where that enlarges the picture, and writes linear colour, premultiplied by
+// the alpha of the picture's alpha band where the frame is alpha-blended (protocol.md section 5.3).
+// While the lobby calibrates foveation, it also tints the warp's full-resolution band and marks its
+// center with a dot. Rebuild eye.frag.spv after editing; the command is in src/xr/renderer.rs.
 
 #version 460
 
@@ -15,6 +16,7 @@ layout(push_constant) uniform PushConstants {
     vec2 center;
     vec2 scale;
     // Bit 0: the picture is warped. Bit 1: show the band. Bit 2: the frame is alpha-blended.
+    // Bit 3: the sampler filters linearly.
     uint flags;
     // The alpha band's top row, rows per strip, strip width and scale, in texels.
     vec4 alpha_band;
@@ -29,6 +31,10 @@ layout(push_constant) uniform PushConstants {
 const uint WARPED = 1u;
 const uint SHOW_BAND = 2u;
 const uint ALPHA = 4u;
+const uint CUBIC = 8u;
+
+// The picture is enlarged where a swapchain pixel covers less than this much of a texel.
+const float ENLARGED = 0.999;
 
 // BT.709 luma, which recovers the band's luma from the conversion's R'G'B' whatever its chroma.
 const vec3 BT709_LUMA = vec3(0.2126, 0.7152, 0.0722);
@@ -63,6 +69,39 @@ float warp(float source, float center, float scale, vec4 sides) {
         ? distance / scale
         : side.x / scale + beyond / (scale * (1.0 + side.y * beyond));
     return center + (after ? encoded : -encoded);
+}
+
+// The picture's gamma-encoded colour at `at`, a fraction of the colour's width and height. Where
+// the picture is shown larger than it is, a Catmull-Rom filter over the 4 by 4 texels around
+// `at` keeps edges sharper than the sampler's bilinear filter. Each of its 9 samples is a bilinear
+// one placed between two texels, which weighs them as the filter does.
+vec3 colour_at(vec2 at) {
+    vec2 size = pc.image_size;
+    vec2 position = at * pc.sizes.xy;
+    vec2 covered = max(abs(dFdx(position)), abs(dFdy(position)));
+    if ((pc.flags & CUBIC) == 0u || all(greaterThanEqual(covered, vec2(ENLARGED)))) {
+        return textureLod(picture, position / size, 0.0).rgb;
+    }
+    vec2 first = floor(position - 0.5) + 0.5;
+    vec2 t = position - first;
+    vec2 before = t * (-0.5 + t * (1.0 - 0.5 * t));
+    vec2 middle = 1.0 + t * t * (-2.5 + 1.5 * t) + t * (0.5 + t * (2.0 - 1.5 * t));
+    vec2 after = t * t * (-0.5 + 0.5 * t);
+    vec2 middle_at = first + t * (0.5 + t * (2.0 - 1.5 * t)) / middle;
+    // The rows below the colour hold the alpha band.
+    vec2 last = pc.sizes.xy - 0.5;
+    vec2 xs[3] = vec2[](
+        vec2(first.x - 1.0, before.x), vec2(middle_at.x, middle.x), vec2(first.x + 2.0, after.x));
+    vec2 ys[3] = vec2[](
+        vec2(first.y - 1.0, before.y), vec2(middle_at.y, middle.y), vec2(first.y + 2.0, after.y));
+    vec3 sum = vec3(0.0);
+    for (int row = 0; row < 3; ++row) {
+        for (int column = 0; column < 3; ++column) {
+            vec2 texel = clamp(vec2(xs[column].x, ys[row].x), vec2(0.5), last);
+            sum += xs[column].y * ys[row].y * textureLod(picture, texel / size, 0.0).rgb;
+        }
+    }
+    return clamp(sum, 0.0, 1.0);
 }
 
 // The picture's colour with the band tinted and a dot at its center.
@@ -111,7 +150,7 @@ void main() {
             warp(uv.x, pc.center.x, pc.scale.x, pc.sides[0]),
             warp(uv.y, pc.center.y, pc.scale.y, pc.sides[1]));
     }
-    vec3 shown = srgb_to_linear(texture(picture, at * pc.sizes.xy / pc.image_size).rgb);
+    vec3 shown = srgb_to_linear(colour_at(at));
     if ((pc.flags & SHOW_BAND) != 0u) {
         shown = show_band(shown);
     }

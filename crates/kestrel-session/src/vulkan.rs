@@ -9,7 +9,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use ash::khr;
 use ash::vk::{self, TaggedStructure as _};
 use kestrel_encode::{
-    AV1_DEVICE_EXTENSION, Queue, QueueLock, REQUIRED_DEVICE_EXTENSIONS, RawDevice,
+    AV1_DEVICE_EXTENSION, QUANTIZATION_MAP_DEVICE_EXTENSION, Queue, QueueLock,
+    REQUIRED_DEVICE_EXTENSIONS, RawDevice,
 };
 use tracing::{info, warn};
 
@@ -202,6 +203,9 @@ impl Vulkan {
             compute_queue: main_queue,
             encode_queues,
             av1: self.enabled_optional.contains(&AV1_DEVICE_EXTENSION),
+            quantization_map: self
+                .enabled_optional
+                .contains(&QUANTIZATION_MAP_DEVICE_EXTENSION),
         };
         // SAFETY: the handles are this struct's, which `Session` drops after the
         // encoders. The device has the encoder's extensions and features, and
@@ -292,6 +296,11 @@ fn create_device(instance: &ash::Instance) -> Result<(Candidate, ash::Device)> {
     if chosen.optional.contains(&AV1_DEVICE_EXTENSION) {
         device_info = device_info.push(&mut av1);
     }
+    let mut maps = vk::PhysicalDeviceVideoEncodeQuantizationMapFeaturesKHR::default()
+        .video_encode_quantization_map(true);
+    if chosen.optional.contains(&QUANTIZATION_MAP_DEVICE_EXTENSION) {
+        device_info = device_info.push(&mut maps);
+    }
     // SAFETY: `device_info` and what it points to live until the call returns.
     let device = unsafe { instance.create_device(chosen.physical_device, &device_info, None) }
         .context("vkCreateDevice failed")?;
@@ -365,6 +374,8 @@ unsafe fn candidate(
         );
     // SAFETY: as above, and the instance has Vulkan 1.3.
     let av1 = unsafe { kestrel_encode::encodes_av1(instance, physical_device) };
+    // SAFETY: as above.
+    let maps = unsafe { kestrel_encode::takes_quantization_maps(instance, physical_device) };
     Ok(Some(Candidate {
         physical_device,
         name: properties
@@ -378,6 +389,7 @@ unsafe fn candidate(
             .into_iter()
             .filter(|name| has(name))
             .chain(av1.then_some(AV1_DEVICE_EXTENSION))
+            .chain(maps.then_some(QUANTIZATION_MAP_DEVICE_EXTENSION))
             .collect(),
         features,
     }))

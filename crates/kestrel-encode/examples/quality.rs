@@ -3,7 +3,7 @@
 //! ffmpeg decodes each frame of `--source` to RGBA. The frame is uploaded, converted to NV12, or
 //! P010 with `--ten-bit`, by the encoder's compute pass and encoded with Vulkan Video, as in
 //! `kestrel-session`. The tool
-//! writes the H.265 stream and each frame's size and GPU times, decodes the stream with ffmpeg
+//! writes the H.265 stream, or the AV1 one with `--av1`, and each frame's size and GPU times, decodes the stream with ffmpeg
 //! and scores it with libvmaf against the source converted to YUV 4:2:0 as the conversion
 //! shader does, so the scores measure compression alone. libvmaf runs the 4K model
 //! (`vmaf_4k_v0.6.1`), the default model (`vmaf_v0.6.1`), PSNR, SSIM and the CAMBI banding
@@ -28,7 +28,7 @@
 //! ```
 //!
 //! `--out` receives `frames.csv` (frame type, bytes and GPU times per frame), `vmaf.csv` and
-//! `vmaf-center.csv` (libvmaf's per-frame scores) and `summary.json`. `stream.h265` is removed after scoring
+//! `vmaf-center.csv` (libvmaf's per-frame scores) and `summary.json`. `stream.h265` or `stream.obu` is removed after scoring
 //! unless `--keep-stream` is given. `RUST_LOG=kestrel_encode=debug` logs the encoder's settings
 //! and the ones the driver prefers for the quality level.
 
@@ -48,7 +48,8 @@ use anyhow::{Context, Result, bail, ensure};
 use ash::vk;
 use clap::{Parser, ValueEnum};
 use kestrel_encode::{
-    BitDepth, Codec, Config, Device, Encoder, FrameType, InputImage, RateControl, RateControlMode,
+    BitDepth, Codec, Config, Device, Encoder, FrameType, InputImage, QpRamp, RateControl,
+    RateControlMode,
 };
 use kestrel_foveation::{Axis, Foveation, encoded_len};
 use serde_json::json;
@@ -57,6 +58,10 @@ use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
 #[command(about = "Encode a lossless clip as kestrel-session does and score it with libvmaf")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is an independent command-line flag"
+)]
 struct Args {
     /// Lossless video to encode, decoded by ffmpeg.
     #[arg(long)]
@@ -83,7 +88,7 @@ struct Args {
     /// Directory for the results.
     #[arg(long)]
     out: PathBuf,
-    /// Keep stream.h265 after scoring.
+    /// Keep the stream after scoring.
     #[arg(long)]
     keep_stream: bool,
     /// The ffmpeg to run, built with libvmaf. ffprobe is taken from the same directory.
@@ -97,15 +102,43 @@ struct Args {
     /// as a share of the frame's width and height.
     #[arg(long, default_value_t = 0.1)]
     fovea: f32,
+    /// Encode AV1. ffmpeg decodes it with libdav1d.
+    #[arg(long)]
+    av1: bool,
     /// Encode H.265 Main 10 from P010 pictures.
     #[arg(long)]
     ten_bit: bool,
     /// Score an 8-bit stream against a 10-bit reference, as a 10-bit stream is.
     #[arg(long)]
     ten_bit_reference: bool,
+    /// Raise the QP of blocks by up to this much with their distance from the frame's center:
+    /// from the band's edge with --foveation, else from --fovea of the frame to each side.
+    #[arg(long)]
+    qp_ramp: Option<u8>,
+    /// The distance, as a share of the picture, over which --qp-ramp reaches its most.
+    #[arg(long, default_value_t = 0.25)]
+    qp_ramp_length: f32,
 }
 
 impl Args {
+    fn codec(&self) -> Codec {
+        if self.av1 { Codec::Av1 } else { Codec::H265 }
+    }
+
+    /// The stream's file, named so that ffmpeg picks its demuxer.
+    fn stream(&self) -> PathBuf {
+        self.out.join(if self.av1 {
+            "stream.obu"
+        } else {
+            "stream.h265"
+        })
+    }
+
+    /// ffmpeg's options for the decoder. Its own AV1 decoder needs a hardware decoder.
+    fn decoder(&self) -> &'static [&'static str] {
+        if self.av1 { &["-c:v", "libdav1d"] } else { &[] }
+    }
+
     fn bit_depth(&self) -> BitDepth {
         if self.ten_bit {
             BitDepth::Ten
@@ -121,6 +154,20 @@ impl Args {
         } else {
             BitDepth::Eight
         }
+    }
+
+    /// The QP ramp for frames encoded through `foveation`.
+    fn qp_ramp(&self, foveation: Option<&Foveation>) -> Option<QpRamp> {
+        let most = self.qp_ramp?;
+        Some(foveation.map_or(
+            QpRamp {
+                center: [0.5; 2],
+                reach: [self.fovea; 2],
+                length: self.qp_ramp_length,
+                most,
+            },
+            |foveation| QpRamp::around_band(foveation, self.qp_ramp_length, most),
+        ))
     }
 
     /// The warp and the encoded picture size for a frame of `width` by `height`.
@@ -175,7 +222,7 @@ fn main() -> Result<()> {
     )?;
     println!("{}", serde_json::to_string_pretty(&summary)?);
     if !args.keep_stream {
-        fs::remove_file(args.out.join("stream.h265"))?;
+        fs::remove_file(args.stream())?;
     }
     Ok(())
 }
@@ -267,14 +314,16 @@ fn encode(args: &Args, width: u32, height: u32) -> Result<Vec<FrameRecord>> {
                 buffer_frames: args.rate_buffer,
             },
             quality_level: args.quality_level,
-            codec: Codec::H265,
+            codec: args.codec(),
             bit_depth: args.bit_depth(),
             alpha_band: None,
+            qp_ramp: args.qp_ramp.is_some(),
         },
     )?;
+    let qp_ramp = args.qp_ramp(foveation.as_ref().map(|(foveation, _, _)| foveation));
     let mut upload = Upload::new(&device, width, height, vk::Format::R8G8B8A8_UNORM);
     let (mut decoder, mut source) = decode_source(args)?;
-    let mut stream = BufWriter::new(File::create(args.out.join("stream.h265"))?);
+    let mut stream = BufWriter::new(File::create(args.stream())?);
     let mut records = Vec::new();
     while args.frames.is_none_or(|frames| records.len() < frames)
         && read_frame(&mut source, upload.pixels())?
@@ -286,6 +335,7 @@ fn encode(args: &Args, width: u32, height: u32) -> Result<Vec<FrameRecord>> {
         let frame = unsafe {
             encoder.encode(&InputImage {
                 foveation: foveation.map(|(foveation, _, _)| foveation),
+                qp_ramp,
                 ..upload.input()
             })
         }?;
@@ -386,7 +436,7 @@ fn score(args: &Args, width: u32, height: u32, frames: usize) -> Result<()> {
         scorer.args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", &size, "-i"]);
         scorer.arg(&fifo);
     } else {
-        scorer.arg("-i").arg(args.out.join("stream.h265"));
+        scorer.args(args.decoder()).arg("-i").arg(args.stream());
     }
     let mut scorer = scorer
         .args(["-f", "rawvideo", "-pix_fmt", pix_fmt, "-s", &size])
@@ -438,8 +488,10 @@ fn score(args: &Args, width: u32, height: u32, frames: usize) -> Result<()> {
 /// Decodes the stream to planar YUV 4:2:0 frames of `width` by `height` on stdout.
 fn decode_stream(args: &Args, width: u32, height: u32) -> Result<(Child, ChildStdout)> {
     let mut child = Command::new(&args.ffmpeg)
-        .args(["-v", "error", "-nostdin", "-i"])
-        .arg(args.out.join("stream.h265"))
+        .args(["-v", "error", "-nostdin"])
+        .args(args.decoder())
+        .arg("-i")
+        .arg(args.stream())
         .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s"])
         .arg(format!("{width}x{height}"))
         .arg("-")
@@ -451,8 +503,8 @@ fn decode_stream(args: &Args, width: u32, height: u32) -> Result<(Child, ChildSt
 }
 
 /// Writes `frames` decoded pictures of `picture` size to `fifo` as frames of `size`, sampled
-/// back through the inverse of `foveation` with bilinear filtering, as the headset's renderer
-/// does.
+/// back through the inverse of `foveation` with Catmull-Rom filtering, as the headset's
+/// renderer does.
 fn defoveate_stream(
     (mut decoder, pictures): (Child, ChildStdout),
     fifo: &Path,
@@ -469,26 +521,49 @@ fn defoveate_stream(
         ((picture.0 / 2, picture.1 / 2), (size.0 / 2, size.1 / 2)),
         ((picture.0 / 2, picture.1 / 2), (size.0 / 2, size.1 / 2)),
     ];
-    let positions: Vec<_> = planes
+    let taps: Vec<_> = planes
         .iter()
         .map(|&(from, to)| {
             (
-                foveation.x.encoded_positions(to.0, from.0),
-                foveation.y.encoded_positions(to.1, from.1),
+                filter_taps(&foveation.x.encoded_positions(to.0, from.0), from.0),
+                filter_taps(&foveation.y.encoded_positions(to.1, from.1), from.1),
             )
         })
         .collect();
+    let mut rows = Vec::new();
     for _ in 0..frames {
         ensure!(
             read_frame(&mut pictures, &mut frame)?,
             "the stream decoded to fewer frames than were encoded"
         );
         let mut start = 0;
-        for (&(from, _), (xs, ys)) in planes.iter().zip(&positions) {
+        for (&(from, _), (xs, ys)) in planes.iter().zip(&taps) {
             let plane = &frame[start..start + from.0 * from.1];
             start += from.0 * from.1;
-            for &y in ys {
-                let row: Vec<u8> = xs.iter().map(|&x| bilinear(plane, from, x, y)).collect();
+            // The filter is separable: every row of the picture is filtered across first.
+            rows.clear();
+            for row in plane.chunks_exact(from.0) {
+                rows.extend(xs.iter().map(|(texels, weights)| {
+                    (0..4)
+                        .map(|tap| weights[tap] * f32::from(row[texels[tap]]))
+                        .sum::<f32>()
+                }));
+            }
+            let width = xs.len();
+            for (texels, weights) in ys {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "clamped to 8 bits"
+                )]
+                let row: Vec<u8> = (0..width)
+                    .map(|x| {
+                        let value: f32 = (0..4)
+                            .map(|tap| weights[tap] * rows[texels[tap] * width + x])
+                            .sum();
+                        value.round().clamp(0.0, 255.0) as u8
+                    })
+                    .collect();
                 out.write_all(&row)?;
             }
         }
@@ -500,24 +575,32 @@ fn defoveate_stream(
     Ok(())
 }
 
-/// The value of `plane`, `size` texels, at texel position (`x`, `y`) where texel `i` covers
-/// `i` to `i + 1`, clamped to the edge.
+/// For each of `positions` along a line of `len` texels, where texel `i` covers `i` to
+/// `i + 1`: the four texels around it, clamped to the line, and their Catmull-Rom weights.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss,
     reason = "positions lie within planes of a few thousand texels"
 )]
-fn bilinear(plane: &[u8], size: (usize, usize), x: f32, y: f32) -> u8 {
-    let clamp = |position: f32, len: usize| position.clamp(0.0, (len - 1) as f32);
-    let (x, y) = (clamp(x - 0.5, size.0), clamp(y - 0.5, size.1));
-    let (x0, y0) = (x as usize, y as usize);
-    let (x1, y1) = ((x0 + 1).min(size.0 - 1), (y0 + 1).min(size.1 - 1));
-    let (fx, fy) = (x - x0 as f32, y - y0 as f32);
-    let at = |x: usize, y: usize| f32::from(plane[y * size.0 + x]);
-    let top = at(x0, y0) + (at(x1, y0) - at(x0, y0)) * fx;
-    let bottom = at(x0, y1) + (at(x1, y1) - at(x0, y1)) * fx;
-    (top + (bottom - top) * fy).round() as u8
+fn filter_taps(positions: &[f32], len: usize) -> Vec<([usize; 4], [f32; 4])> {
+    positions
+        .iter()
+        .map(|&position| {
+            let position = position - 0.5;
+            let before = position.floor();
+            let t = position - before;
+            let weights = [
+                ((-0.5 * t + 1.0) * t - 0.5) * t,
+                (1.5 * t - 2.5) * t * t + 1.0,
+                ((-1.5 * t + 2.0) * t + 0.5) * t,
+                (0.5 * t - 0.5) * t * t,
+            ];
+            let texels = [-1.0, 0.0, 1.0, 2.0]
+                .map(|offset| (before + offset).clamp(0.0, (len - 1) as f32) as usize);
+            (texels, weights)
+        })
+        .collect()
 }
 
 /// Per-frame scores from libvmaf's CSV log.

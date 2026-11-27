@@ -14,7 +14,7 @@
 //! after.
 
 use std::io::Cursor;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ash::vk::{self, TaggedStructure as _};
 #[cfg(target_os = "linux")]
@@ -108,6 +108,59 @@ pub(crate) struct Renderer {
     hardware_buffers: Option<HardwareBufferImports>,
     /// Tint each warped picture's full-resolution band and mark its center.
     show_band: bool,
+    /// The display's refresh interval, once the frame loop knows it.
+    frame_period: Option<Duration>,
+    filter_budget: FilterBudget,
+}
+
+/// Whether draws can afford the Catmull-Rom filter. A draw that takes most of the
+/// refresh interval misses refreshes, so the filter goes when the smoothed draw time
+/// passes [`MOST_DRAW_SHARE`] of the interval and returns below [`LEAST_DRAW_SHARE`].
+/// On a Steam Frame at 2704x2704 the draw took 6.7 ms without the filter and 8.0 ms
+/// with it, of 8.3 ms at 120 Hz (results/reconstruction.md).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FilterBudget {
+    /// The smoothed time of a draw, as a share of the refresh interval. It starts at 0,
+    /// so that a slow first draw does not turn the filter off.
+    draw_share: f32,
+    sharp: bool,
+}
+
+/// The share of the refresh interval above which the filter is turned off.
+const MOST_DRAW_SHARE: f32 = 0.75;
+/// The share below which it is turned on again. The filter added a fifth to the draw
+/// time, so a draw at this share stays under [`MOST_DRAW_SHARE`] with it.
+const LEAST_DRAW_SHARE: f32 = 0.5;
+/// The weight of a new draw in the smoothed draw time, about a second of draws.
+const DRAW_SMOOTHING: f32 = 0.01;
+
+impl FilterBudget {
+    const fn new() -> Self {
+        Self {
+            draw_share: 0.0,
+            sharp: true,
+        }
+    }
+
+    /// Takes a draw that lasted `draw` of a refresh interval of `period`, and returns
+    /// whether the filter was turned on or off by it.
+    fn record(&mut self, draw: Duration, period: Duration) -> Option<bool> {
+        if period.is_zero() {
+            return None;
+        }
+        let taken = draw.as_secs_f32() / period.as_secs_f32();
+        self.draw_share += DRAW_SMOOTHING * (taken - self.draw_share);
+        let smoothed = self.draw_share;
+        let sharp = if self.sharp {
+            smoothed <= MOST_DRAW_SHARE
+        } else {
+            smoothed < LEAST_DRAW_SHARE
+        };
+        (sharp != self.sharp).then(|| {
+            self.sharp = sharp;
+            sharp
+        })
+    }
 }
 
 /// Where an eye's picture is sampled from in a draw.
@@ -141,6 +194,9 @@ pub(crate) struct Binding {
     /// The size of the image the picture is sampled from, in texels. A
     /// decoder's buffer can be larger than its picture.
     image_size: [u32; 2],
+    /// Whether the sampler filters linearly, which the Catmull-Rom filter
+    /// needs.
+    filters_linearly: bool,
 }
 
 /// What draws pictures of one format: the `Y'CbCr` conversion and sampler
@@ -150,6 +206,8 @@ pub(crate) struct PicturePipeline {
     /// The largest picture the GPU copies into an image of this format.
     max_upload_extent: vk::Extent2D,
     sampler: vk::Sampler,
+    /// Whether the sampler filters linearly, not to the nearest texel.
+    filters_linearly: bool,
     set_layout: vk::DescriptorSetLayout,
     descriptor_pool: vk::DescriptorPool,
     sets: [vk::DescriptorSet; 2],
@@ -234,6 +292,8 @@ impl Renderer {
             #[cfg(target_os = "android")]
             hardware_buffers: None,
             show_band: false,
+            frame_period: None,
+            filter_budget: FilterBudget::new(),
         };
         // On failure, dropping `renderer` destroys what was created.
         renderer.create(gpu)?;
@@ -326,10 +386,42 @@ impl Renderer {
         self.show_band = on;
     }
 
+    /// Tells the renderer the display's refresh interval, which its draws have to fit.
+    pub fn set_frame_period(&mut self, period: Duration) {
+        self.frame_period = Some(period);
+    }
+
     /// Draws each eye's picture into its target, or clears the target to
     /// black where an eye has none, and waits for the GPU to finish. With
     /// `read_back`, also returns what the targets hold afterwards.
     pub fn draw(
+        &mut self,
+        pictures: [Option<Picture<'_>>; 2],
+        targets: [Target; 2],
+        read_back: bool,
+    ) -> Result<Option<[EyeImage; 2]>, Error> {
+        let started = Instant::now();
+        let drawn = self.draw_pictures(pictures, targets, read_back)?;
+        if let Some(period) = self.frame_period
+            && let Some(sharp) = self.filter_budget.record(started.elapsed(), period)
+        {
+            let period_ms = period.as_secs_f32() * 1000.0;
+            if sharp {
+                tracing::info!(
+                    "draws leave room in the {period_ms:.1} ms refresh interval; enlarging \
+                     pictures with the Catmull-Rom filter again"
+                );
+            } else {
+                tracing::info!(
+                    "draws take most of the {period_ms:.1} ms refresh interval; enlarging \
+                     pictures with the bilinear filter"
+                );
+            }
+        }
+        Ok(drawn)
+    }
+
+    fn draw_pictures(
         &mut self,
         pictures: [Option<Picture<'_>>; 2],
         targets: [Target; 2],
@@ -685,6 +777,7 @@ impl Renderer {
                     &push_constants(
                         layout.unwrap_or_default(),
                         self.show_band,
+                        binding.filters_linearly && self.filter_budget.sharp,
                         binding.image_size,
                     ),
                 );
@@ -805,6 +898,7 @@ impl PicturePipeline {
             },
             max_upload_extent: vk::Extent2D::default(),
             sampler: vk::Sampler::null(),
+            filters_linearly: false,
             set_layout: vk::DescriptorSetLayout::null(),
             descriptor_pool: vk::DescriptorPool::null(),
             sets: [vk::DescriptorSet::null(); 2],
@@ -846,6 +940,7 @@ impl PicturePipeline {
         // SAFETY: `sampler_info` and its chain are valid.
         self.sampler =
             unsafe { device.create_sampler(&sampler_info, None) }.call("vkCreateSampler")?;
+        self.filters_linearly = filter == vk::Filter::LINEAR;
 
         // A sampler with a Y'CbCr conversion must be immutable in the layout.
         let immutable_samplers = [self.sampler];
@@ -903,6 +998,7 @@ impl PicturePipeline {
             layout: self.pipeline_layout,
             set: self.sets[eye],
             image_size,
+            filters_linearly: self.filters_linearly,
         }
     }
 
@@ -1195,15 +1291,19 @@ impl Texture {
 
 /// `eye.frag`'s push constants for a picture laid out as `layout` says, in
 /// an image of `image_size` texels, with the warp's band shown if
-/// `show_band` is set. A picture without a warp has no band.
+/// `show_band` is set. A picture without a warp has no band. `cubic`
+/// enlarges it with the shader's Catmull-Rom filter, which needs a sampler
+/// that filters linearly.
 fn push_constants(
     layout: PictureLayout,
     show_band: bool,
+    cubic: bool,
     image_size: [u32; 2],
 ) -> [u8; PUSH_CONSTANTS_SIZE as usize] {
     const WARPED: u32 = 1;
     const SHOW_BAND: u32 = 2;
     const ALPHA: u32 = 4;
+    const CUBIC: u32 = 8;
     let mut bytes = [0; PUSH_CONSTANTS_SIZE as usize];
     bytes[..ShaderWarp::SIZE].copy_from_slice(
         &layout
@@ -1221,6 +1321,9 @@ fn push_constants(
     }
     if layout.alpha_blended && layout.band.is_some() {
         flags |= ALPHA;
+    }
+    if cubic {
+        flags |= CUBIC;
     }
     bytes[ShaderWarp::SIZE..ShaderWarp::SIZE + 4].copy_from_slice(&flags.to_ne_bytes());
     let band = layout.band.unwrap_or(AlphaBand {
@@ -1945,6 +2048,102 @@ pub(crate) mod tests {
         assert!((edge_x - meet_x).abs() < 3.0 / 256.0, "{edge_x} {meet_x}");
         assert!((edge_y - meet_y).abs() < 3.0 / 256.0, "{edge_y} {meet_y}");
         assert!((meet_x - 0.5).abs() > 0.08 && (meet_y - 0.5).abs() > 0.04);
+        for target in test_targets {
+            target.destroy(&gpu.device);
+        }
+    }
+
+    #[test]
+    fn the_filter_goes_when_draws_fill_the_refresh_interval_and_returns_with_room() {
+        let period = Duration::from_micros(8333);
+        let ms = |ms: f32| Duration::from_secs_f32(ms / 1000.0);
+        let mut budget = FilterBudget::new();
+        // A slow first draw changes nothing.
+        assert_eq!(budget.record(ms(40.0), period), None);
+        // The Steam Frame's draw times at 2704x2704 and 120 Hz.
+        let changes: Vec<_> = (0..1000)
+            .filter_map(|_| budget.record(ms(8.0), period))
+            .collect();
+        assert_eq!(changes, [false]);
+        assert!((0..1000).all(|_| budget.record(ms(6.7), period).is_none()));
+        assert!(!budget.sharp);
+        // A smaller picture draws faster.
+        let changes: Vec<_> = (0..1000)
+            .filter_map(|_| budget.record(ms(3.5), period))
+            .collect();
+        assert_eq!(changes, [true]);
+        // One slow draw does not turn it off.
+        assert_eq!(budget.record(ms(20.0), period), None);
+        // The same draws fit 90 Hz.
+        let mut budget = FilterBudget::new();
+        let period = Duration::from_micros(11_111);
+        assert!((0..1000).all(|_| budget.record(ms(8.0), period).is_none()));
+        assert!(budget.sharp);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU with Vulkan 1.3"]
+    fn enlarges_a_picture_with_a_sharper_edge_than_bilinear() {
+        // A grey picture, dark on the left half and light on the right, shown at four
+        // times its size. A bilinear filter crosses the edge in steps of a quarter of
+        // the difference and stays between the two greys.
+        const DARK: u8 = 64;
+        const LIGHT: u8 = 192;
+        let (width, height) = (64, 64);
+        let frame = DecodedFrame {
+            frame_id: 1,
+            timestamp_us: 0,
+            width: 64,
+            height: 64,
+            decode_start: Instant::now(),
+            decode_end: Instant::now(),
+            storage: FrameStorage::Cpu(Nv12Planes {
+                y: (0..width * height)
+                    .map(|at| if at % width < width / 2 { DARK } else { LIGHT })
+                    .collect(),
+                uv: vec![128; width * height / 2],
+                y_stride: width,
+                uv_stride: width,
+            }),
+        };
+        let gpu = Gpu::standalone().expect("a Vulkan 1.3 GPU");
+        let format = vk::Format::R8G8B8A8_SRGB;
+        let mut renderer = Renderer::new(&gpu, format).expect("renderer");
+        let extent = vk::Extent2D {
+            width: 256,
+            height: 256,
+        };
+        let test_targets = [0, 1].map(|_| TestTarget::new(&renderer, format, extent));
+        let [left, _] = renderer
+            .draw(
+                [
+                    Some(Picture {
+                        frame: &frame,
+                        is_new: true,
+                        foveation: None,
+                        alpha_blended: false,
+                        alpha: None,
+                    }),
+                    None,
+                ],
+                test_targets.each_ref().map(TestTarget::target),
+                true,
+            )
+            .expect("draw")
+            .expect("read back");
+        let row: Vec<u8> = (0..left.width)
+            .map(|x| left.rgb[3 * (128 * left.width + x) as usize])
+            .collect();
+        assert!(row[0].abs_diff(DARK) <= 2 && row[255].abs_diff(LIGHT) <= 2);
+        let steepest = row
+            .windows(2)
+            .map(|pair| pair[1].abs_diff(pair[0]))
+            .max()
+            .expect("a row of pixels");
+        let bilinear_step = (LIGHT - DARK) / 4;
+        assert!(steepest >= bilinear_step + 6, "steepest step {steepest}");
+        let darkest = row.iter().copied().min().expect("a row of pixels");
+        assert!(darkest <= DARK - 5, "darkest pixel {darkest}");
         for target in test_targets {
             target.destroy(&gpu.device);
         }

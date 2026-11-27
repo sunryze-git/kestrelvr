@@ -164,6 +164,7 @@ fn input_image(eye: &ffi::EyeImage) -> InputImage {
         wait: None,
         foveation: None,
         alpha: false,
+        qp_ramp: None,
     }
 }
 
@@ -246,6 +247,9 @@ impl Worker {
             let input = InputImage {
                 foveation: warp,
                 alpha: alpha_blend,
+                qp_ramp: connection
+                    .qp_ramp(warp.as_ref())
+                    .filter(|_| encoder.config().qp_ramp),
                 ..job.input
             };
             let encode_start_ns = monotonic_ns();
@@ -311,8 +315,23 @@ impl Worker {
              second for this headset",
             self.eye, wanted.width, wanted.height, wanted.frame_rate
         );
-        let encoder = Encoder::new(Arc::clone(&self.device), self.queue, wanted)
-            .with_context(|| format!("cannot create the {:?} eye encoder", self.eye))?;
+        let create = |config| Encoder::new(Arc::clone(&self.device), self.queue, config);
+        let encoder = match create(wanted) {
+            // The limits said the GPU takes a ramp. A driver that refuses one anyway still
+            // streams.
+            Err(error) if wanted.qp_ramp => {
+                warn!(
+                    "the {:?} eye encodes without a QP ramp, which its encoder refused: {error}",
+                    self.eye
+                );
+                create(kestrel_encode::Config {
+                    qp_ramp: false,
+                    ..wanted
+                })
+            }
+            created => created,
+        }
+        .with_context(|| format!("cannot create the {:?} eye encoder", self.eye))?;
         self.encoder = Some((encoder, wanted));
         Ok(())
     }

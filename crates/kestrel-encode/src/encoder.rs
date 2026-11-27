@@ -14,12 +14,13 @@ use tracing::{debug, info, warn};
 
 use crate::{
     av1,
-    caps::{self, BitDepth, Capabilities, Codec, CodecCapabilities, Profile},
+    caps::{self, BitDepth, Capabilities, Codec, CodecCapabilities, Profile, QuantizationMap},
     convert::{self, Converter},
     device::{Device, Queue},
     error::{Error, VkResultExt as _},
     h265::{self, BlockSizes},
     limits::{self, Limits},
+    qp_ramp::QpRamp,
 };
 
 /// How long `encode` waits for the GPU before giving up on a frame.
@@ -74,6 +75,9 @@ pub struct Config {
     pub bit_depth: BitDepth,
     /// Rows below the picture that carry its alpha, or `None` for a picture of colour alone.
     pub alpha_band: Option<AlphaBand>,
+    /// Take a [`QpRamp`] with each frame ([`InputImage::qp_ramp`]), on a device with
+    /// [`Device::quantization_map`].
+    pub qp_ramp: bool,
 }
 
 impl Config {
@@ -183,6 +187,9 @@ pub struct InputImage {
     pub foveation: Option<Foveation>,
     /// Write the image's alpha into the alpha band. Without it the band is opaque.
     pub alpha: bool,
+    /// The region to code more finely, in an encoder with [`Config::qp_ramp`]. The ramp's
+    /// fractions are of the picture's colour, as the encoder is configured for it.
+    pub qp_ramp: Option<QpRamp>,
 }
 
 /// One encoded frame.
@@ -407,7 +414,7 @@ impl Encoder {
 
         let dpb_slots = caps.video.max_dpb_slots.min(MAX_DPB_SLOTS);
         let mut resources = Resources::new(device, queue, dpb_slots);
-        resources.create(&profile, &caps, coded, &sequence, config.quality_level)?;
+        resources.create(&profile, &caps, coded, &sequence, &config)?;
         let parameter_sets = resources.encoded_parameter_sets(config.codec)?;
         let device = &resources.device;
         let converter = Converter::new(
@@ -595,6 +602,19 @@ impl Encoder {
             }
             _ => {}
         }
+        match input.qp_ramp {
+            Some(_) if !self.config.qp_ramp => {
+                return Err(Error::InvalidInput(
+                    "the frame has a QP ramp, which the encoder was not configured for".into(),
+                ));
+            }
+            Some(ramp) if !ramp.is_valid() => {
+                return Err(Error::InvalidInput(format!(
+                    "the QP ramp {ramp:?} is outside its ranges"
+                )));
+            }
+            _ => {}
+        }
         if !matches!(
             input.layout,
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL | vk::ImageLayout::GENERAL
@@ -631,6 +651,9 @@ impl Encoder {
             unsafe { vk_device.create_image_view(&view_info, None) }.call("vkCreateImageView")?;
 
         self.record_convert(input, srgb)?;
+        if let Some(map) = &mut self.resources.qp_offsets {
+            map.write(input.qp_ramp, (self.config.width, self.config.height));
+        }
         let mut picture = match self.config.codec {
             Codec::H265 => Picture::H265(Box::new(h265::Picture::new(
                 frame_type,
@@ -822,6 +845,19 @@ impl Encoder {
             (_, Some(av1)) => encode_info.push(av1),
             (None, None) => encode_info,
         };
+        // A session created for QP offsets gets a map with every frame, of zeros without a
+        // ramp.
+        let mut map_info = resources.qp_offsets.as_ref().map(|map| {
+            vk::VideoEncodeQuantizationMapInfoKHR::default()
+                .quantization_map(map.view)
+                .quantization_map_extent(map.extent)
+        });
+        let encode_info = match map_info.as_mut() {
+            Some(map_info) => encode_info
+                .flags(vk::VideoEncodeFlagsKHR::WITH_QUANTIZATION_DELTA_MAP)
+                .push(map_info),
+            None => encode_info,
+        };
 
         self.record_coding(&bound_slots, &encode_info)
     }
@@ -1000,6 +1036,20 @@ impl Encoder {
                         .image(resources.dpb.image)
                         .subresource_range(color_range(0, resources.dpb_slots)),
                 );
+                if let Some(map) = &resources.qp_offsets {
+                    // The host wrote the map, and keeps writing it between frames.
+                    image_barriers.push(
+                        vk::ImageMemoryBarrier2::default()
+                            .dst_stage_mask(vk::PipelineStageFlags2::VIDEO_ENCODE_KHR)
+                            .dst_access_mask(vk::AccessFlags2::VIDEO_ENCODE_READ_KHR)
+                            .old_layout(vk::ImageLayout::PREINITIALIZED)
+                            .new_layout(vk::ImageLayout::VIDEO_ENCODE_QUANTIZATION_MAP_KHR)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .image(map.image.image)
+                            .subresource_range(color_range(0, 1)),
+                    );
+                }
             }
             vk_device.cmd_pipeline_barrier2(
                 cmd,
@@ -1271,6 +1321,23 @@ fn av1_frame(
     Ok(())
 }
 
+/// The driver's map of QP offsets, where `config` asks for a QP ramp.
+fn wanted_quantization_map(
+    config: &Config,
+    caps: &Capabilities,
+    profile: &Profile,
+) -> Result<Option<QuantizationMap>, Error> {
+    if !config.qp_ramp {
+        return Ok(None);
+    }
+    caps.quantization_map.map(Some).ok_or_else(|| {
+        Error::Unsupported(format!(
+            "the encoder takes no QP offsets per block for {}",
+            profile.name()
+        ))
+    })
+}
+
 fn outside_range(video: &vk::VideoCapabilitiesKHR<'_>, picture: vk::Extent2D) -> Error {
     let (min, max) = (video.min_coded_extent, video.max_coded_extent);
     Error::Unsupported(format!(
@@ -1381,10 +1448,68 @@ fn color_range(base_layer: u32, layers: u32) -> vk::ImageSubresourceRange {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Image {
     image: vk::Image,
     memory: vk::DeviceMemory,
+}
+
+/// The image of per-block QP offsets, which the host writes before each frame.
+struct QpOffsets {
+    image: Image,
+    view: vk::ImageView,
+    /// The map's size in blocks.
+    extent: vk::Extent2D,
+    /// The size of a block in pixels.
+    block: vk::Extent2D,
+    /// The codec's offset steps per QP step of a ramp, and the largest offset below rate
+    /// control's that the driver takes.
+    steps_per_qp: i16,
+    max_drop: i16,
+    /// The image's memory, `row_pitch` bytes per row of blocks.
+    mapping: NonNull<i16>,
+    row_pitch: usize,
+    /// The ramp the map holds, so that an unchanged one is not written again. Zeros
+    /// without one.
+    written: Option<QpRamp>,
+}
+
+impl QpOffsets {
+    /// Fills the map with the offsets of `ramp` for a picture whose colour is `picture`
+    /// pixels, or with zeros.
+    fn write(&mut self, ramp: Option<QpRamp>, picture: (u32, u32)) {
+        if self.written != ramp {
+            self.fill(ramp, picture);
+        }
+    }
+
+    fn fill(&mut self, ramp: Option<QpRamp>, picture: (u32, u32)) {
+        let columns = self.extent.width as usize;
+        for block_row in 0..self.extent.height {
+            // SAFETY: the mapping covers `extent.height` rows of `row_pitch` bytes, each
+            // aligned for and at least `columns` 16-bit texels wide, and no frame is in
+            // flight while the encoder is borrowed mutably.
+            let row = unsafe {
+                slice::from_raw_parts_mut(
+                    self.mapping
+                        .byte_add(block_row as usize * self.row_pitch)
+                        .as_ptr(),
+                    columns,
+                )
+            };
+            match ramp {
+                Some(ramp) => ramp.write_row(
+                    row,
+                    block_row,
+                    (self.block.width, self.block.height),
+                    picture,
+                    ramp.region_drop(self.steps_per_qp, self.max_drop),
+                ),
+                None => row.fill(0),
+            }
+        }
+        self.written = ramp;
+    }
 }
 
 struct Bitstream {
@@ -1410,6 +1535,8 @@ struct Resources {
     dpb: Image,
     dpb_slots: u32,
     dpb_views: Vec<vk::ImageView>,
+    /// Present when the session takes QP offsets.
+    qp_offsets: Option<QpOffsets>,
     bitstream: Bitstream,
     feedback_pool: vk::QueryPool,
     /// Null when the queues cannot write timestamps.
@@ -1445,6 +1572,7 @@ impl Resources {
             dpb: Image::default(),
             dpb_slots,
             dpb_views: Vec::new(),
+            qp_offsets: None,
             bitstream: Bitstream {
                 buffer: vk::Buffer::null(),
                 memory: vk::DeviceMemory::null(),
@@ -1470,11 +1598,15 @@ impl Resources {
         caps: &Capabilities,
         coded: vk::Extent2D,
         sequence: &Sequence,
-        quality_level: u32,
+        config: &Config,
     ) -> Result<(), Error> {
-        self.create_session(profile, caps, coded)?;
-        self.create_parameters(sequence, quality_level)?;
+        let quantization_map = wanted_quantization_map(config, caps, profile)?;
+        self.create_session(profile, caps, coded, quantization_map.is_some())?;
+        self.create_parameters(sequence, config.quality_level, quantization_map)?;
         self.create_images(profile, caps, coded)?;
+        if let Some(map) = quantization_map {
+            self.create_qp_offsets(profile, map, coded)?;
+        }
         self.create_bitstream(profile, caps, coded)?;
         self.create_queries(profile, caps)?;
         self.create_commands()
@@ -1485,9 +1617,16 @@ impl Resources {
         profile: &Profile,
         caps: &Capabilities,
         coded: vk::Extent2D,
+        quantization_maps: bool,
     ) -> Result<(), Error> {
         let device = Arc::clone(&self.device);
+        let flags = if quantization_maps {
+            vk::VideoSessionCreateFlagsKHR::ALLOW_ENCODE_QUANTIZATION_DELTA_MAP
+        } else {
+            vk::VideoSessionCreateFlagsKHR::empty()
+        };
         let session_info = vk::VideoSessionCreateInfoKHR::default()
+            .flags(flags)
             .queue_family_index(self.encode_queue.family_index)
             .video_profile(profile.info())
             .picture_format(profile.depth().picture_format())
@@ -1539,13 +1678,28 @@ impl Resources {
         .call("vkBindVideoSessionMemoryKHR")
     }
 
-    fn create_parameters(&mut self, sequence: &Sequence, quality_level: u32) -> Result<(), Error> {
+    fn create_parameters(
+        &mut self,
+        sequence: &Sequence,
+        quality_level: u32,
+        quantization_map: Option<QuantizationMap>,
+    ) -> Result<(), Error> {
         let device = Arc::clone(&self.device);
         let mut quality_info =
             vk::VideoEncodeQualityLevelInfoKHR::default().quality_level(quality_level);
         let info = vk::VideoSessionParametersCreateInfoKHR::default()
             .video_session(self.session)
             .push(&mut quality_info);
+        let mut map_info = quantization_map.map(|map| {
+            vk::VideoEncodeQuantizationMapSessionParametersCreateInfoKHR::default()
+                .quantization_map_texel_size(map.texel_size)
+        });
+        let info = match map_info.as_mut() {
+            Some(map_info) => info
+                .flags(vk::VideoSessionParametersCreateFlagsKHR::QUANTIZATION_MAP_COMPATIBLE)
+                .push(map_info),
+            None => info,
+        };
         let create = |info: &vk::VideoSessionParametersCreateInfoKHR<'_>| {
             // SAFETY: `info`, the syntax structures and the sequence they point into are valid.
             unsafe {
@@ -1720,18 +1874,118 @@ impl Resources {
         Ok(())
     }
 
+    /// Creates the map of QP offsets for pictures coded at `coded` size, in memory the host
+    /// writes, filled with zeros.
+    fn create_qp_offsets(
+        &mut self,
+        profile: &Profile,
+        map: QuantizationMap,
+        coded: vk::Extent2D,
+    ) -> Result<(), Error> {
+        let extent = vk::Extent2D {
+            width: coded.width.div_ceil(map.texel_size.width),
+            height: coded.height.div_ceil(map.texel_size.height),
+        };
+        let mut profiles = profile.list();
+        let info = vk::ImageCreateInfo::default()
+            .image_type(map.format.image_type)
+            .format(map.format.format)
+            .extent(extent.into())
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(map.format.image_tiling)
+            .usage(vk::ImageUsageFlags::VIDEO_ENCODE_QUANTIZATION_DELTA_MAP_KHR)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::PREINITIALIZED)
+            .push(&mut profiles);
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let image = self.create_image_in(&info, host, vk::MemoryPropertyFlags::empty())?;
+        // Stored at once, so that a failure below still destroys the image.
+        let offsets = self.qp_offsets.insert(QpOffsets {
+            image,
+            view: vk::ImageView::null(),
+            extent,
+            block: map.texel_size,
+            steps_per_qp: match profile.codec() {
+                Codec::H265 => 1,
+                Codec::Av1 => av1::Q_INDEX_PER_QP,
+            },
+            max_drop: map.max_drop,
+            mapping: NonNull::dangling(),
+            row_pitch: 0,
+            written: None,
+        });
+        let device = self.device.device();
+        // SAFETY: the image is linear, with one colour aspect, mip level and layer.
+        let layout = unsafe {
+            device.get_image_subresource_layout(
+                image.image,
+                vk::ImageSubresource::default().aspect_mask(vk::ImageAspectFlags::COLOR),
+            )
+        };
+        // SAFETY: the memory is host visible and not mapped.
+        let memory = unsafe {
+            device.map_memory(image.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+        }
+        .call("vkMapMemory")?;
+        let (Ok(offset), Ok(row_pitch)) = (
+            usize::try_from(layout.offset),
+            usize::try_from(layout.row_pitch),
+        ) else {
+            return Err(Error::Unsupported(
+                "the QP offset map lies beyond the address space".into(),
+            ));
+        };
+        // SAFETY: the subresource starts `offset` bytes into the mapped allocation.
+        let texels = unsafe { memory.byte_add(offset) }.cast::<i16>();
+        if !texels.is_aligned() || row_pitch % align_of::<i16>() != 0 {
+            return Err(Error::Unsupported(
+                "the QP offset map's rows are not aligned for 16-bit texels".into(),
+            ));
+        }
+        offsets.mapping = NonNull::new(texels).ok_or(Error::Unsupported(
+            "the driver mapped the QP offset map at a null address".into(),
+        ))?;
+        offsets.row_pitch = row_pitch;
+        offsets.fill(None, (coded.width, coded.height));
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image.image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(map.format.format)
+            .subresource_range(color_range(0, 1));
+        // SAFETY: `view_info` describes the whole image in its own format.
+        let view =
+            unsafe { device.create_image_view(&view_info, None) }.call("vkCreateImageView")?;
+        if let Some(offsets) = &mut self.qp_offsets {
+            offsets.view = view;
+        }
+        Ok(())
+    }
+
     fn create_image(&self, info: &vk::ImageCreateInfo<'_>) -> Result<Image, Error> {
+        self.create_image_in(
+            info,
+            vk::MemoryPropertyFlags::empty(),
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )
+    }
+
+    /// Creates an image in memory with the `required` properties, and the `preferred` ones
+    /// where a memory type has them.
+    fn create_image_in(
+        &self,
+        info: &vk::ImageCreateInfo<'_>,
+        required: vk::MemoryPropertyFlags,
+        preferred: vk::MemoryPropertyFlags,
+    ) -> Result<Image, Error> {
         let device = self.device.device();
         // SAFETY: `info` and what it points to are valid.
         let image = unsafe { device.create_image(info, None) }.call("vkCreateImage")?;
         // SAFETY: `image` is valid.
         let requirements = unsafe { device.get_image_memory_requirements(image) };
         let memory = self
-            .allocate(
-                requirements,
-                vk::MemoryPropertyFlags::empty(),
-                vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            )
+            .allocate(requirements, required, preferred)
             .and_then(|memory| {
                 // SAFETY: `memory` fits `requirements` and the image has no memory bound.
                 unsafe { device.bind_image_memory(image, memory, 0) }
@@ -2045,7 +2299,11 @@ impl Drop for Resources {
             for view in [self.picture_view, self.luma_view, self.chroma_view] {
                 vk_device.destroy_image_view(view, None);
             }
-            for image in [&self.dpb, &self.picture] {
+            if let Some(map) = &self.qp_offsets {
+                vk_device.destroy_image_view(map.view, None);
+            }
+            let map = self.qp_offsets.as_ref().map(|map| &map.image);
+            for image in [&self.dpb, &self.picture].into_iter().chain(map) {
                 vk_device.destroy_image(image.image, None);
                 vk_device.free_memory(image.memory, None);
             }
@@ -2078,6 +2336,7 @@ mod tests {
         codec: Codec::H265,
         bit_depth: BitDepth::Eight,
         alpha_band: None,
+        qp_ramp: false,
     };
 
     const MAX_QUALITY_LEVELS: u32 = 4;

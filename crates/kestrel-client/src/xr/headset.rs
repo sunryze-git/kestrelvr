@@ -2,7 +2,7 @@
 
 use std::ptr;
 
-use ash::vk::{self, Handle as _};
+use ash::vk;
 use kestrel_proto::ViewSize;
 use kestrel_proto::control::TrackingSet;
 use kestrel_transport::XrClock;
@@ -13,8 +13,8 @@ use super::input::XrPoses;
 #[cfg(feature = "lobby")]
 use super::panel::{Panel, PanelOptions};
 use super::picture::{PictureFormat, PictureMemory};
-use super::renderer::{Renderer, TARGET_FORMATS, Target, color_range};
-use super::sink::{EyeSwapchain, EyeSwapchainFormat, SinkParts, VIEW_CONFIGURATION, XrSink};
+use super::renderer::{Renderer, TARGET_FORMATS};
+use super::sink::{EyeImages, EyeSwapchain, SinkParts, VIEW_CONFIGURATION, XrSink};
 use super::{Call as _, Error};
 use crate::display::EyeBase;
 
@@ -128,7 +128,6 @@ impl Headset {
             views.recommended.width,
             views.recommended.height
         );
-        let swapchain_size = eye_swapchain_size(eye_base.size, views.max);
         let blend_modes = blend_modes(&instance, system)?;
         let eye_gaze = tracks_eye_gaze(&instance, system);
 
@@ -144,10 +143,13 @@ impl Headset {
         if options.capture {
             usage |= xr::SwapchainUsageFlags::TRANSFER_SRC;
         }
-        let swapchains = [
-            create_swapchain(&gpu.device, &session, format, usage, swapchain_size)?,
-            create_swapchain(&gpu.device, &session, format, usage, swapchain_size)?,
-        ];
+        let eye_images = EyeImages {
+            format,
+            usage,
+            max_size: views.max,
+        };
+        let swapchains =
+            eye_images.swapchains(&gpu.device, &session, eye_images.extent(eye_base.size))?;
         let renderer = Renderer::new(&gpu, format)?;
         let refresh_rates_millihertz = refresh_rates_millihertz(&instance, &session)?;
 
@@ -169,14 +171,8 @@ impl Headset {
             space: sink_space,
             blend_modes,
             swapchains,
-            eye_swapchain_format: EyeSwapchainFormat {
-                device: gpu.device.clone(),
-                format,
-                usage,
-                max_size: views.max,
-            },
+            eye_images,
             renderer,
-            capture: options.capture,
         });
         Ok(Self {
             sink,
@@ -226,8 +222,7 @@ impl Headset {
     }
 
     /// The eye size the stream is a share of: the panel's native size, or
-    /// else the runtime's recommended size. The eye swapchains have this
-    /// size, within the runtime's largest, until a stream gives its own.
+    /// else the runtime's recommended size.
     #[must_use]
     pub fn eye_base(&self) -> EyeBase {
         self.eye_base
@@ -281,14 +276,20 @@ impl Headset {
             usage |= xr::SwapchainUsageFlags::TRANSFER_SRC;
         }
         let [width, height] = options.size_px;
-        let quad = create_swapchain(&self._gpu.device, session, format, usage, (width, height))?;
-        let extent = super::panel::RAY_EXTENT;
-        let ray = create_swapchain(
-            &self._gpu.device,
+        let device = &self._gpu.device;
+        let quad = EyeSwapchain::new(
+            device,
+            session,
+            format,
+            usage,
+            vk::Extent2D { width, height },
+        )?;
+        let ray = EyeSwapchain::new(
+            device,
             session,
             format,
             xr::SwapchainUsageFlags::COLOR_ATTACHMENT,
-            (extent.width, extent.height),
+            super::panel::RAY_EXTENT,
         )?;
         tracing::info!("lobby panel {width}x{height} in {format:?}");
         let panel = Panel::new(&self._gpu, quad, ray, format, options)?;
@@ -470,64 +471,6 @@ fn swapchain_format(session: &xr::Session<xr::Vulkan>) -> Result<vk::Format, Err
         })
 }
 
-/// The size of an eye swapchain for eyes of `eye` size: that size, within
-/// the runtime's largest image size `max`.
-pub(crate) fn eye_swapchain_size(eye: ViewSize, max: (u32, u32)) -> (u32, u32) {
-    (
-        u32::from(eye.width).min(max.0),
-        u32::from(eye.height).min(max.1),
-    )
-}
-
-pub(crate) fn create_swapchain(
-    device: &ash::Device,
-    session: &xr::Session<xr::Vulkan>,
-    format: vk::Format,
-    usage: xr::SwapchainUsageFlags,
-    (width, height): (u32, u32),
-) -> Result<EyeSwapchain, Error> {
-    let swapchain = session
-        .create_swapchain(&xr::SwapchainCreateInfo {
-            create_flags: xr::SwapchainCreateFlags::EMPTY,
-            usage_flags: usage,
-            format: u32::try_from(format.as_raw()).expect("swapchain formats are positive"),
-            sample_count: 1,
-            width,
-            height,
-            face_count: 1,
-            array_size: 1,
-            mip_count: 1,
-        })
-        .call("xrCreateSwapchain")?;
-    let images = swapchain
-        .enumerate_images()
-        .call("xrEnumerateSwapchainImages")?;
-    let mut eye = EyeSwapchain {
-        swapchain,
-        targets: Vec::with_capacity(images.len()),
-        device: device.clone(),
-        size: (width, height),
-    };
-    for image in images {
-        let image = vk::Image::from_raw(image);
-        let view_info = vk::ImageViewCreateInfo::default()
-            .image(image)
-            .view_type(vk::ImageViewType::TYPE_2D)
-            .format(format)
-            .subresource_range(color_range());
-        // SAFETY: the runtime created the image on `device` with `format`. On failure,
-        // dropping `eye` destroys the views made so far.
-        let view =
-            unsafe { device.create_image_view(&view_info, None) }.call("vkCreateImageView")?;
-        eye.targets.push(Target {
-            image,
-            view,
-            extent: vk::Extent2D { width, height },
-        });
-    }
-    Ok(eye)
-}
-
 /// The rates the display can switch to, in millihertz, or none without
 /// `XR_FB_display_refresh_rate`.
 fn refresh_rates_millihertz(
@@ -565,19 +508,4 @@ fn ten_bit_memory(renderer: &Renderer) -> Vec<PictureMemory> {
     .collect();
     tracing::info!("the renderer draws 10-bit pictures from {memory:?}");
     memory
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn eye_swapchains_take_the_eye_size_within_the_runtimes_largest() {
-        let eye = ViewSize {
-            width: 3328,
-            height: 3520,
-        };
-        assert_eq!(eye_swapchain_size(eye, (8192, 8192)), (3328, 3520));
-        assert_eq!(eye_swapchain_size(eye, (2048, 4096)), (2048, 3520));
-    }
 }
