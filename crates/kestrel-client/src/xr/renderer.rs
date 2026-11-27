@@ -110,6 +110,8 @@ struct PicturePipeline {
     /// The largest picture the GPU copies into an image of this format.
     max_upload_extent: vk::Extent2D,
     sampler: vk::Sampler,
+    /// Whether the sampler filters linearly, not to the nearest texel.
+    filters_linearly: bool,
     set_layout: vk::DescriptorSetLayout,
     descriptor_pool: vk::DescriptorPool,
     sets: [vk::DescriptorSet; 2],
@@ -566,7 +568,11 @@ impl Renderer {
                     pipeline.pipeline_layout,
                     vk::ShaderStageFlags::FRAGMENT,
                     0,
-                    &push_constants(layout.unwrap_or_default(), self.show_band),
+                    &push_constants(
+                        layout.unwrap_or_default(),
+                        self.show_band,
+                        pipeline.filters_linearly,
+                    ),
                 );
                 device.cmd_bind_pipeline(
                     command_buffer,
@@ -644,6 +650,7 @@ impl PicturePipeline {
             },
             max_upload_extent: vk::Extent2D::default(),
             sampler: vk::Sampler::null(),
+            filters_linearly: false,
             set_layout: vk::DescriptorSetLayout::null(),
             descriptor_pool: vk::DescriptorPool::null(),
             sets: [vk::DescriptorSet::null(); 2],
@@ -691,6 +698,7 @@ impl PicturePipeline {
         // SAFETY: `sampler_info` and its chain are valid.
         self.sampler =
             unsafe { device.create_sampler(&sampler_info, None) }.call("vkCreateSampler")?;
+        self.filters_linearly = filter == vk::Filter::LINEAR;
 
         // A sampler with a Y'CbCr conversion must be immutable in the layout.
         let immutable_samplers = [self.sampler];
@@ -1021,11 +1029,17 @@ impl Texture {
 
 /// `eye.frag`'s push constants for a picture encoded through `warp`, with
 /// its band shown if `show_band` is set. A picture without a warp has no
-/// band.
-fn push_constants(layout: PictureLayout, show_band: bool) -> [u8; PUSH_CONSTANTS_SIZE as usize] {
+/// band. `filters_linearly` says that the picture's sampler does, which the
+/// shader's Catmull-Rom filter is built on.
+fn push_constants(
+    layout: PictureLayout,
+    show_band: bool,
+    filters_linearly: bool,
+) -> [u8; PUSH_CONSTANTS_SIZE as usize] {
     const WARPED: u32 = 1;
     const SHOW_BAND: u32 = 2;
     const ALPHA: u32 = 4;
+    const CUBIC: u32 = 8;
     let mut bytes = [0; PUSH_CONSTANTS_SIZE as usize];
     bytes[..ShaderWarp::SIZE].copy_from_slice(
         &layout
@@ -1043,6 +1057,9 @@ fn push_constants(layout: PictureLayout, show_band: bool) -> [u8; PUSH_CONSTANTS
     }
     if layout.alpha_blended && layout.band.is_some() {
         flags |= ALPHA;
+    }
+    if filters_linearly {
+        flags |= CUBIC;
     }
     bytes[ShaderWarp::SIZE..ShaderWarp::SIZE + 4].copy_from_slice(&flags.to_ne_bytes());
     let band = layout.band.unwrap_or(AlphaBand {
@@ -1754,6 +1771,74 @@ pub(crate) mod tests {
         assert!((edge_x - meet_x).abs() < 3.0 / 256.0, "{edge_x} {meet_x}");
         assert!((edge_y - meet_y).abs() < 3.0 / 256.0, "{edge_y} {meet_y}");
         assert!((meet_x - 0.5).abs() > 0.08 && (meet_y - 0.5).abs() > 0.04);
+        for target in test_targets {
+            target.destroy(&gpu.device);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU with Vulkan 1.3"]
+    fn enlarges_a_picture_with_a_sharper_edge_than_bilinear() {
+        // A grey picture, dark on the left half and light on the right, shown at four
+        // times its size. A bilinear filter crosses the edge in steps of a quarter of
+        // the difference and stays between the two greys.
+        const DARK: u8 = 64;
+        const LIGHT: u8 = 192;
+        let (width, height) = (64, 64);
+        let frame = DecodedFrame {
+            frame_id: 1,
+            timestamp_us: 0,
+            width: 64,
+            height: 64,
+            decode_start: Instant::now(),
+            decode_end: Instant::now(),
+            storage: FrameStorage::Cpu(Nv12Planes {
+                y: (0..width * height)
+                    .map(|at| if at % width < width / 2 { DARK } else { LIGHT })
+                    .collect(),
+                uv: vec![128; width * height / 2],
+                y_stride: width,
+                uv_stride: width,
+            }),
+        };
+        let gpu = Gpu::standalone().expect("a Vulkan 1.3 GPU");
+        let format = vk::Format::R8G8B8A8_SRGB;
+        let mut renderer = Renderer::new(&gpu, format).expect("renderer");
+        let extent = vk::Extent2D {
+            width: 256,
+            height: 256,
+        };
+        let test_targets = [0, 1].map(|_| TestTarget::new(&renderer, format, extent));
+        let [left, _] = renderer
+            .draw(
+                [
+                    Some(Picture {
+                        frame: &frame,
+                        is_new: true,
+                        foveation: None,
+                        alpha_blended: false,
+                        alpha: None,
+                    }),
+                    None,
+                ],
+                test_targets.each_ref().map(TestTarget::target),
+                true,
+            )
+            .expect("draw")
+            .expect("read back");
+        let row: Vec<u8> = (0..left.width)
+            .map(|x| left.rgb[3 * (128 * left.width + x) as usize])
+            .collect();
+        assert!(row[0].abs_diff(DARK) <= 2 && row[255].abs_diff(LIGHT) <= 2);
+        let steepest = row
+            .windows(2)
+            .map(|pair| pair[1].abs_diff(pair[0]))
+            .max()
+            .expect("a row of pixels");
+        let bilinear_step = (LIGHT - DARK) / 4;
+        assert!(steepest >= bilinear_step + 6, "steepest step {steepest}");
+        let darkest = row.iter().copied().min().expect("a row of pixels");
+        assert!(darkest <= DARK - 5, "darkest pixel {darkest}");
         for target in test_targets {
             target.destroy(&gpu.device);
         }

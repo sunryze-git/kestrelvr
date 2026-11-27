@@ -451,8 +451,8 @@ fn decode_stream(args: &Args, width: u32, height: u32) -> Result<(Child, ChildSt
 }
 
 /// Writes `frames` decoded pictures of `picture` size to `fifo` as frames of `size`, sampled
-/// back through the inverse of `foveation` with bilinear filtering, as the headset's renderer
-/// does.
+/// back through the inverse of `foveation` with Catmull-Rom filtering, as the headset's
+/// renderer does.
 fn defoveate_stream(
     (mut decoder, pictures): (Child, ChildStdout),
     fifo: &Path,
@@ -469,26 +469,49 @@ fn defoveate_stream(
         ((picture.0 / 2, picture.1 / 2), (size.0 / 2, size.1 / 2)),
         ((picture.0 / 2, picture.1 / 2), (size.0 / 2, size.1 / 2)),
     ];
-    let positions: Vec<_> = planes
+    let taps: Vec<_> = planes
         .iter()
         .map(|&(from, to)| {
             (
-                foveation.x.encoded_positions(to.0, from.0),
-                foveation.y.encoded_positions(to.1, from.1),
+                filter_taps(&foveation.x.encoded_positions(to.0, from.0), from.0),
+                filter_taps(&foveation.y.encoded_positions(to.1, from.1), from.1),
             )
         })
         .collect();
+    let mut rows = Vec::new();
     for _ in 0..frames {
         ensure!(
             read_frame(&mut pictures, &mut frame)?,
             "the stream decoded to fewer frames than were encoded"
         );
         let mut start = 0;
-        for (&(from, _), (xs, ys)) in planes.iter().zip(&positions) {
+        for (&(from, _), (xs, ys)) in planes.iter().zip(&taps) {
             let plane = &frame[start..start + from.0 * from.1];
             start += from.0 * from.1;
-            for &y in ys {
-                let row: Vec<u8> = xs.iter().map(|&x| bilinear(plane, from, x, y)).collect();
+            // The filter is separable: every row of the picture is filtered across first.
+            rows.clear();
+            for row in plane.chunks_exact(from.0) {
+                rows.extend(xs.iter().map(|(texels, weights)| {
+                    (0..4)
+                        .map(|tap| weights[tap] * f32::from(row[texels[tap]]))
+                        .sum::<f32>()
+                }));
+            }
+            let width = xs.len();
+            for (texels, weights) in ys {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "clamped to 8 bits"
+                )]
+                let row: Vec<u8> = (0..width)
+                    .map(|x| {
+                        let value: f32 = (0..4)
+                            .map(|tap| weights[tap] * rows[texels[tap] * width + x])
+                            .sum();
+                        value.round().clamp(0.0, 255.0) as u8
+                    })
+                    .collect();
                 out.write_all(&row)?;
             }
         }
@@ -500,24 +523,32 @@ fn defoveate_stream(
     Ok(())
 }
 
-/// The value of `plane`, `size` texels, at texel position (`x`, `y`) where texel `i` covers
-/// `i` to `i + 1`, clamped to the edge.
+/// For each of `positions` along a line of `len` texels, where texel `i` covers `i` to
+/// `i + 1`: the four texels around it, clamped to the line, and their Catmull-Rom weights.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss,
     reason = "positions lie within planes of a few thousand texels"
 )]
-fn bilinear(plane: &[u8], size: (usize, usize), x: f32, y: f32) -> u8 {
-    let clamp = |position: f32, len: usize| position.clamp(0.0, (len - 1) as f32);
-    let (x, y) = (clamp(x - 0.5, size.0), clamp(y - 0.5, size.1));
-    let (x0, y0) = (x as usize, y as usize);
-    let (x1, y1) = ((x0 + 1).min(size.0 - 1), (y0 + 1).min(size.1 - 1));
-    let (fx, fy) = (x - x0 as f32, y - y0 as f32);
-    let at = |x: usize, y: usize| f32::from(plane[y * size.0 + x]);
-    let top = at(x0, y0) + (at(x1, y0) - at(x0, y0)) * fx;
-    let bottom = at(x0, y1) + (at(x1, y1) - at(x0, y1)) * fx;
-    (top + (bottom - top) * fy).round() as u8
+fn filter_taps(positions: &[f32], len: usize) -> Vec<([usize; 4], [f32; 4])> {
+    positions
+        .iter()
+        .map(|&position| {
+            let position = position - 0.5;
+            let before = position.floor();
+            let t = position - before;
+            let weights = [
+                ((-0.5 * t + 1.0) * t - 0.5) * t,
+                (1.5 * t - 2.5) * t * t + 1.0,
+                ((-1.5 * t + 2.0) * t + 0.5) * t,
+                (0.5 * t - 0.5) * t * t,
+            ];
+            let texels = [-1.0, 0.0, 1.0, 2.0]
+                .map(|offset| (before + offset).clamp(0.0, (len - 1) as f32) as usize);
+            (texels, weights)
+        })
+        .collect()
 }
 
 /// Per-frame scores from libvmaf's CSV log.
