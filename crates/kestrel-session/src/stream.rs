@@ -26,11 +26,13 @@ use kestrel_proto::input::{Haptics, InputRecord};
 use kestrel_proto::{DEFAULT_PORT, Fov, ViewSize};
 use kestrel_session_link::{FromSession, Headset, SessionLink, SharedServer, StreamSettings};
 use kestrel_transport::{
-    ClockOffset, CloseCause, Error, Eye, Incoming, Server, ServerConfig, ServerEvent, ServerKeys,
+    ClockOffset, Error, Eye, Incoming, Server, ServerConfig, ServerEvent, ServerKeys,
     ServerSession, keys, monotonic_ns,
 };
 use tracing::{debug, info, warn};
 
+use crate::controller::Controllers;
+use crate::display::{Display, DisplayFile};
 use crate::ffi::{HeadsetIdentity, StreamConfig};
 use crate::gaze::{self, GazeFilter};
 use crate::pacing::HeadsetTiming;
@@ -78,9 +80,10 @@ const RATE_BUFFER_FRAMES: u32 = 2;
 const FOVEATION: Thousandths = Thousandths::ONE;
 
 /// How long the event thread waits for an event before checking whether a
-/// telemetry summary is due, and how long a wait for a headset goes before
-/// checking whether to give up.
+/// telemetry summary is due.
 const IDLE_POLL: Duration = Duration::from_millis(500);
+/// How often the event thread checks for a headset while none streams.
+const ACCEPT_POLL: Duration = Duration::from_millis(20);
 /// Recovery requests kept per eye while no frame is encoded. A newer
 /// request names the same or a later reference, so the oldest can go.
 const MAX_PENDING_REQUESTS: usize = 64;
@@ -286,6 +289,14 @@ impl StreamOptions {
                 .map_or(level, |limits| level.min(limits.highest_quality_level()))
         })
     }
+
+    /// What the eye size and the foveated picture size are rounded down to:
+    /// [`Limits::picture_multiple`], since a headset may ask for AV1, which
+    /// cannot crop.
+    fn picture_multiple(&self) -> (u32, u32) {
+        self.encoder_limits
+            .map_or((2, 2), |limits| limits.picture_multiple())
+    }
 }
 
 /// Level 1 if both eyes' encode at level 1 takes at most half the frame
@@ -455,8 +466,8 @@ fn server_config(listen: SocketAddr, keys: ServerKeys) -> ServerConfig {
     config
 }
 
-/// The stream to the current headset and what the encoders and the event
-/// thread share.
+/// The runtime's stream: serves one headset after another for as long as
+/// Monado runs.
 #[derive(Debug)]
 pub struct Stream {
     state: Arc<StreamState>,
@@ -482,32 +493,43 @@ impl Wanted {
 
 #[derive(Debug)]
 struct StreamState {
-    /// The current headset's session. A headset that replaces one waiting
-    /// for its client gets a new session.
-    session: RwLock<Arc<ServerSession>>,
-    /// Dropped after the session, so that a headset that loses its link can
-    /// resume until the stream ends.
     server: SharedServer,
     link: Option<Arc<SessionLink>>,
+    /// Monado's display, which its HMD and compositor keep while the
+    /// process runs.
     config: StreamConfig,
+    /// The name and vendor id Monado's system has, like `config`.
+    identity: HeadsetIdentity,
+    /// The options from the command line. kestrel-server's settings replace
+    /// some of them for each headset.
     options: StreamOptions,
-    /// The share of each eye's width and height encoded, from the first
-    /// headset's `Hello` like `config`.
-    foveation: Thousandths,
+    display_file: Option<DisplayFile>,
+    /// The headset's connection, while one streams or its link is lost.
+    connection: RwLock<Option<Arc<Connection>>>,
+    /// The process is ending on Monado's request.
+    ending: AtomicBool,
+}
+
+/// One headset's connection, and what the encoders and the event thread
+/// share for it.
+#[derive(Debug)]
+pub struct Connection {
+    session: ServerSession,
+    link: Option<Arc<SessionLink>>,
+    /// Monado's eye size, at the display rate this headset started at.
+    config: StreamConfig,
+    /// The options this headset started with, with the bitrate for its
+    /// display rate.
+    options: StreamOptions,
     /// The encoded picture's width and height.
     picture: (u32, u32),
-    /// The alpha band below each picture for a headset that shows the room
-    /// behind alpha-blended frames, when the first headset did.
+    /// The alpha band below each picture, for a headset that shows the room
+    /// behind alpha-blended frames where apps were offered alpha blending.
     alpha: Option<AlphaFormat>,
-    /// The first headset's, like `config`.
-    identity: HeadsetIdentity,
     /// The headset is reachable. Frames are not encoded while it is away.
     link_up: AtomicBool,
     /// What the client asked of each eye's next frame.
     wanted: [Mutex<Wanted>; 2],
-    /// The session is ending on Monado's request, so a closed stream must
-    /// not stop Monado again.
-    ending: AtomicBool,
     /// Whether the headset was last told to stream its microphone.
     microphone: AtomicBool,
     telemetry: Mutex<Telemetry>,
@@ -526,104 +548,56 @@ struct Gaze {
 }
 
 impl Stream {
-    /// Waits for a headset on the server and starts streaming to it. The
-    /// event thread calls `stop` once the stream has ended for good, unless
-    /// [`end`](Self::end) was called first. The session's state goes to
+    /// Sets up Monado's display from `display`, the last headset's, and
+    /// starts the event thread, which accepts headsets on the server one
+    /// after another and saves each one's display to `display_file`. The
+    /// thread calls `stop` if the server fails. The session's state goes to
     /// kestrel-server over the link, if there is one.
     ///
     /// # Errors
     ///
-    /// Fails if `cancel` is set before a headset arrives, the server stops,
-    /// or the session cannot start.
+    /// Fails if the event thread cannot start.
     pub fn start(
         listening: Listening,
         options: StreamOptions,
-        cancel: &AtomicBool,
+        display: &Display,
+        display_file: Option<DisplayFile>,
         stop: fn(),
     ) -> Result<Self> {
         let Listening { server, link } = listening;
+        let (config, identity) = monado_display(display, options);
+        info!(
+            "apps see {}x{} per eye at {} Hz",
+            config.eye_width,
+            config.eye_height,
+            f64::from(config.refresh_millihertz) / 1000.0
+        );
         {
             let server = server.lock().unwrap_or_else(PoisonError::into_inner);
             info!(
-                "waiting for a headset on {} (UDP {})",
+                "waiting for headsets on {} (UDP {})",
                 server.local_addr(),
                 server.udp_addr()
             );
         }
+        frame_pacer().set_stream_rate(config.refresh_millihertz);
         report(link.as_deref(), &FromSession::Waiting);
-        let (incoming, codec) = accept_headset(&server, cancel, options.ten_bit)?
-            .context("stopped while waiting for a headset")?;
-        let multiple = options
-            .encoder_limits
-            .map_or((2, 2), |limits| limits.picture_multiple());
-        let config = stream_config(incoming.hello(), |width, height, frame_rate| {
-            options
-                .encoder_limits
-                .map_or(Some((width, height)), |limits| {
-                    let peak = options
-                        .rate_control
-                        .mode
-                        .peak(options.bitrate_at(frame_rate));
-                    limits.largest(width, height, frame_rate, peak)
-                })
-                .map(|size| round_down(size, multiple))
-        });
-        let options = StreamOptions {
-            bitrate_bps: Some(options.bitrate_at(frame_rate(config.refresh_millihertz))),
-            ..options
-        };
-        let identity = headset_identity(incoming.hello());
-        let foveation = foveation::share(incoming.hello(), options.foveation);
-        let picture = round_down(
-            foveation::picture_size((config.eye_width, config.eye_height), foveation),
-            multiple,
-        );
-        let alpha = config
-            .alpha_blend
-            .then(|| AlphaFormat {
-                scale: AlphaBand::DEFAULT_SCALE,
-                picture_height: u16::try_from(picture.1).unwrap_or(u16::MAX),
-            })
-            .filter(|alpha| alpha.band(picture.0).is_some());
-        let microphone = wants_microphone(link.as_deref(), options);
-        let (session, events) = start_streaming(
-            incoming,
-            &config,
-            Encoding {
-                options,
-                foveation,
-                codec,
-                alpha,
-            },
-            microphone,
-            link.as_deref(),
-        )?;
-        let microphone = AtomicBool::new(
-            microphone && session.capabilities().audio.contains(AudioSet::MICROPHONE),
-        );
         let state = Arc::new(StreamState {
-            session: RwLock::new(Arc::new(session)),
             server,
             link,
             config,
-            options,
-            foveation,
-            picture,
-            alpha,
             identity,
-            link_up: AtomicBool::new(true),
-            wanted: Default::default(),
+            options,
+            display_file,
+            connection: RwLock::new(None),
             ending: AtomicBool::new(false),
-            microphone,
-            telemetry: Mutex::new(Telemetry::new(monotonic_ns())),
-            gaze: Mutex::default(),
         });
         thread::Builder::new()
             .name("kestrel-events".into())
             .spawn({
                 let state = Arc::downgrade(&state);
                 move || {
-                    if handle_events(events, &state).is_break() {
+                    if serve_headsets(&state).is_break() {
                         stop();
                     }
                 }
@@ -640,170 +614,296 @@ impl Stream {
         self.state.identity.clone()
     }
 
-    /// Encoder settings for each eye of `session`, at the most bitrate and
-    /// the rate the stream started at, in the session's codec. The quality
-    /// level stays when the display rate changes, since the encoder's
-    /// session parameters were created for it.
-    pub fn encoder_config(&self, session: &ServerSession) -> kestrel_encode::Config {
-        let (width, height) = self.state.picture;
-        let frame_rate = frame_rate(self.state.config.refresh_millihertz);
+    /// The current headset's connection. The first frame of each eye sent
+    /// to a new one must be a keyframe.
+    pub fn connection(&self) -> Option<Arc<Connection>> {
+        self.state.connection()
+    }
+
+    /// Whether a headset is connected and reachable.
+    pub fn is_link_up(&self) -> bool {
+        self.connection()
+            .is_some_and(|connection| connection.is_link_up())
+    }
+
+    /// Sends a vibration to the headset, if one is reachable and takes
+    /// haptics.
+    pub fn send_haptics(&self, haptics: &Haptics) {
+        if let Some(connection) = self.connection() {
+            connection.send_haptics(haptics);
+        }
+    }
+
+    /// Tells kestrel-server how many apps are connected to Monado.
+    pub fn report_apps(&self, count: u32) {
+        report(self.state.link.as_deref(), &FromSession::Apps { count });
+    }
+
+    /// Marks the end as Monado's and closes the headset's connection.
+    pub fn end(&self) {
+        self.state.ending.store(true, Ordering::Relaxed);
+        self.state
+            .connection
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+    }
+}
+
+impl StreamState {
+    fn connection(&self) -> Option<Arc<Connection>> {
+        self.connection
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The command line's options with kestrel-server's settings for the
+    /// next headset.
+    fn options(&self) -> StreamOptions {
+        let Some(defaults) = self.link.as_deref().and_then(SessionLink::stream_defaults) else {
+            return self.options;
+        };
+        let foveation = parse_foveation(&defaults.foveation).unwrap_or_else(|error| {
+            warn!(
+                "kestrel-server sent foveation {:?}: {error}",
+                defaults.foveation
+            );
+            self.options.foveation
+        });
+        StreamOptions {
+            bitrate_bps: defaults
+                .bitrate_mbps
+                .map(|mbps| u64::from(mbps) * 1_000_000),
+            foveation,
+            ten_bit: defaults.ten_bit,
+            ..self.options
+        }
+    }
+
+    /// Starts streaming to `incoming` with `codec` at Monado's eye size and
+    /// the headset's display rate, and returns the connection's events.
+    fn connect(&self, incoming: Incoming, codec: Codec) -> Result<Receiver<ServerEvent>> {
+        let options = self.options();
+        let display = Display::of(incoming.hello());
+        let refresh_millihertz = display
+            .refresh_millihertz
+            .unwrap_or(self.config.refresh_millihertz);
+        let config = StreamConfig {
+            refresh_millihertz,
+            ..self.config
+        };
+        let options = StreamOptions {
+            bitrate_bps: Some(options.bitrate_at(frame_rate(refresh_millihertz))),
+            ..options
+        };
+        let foveation = foveation::share(incoming.hello(), options.foveation);
+        let picture = round_down(
+            foveation::picture_size((config.eye_width, config.eye_height), foveation),
+            options.picture_multiple(),
+        );
+        let alpha = alpha_for(alpha_band(&config, picture), incoming.hello());
+        let microphone = wants_microphone(self.link.as_deref(), self.options);
+        if let Some(link) = &self.link {
+            link.take_disconnect();
+        }
+        frame_pacer().set_stream_rate(refresh_millihertz);
+        let (session, events) = start_streaming(
+            incoming,
+            &config,
+            Encoding {
+                options,
+                foveation,
+                codec,
+                alpha,
+            },
+            microphone,
+            self.link.as_deref(),
+        )?;
+        let microphone = AtomicBool::new(
+            microphone && session.capabilities().audio.contains(AudioSet::MICROPHONE),
+        );
+        *self
+            .connection
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(Connection {
+            session,
+            link: self.link.clone(),
+            config,
+            options,
+            picture,
+            alpha,
+            link_up: AtomicBool::new(true),
+            wanted: Default::default(),
+            microphone,
+            telemetry: Mutex::new(Telemetry::new(monotonic_ns())),
+            gaze: Mutex::default(),
+        }));
+        self.remember(&display);
+        Ok(events)
+    }
+
+    /// Saves the headset's display for the next start of the process, and
+    /// tells kestrel-server if Monado's display differs from it.
+    fn remember(&self, display: &Display) {
+        let (config, identity) = monado_display(display, self.options);
+        let differs = (config.eye_width, config.eye_height, config.alpha_blend)
+            != (
+                self.config.eye_width,
+                self.config.eye_height,
+                self.config.alpha_blend,
+            )
+            || identity != self.identity;
+        if differs {
+            info!(
+                "apps see another headset's display or name; the session takes this headset's \
+                 {}x{} per eye when it starts again",
+                config.eye_width, config.eye_height
+            );
+            report(self.link.as_deref(), &FromSession::DisplayChanged);
+        }
+        if let Some(file) = &self.display_file
+            && let Err(error) = file.save(display)
+        {
+            warn!("{error:#}");
+        }
+    }
+
+    /// Ends the headset's connection: Monado sees no headset until the next
+    /// one connects.
+    fn disconnected(&self) {
+        self.connection
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        *controllers() = Controllers::new();
+        info!("waiting for the next headset");
+        report(self.link.as_deref(), &FromSession::Waiting);
+    }
+}
+
+impl Connection {
+    pub fn session(&self) -> &ServerSession {
+        &self.session
+    }
+
+    pub fn is_link_up(&self) -> bool {
+        self.link_up.load(Ordering::Relaxed)
+    }
+
+    /// Encoder settings for each eye at the most bitrate and the rate the
+    /// connection started at, in its codec. The quality level stays when
+    /// the display rate changes, since the encoder's session parameters
+    /// were created for it.
+    pub fn encoder_config(&self) -> kestrel_encode::Config {
+        let (width, height) = self.picture;
+        let frame_rate = frame_rate(self.config.refresh_millihertz);
+        let codec = self.session.settings().codec;
         kestrel_encode::Config {
             width,
             height,
             frame_rate,
             max_frame_rate: frame_rate.max(LEVEL_FRAME_RATE),
-            bitrate: self.state.options.bitrate_at(frame_rate),
-            rate_control: self.state.options.rate_control,
-            quality_level: self.state.options.quality_level(width, height, frame_rate),
-            codec: match session.settings().codec {
+            bitrate: self.options.bitrate_at(frame_rate),
+            rate_control: self.options.rate_control,
+            quality_level: self.options.quality_level(width, height, frame_rate),
+            codec: match codec {
                 Some(Codec::Av1 | Codec::Av1TenBit) => kestrel_encode::Codec::Av1,
                 _ => kestrel_encode::Codec::H265,
             },
-            bit_depth: match session.settings().codec {
+            bit_depth: match codec {
                 Some(Codec::H265TenBit | Codec::Av1TenBit) => BitDepth::Ten,
                 _ => BitDepth::Eight,
             },
-            alpha_band: alpha_for(self.state.alpha, session.hello())
-                .and_then(|alpha| alpha.band(width))
-                .map(|band| kestrel_encode::AlphaBand {
+            alpha_band: self.alpha.and_then(|alpha| alpha.band(width)).map(|band| {
+                kestrel_encode::AlphaBand {
                     scale: band.scale,
                     top: band.top,
                     rows: band.rows,
-                }),
+                }
+            }),
         }
     }
 
     /// The warp of `eye`'s frame with `fov`, displayed at server time
-    /// `display_time_ns`, to `session`'s headset: for the encoder, and for
-    /// the frame's metadata. The band looks where the headset's gaze does,
-    /// or along the fixed gaze it chose. A headset before protocol 1.6,
-    /// which joined a stream set up for one that undoes the warp, gets the
-    /// eye scaled uniformly to the picture size.
+    /// `display_time_ns`: for the encoder, and for the frame's metadata. The
+    /// band looks where the headset's gaze does, or along the fixed gaze it
+    /// chose.
     pub fn foveation(
         &self,
-        session: &ServerSession,
         eye: Eye,
         fov: &Fov,
         display_time_ns: u64,
     ) -> (Option<Foveation>, Option<Foveation>) {
-        let size = (self.state.config.eye_width, self.state.config.eye_height);
-        if self.state.picture == size {
-            (None, None)
-        } else if session.protocol_minor() >= foveation::SINCE_MINOR {
-            let settings = session.settings();
-            let fixed = settings.fixed_gaze.unwrap_or_default().radians();
-            let fovea = settings.fovea.map_or(
-                f32::from(kestrel_foveation::DEFAULT_FOVEA) / 1000.0,
-                Thousandths::ratio,
-            );
-            let at_ns = display_time_ns.cast_signed();
-            let mut gaze = self.state.gaze();
-            let looked = gaze.filter.at(at_ns, fixed);
-            let warp = foveation::warp(
-                size,
-                self.state.picture,
-                fov,
-                gaze::direction_of(looked.angles),
-                fovea,
-            );
-            if eye == Eye::Left && at_ns - gaze.logged_ns >= GAZE_LOG_INTERVAL_NS {
-                gaze.logged_ns = at_ns;
-                debug!(
-                    "the left eye's band is centered at ({:.3}, {:.3}), {}",
-                    warp.x.center,
-                    warp.y.center,
-                    if looked.follows_eyes {
-                        "following the eyes"
-                    } else {
-                        "on the fixed gaze"
-                    }
-                );
-            }
-            if gaze.follows_eyes != looked.follows_eyes {
-                gaze.follows_eyes = looked.follows_eyes;
-                drop(gaze);
-                if looked.follows_eyes {
-                    info!("foveation follows the headset's gaze");
-                } else {
-                    info!("foveation holds the fixed gaze; the headset's gaze stopped coming");
-                }
-                report(
-                    self.state.link.as_deref(),
-                    &FromSession::Settings(self.state.stream_settings(&settings)),
-                );
-            }
-            (Some(warp), Some(warp))
-        } else {
-            (Some(Foveation::IDENTITY), None)
+        let size = (self.config.eye_width, self.config.eye_height);
+        if self.picture == size {
+            return (None, None);
         }
+        let settings = self.session.settings();
+        let fixed = settings.fixed_gaze.unwrap_or_default().radians();
+        let fovea = settings.fovea.map_or(
+            f32::from(kestrel_foveation::DEFAULT_FOVEA) / 1000.0,
+            Thousandths::ratio,
+        );
+        let at_ns = display_time_ns.cast_signed();
+        let mut gaze = self.gaze();
+        let looked = gaze.filter.at(at_ns, fixed);
+        let warp = foveation::warp(
+            size,
+            self.picture,
+            fov,
+            gaze::direction_of(looked.angles),
+            fovea,
+        );
+        if eye == Eye::Left && at_ns - gaze.logged_ns >= GAZE_LOG_INTERVAL_NS {
+            gaze.logged_ns = at_ns;
+            debug!(
+                "the left eye's band is centered at ({:.3}, {:.3}), {}",
+                warp.x.center,
+                warp.y.center,
+                if looked.follows_eyes {
+                    "following the eyes"
+                } else {
+                    "on the fixed gaze"
+                }
+            );
+        }
+        if gaze.follows_eyes != looked.follows_eyes {
+            gaze.follows_eyes = looked.follows_eyes;
+            drop(gaze);
+            if looked.follows_eyes {
+                info!("foveation follows the headset's gaze");
+            } else {
+                info!("foveation holds the fixed gaze; the headset's gaze stopped coming");
+            }
+            report(
+                self.link.as_deref(),
+                &FromSession::Settings(self.stream_settings(&settings)),
+            );
+        }
+        (Some(warp), Some(warp))
     }
 
     /// The size every frame is padded to with `--pad-frames`: the share of
     /// one frame of `bitrate` at `frame_rate`, the encoder's settings now.
     pub fn padded_frame_size(&self, bitrate: u64, frame_rate: u32) -> Option<usize> {
         let frame_rate = u64::from(frame_rate.max(1));
-        self.state
-            .options
+        self.options
             .pad_frames
             .then(|| usize::try_from(bitrate / 8 / frame_rate).unwrap_or(usize::MAX))
-    }
-
-    /// The current headset's session. The first frame of each eye sent to
-    /// a new session must be a keyframe.
-    pub fn session(&self) -> Arc<ServerSession> {
-        self.state.session()
-    }
-
-    pub fn is_link_up(&self) -> bool {
-        self.state.link_up.load(Ordering::Relaxed)
     }
 
     /// What the client asked of the next frame of `eye` since the last
     /// call.
     pub fn take_wanted(&self, eye: Eye) -> Wanted {
         mem::take(
-            &mut *self.state.wanted[eye as usize]
+            &mut *self.wanted[eye as usize]
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
         )
     }
 
     pub fn telemetry(&self) -> MutexGuard<'_, Telemetry> {
-        self.state.telemetry()
-    }
-
-    /// Sends a vibration to the headset, if it is reachable and takes
-    /// haptics.
-    pub fn send_haptics(&self, haptics: &Haptics) {
-        if !self.is_link_up() {
-            return;
-        }
-        let session = self.session();
-        if !session
-            .capabilities()
-            .tracking
-            .contains(TrackingSet::HAPTICS)
-        {
-            return;
-        }
-        debug!("haptics from the app: {haptics:?}");
-        if let Err(error) = session.send_haptics(&[*haptics]) {
-            debug!("haptics not sent: {error}");
-        }
-    }
-
-    /// Marks the end as Monado's, before the stream is dropped.
-    pub fn end(&self) {
-        self.state.ending.store(true, Ordering::Relaxed);
-    }
-}
-
-impl StreamState {
-    fn session(&self) -> Arc<ServerSession> {
-        Arc::clone(&self.session.read().unwrap_or_else(PoisonError::into_inner))
-    }
-
-    fn telemetry(&self) -> MutexGuard<'_, Telemetry> {
         self.telemetry
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -811,6 +911,24 @@ impl StreamState {
 
     fn gaze(&self) -> MutexGuard<'_, Gaze> {
         self.gaze.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sends a vibration to the headset, if it is reachable and takes
+    /// haptics.
+    fn send_haptics(&self, haptics: &Haptics) {
+        if !self.is_link_up()
+            || !self
+                .session
+                .capabilities()
+                .tracking
+                .contains(TrackingSet::HAPTICS)
+        {
+            return;
+        }
+        debug!("haptics from the app: {haptics:?}");
+        if let Err(error) = self.session.send_haptics(&[*haptics]) {
+            debug!("haptics not sent: {error}");
+        }
     }
 
     /// `settings` and whether the frames follow the headset's gaze, for
@@ -822,48 +940,10 @@ impl StreamState {
         }
     }
 
-    /// Streams to the headset that replaced the current one and returns the
-    /// new session's events, or `None` if the stream ends first.
-    fn replace_headset(&self) -> Result<Option<Receiver<ServerEvent>>> {
-        let Some((incoming, codec)) =
-            accept_headset(&self.server, &self.ending, self.options.ten_bit)?
-        else {
-            return Ok(None);
-        };
-        let microphone = wants_microphone(self.link.as_deref(), self.options);
-        let refresh_millihertz = hello_refresh_millihertz(incoming.hello())
-            .or(self.session().settings().refresh_millihertz)
-            .unwrap_or(self.config.refresh_millihertz);
-        frame_pacer().set_stream_rate(refresh_millihertz);
-        let config = StreamConfig {
-            refresh_millihertz,
-            ..self.config
-        };
-        let (session, events) = start_streaming(
-            incoming,
-            &config,
-            Encoding {
-                options: self.options,
-                foveation: self.foveation,
-                codec,
-                alpha: self.alpha,
-            },
-            microphone,
-            self.link.as_deref(),
-        )?;
-        self.microphone.store(
-            microphone && session.capabilities().audio.contains(AudioSet::MICROPHONE),
-            Ordering::Relaxed,
-        );
-        *self.session.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(session);
-        self.link_up.store(true, Ordering::Relaxed);
-        Ok(Some(events))
-    }
-
     /// Applies what the headset asked for, answers it and tells
     /// kestrel-server.
     fn answer_settings_request(&self, request: Settings) {
-        match self.session().answer_settings_request(request) {
+        match self.session.answer_settings_request(request) {
             Ok(applied) => {
                 info!("the headset asked for {request:?}; now streaming with {applied:?}");
                 report(
@@ -883,15 +963,14 @@ impl StreamState {
             "the headset's display refreshes at {} Hz; streaming at that rate",
             f64::from(refresh_millihertz) / 1000.0
         );
-        let session = self.session();
-        let sent = session.send_settings(Settings {
+        let sent = self.session.send_settings(Settings {
             refresh_millihertz: Some(refresh_millihertz),
             ..Settings::default()
         });
         match sent {
             Ok(()) => report(
                 self.link.as_deref(),
-                &FromSession::Settings(self.stream_settings(&session.settings())),
+                &FromSession::Settings(self.stream_settings(&self.session.settings())),
             ),
             Err(error) => warn!("cannot change the stream's refresh rate: {error}"),
         }
@@ -899,16 +978,18 @@ impl StreamState {
 
     /// Tells the headset to start or stop its microphone when
     /// kestrel-server has changed the setting.
-    fn follow_microphone(&self) {
-        let wanted = wants_microphone(self.link.as_deref(), self.options);
-        if self.microphone.load(Ordering::Relaxed) == wanted {
+    fn follow_microphone(&self, options: StreamOptions) {
+        let wanted = wants_microphone(self.link.as_deref(), options);
+        if self.microphone.load(Ordering::Relaxed) == wanted
+            || !self
+                .session
+                .capabilities()
+                .audio
+                .contains(AudioSet::MICROPHONE)
+        {
             return;
         }
-        let session = self.session();
-        if !session.capabilities().audio.contains(AudioSet::MICROPHONE) {
-            return;
-        }
-        let sent = session.send_settings(Settings {
+        let sent = self.session.send_settings(Settings {
             microphone: Some(wanted),
             ..Settings::default()
         });
@@ -932,25 +1013,94 @@ fn wants_microphone(link: Option<&SessionLink>, options: StreamOptions) -> bool 
         .unwrap_or(options.microphone)
 }
 
+/// Monado's display and system name for a headset with `display`: its eye
+/// size, lowered to what the encoder takes at its display rate and rounded
+/// down to the picture multiple.
+fn monado_display(display: &Display, options: StreamOptions) -> (StreamConfig, HeadsetIdentity) {
+    let config = stream_config(display, |width, height, frame_rate| {
+        options
+            .encoder_limits
+            .map_or(Some((width, height)), |limits| {
+                let peak = options
+                    .rate_control
+                    .mode
+                    .peak(options.bitrate_at(frame_rate));
+                limits.largest(width, height, frame_rate, peak)
+            })
+            .map(|size| round_down(size, options.picture_multiple()))
+    });
+    (config, headset_identity(display))
+}
+
+/// The alpha band below each picture of `picture` size, where apps were
+/// offered alpha blending.
+fn alpha_band(config: &StreamConfig, picture: (u32, u32)) -> Option<AlphaFormat> {
+    config
+        .alpha_blend
+        .then(|| AlphaFormat {
+            scale: AlphaBand::DEFAULT_SCALE,
+            picture_height: u16::try_from(picture.1).unwrap_or(u16::MAX),
+        })
+        .filter(|alpha| alpha.band(picture.0).is_some())
+}
+
+/// Accepts headsets one after another until the process ends. Breaks if
+/// the server fails, so that Monado stops.
+fn serve_headsets(state: &Weak<StreamState>) -> ControlFlow<()> {
+    loop {
+        let (incoming, codec) = match next_headset(state) {
+            Ok(Some(accepted)) => accepted,
+            Ok(None) => return ControlFlow::Continue(()),
+            Err(error) => {
+                warn!("{error:#}; stopping the session");
+                return ControlFlow::Break(());
+            }
+        };
+        let Some(strong) = state.upgrade() else {
+            return ControlFlow::Continue(());
+        };
+        let connected = strong.connect(incoming, codec);
+        drop(strong);
+        match connected {
+            Ok(events) => handle_events(&events, state),
+            Err(error) => warn!("{error:#}"),
+        }
+        let Some(strong) = state.upgrade() else {
+            return ControlFlow::Continue(());
+        };
+        if strong.ending.load(Ordering::Relaxed) {
+            return ControlFlow::Continue(());
+        }
+        strong.disconnected();
+    }
+}
+
 /// Waits for a headset that decodes H.265 and returns it with the codec to
-/// stream to it, as [`stream_codec`] chooses with the PC's `ten_bit`.
-/// Returns `None` once `give_up` is set. The server is locked for one poll
-/// at a time, so that the link thread can turn pairing on and off in
-/// between.
-fn accept_headset(
-    server: &Mutex<Server>,
-    give_up: &AtomicBool,
-    ten_bit: bool,
-) -> Result<Option<(Incoming, Codec)>> {
-    while !give_up.load(Ordering::Relaxed) {
-        let accepted = server
+/// stream to it, as [`stream_codec`] chooses. Returns `None` once the
+/// process ends. The server is locked only to check for a headset, so that
+/// the link thread can take the lock to turn pairing on and off: a lock held
+/// through each wait and taken again at once starves it.
+fn next_headset(state: &Weak<StreamState>) -> Result<Option<(Incoming, Codec)>> {
+    loop {
+        let Some(state) = state.upgrade() else {
+            return Ok(None);
+        };
+        if state.ending.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let accepted = state
+            .server
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .accept_timeout(IDLE_POLL);
+            .accept_timeout(Duration::ZERO);
         match accepted {
+            Ok(None) => {
+                drop(state);
+                thread::sleep(ACCEPT_POLL);
+            }
             Ok(Some(incoming)) => {
                 let shared = incoming.capabilities().codecs;
-                let codec = stream_codec(shared, incoming.hello().codec, ten_bit);
+                let codec = stream_codec(shared, incoming.hello().codec, state.options().ten_bit);
                 if shared.contains(codec.flag()) {
                     return Ok(Some((incoming, codec)));
                 }
@@ -959,12 +1109,10 @@ fn accept_headset(
                     incoming.peer_addr()
                 );
             }
-            Ok(None) => {}
             Err(error @ Error::VersionMismatch { .. }) => warn!("{error}"),
             Err(error) => return Err(error).context("cannot accept headsets"),
         }
     }
-    Ok(None)
 }
 
 /// How the encoders run: the stream's options, the foveation share, the
@@ -1014,9 +1162,8 @@ fn round_down(size: (u32, u32), multiple: (u32, u32)) -> (u32, u32) {
     (round(size.0, multiple.0), round(size.1, multiple.1))
 }
 
-/// Starts `incoming`'s session with `config` and `encoding`. Monado's HMD
-/// keeps the first headset's eye size, so a later headset gets that size
-/// too.
+/// Starts `incoming`'s session with `config` and `encoding`. The eye size is
+/// Monado's, whatever the headset asked for.
 fn start_streaming(
     incoming: Incoming,
     config: &StreamConfig,
@@ -1030,7 +1177,6 @@ fn start_streaming(
         codec,
         alpha,
     } = encoding;
-    let alpha = alpha_for(alpha, incoming.hello());
     info!(
         "{} connected from {}; streaming {} {}x{} per eye at {} Hz",
         incoming
@@ -1087,7 +1233,7 @@ fn report(link: Option<&SessionLink>, message: &FromSession) {
 /// The rate the headset's display refreshes at, as `hello` names it
 /// (protocol.md section 4.9): the rate it displays at now, or else the only
 /// rate it offers.
-fn hello_refresh_millihertz(hello: &Hello) -> Option<u32> {
+pub(crate) fn hello_refresh_millihertz(hello: &Hello) -> Option<u32> {
     let plausible = |millihertz: &u32| REFRESH_RANGE_MILLIHERTZ.contains(millihertz);
     let only_offered = match hello.refresh_rates_millihertz.as_slice() {
         [only] => Some(*only),
@@ -1099,22 +1245,26 @@ fn hello_refresh_millihertz(hello: &Hello) -> Option<u32> {
         .or(only_offered.filter(plausible))
 }
 
-/// The headset's eye size, rounded down to even sizes for the encoder, at
-/// the headset's display rate. `largest` gives the largest size the encoder
-/// takes within a width and height at a frame rate, which the eye size is
-/// lowered to.
+/// The eye size of a headset with `display`, rounded down to even sizes for
+/// the encoder, at its display rate. `largest` gives the largest size the
+/// encoder takes within a width and height at a frame rate, which the eye
+/// size is lowered to.
 fn stream_config(
-    hello: &Hello,
+    display: &Display,
     largest: impl FnOnce(u32, u32, u32) -> Option<(u32, u32)>,
 ) -> StreamConfig {
-    let reported = hello.view_size;
-    let size = if reported.width == 0 || reported.height == 0 {
+    let size = if display.eye_width == 0 || display.eye_height == 0 {
         DEFAULT_EYE_SIZE
     } else {
-        reported
+        ViewSize {
+            width: display.eye_width,
+            height: display.eye_height,
+        }
     };
     let asked = (u32::from(size.width & !1), u32::from(size.height & !1));
-    let refresh_millihertz = hello_refresh_millihertz(hello).unwrap_or(DEFAULT_REFRESH_MILLIHERTZ);
+    let refresh_millihertz = display
+        .refresh_millihertz
+        .unwrap_or(DEFAULT_REFRESH_MILLIHERTZ);
     let rate = frame_rate(refresh_millihertz);
     let (eye_width, eye_height) = largest(asked.0, asked.1, rate).unwrap_or(asked);
     if (eye_width, eye_height) != asked {
@@ -1128,22 +1278,22 @@ fn stream_config(
         eye_width,
         eye_height,
         refresh_millihertz,
-        alpha_blend: hello.blend.contains(BlendSet::ALPHA_BLEND),
+        alpha_blend: display.alpha_blend,
     }
 }
 
-/// The name and vendor id the headset's runtime reports, as `Hello` carries
-/// them, with the name cut to what Monado holds.
-fn headset_identity(hello: &Hello) -> HeadsetIdentity {
-    let mut name = hello.device_name.clone().unwrap_or_default();
+/// The name and vendor id the headset's runtime reports, with the name cut
+/// to what Monado holds.
+fn headset_identity(display: &Display) -> HeadsetIdentity {
+    let mut name = display.name.clone().unwrap_or_default();
     if name.len() > MAX_HEADSET_NAME_BYTES {
         let end = name.floor_char_boundary(MAX_HEADSET_NAME_BYTES);
         name.truncate(end);
     }
     HeadsetIdentity {
         name,
-        vendor_id: hello.vendor_id.unwrap_or_default(),
-        has_vendor_id: hello.vendor_id.is_some(),
+        vendor_id: display.vendor_id.unwrap_or_default(),
+        has_vendor_id: display.vendor_id.is_some(),
     }
 }
 
@@ -1176,48 +1326,46 @@ fn settings(
     }
 }
 
-/// Applies events until the stream has ended. Breaks if Monado has to stop.
-fn handle_events(mut events: Receiver<ServerEvent>, state: &Weak<StreamState>) -> ControlFlow<()> {
+/// Applies the connection's events until it ends, the process ends or
+/// kestrel-server ends it.
+fn handle_events(events: &Receiver<ServerEvent>, state: &Weak<StreamState>) {
     loop {
         let received = events.recv_timeout(IDLE_POLL);
         let Some(state) = state.upgrade() else {
-            return ControlFlow::Continue(());
+            return;
+        };
+        let Some(connection) = state.connection() else {
+            return;
         };
         match received {
             Ok(ServerEvent::Closed(cause)) => {
-                state.link_up.store(false, Ordering::Relaxed);
-                if state.ending.load(Ordering::Relaxed) {
-                    return ControlFlow::Continue(());
-                }
-                if cause != CloseCause::Replaced {
-                    info!("stream closed ({cause:?}); stopping the session");
-                    return ControlFlow::Break(());
-                }
-                info!("a new headset replaced the one that lost its link");
-                match state.replace_headset() {
-                    Ok(Some(replaced)) => events = replaced,
-                    Ok(None) => return ControlFlow::Continue(()),
-                    Err(error) => {
-                        warn!("{error:#}; stopping the session");
-                        return ControlFlow::Break(());
-                    }
-                }
+                connection.link_up.store(false, Ordering::Relaxed);
+                info!("the headset's connection ended ({cause:?})");
+                return;
             }
-            Ok(event) => handle_event(&event, &state),
+            Ok(event) => handle_event(&event, &connection),
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return ControlFlow::Continue(()),
+            Err(RecvTimeoutError::Disconnected) => return,
         }
-        state.follow_microphone();
+        if state
+            .link
+            .as_deref()
+            .is_some_and(SessionLink::take_disconnect)
+        {
+            info!("kestrel-server ended the headset's connection");
+            return;
+        }
+        connection.follow_microphone(state.options);
         let now_ns = monotonic_ns();
         let live = {
-            let mut telemetry = state.telemetry();
+            let mut telemetry = connection.telemetry();
             telemetry.report_if_due(now_ns, |bitrate| {
-                telemetry::log_rate(&state.session(), bitrate);
-                if state.microphone.load(Ordering::Relaxed) {
+                telemetry::log_rate(connection.session(), bitrate);
+                if connection.microphone.load(Ordering::Relaxed) {
                     telemetry::log_microphone();
                 }
             });
-            telemetry.live_if_due(now_ns, || LinkState::of(&state.session()))
+            telemetry.live_if_due(now_ns, || LinkState::of(connection.session()))
         };
         if let Some(live) = live {
             report(state.link.as_deref(), &FromSession::Telemetry(live));
@@ -1227,7 +1375,11 @@ fn handle_events(mut events: Receiver<ServerEvent>, state: &Weak<StreamState>) -
 
 /// Takes a tracking record. `server_ns` places a headset time on the
 /// server's clock, once the clocks are synchronized.
-fn handle_input(record: &InputRecord, server_ns: impl Fn(i64) -> Option<i64>, state: &StreamState) {
+fn handle_input(
+    record: &InputRecord,
+    server_ns: impl Fn(i64) -> Option<i64>,
+    connection: &Connection,
+) {
     match record {
         InputRecord::HeadPose(head) => {
             if let Some(at_ns) = server_ns(head.time) {
@@ -1244,7 +1396,7 @@ fn handle_input(record: &InputRecord, server_ns: impl Fn(i64) -> Option<i64>, st
             if gaze.is_tracked()
                 && let Some(at_ns) = server_ns(gaze.time)
             {
-                state.gaze().filter.push(at_ns, gaze.direction);
+                connection.gaze().filter.push(at_ns, gaze.direction);
             }
         }
         InputRecord::ControllerPose(pose) => {
@@ -1267,16 +1419,16 @@ fn handle_input(record: &InputRecord, server_ns: impl Fn(i64) -> Option<i64>, st
 }
 
 /// Applies one event other than `Closed`.
-fn handle_event(event: &ServerEvent, state: &StreamState) {
-    let clock = || state.session().clock_offset();
+fn handle_event(event: &ServerEvent, connection: &Connection) {
+    let clock = || connection.session.clock_offset();
     // Samples before the first clock sync cannot be placed in time.
     let server_ns = |xr_time| clock().map(|clock| clock.to_server_ns(xr_time).cast_signed());
     match event {
-        ServerEvent::Input(record) => handle_input(record, server_ns, state),
+        ServerEvent::Input(record) => handle_input(record, server_ns, connection),
         ServerEvent::Feedback(FeedbackRecord::FrameTimes(times)) => {
             if let (Some(eye), Some(clock)) = (Eye::from_stream(times.stream), clock()) {
                 let client = client_times(times, clock);
-                let mut telemetry = state.telemetry();
+                let mut telemetry = connection.telemetry();
                 if let (Some(sent), Some(decoded_ns)) = (
                     telemetry.sent_frame(eye, times.frame_index),
                     client.decode_end_ns,
@@ -1298,22 +1450,22 @@ fn handle_event(event: &ServerEvent, state: &StreamState) {
                     monotonic_ns().cast_signed(),
                 );
                 if let Some(refresh_millihertz) = changed {
-                    state.follow_display_rate(refresh_millihertz);
+                    connection.follow_display_rate(refresh_millihertz);
                 }
             }
         }
         ServerEvent::Feedback(
             FeedbackRecord::AudioPlayback(_) | FeedbackRecord::AudioCapture(_),
         )
-        | ServerEvent::Microphone(_) => handle_audio_event(event, state),
+        | ServerEvent::Microphone(_) => handle_audio_event(event, connection),
         ServerEvent::RecoveryRequested {
             eye,
             frame_index,
             reference,
         } => {
             info!("{eye:?} eye asked to recover at frame {frame_index:?} from {reference:?}");
-            state.telemetry().record_recovery_request();
-            state.wanted[*eye as usize]
+            connection.telemetry().record_recovery_request();
+            connection.wanted[*eye as usize]
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push_request(recovery::Request {
@@ -1323,30 +1475,30 @@ fn handle_event(event: &ServerEvent, state: &StreamState) {
         }
         ServerEvent::LinkLost => {
             info!("link lost; pausing encoding until the headset resumes");
-            state.link_up.store(false, Ordering::Relaxed);
-            report(state.link.as_deref(), &FromSession::LinkLost);
+            connection.link_up.store(false, Ordering::Relaxed);
+            report(connection.link.as_deref(), &FromSession::LinkLost);
         }
         ServerEvent::Resumed => {
             info!("headset resumed");
-            for wanted in &state.wanted {
+            for wanted in &connection.wanted {
                 let mut wanted = wanted.lock().unwrap_or_else(PoisonError::into_inner);
                 wanted.keyframe = true;
                 wanted.requests.clear();
             }
-            state.link_up.store(true, Ordering::Relaxed);
-            report(state.link.as_deref(), &FromSession::LinkUp);
+            connection.link_up.store(true, Ordering::Relaxed);
+            report(connection.link.as_deref(), &FromSession::LinkUp);
         }
-        ServerEvent::SettingsRequested(request) => state.answer_settings_request(*request),
+        ServerEvent::SettingsRequested(request) => connection.answer_settings_request(*request),
         ServerEvent::Feedback(_) | ServerEvent::Closed(_) => {}
     }
 }
 
 /// Applies an event of the audio output or the microphone stream.
-fn handle_audio_event(event: &ServerEvent, state: &StreamState) {
+fn handle_audio_event(event: &ServerEvent, connection: &Connection) {
     // Samples before the first clock sync cannot be placed in time.
     let server_ns = |xr_time| {
-        state
-            .session()
+        connection
+            .session
             .clock_offset()
             .map(|clock| clock.to_server_ns(xr_time))
     };
@@ -1357,7 +1509,7 @@ fn handle_audio_event(event: &ServerEvent, state: &StreamState) {
                 audio::captured_ns(playback.timestamp),
             ) {
                 let latency_ns = played_ns.saturating_sub(captured_ns);
-                state.telemetry().record_audio_latency(latency_ns);
+                connection.telemetry().record_audio_latency(latency_ns);
             }
         }
         ServerEvent::Feedback(FeedbackRecord::AudioCapture(capture)) => {
@@ -1367,7 +1519,7 @@ fn handle_audio_event(event: &ServerEvent, state: &StreamState) {
         }
         ServerEvent::Microphone(packet) => {
             let latency_ns = microphone::receive(packet);
-            let mut telemetry = state.telemetry();
+            let mut telemetry = connection.telemetry();
             telemetry.record_microphone_packet();
             if let Some(latency_ns) = latency_ns {
                 telemetry.record_microphone_latency(latency_ns);
@@ -1399,7 +1551,7 @@ mod tests {
     use kestrel_proto::frame::{FrameFlags, FrameMetadata};
     use kestrel_proto::input::{Buttons, ControllerInput, ControllerPose};
     use kestrel_proto::{Fov, Hand, Pose, PoseFlags, Velocity};
-    use kestrel_session_link::ToSession;
+    use kestrel_session_link::{StreamDefaults, ToSession};
     use kestrel_transport::{
         Client, ClientConfig, ClientEvent, ClientKeys, ClientReceivers, XrClock,
     };
@@ -1458,6 +1610,17 @@ mod tests {
         }
     }
 
+    /// A stream on `listening` whose Monado display is the default one.
+    fn start(listening: Listening, options: StreamOptions) -> Stream {
+        Stream::start(listening, options, &Display::default(), None, || {}).expect("stream starts")
+    }
+
+    /// The headset's connection, once one streams.
+    fn connected(stream: &Stream) -> Arc<Connection> {
+        wait_until("a headset", || stream.is_link_up());
+        stream.connection().expect("a headset streams")
+    }
+
     fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
         let deadline = Instant::now() + TIMEOUT;
         while !done() {
@@ -1500,7 +1663,7 @@ mod tests {
     /// client are kept alive with it.
     struct TakenOver {
         stream: Stream,
-        first_session: Arc<ServerSession>,
+        first: Arc<Connection>,
         second: ClientReceivers,
         _held: (UdpProxy, TcpProxy, Client, ClientReceivers, Client),
     }
@@ -1533,13 +1696,14 @@ mod tests {
                 ten_bit: true,
                 ..StreamOptions::default()
             },
-            &AtomicBool::new(false),
+            &Display::default(),
+            None,
             || {
                 REPLACED_STOPPED.store(true, Ordering::Relaxed);
             },
         )
         .expect("stream starts");
-        let first_session = stream.session();
+        let first_connection = connected(&stream);
 
         tcp.set_stalled(true);
         udp.set_blackhole(true);
@@ -1549,12 +1713,15 @@ mod tests {
         second_config.capabilities.codecs = second_codecs;
         let (second, second_receivers) = Client::connect(second_config).expect("client starts");
         assert!(!wait_for_connected(&second_receivers));
-        wait_until("the new session", || {
-            stream.is_link_up() && !Arc::ptr_eq(&stream.session(), &first_session)
+        wait_until("the new connection", || {
+            stream.is_link_up()
+                && stream
+                    .connection()
+                    .is_some_and(|connection| !Arc::ptr_eq(&connection, &first_connection))
         });
         TakenOver {
             stream,
-            first_session,
+            first: first_connection,
             second: second_receivers,
             _held: (udp, tcp, first, first_receivers, second),
         }
@@ -1571,8 +1738,7 @@ mod tests {
             reference: None,
             foveation: None,
         };
-        let index = taken
-            .stream
+        let index = connected(&taken.stream)
             .session()
             .send_frame(Eye::Left, &metadata, &[7; 3000])
             .expect("frame sent");
@@ -1616,9 +1782,9 @@ mod tests {
             (CodecSet::H265, both, [BitDepth::Eight, BitDepth::Ten]),
         ] {
             let taken = take_over(both, first, second);
-            let depth = |session| taken.stream.encoder_config(session).bit_depth;
-            assert_eq!(depth(&taken.first_session), depths[0]);
-            assert_eq!(depth(&taken.stream.session()), depths[1]);
+            let depth = |connection: &Connection| connection.encoder_config().bit_depth;
+            assert_eq!(depth(&taken.first), depths[0]);
+            assert_eq!(depth(&connected(&taken.stream)), depths[1]);
             assert!(!REPLACED_STOPPED.load(Ordering::Relaxed));
         }
     }
@@ -1723,37 +1889,40 @@ mod tests {
         let (client, _receivers) =
             Client::connect(client_config(tcp_addr, &keys)).expect("client starts");
         udp.set_client(client.local_udp_addr());
-        let stream = Stream::start(
-            listening,
-            StreamOptions::default(),
-            &AtomicBool::new(false),
-            || {},
-        )
-        .expect("stream starts");
+        let stream = start(listening, StreamOptions::default());
         // Clock sync answers are the client's first datagrams.
+        let connection = connected(&stream);
         wait_until("a clock sync through the relay", || {
-            stream.session().clock_offset().is_some()
+            connection.session().clock_offset().is_some()
         });
         assert!(udp.upstream_stats().forwarded > 0);
     }
 
     #[test]
-    fn waiting_for_a_headset_ends_when_cancelled() {
+    fn the_runtime_starts_before_a_headset_connects() {
         let keys = paired_keys();
         let server =
             Server::bind(server_config(loopback(), keys.server.clone())).expect("server binds");
-        let cancel = AtomicBool::new(false);
-        let waited = Instant::now();
-        let error = thread::scope(|scope| {
-            scope.spawn(|| {
-                thread::sleep(Duration::from_millis(100));
-                cancel.store(true, Ordering::Relaxed);
-            });
-            Stream::start(unlinked(server), StreamOptions::default(), &cancel, || {})
-                .expect_err("no headset connects")
-        });
-        assert_eq!(error.to_string(), "stopped while waiting for a headset");
-        assert!(waited.elapsed() < Duration::from_secs(2));
+        let address = server.local_addr();
+        let started = Instant::now();
+        let stream = start(unlinked(server), StreamOptions::default());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(
+            stream.config(),
+            StreamConfig {
+                eye_width: 1832,
+                eye_height: 1920,
+                refresh_millihertz: 90_000,
+                alpha_blend: false,
+            }
+        );
+        assert!(stream.connection().is_none());
+        assert!(!stream.is_link_up());
+        thread::sleep(Duration::from_millis(600));
+        let (_client, receivers) =
+            Client::connect(client_config(address, &keys)).expect("client starts");
+        wait_for_connected(&receivers);
+        connected(&stream);
     }
 
     #[test]
@@ -1768,13 +1937,7 @@ mod tests {
             server: Arc::new(Mutex::new(server)),
             link: Some(SessionLink::new(session_end)),
         };
-        let _stream = Stream::start(
-            listening,
-            StreamOptions::default(),
-            &AtomicBool::new(false),
-            || {},
-        )
-        .expect("stream starts");
+        let _stream = start(listening, StreamOptions::default());
         wait_for_connected(&receivers);
         let mut lines = BufReader::new(daemon).lines();
         let mut next = || -> FromSession {
@@ -1827,15 +1990,10 @@ mod tests {
             server: Arc::new(Mutex::new(server)),
             link: Some(SessionLink::new(session_end)),
         };
-        let stream = Stream::start(
-            listening,
-            StreamOptions::default(),
-            &AtomicBool::new(false),
-            || {},
-        )
-        .expect("stream starts");
+        let stream = start(listening, StreamOptions::default());
         wait_for_connected(&receivers);
-        assert_eq!(stream.session().video_bitrate(), 60_000_000);
+        let connection = connected(&stream);
+        assert_eq!(connection.session().video_bitrate(), 60_000_000);
 
         let request = Settings {
             bitrate_bps: Some(30_000_000),
@@ -1856,11 +2014,11 @@ mod tests {
                 Err(error) => panic!("no answer: {error}"),
             }
         };
-        assert_eq!(answer, stream.session().settings());
+        assert_eq!(answer, connection.session().settings());
         assert_eq!(
             answer,
             settings(
-                &stream.config(),
+                &connection.config,
                 StreamOptions::default(),
                 FOVEATION,
                 Codec::H265,
@@ -1869,8 +2027,8 @@ mod tests {
             )
             .merged(request)
         );
-        assert_eq!(stream.session().video_bitrate(), 30_000_000);
-        let parity = stream.session().parity_ratio();
+        assert_eq!(connection.session().video_bitrate(), 30_000_000);
+        let parity = connection.session().parity_ratio();
         assert!((0.2..0.25).contains(&parity), "{parity}");
 
         let reports = BufReader::new(daemon).lines().map(|line| {
@@ -1908,9 +2066,9 @@ mod tests {
             bitrate_bps: Some(40_000_000),
             ..StreamOptions::default()
         };
-        let stream = Stream::start(unlinked(server), options, &AtomicBool::new(false), || {})
-            .expect("stream starts");
+        let stream = start(unlinked(server), options);
         wait_for_connected(&receivers);
+        let connection = connected(&stream);
         let ask = |bitrate_bps| {
             client
                 .request_settings(Settings {
@@ -1930,7 +2088,7 @@ mod tests {
         };
         assert_eq!(ask(90_000_000), Some(40_000_000));
         assert_eq!(ask(30_000_000), Some(30_000_000));
-        assert_eq!(stream.encoder_config(&stream.session()).bitrate, 40_000_000);
+        assert_eq!(connection.encoder_config().bitrate, 40_000_000);
     }
 
     #[test]
@@ -1961,8 +2119,7 @@ mod tests {
             server,
             link: Some(link),
         };
-        let _stream = Stream::start(listening, options, &AtomicBool::new(false), || {})
-            .expect("stream starts");
+        let _stream = start(listening, options);
         wait_for_connected(&receivers);
         assert!(client.microphone_on());
         send(ToSession::Microphone { on: false });
@@ -1973,26 +2130,185 @@ mod tests {
 
     static CLOSED_STOPPED: AtomicBool = AtomicBool::new(false);
 
+    /// A linked stream with a paired headset that has not connected yet,
+    /// and the daemon's end of the link.
+    struct Linked {
+        stream: Stream,
+        keys: Keys,
+        address: SocketAddr,
+        daemon: UnixStream,
+        reports: std::io::Lines<BufReader<UnixStream>>,
+    }
+
+    impl Linked {
+        fn new(display_file: Option<DisplayFile>) -> Self {
+            let keys = paired_keys();
+            let server = Arc::new(Mutex::new(
+                Server::bind(server_config(loopback(), keys.server.clone())).expect("server binds"),
+            ));
+            let address = server.lock().unwrap().local_addr();
+            let (mut daemon, session_end) = UnixStream::pair().expect("socket pair");
+            daemon
+                .write_all(&kestrel_session_link::encode(&ToSession::Pairing {
+                    on: false,
+                }))
+                .expect("the session reads the link");
+            let link = SessionLink::new(session_end);
+            link.serve_pairing(Arc::clone(&server))
+                .expect("the link thread starts");
+            let stream = Stream::start(
+                Listening {
+                    server,
+                    link: Some(link),
+                },
+                StreamOptions::default(),
+                &Display::default(),
+                display_file,
+                || {
+                    CLOSED_STOPPED.store(true, Ordering::Relaxed);
+                },
+            )
+            .expect("stream starts");
+            let reports = BufReader::new(daemon.try_clone().expect("socket clones")).lines();
+            Self {
+                stream,
+                keys,
+                address,
+                daemon,
+                reports,
+            }
+        }
+
+        fn send(&mut self, message: &ToSession) {
+            self.daemon
+                .write_all(&kestrel_session_link::encode(message))
+                .expect("the session reads the link");
+        }
+
+        /// The next report other than statistics and pairing.
+        fn next(&mut self) -> FromSession {
+            loop {
+                let line = self.reports.next().expect("a line").expect("readable");
+                let message = kestrel_session_link::decode(&line).expect("a message");
+                if !matches!(
+                    message,
+                    FromSession::Telemetry(_) | FromSession::Pairing { .. }
+                ) {
+                    return message;
+                }
+            }
+        }
+
+        fn connect(&mut self, config: ClientConfig) -> (Client, ClientReceivers) {
+            let (client, receivers) = Client::connect(config).expect("client starts");
+            wait_for_connected(&receivers);
+            assert!(matches!(self.next(), FromSession::Streaming { .. }));
+            assert!(matches!(self.next(), FromSession::Settings(_)));
+            (client, receivers)
+        }
+    }
+
     #[test]
-    fn headset_closing_the_session_stops_monado() {
-        let keys = paired_keys();
-        let server =
-            Server::bind(server_config(loopback(), keys.server.clone())).expect("server binds");
-        let (client, receivers) =
-            Client::connect(client_config(server.local_addr(), &keys)).expect("client starts");
-        let _stream = Stream::start(
-            unlinked(server),
-            StreamOptions::default(),
-            &AtomicBool::new(false),
-            || {
-                CLOSED_STOPPED.store(true, Ordering::Relaxed);
-            },
-        )
-        .expect("stream starts");
-        wait_for_connected(&receivers);
+    fn headsets_connect_and_disconnect_while_monado_runs() {
+        let mut linked = Linked::new(None);
+        assert_eq!(linked.next(), FromSession::Waiting);
+        let config = client_config(linked.address, &linked.keys);
+        let (client, _receivers) = linked.connect(config.clone());
+        let first = connected(&linked.stream);
         client.close();
-        wait_until("Monado to be stopped", || {
-            CLOSED_STOPPED.load(Ordering::Relaxed)
+        assert_eq!(linked.next(), FromSession::Waiting);
+        assert!(linked.stream.connection().is_none());
+
+        // The next headset asks for 120 Hz and gets new encoder settings at
+        // Monado's eye size.
+        let mut faster = config.clone();
+        faster.display_refresh_millihertz = Some(120_000);
+        let (_client, receivers) = linked.connect(faster);
+        let second = connected(&linked.stream);
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(first.encoder_config().frame_rate, 90);
+        assert_eq!(second.encoder_config().frame_rate, 120);
+        assert_eq!(
+            (second.config.eye_width, second.config.eye_height),
+            (1832, 1920)
+        );
+
+        // kestrel-server ends it, and the headset learns at once.
+        drop(second);
+        linked.send(&ToSession::Disconnect);
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match receivers.events.recv_timeout(left) {
+                Ok(ClientEvent::Closed(_)) => break,
+                Ok(_) => {}
+                Err(error) => panic!("the headset was not told: {error}"),
+            }
+        }
+        assert_eq!(linked.next(), FromSession::Waiting);
+        assert!(linked.stream.connection().is_none());
+        assert!(!CLOSED_STOPPED.load(Ordering::Relaxed));
+        linked.connect(config);
+    }
+
+    #[test]
+    fn kestrel_server_settings_apply_to_the_next_headset() {
+        let mut linked = Linked::new(None);
+        assert_eq!(linked.next(), FromSession::Waiting);
+        linked.send(&ToSession::Stream(StreamDefaults {
+            bitrate_mbps: Some(40),
+            foveation: "light".into(),
+            ten_bit: false,
+        }));
+        let config = client_config(linked.address, &linked.keys);
+        wait_until("the settings on the link", || {
+            linked.stream.state.options().bitrate_bps == Some(40_000_000)
+        });
+        let (_client, _receivers) = linked.connect(config);
+        let connection = connected(&linked.stream);
+        assert_eq!(connection.encoder_config().bitrate, 40_000_000);
+        assert_eq!(
+            connection.session().settings().foveation,
+            Some(Thousandths(800))
+        );
+    }
+
+    #[test]
+    fn a_headset_with_another_display_is_saved_for_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = DisplayFile::in_dir(dir.path());
+        let mut linked = Linked::new(Some(file.clone()));
+        assert_eq!(linked.next(), FromSession::Waiting);
+        let config = client_config(linked.address, &linked.keys);
+        let first = linked.connect(config.clone());
+        let saved = Display {
+            eye_width: 1832,
+            eye_height: 1920,
+            refresh_millihertz: Some(90_000),
+            ..Display::default()
+        };
+        wait_until("the saved display", || {
+            file.load().unwrap().as_ref() == Some(&saved)
+        });
+        drop(first);
+        assert_eq!(linked.next(), FromSession::Waiting);
+
+        let mut larger = config;
+        larger.view_size = ViewSize {
+            width: 2160,
+            height: 2160,
+        };
+        let (_client, _receivers) = linked.connect(larger);
+        assert_eq!(linked.next(), FromSession::DisplayChanged);
+        assert_eq!(
+            connected(&linked.stream).session().settings().view_size,
+            Some(ViewSize {
+                width: 1832,
+                height: 1920
+            })
+        );
+        wait_until("the new display saved", || {
+            file.load().unwrap().map(|display| display.eye_width) == Some(2160)
         });
     }
 
@@ -2004,15 +2320,12 @@ mod tests {
         let mut config = client_config(server.local_addr(), &keys);
         config.capabilities.tracking = TrackingSet::all();
         let (client, receivers) = Client::connect(config).expect("client starts");
-        let stream = Stream::start(
-            unlinked(server),
-            StreamOptions::default(),
-            &AtomicBool::new(false),
-            || {},
-        )
-        .expect("stream starts");
+        let stream = start(unlinked(server), StreamOptions::default());
         wait_for_connected(&receivers);
-        wait_until("a clock sync", || stream.session().clock_offset().is_some());
+        let connection = connected(&stream);
+        wait_until("a clock sync", || {
+            connection.session().clock_offset().is_some()
+        });
 
         let pose = Pose {
             orientation: [0.0, 0.0, 0.0, 1.0],
@@ -2095,9 +2408,15 @@ mod tests {
         }
     }
 
+    fn display_of(width: u16, height: u16) -> Display {
+        Display::of(&hello(width, height))
+    }
+
     #[test]
     fn stream_follows_the_headset_eye_size_rounded_to_even() {
-        let config = stream_config(&hello(2161, 2160), |width, height, _| Some((width, height)));
+        let config = stream_config(&display_of(2161, 2160), |width, height, _| {
+            Some((width, height))
+        });
         assert_eq!(
             config,
             StreamConfig {
@@ -2161,7 +2480,9 @@ mod tests {
             bitrate_bps: Some(70_000_000),
             ..StreamOptions::default()
         };
-        let config = stream_config(&hello(2160, 2160), |width, height, _| Some((width, height)));
+        let config = stream_config(&display_of(2160, 2160), |width, height, _| {
+            Some((width, height))
+        });
         assert_eq!(
             settings(&config, set, FOVEATION, Codec::H265, None, None).bitrate_bps,
             Some(70_000_000)
@@ -2236,7 +2557,7 @@ mod tests {
             ..hello(2160, 2160)
         };
         assert_eq!(
-            headset_identity(&frame),
+            headset_identity(&Display::of(&frame)),
             HeadsetIdentity {
                 name: "SteamVR/OpenXR : cv".into(),
                 vendor_id: 0x28de,
@@ -2244,7 +2565,7 @@ mod tests {
             }
         );
         assert_eq!(
-            headset_identity(&hello(2160, 2160)),
+            headset_identity(&display_of(2160, 2160)),
             HeadsetIdentity {
                 name: String::new(),
                 vendor_id: 0,
@@ -2255,7 +2576,7 @@ mod tests {
             device_name: Some("é".repeat(200)),
             ..hello(2160, 2160)
         };
-        let name = headset_identity(&long).name;
+        let name = headset_identity(&Display::of(&long)).name;
         assert_eq!(name.len(), 254, "cut before the two-byte character at 254");
     }
 
@@ -2263,12 +2584,12 @@ mod tests {
     fn the_stream_runs_at_the_display_rate_the_headset_names() {
         let rate = |display: Option<u32>, offered: &[u32]| {
             stream_config(
-                &Hello {
+                &Display::of(&Hello {
                     display_refresh_millihertz: display,
                     foveation: None,
                     refresh_rates_millihertz: offered.to_vec(),
                     ..hello(2160, 2160)
-                },
+                }),
                 |width, height, _| Some((width, height)),
             )
             .refresh_millihertz
@@ -2297,19 +2618,15 @@ mod tests {
             server: Arc::new(Mutex::new(server)),
             link: Some(SessionLink::new(session_end)),
         };
-        let stream = Stream::start(
-            listening,
-            StreamOptions::default(),
-            &AtomicBool::new(false),
-            || {},
-        )
-        .expect("stream starts");
-        frame_pacer().set_stream_rate(stream.config().refresh_millihertz);
+        let stream = start(listening, StreamOptions::default());
         wait_for_connected(&receivers);
-        assert_eq!(stream.config().refresh_millihertz, 120_000);
-        assert_eq!(stream.encoder_config(&stream.session()).frame_rate, 120);
-        assert_eq!(stream.encoder_config(&stream.session()).max_frame_rate, 144);
-        wait_until("a clock sync", || stream.session().clock_offset().is_some());
+        let connection = connected(&stream);
+        assert_eq!(connection.config.refresh_millihertz, 120_000);
+        assert_eq!(connection.encoder_config().frame_rate, 120);
+        assert_eq!(connection.encoder_config().max_frame_rate, 144);
+        wait_until("a clock sync", || {
+            connection.session().clock_offset().is_some()
+        });
 
         // The user switched the headset to 90 Hz.
         let clock = XrClock::monotonic();
@@ -2332,7 +2649,10 @@ mod tests {
             }
         };
         assert_eq!(answer.refresh_millihertz, Some(90_000));
-        assert_eq!(stream.session().settings().refresh_millihertz, Some(90_000));
+        assert_eq!(
+            connection.session().settings().refresh_millihertz,
+            Some(90_000)
+        );
         assert_eq!(
             frame_pacer()
                 .predict(monotonic_ns().cast_signed())
@@ -2357,7 +2677,7 @@ mod tests {
     #[test]
     fn the_eye_size_is_lowered_to_what_the_encoder_takes() {
         let mut asked = None;
-        let config = stream_config(&hello(4320, 4320), |width, height, frame_rate| {
+        let config = stream_config(&display_of(4320, 4320), |width, height, frame_rate| {
             asked = Some((width, height, frame_rate));
             Some((4206, 4206))
         });
@@ -2365,13 +2685,15 @@ mod tests {
         assert_eq!((config.eye_width, config.eye_height), (4206, 4206));
         // A size the encoder cannot take at all is left for the encoder to
         // refuse with its reason.
-        let config = stream_config(&hello(4320, 4320), |_, _, _| None);
+        let config = stream_config(&display_of(4320, 4320), |_, _, _| None);
         assert_eq!((config.eye_width, config.eye_height), (4320, 4320));
     }
 
     #[test]
     fn missing_eye_size_falls_back_to_quest_2() {
-        let config = stream_config(&hello(0, 1920), |width, height, _| Some((width, height)));
+        let config = stream_config(&display_of(0, 1920), |width, height, _| {
+            Some((width, height))
+        });
         assert_eq!((config.eye_width, config.eye_height), (1832, 1920));
     }
 }

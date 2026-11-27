@@ -68,12 +68,12 @@ pub struct OpenXrRuntime {
 /// What the session is doing, as the `State` property names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
-    /// No session process runs. The daemon listens and starts one when a
-    /// headset connects.
+    /// No session process runs: the daemon cannot listen, or it starts the
+    /// session again.
     Idle,
     /// A session process started and is not listening yet.
     Starting,
-    /// The session listens and no headset streams.
+    /// The session runs and no headset streams. Apps can run.
     Waiting,
     Streaming,
     /// The headset's link is lost and the session waits for it to resume.
@@ -314,7 +314,7 @@ pub trait Server {
 
     fn reject_pairing_request(&self, id: u64) -> Result<(), Error>;
 
-    /// Unpairs the headset with `public_key`, and ends its session if it
+    /// Unpairs the headset with `public_key`, and disconnects it if it
     /// streams.
     fn revoke_device(&self, public_key: &str) -> Result<(), Error>;
 
@@ -322,7 +322,8 @@ pub trait Server {
 
     fn reset_setting(&self, key: &str) -> Result<(), Error>;
 
-    /// Ends the session process, if one runs.
+    /// Disconnects the streaming headset. The session and its apps keep
+    /// running.
     fn stop_session(&self) -> Result<(), Error>;
 
     /// Points the user's active OpenXR runtime at KestrelVR's manifest and
@@ -352,6 +353,10 @@ pub trait Server {
 
     #[zbus(property)]
     fn headset(&self) -> zbus::Result<Headset>;
+
+    /// The number of OpenXR apps connected to the session.
+    #[zbus(property)]
+    fn apps(&self) -> zbus::Result<u32>;
 
     /// Why the last session or listener failed, empty if it did not.
     #[zbus(property)]

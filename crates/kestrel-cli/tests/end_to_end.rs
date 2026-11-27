@@ -14,6 +14,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -61,18 +62,30 @@ fn stand_in_session() {
     ));
     link.serve_pairing(Arc::clone(&server))
         .expect("pairing thread");
-    link.report(&FromSession::Waiting);
+    loop {
+        link.report(&FromSession::Waiting);
+        stand_in_stream(&server, &link);
+    }
+}
+
+/// Accepts one headset and serves it until it closes or the daemon
+/// disconnects it.
+fn stand_in_stream(server: &Mutex<Server>, link: &SessionLink) {
     // The daemon that started this process may be killed without stopping it.
     let deadline = Instant::now() + Duration::from_secs(30);
     let incoming = loop {
-        assert!(Instant::now() < deadline, "no headset connected in 30 s");
+        if Instant::now() >= deadline {
+            std::process::exit(0);
+        }
+        // Held through a wait, the lock would starve the link thread.
         let accepted = server
             .lock()
             .expect("server lock")
-            .accept_timeout(Duration::from_millis(100))
+            .accept_timeout(Duration::ZERO)
             .expect("server runs");
-        if let Some(incoming) = accepted {
-            break incoming;
+        match accepted {
+            Some(incoming) => break incoming,
+            None => thread::sleep(Duration::from_millis(20)),
         }
     };
     let headset = Headset {
@@ -80,6 +93,14 @@ fn stand_in_session() {
         address: incoming.peer_addr(),
         public_key: incoming.client_key(),
     };
+    let bitrate_mbps = link.stream_defaults().map_or_else(
+        || {
+            std::env::var("KESTREL_BITRATE")
+                .ok()
+                .and_then(|mbps| mbps.parse().ok())
+        },
+        |defaults| defaults.bitrate_mbps,
+    );
     let (session, events) = incoming
         .accept(Settings {
             codec: Some(Codec::H265),
@@ -88,17 +109,13 @@ fn stand_in_session() {
                 height: 1920,
             }),
             refresh_millihertz: Some(90_000),
-            bitrate_bps: Some(
-                std::env::var("KESTREL_BITRATE")
-                    .ok()
-                    .and_then(|mbps| mbps.parse::<u64>().ok())
-                    .map_or(10_000_000, |mbps| mbps * 1_000_000),
-            ),
+            bitrate_bps: Some(bitrate_mbps.map_or(10_000_000, |mbps| u64::from(mbps) * 1_000_000)),
             bitrate_mode: Some(BitrateMode::Fixed),
             microphone: None,
             ..Default::default()
         })
         .expect("session starts");
+    link.take_disconnect();
     link.report(&FromSession::Streaming { headset });
     link.report(&FromSession::Settings(StreamSettings::from_settings(
         &session.settings(),
@@ -108,9 +125,9 @@ fn stand_in_session() {
         keyframes: 2,
         ..Telemetry::default()
     }));
-    for event in events {
-        match event {
-            ServerEvent::SettingsRequested(request) => {
+    while !link.take_disconnect() {
+        match events.recv_timeout(Duration::from_millis(100)) {
+            Ok(ServerEvent::SettingsRequested(request)) => {
                 let applied = session
                     .answer_settings_request(request)
                     .expect("request answered");
@@ -118,11 +135,10 @@ fn stand_in_session() {
                     &applied,
                 )));
             }
-            ServerEvent::Closed(_) => break,
-            _ => {}
+            Ok(ServerEvent::Closed(_)) | Err(RecvTimeoutError::Disconnected) => return,
+            Ok(_) | Err(RecvTimeoutError::Timeout) => {}
         }
     }
-    std::process::exit(0);
 }
 
 /// Kills the process when dropped, also when the test fails.
@@ -248,12 +264,8 @@ fn start_server(cli: &Cli, config_dir: &Path, script_dir: &Path) -> (Running, So
             .spawn()
             .expect("kestrel-server starts"),
     );
-    let status = cli.wait_for_status("kestrel-server", |status| {
-        status["address"]
-            .as_str()
-            .is_some_and(|address| !address.is_empty())
-    });
-    assert_eq!(status["state"], "idle");
+    // The session starts with the daemon, before any headset connects.
+    let status = cli.wait_for_status("the session", |status| status["state"] == "waiting");
     let address: SocketAddr = status["address"]
         .as_str()
         .and_then(|address| address.parse().ok())
@@ -399,13 +411,17 @@ fn kestrel_pair_pairs_the_desktop_client_and_revoke_unpairs_it() {
     assert_eq!(watched["telemetry"]["keyframes"], 2.0);
     drop(watch);
 
-    // A client that stays would reconnect and start another session.
-    drop(client);
+    // Revoking the streaming headset disconnects it, and the session waits
+    // for the next one.
     let revoked = cli.run(&["devices", "revoke", "Desktop client"]);
     assert!(revoked.status.success(), "{revoked:?}");
     assert_eq!(revoked.stdout, b"Unpaired Desktop client.\n");
-    let status = cli.wait_for_status("the session to end", |status| status["state"] == "idle");
+    let status = cli.wait_for_status("the headset to leave", |status| {
+        status["state"] == "waiting"
+    });
+    drop(client);
     assert_eq!(status["last_error"], "");
+    assert_eq!(status["headset"], Value::Null);
     assert_eq!(status["stream_settings"], serde_json::json!({}));
     assert_eq!(cli.json(&["devices", "--json"]), Value::Array(Vec::new()));
 

@@ -115,15 +115,17 @@ KestrelVR is a Monado-based OpenXR runtime. The server-side integration is a Mon
 
 ### Process model
 
-Follow WiVRn's split, because it isolates Monado's process-global state per session:
+Follow WiVRn's split of a daemon and a Monado process, because it keeps Monado's process-global state out of the daemon:
 
-- `kestrel-server`: long-lived user service. Handles discovery, pairing, config, audio devices and runtime switching, and exposes all of it on a D-Bus API. Holds no Vulkan device. It listens for headsets and starts `kestrel-session` with the listening socket when one connects ([server.md](server.md)). Pairing, settings, session status, the session start, mDNS discovery and OpenXR runtime switching are done; audio devices and the OpenVR runtime are not.
+- `kestrel-server`: long-lived user service. Handles discovery, pairing, config and runtime switching, and exposes all of it on a D-Bus API. Holds no Vulkan device. It binds the listening socket and starts `kestrel-session` on it when it starts, before any headset connects ([server.md](server.md#sessions)). Pairing, settings, session status, mDNS discovery and OpenXR runtime switching are done; the OpenVR runtime is not.
 - `kestrel` (CLI) and `kestrel-dashboard` (desktop GUI) are both clients of that D-Bus API. They have the same capabilities, so anything the dashboard does can be scripted, and the dashboard can be closed without affecting a session.
-- `kestrel-session`: spawned per headset connection. Runs Monado's IPC server, the compositor stage, encoders and the streaming core in one process, so the compositor to encoder hop shares one `VkDevice`. The app to compositor hop still crosses a process boundary (Monado IPC swapchains and sync primitives). Cross-process semaphore and sync-fd behavior on NVIDIA proprietary is unverified and is checked once NVIDIA hardware is available.
+- `kestrel-session`: the OpenXR runtime. It runs while the daemon runs, and headsets connect and disconnect under it, one at a time, so an app started before a headset connects streams once one does and keeps running while none is connected. It runs Monado's IPC server, the compositor stage, encoders, the streaming core and the PipeWire devices in one process, so the compositor to encoder hop shares one `VkDevice`. The app to compositor hop still crosses a process boundary (Monado IPC swapchains and sync primitives). Cross-process semaphore and sync-fd behavior on NVIDIA proprietary is unverified and is checked once NVIDIA hardware is available.
+
+Monado creates its system once per process, with the HMD's eye size, blend modes, system name and vendor id. The session creates it from the last headset's display, which it saves in the key directory (security.md, "Keys on disk"), and keeps it for every headset that connects. A headset whose display differs streams at the session's eye size, and the daemon starts the session again once no app and no headset uses it, so the next connection gets the new display ([session.md](session.md#connections)). Settings the session reads at start restart it the same way. Settings for the stream apply from the next headset on, without a restart. While no headset is connected, apps stay focused, their frames are dropped and the head holds its last pose.
 
 ### Runtime selection
 
-The user makes KestrelVR the default OpenXR runtime from the dashboard or with `kestrel runtime make-default`, and can return to the runtime it replaced ([server.md](server.md#runtime-switching)). It stays the default between sessions, so an app started before a headset connects still finds KestrelVR. `openvrpaths.vrpath` is not switched yet ([server.md](server.md#not-done)). `kestrel doctor` and a `kestrel steam-launch-options` helper are to print the required `PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1` and filesystem exposure, since missing variables are a recurring packaging bug (WiVRn #1175). Neither does yet.
+The user makes KestrelVR the default OpenXR runtime from the dashboard or with `kestrel runtime make-default`, and can return to the runtime it replaced ([server.md](server.md#runtime-switching)). It stays the default while no headset is connected, so an app started before a headset connects finds KestrelVR, and the session is already running for it. `openvrpaths.vrpath` is not switched yet ([server.md](server.md#not-done)). `kestrel doctor` and a `kestrel steam-launch-options` helper are to print the required `PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1` and filesystem exposure, since missing variables are a recurring packaging bug (WiVRn #1175). Neither does yet.
 
 ### Rejected alternatives
 
@@ -218,8 +220,8 @@ Every frame payload starts with a 7-byte prefix (frame length, FEC block count, 
 Reconnect and session stability problems are among the top complaints for both existing projects (research.md section 7), so this is designed in from phase 1.
 
 - Keepalives on both channels. The control channel uses a heartbeat with a short timeout (target 2 s). Media silence beyond the timeout marks the link as lost without tearing down the session.
-- A lost link keeps `kestrel-session` alive for a grace period (target 30 s) so the OpenXR app keeps running. The client reconnects with a fast handshake using the stored keys and resumes the same session. The server sends an IDR on resume.
-- Headset sleep and wake, Wi-Fi drops and IP address changes all go through the same resume path. After the grace period the session is torn down cleanly and the runtime selection is restored.
+- A lost link keeps the headset's connection for a grace period (30 s). The client reconnects with a fast handshake using the stored keys and resumes the same connection. The server sends an IDR on resume.
+- Headset sleep and wake, Wi-Fi drops and IP address changes all go through the same resume path. After the grace period the connection ends and `kestrel-session` waits for the next headset. The OpenXR apps keep running through all of it.
 - The loopback harness includes link-drop, sleep and address-change scenarios as regression tests.
 
 ### Clock sync
@@ -344,7 +346,7 @@ crates/
   kestrel-foveation    the foveation warp between an eye image and its smaller encoded picture
   kestrel-decode       Decoder trait; v4l2 and ffmpeg backends behind features, mediacodec later
   kestrel-audio        Opus and PipeWire
-  kestrel-session      Rust core of the per-connection process; staticlib with the cxx bridge
+  kestrel-session      Rust core of the session process; staticlib with the cxx bridge
   kestrel-server       binary: daemon with the D-Bus API
   kestrel-dbus         the D-Bus API: names, types, errors and the client proxy
   kestrel-session-link channel between kestrel-server and the session it starts

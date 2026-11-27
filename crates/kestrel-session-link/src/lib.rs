@@ -58,14 +58,40 @@ pub enum ToSession {
     /// Turn the headset's microphone on or off for the running session.
     /// The session starts with the setting from its environment.
     Microphone { on: bool },
+    /// The settings the next headset streams with. The session starts with
+    /// those from its environment.
+    Stream(StreamDefaults),
+    /// End the connection to the headset streaming now. Monado and its apps
+    /// keep running.
+    Disconnect,
+}
+
+/// The daemon's settings for a stream, which apply from the next headset
+/// on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamDefaults {
+    /// Each eye's bitrate in Mbit/s, or `None` for the session's default.
+    pub bitrate_mbps: Option<u32>,
+    /// `off`, `light`, `medium` or `strong`, as `KESTREL_FOVEATION` takes it.
+    pub foveation: String,
+    /// Stream 10-bit to a headset that leaves the bit depth to the PC.
+    pub ten_bit: bool,
 }
 
 /// What the session tells the daemon.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum FromSession {
-    /// Listening, with no headset streaming.
+    /// Listening, with no headset streaming. Sent at start and after each
+    /// headset's connection ends.
     Waiting,
+    /// The number of OpenXR apps connected to Monado, sent when it changes.
+    Apps { count: u32 },
+    /// The streaming headset's display differs from the one Monado's system
+    /// was created for. A new session process takes it.
+    DisplayChanged,
+    /// Pairing is on or off as the daemon's last `Pairing` message said.
+    Pairing { on: bool },
     /// A headset asked to pair. `request` numbers requests within the
     /// session.
     PairingRequest {
@@ -321,6 +347,10 @@ pub struct SessionLink {
     writing: Mutex<()>,
     /// The daemon's last word on the microphone.
     microphone: Mutex<Option<bool>>,
+    /// The daemon's last word on the stream's settings.
+    stream: Mutex<Option<StreamDefaults>>,
+    /// The daemon asked to end the headset's connection.
+    disconnect: AtomicBool,
 }
 
 impl SessionLink {
@@ -366,6 +396,8 @@ impl SessionLink {
             socket,
             writing: Mutex::new(()),
             microphone: Mutex::new(None),
+            stream: Mutex::new(None),
+            disconnect: AtomicBool::new(false),
         })
     }
 
@@ -375,6 +407,19 @@ impl SessionLink {
     #[must_use]
     pub fn microphone(&self) -> Option<bool> {
         *lock(&self.microphone)
+    }
+
+    /// The settings the daemon last sent for the next headset, or `None` if
+    /// it has sent none since the session started.
+    #[must_use]
+    pub fn stream_defaults(&self) -> Option<StreamDefaults> {
+        lock(&self.stream).clone()
+    }
+
+    /// Whether the daemon asked to end the headset's connection since the
+    /// last call.
+    pub fn take_disconnect(&self) -> bool {
+        self.disconnect.swap(false, Ordering::Relaxed)
     }
 
     /// Tells the daemon `message`. A daemon that went away is logged, not
@@ -501,12 +546,17 @@ impl Pairing {
 
     fn apply(&mut self, message: ToSession) {
         match message {
-            ToSession::Pairing { on } => self.set_pairing(on),
+            ToSession::Pairing { on } => {
+                self.set_pairing(on);
+                self.link.report(&FromSession::Pairing { on });
+            }
             ToSession::Code { request, code } => self.enter_code(request, &code),
             ToSession::Reject { request } => {
                 lock(&self.pending).remove(&request);
             }
             ToSession::Microphone { on } => *lock(&self.link.microphone) = Some(on),
+            ToSession::Stream(defaults) => *lock(&self.link.stream) = Some(defaults),
+            ToSession::Disconnect => self.link.disconnect.store(true, Ordering::Relaxed),
         }
     }
 

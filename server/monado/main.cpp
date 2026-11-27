@@ -12,9 +12,8 @@
 namespace {
 
 // Monado's signal handlers reset to the default action after the first signal, so a second
-// SIGTERM while the service stops would kill it and leave its IPC socket behind. They are also
-// installed only after a headset has connected. Instead, SIGTERM and SIGINT stay blocked in every
-// thread and one thread takes each of them with sigwait.
+// SIGTERM while the service stops would kill it and leave its IPC socket behind. Instead, SIGTERM
+// and SIGINT stay blocked in every thread and one thread takes each of them with sigwait.
 struct Stopper {
     std::mutex mutex;
     ipc_server *server = nullptr;
@@ -28,8 +27,6 @@ void request_stop() {
     stopper.requested = true;
     if (stopper.server != nullptr) {
         ipc_server_stop(stopper.server);
-    } else {
-        kestrel::cancel_session_start();
     }
 }
 
@@ -62,10 +59,12 @@ void mainloop_leaving(ipc_server * /*s*/, xrt_instance * /*xinst*/, void * /*dat
 
 void client_connected(ipc_server *s, uint32_t client_id, void * /*data*/) {
     IPC_INFO(s, "Client %u connected", client_id);
+    kestrel::app_connected();
 }
 
 void client_disconnected(ipc_server *s, uint32_t client_id, void * /*data*/) {
     IPC_INFO(s, "Client %u disconnected", client_id);
+    kestrel::app_disconnected();
 }
 
 bool stop_requested() {
@@ -96,6 +95,6 @@ int main() {
         .client_disconnected = client_disconnected,
     };
     int ret = ipc_server_main_common(&info, &callbacks, nullptr);
-    // A stop while waiting for a headset makes the start fail on purpose.
+    // A stop before the main loop makes the start fail on purpose.
     return stop_requested() ? 0 : ret;
 }

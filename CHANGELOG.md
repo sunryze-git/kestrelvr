@@ -6,7 +6,7 @@ User-visible changes to KestrelVR. The format follows [Keep a Changelog](https:/
 
 ### Added
 
-- `kestrel-server`, a user service that pairs headsets, keeps settings, advertises the PC over mDNS, makes KestrelVR the default OpenXR runtime and starts a streaming session for each headset. It serves all of this on a D-Bus API.
+- `kestrel-server`, a user service that pairs headsets, keeps settings, advertises the PC over mDNS, makes KestrelVR the default OpenXR runtime and keeps the streaming session running while it runs, so OpenXR apps can start before a headset connects and keep running while headsets disconnect and reconnect. It serves all of this on a D-Bus API.
 - The `kestrel` command line client and the `kestrel-dashboard` desktop app, with the same controls: session status and statistics, pairing, paired headsets, settings and runtime switching. `kestrel doctor` checks GPU encoding, the firewall, mDNS, PipeWire and the OpenXR and OpenVR runtimes.
 - `kestrel-session`, an OpenXR runtime built on Monado that streams OpenXR apps, and OpenVR apps through xrizer, including Steam games inside pressure-vessel without launch options. It streams every layer apps submit, so overlays such as WayVR stream alone or over a game.
 - H.265 and AV1 encoding with Vulkan Video on AMD GPUs with RADV, at 8 or 10 bits, with fixed or eye-tracked foveation.

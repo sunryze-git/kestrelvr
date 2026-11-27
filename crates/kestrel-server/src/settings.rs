@@ -10,6 +10,7 @@ use std::path::Path;
 
 use anyhow::Context;
 use kestrel_proto::DEFAULT_PORT;
+use kestrel_session_link::StreamDefaults;
 use serde::{Deserialize, Serialize};
 
 pub const LISTEN: &str = "listen";
@@ -156,6 +157,15 @@ impl Settings {
     /// (results/ten-bit.md).
     pub fn ten_bit(&self) -> bool {
         self.ten_bit.unwrap_or(true)
+    }
+
+    /// The settings a running session applies to the next headset.
+    pub fn stream_defaults(&self) -> StreamDefaults {
+        StreamDefaults {
+            bitrate_mbps: self.bitrate(),
+            foveation: self.foveation().name().into(),
+            ten_bit: self.ten_bit(),
+        }
     }
 
     /// Every setting with its current value as text.

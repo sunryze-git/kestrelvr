@@ -2175,6 +2175,8 @@ dependencies = [
  "libc",
  "nix 0.32.0",
  "openxr",
+ "serde",
+ "serde_json",
  "tempfile",
  "tracing",
  "tracing-subscriber",

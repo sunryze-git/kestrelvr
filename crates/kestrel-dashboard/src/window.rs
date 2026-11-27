@@ -341,7 +341,7 @@ impl Window {
                 self.context
                     .toast(&format!("Unpaired {}", format::device_name(name)));
             }
-            (Command::StopSession, Ok(())) => self.context.toast("Session ended"),
+            (Command::StopSession, Ok(())) => self.context.toast("Headset disconnected"),
             (Command::RestorePreviousRuntime, Ok(())) => {
                 self.context
                     .toast("Returned to the previous OpenXR runtime");

@@ -120,23 +120,28 @@ fn encode_quantum(
         packetizer.skip(ns_frames(cycle_ns - expected));
     }
     *expected_ns = Some(cycle_ns + frames_ns(frames));
-    let stream = STREAM
+    let connection = STREAM
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .upgrade()
-        .filter(|stream| stream.is_link_up());
-    let session = stream
-        .as_ref()
-        .map(|stream| stream.session())
-        .filter(|session| session.capabilities().audio.contains(AudioSet::OUTPUT));
-    let (Some(stream), Some(session)) = (stream, session) else {
+        .and_then(|stream| stream.connection())
+        .filter(|connection| {
+            connection.is_link_up()
+                && connection
+                    .session()
+                    .capabilities()
+                    .audio
+                    .contains(AudioSet::OUTPUT)
+        });
+    let Some(connection) = connection else {
         packetizer.skip(frames);
         return;
     };
+    let session = connection.session();
     let pushed = packetizer.push(samples, cycle_ns, |packet| {
         captures().push(packet.timestamp, packet.captured_ns);
         match session.send_audio(packet.sequence, packet.timestamp, packet.opus) {
-            Ok(()) => stream.telemetry().record_audio_packet(),
+            Ok(()) => connection.telemetry().record_audio_packet(),
             Err(error) => debug!("audio packet not sent: {error}"),
         }
     });

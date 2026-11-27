@@ -1,6 +1,6 @@
 # Server
 
-`kestrel-server` is the long-lived daemon of [architecture.md](architecture.md) section 4. It listens for headsets, advertises itself over mDNS if the user turns that on, starts `kestrel-session` when one connects, owns pairing, the list of paired headsets and the settings, tracks the session's state, and makes KestrelVR the default OpenXR runtime when the user asks. All of it is on a D-Bus API on the session bus. The `kestrel` CLI and the dashboard ([dashboard.md](dashboard.md)) are clients of that API. The daemon holds no Vulkan device and links neither Monado nor an encoder.
+`kestrel-server` is the long-lived daemon of [architecture.md](architecture.md) section 4. It listens for headsets, advertises itself over mDNS if the user turns that on, keeps `kestrel-session`, the OpenXR runtime, running for them, owns pairing, the list of paired headsets and the settings, tracks the session's state, and makes KestrelVR the default OpenXR runtime when the user asks. All of it is on a D-Bus API on the session bus. The `kestrel` CLI and the dashboard ([dashboard.md](dashboard.md)) are clients of that API. The daemon holds no Vulkan device and links neither Monado nor an encoder.
 
 | Crate | Job |
 |---|---|
@@ -20,11 +20,11 @@ nix develop --command cargo build --workspace
 nix develop --command cargo run -p kestrel-server -- --session build/session/kestrel-session
 ```
 
-In a second terminal, `cargo run -p kestrel-cli -- status`, or `target/debug/kestrel status` after a build. To pair the desktop client, run `kestrel pair`, then `kestrel-client 127.0.0.1:9770 --pair --headless` in a third terminal and type its code at the `kestrel pair` prompt. Later runs of the client leave out `--pair`; each connection starts a session.
+In a second terminal, `cargo run -p kestrel-cli -- status`, or `target/debug/kestrel status` after a build. To pair the desktop client, run `kestrel pair`, then `kestrel-client 127.0.0.1:9770 --pair --headless` in a third terminal and type its code at the `kestrel pair` prompt. Later runs of the client leave out `--pair`. The session is already running when the client connects, so an app can start first.
 
 | Flag | Environment | Effect |
 |---|---|---|
-| `--session PATH` | `KESTREL_SESSION` | Program to start for each headset. Default: `kestrel-session` next to `kestrel-server`, else `kestrel-session` on `PATH`. |
+| `--session PATH` | `KESTREL_SESSION` | The session program. Default: `kestrel-session` next to `kestrel-server`, else `kestrel-session` on `PATH`. |
 | `--mdns-port PORT` | `KESTREL_MDNS_PORT` | UDP port of the mDNS advertisement, 5353 by default. Tests use another port to stay off the network's mDNS. |
 | `--runtime-manifest PATH` | `KESTREL_RUNTIME_MANIFEST` | KestrelVR's OpenXR runtime manifest, which `MakeDefaultRuntime` selects ([Runtime switching](#runtime-switching)) |
 | | `KESTREL_CONFIG_DIR` | Key and settings directory instead of `$XDG_CONFIG_HOME/kestrelvr` ([security.md](security.md), "Keys on disk"). The session inherits it. |
@@ -52,7 +52,7 @@ journalctl --user -u kestrel-server -f
 
 ## Sessions
 
-The daemon binds the `listen` setting and waits until a connection is pending on it, without accepting it. Then it starts the session program with two descriptors and the settings in its environment:
+Once the daemon has bound the `listen` setting, it starts the session program, before any headset connects, with two descriptors and the settings in its environment:
 
 | Descriptor or variable | Value |
 |---|---|
@@ -66,11 +66,11 @@ The daemon binds the `listen` setting and waits until a connection is pending on
 | `KESTREL_FOVEATION` | The `foveation` setting |
 | `KESTREL_TEN_BIT` | The `ten-bit` setting |
 
-The session accepts headsets on the listener with `Server::from_listener`, so the pending connection reaches it, and so do reconnects during its grace period. The daemon does not watch the listener while a session runs, and starts the next session when one is pending after the last one exited. A session runs as [session.md](session.md) describes: it waits for a headset, streams to it, and exits when the stream ends. A headset that fails to pair leaves the session waiting for the next one.
+The session runs as [session.md](session.md) describes: apps can connect to it at once, and it accepts headsets on the listener with `Server::from_listener`, one after another, until the daemon stops it. When a headset disconnects, fails to pair, or its link stays lost for the 30 s grace period, the session waits for the next headset, and its apps keep running.
 
-If the program cannot be started, the daemon closes the pending connections, so the headset fails at once instead of timing out, and sets `LastError`. If the session exits with a status other than 0 or a signal other than the daemon's SIGTERM, `LastError` names it. After a failure within 5 s of the start, the daemon waits 5 s before it starts another. `StopSession`, revoking the streaming headset and stopping the daemon send the session SIGTERM, and SIGKILL 10 s later if it is still running.
+If the program cannot be started, the daemon sets `LastError` and tries again 5 s later, and meanwhile closes each connection that arrives, so the headset fails at once instead of timing out. If the session exits with a status other than 0 or a signal other than the daemon's SIGTERM, `LastError` names it. The daemon starts the session again when it exits, and waits 5 s first if it exited within 5 s of its start. Stopping the daemon sends the session SIGTERM, and SIGKILL 10 s later if it is still running.
 
-Settings apply to the next session, except `microphone`, which the daemon also passes to a running session over the link. A new `listen` address is bound once no session runs.
+`StopSession` and revoking the streaming headset end the headset's connection, through the link, and leave the session running. `microphone`, `bitrate`, `foveation` and `ten-bit` reach the running session over the link: the microphone at once, the others from the next headset on. `listen`, `udp-port`, `advertised-udp-port` and `name` belong to the session's transport server, which it creates at start. For them the daemon starts the session again, binding a new `listen` address first, once the session reports no app and no headset. It does the same when the session reports that a headset's display differs from the one Monado's system was created for ([session.md](session.md#connections)). Until then the session keeps running with what it started with.
 
 ### Link
 
@@ -82,7 +82,12 @@ Each side writes one JSON object per line. The daemon's first message is always 
 | Daemon | `code` | `request`, `code` | The code the user typed for a request |
 | Daemon | `reject` | `request` | Turn the request away |
 | Daemon | `microphone` | `on` | Turn the headset's microphone on or off in the running session |
-| Session | `waiting` | | Listening, no headset streams |
+| Daemon | `stream` | `bitrate_mbps` (`null` for `auto`), `foveation`, `ten_bit` | The `bitrate`, `foveation` and `ten-bit` settings for the next headset |
+| Daemon | `disconnect` | | End the streaming headset's connection |
+| Session | `pairing` | `on` | Pairing is on or off as the daemon's last `pairing` message said. `StartPairing` waits up to 2 s for it, so a headset that connects at once finds pairing on. |
+| Session | `waiting` | | Listening, no headset streams. Sent at start and after each headset's connection ends. |
+| Session | `apps` | `count` | The number of OpenXR apps connected to Monado, sent when it changes |
+| Session | `display-changed` | | The streaming headset's display differs from the one Monado's system was created for |
 | Session | `pairing-request` | `request`, `name`, `address` | A headset asked to pair. `request` numbers requests within the session. |
 | Session | `pairing-result` | `request`, `outcome` | `outcome.result` is `paired`, `wrong-code`, `timed-out`, `disconnected` or `failed` with `outcome.detail` |
 | Session | `streaming` | `headset` with `name`, `address`, `public_key` | A headset authenticated and the session streams to it |
@@ -90,7 +95,7 @@ Each side writes one JSON object per line. The daemon's first message is always 
 | Session | `telemetry` | The fields of `kestrel_session_link::Telemetry` | The stream's statistics over the last second, sent about once a second while a headset streams or its link is lost |
 | Session | `settings` | The fields of `kestrel_session_link::StreamSettings` | The settings the stream runs with, sent when a headset starts streaming, after each change the headset asks for, and when the headset's display rate changes |
 
-The session writes with `MSG_NOSIGNAL`, because the C++ `main` of `kestrel-session` does not ignore SIGPIPE. If the daemon closes the link, the session turns pairing off and keeps streaming.
+The session writes with `MSG_NOSIGNAL`, because the C++ `main` of `kestrel-session` does not ignore SIGPIPE. If the daemon closes the link, the session turns pairing off and keeps running.
 
 ## Discovery
 
@@ -142,7 +147,7 @@ Bus name `io.github.sunryze_git.KestrelVR`, object `/io/github/sunryze_git/Kestr
 | `MakeDefaultRuntime` | | `Failed` |
 | `RestorePreviousRuntime` | | `NothingToRestore`, `Failed` |
 
-`RevokeDevice` removes the headset from `headsets.json` and ends its session if it is the one streaming. `StartPairing` while the window is open restarts its time and makes the caller its owner. Every method returns once its change is made.
+`RevokeDevice` removes the headset from `headsets.json` and disconnects it if it is the one streaming. `StopSession` disconnects the streaming headset; the session and its apps keep running. `StartPairing` while the window is open restarts its time and makes the caller its owner. Every method returns once its change is made.
 
 ### Properties
 
@@ -153,7 +158,8 @@ All are read-only and announce changes with `PropertiesChanged`, except `Version
 | `Version` | `s` | The daemon's version |
 | `Fingerprint` | `s` | The fingerprint of the PC's key that the mDNS advertisement carries, 32 hex digits; does not change |
 | `Address` | `s` | The address headsets connect to, such as `0.0.0.0:9770`; empty while the daemon cannot listen |
-| `State` | `s` | `idle` (no session runs), `starting`, `waiting` (no headset streams yet), `streaming` or `link-lost` |
+| `State` | `s` | `idle` (no session runs: it cannot start, or the daemon starts it again), `starting`, `waiting` (the session runs and no headset streams), `streaming` or `link-lost` |
+| `Apps` | `u` | The number of OpenXR apps connected to the session |
 | `Headset` | `(sss)` | Name, address and public key of the headset the session streams to; all empty without one |
 | `LastError` | `s` | Why the listener or the last session failed; empty if neither did, and cleared when a headset streams |
 | `Pairing` | `b` | Whether pairing is on |
@@ -224,21 +230,21 @@ The daemon keeps the settings that were set in `settings.json` in the key direct
 
 | Key | Default | Value |
 |---|---|---|
-| `listen` | `0.0.0.0:9770` | TCP address headsets connect to; UDP binds the same IP |
-| `udp-port` | `0`, any free port | UDP port the session binds |
-| `advertised-udp-port` | empty | UDP port named to headsets instead of the bound one, for port forwarding or relays; `0` clears it |
-| `name` | the host name | Server name shown on the headset, 1 to 255 bytes |
+| `listen` | `0.0.0.0:9770` | TCP address headsets connect to; UDP binds the same IP. Applies when the session starts again ([Sessions](#sessions)). |
+| `udp-port` | `0`, any free port | UDP port the session binds. Applies when the session starts again ([Sessions](#sessions)). |
+| `advertised-udp-port` | empty | UDP port named to headsets instead of the bound one, for port forwarding or relays; `0` clears it. Applies when the session starts again ([Sessions](#sessions)). |
+| `name` | the host name | Server name shown on the headset, 1 to 255 bytes. Applies when the session starts again ([Sessions](#sessions)). |
 | `advertise` | `off` | `on` advertises the PC over mDNS on every network it listens on, so headsets can find it by name ([Discovery](#discovery)); without it they connect by address |
 | `microphone` | `off` | `on` streams the headset's microphone to the "KestrelVR headset microphone" source while a headset that offers it streams ([audio.md](audio.md#microphone)). Off by default, since it records the room around the headset. Takes effect at once, also in a running session. |
 | `bitrate` | `auto` | Each eye's bitrate in Mbit/s, 10 to 200: fixed, or the most in adaptive mode. `auto` leaves the session's default of two thirds of a megabit per frame at the display rate the stream starts at, 60 Mbit/s at 90 Hz and 80 at 120 Hz, which holds when the display rate changes during the stream ([session.md](session.md#running)). A headset can ask for a lower bitrate during the stream, and the session holds what it asks for to at most this one ([session.md](session.md#settings-from-the-headset)). |
-| `foveation` | `medium` | `light`, `medium` or `strong` encodes each eye at 0.8, 0.75 or 0.7 of its width and height, and `off` encodes the whole eye, with the edges at lower resolution and the center at full resolution ([session.md](session.md#foveation)). A headset of protocol 1.6 or later can choose its own, and from 1.7 also the band's size and the fixed center it uses without eye tracking, which have no daemon setting. Medium by default, between the 0.8 a wearer did not notice ([results/frame-worn.md](results/frame-worn.md)) and the 0.7 that blurred the edges more than it sharpened the center at 60 Mbit/s ([results/foveation.md](results/foveation.md)). Applies to the next session. |
-| `ten-bit` | `on` | `on` streams H.265 10-bit to a headset that leaves the bit depth to the PC, where the GPU encodes Main 10 and the headset decodes and shows it ([session.md](session.md#bit-depth)). A headset can ask for 8-bit or 10-bit itself, and the headset lobby always does. On by default, since 10-bit cost no encode time and cut banding in gradients ([results/ten-bit.md](results/ten-bit.md)). Applies to the next session. |
+| `foveation` | `medium` | `light`, `medium` or `strong` encodes each eye at 0.8, 0.75 or 0.7 of its width and height, and `off` encodes the whole eye, with the edges at lower resolution and the center at full resolution ([session.md](session.md#foveation)). A headset of protocol 1.6 or later can choose its own, and from 1.7 also the band's size and the fixed center it uses without eye tracking, which have no daemon setting. Medium by default, between the 0.8 a wearer did not notice ([results/frame-worn.md](results/frame-worn.md)) and the 0.7 that blurred the edges more than it sharpened the center at 60 Mbit/s ([results/foveation.md](results/foveation.md)). Applies from the next headset on. |
+| `ten-bit` | `on` | `on` streams H.265 10-bit to a headset that leaves the bit depth to the PC, where the GPU encodes Main 10 and the headset decodes and shows it ([session.md](session.md#bit-depth)). A headset can ask for 8-bit or 10-bit itself, and the headset lobby always does. On by default, since 10-bit cost no encode time and cut banding in gradients ([results/ten-bit.md](results/ten-bit.md)). Applies from the next headset on. |
 
 ## kestrel
 
 | Command | Effect |
 |---|---|
-| `kestrel status [--json] [--watch]` | Session state, listening address, key fingerprint, pairing with each waiting request, the number of paired headsets, whether the `microphone` setting is on, the last error if there is one and, while a headset streams, the stream's settings and statistics. `--watch` prints it again on each change, about once a second while a headset streams; with `--json`, one object per line |
+| `kestrel status [--json] [--watch]` | Session state, the number of apps connected to it, listening address, key fingerprint, pairing with each waiting request, the number of paired headsets, whether the `microphone` setting is on, the last error if there is one and, while a headset streams, the stream's settings and statistics. `--watch` prints it again on each change, about once a second while a headset streams; with `--json`, one object per line |
 | `kestrel pair [--timeout SECONDS]` | Turns pairing on (5 minutes by default), prompts for the code of each request and exits once a headset has paired |
 | `kestrel pair stop` | Turns pairing off and turns away the waiting requests |
 | `kestrel pair reject ID` | Turns away a request, by the number `kestrel status` shows |
@@ -247,7 +253,7 @@ The daemon keeps the settings that were set in `settings.json` in the key direct
 | `kestrel config get [KEY] [--json]` | Prints every setting, or one value |
 | `kestrel config set KEY VALUE` | Changes a setting |
 | `kestrel config reset KEY` | Returns a setting to its default |
-| `kestrel disconnect` | Ends the session; a streaming headset disconnects |
+| `kestrel disconnect` | Disconnects the streaming headset. The session and its apps keep running. |
 | `kestrel runtime [--json]` | The default OpenXR runtime and its manifest, KestrelVR's manifest, and whether an earlier runtime is saved |
 | `kestrel runtime make-default` | Makes KestrelVR the default OpenXR runtime |
 | `kestrel runtime restore` | Returns to the runtime that `make-default` replaced |
@@ -269,6 +275,7 @@ While a headset streams, `kestrel status` adds the stream's settings and statist
 ```
 $ kestrel status
 Session:     streaming to Steam Frame at 10.26.0.80:41000
+Apps:        1
 Listening:   0.0.0.0:9770
 Fingerprint: c6380a4426eaac917ecd5106ff622781
 Pairing:     off
@@ -307,17 +314,16 @@ The checks run in the `kestrel` process, in the `kestrel-doctor` crate, so they 
 
 ## Tests
 
-- `crates/kestrel-server/tests/dbus.rs` starts `kestrel-server` on a private bus from `dbus-daemon` (in the dev shell), with its home and XDG directories in a temporary directory, and checks settings, devices, the pairing window, code checks, a session program that cannot start, a second daemon, the mDNS advertisement, browsed on a port of its own, and making KestrelVR the default OpenXR runtime and restoring the earlier one.
-- `crates/kestrel-cli/tests/end_to_end.rs` runs `kestrel-server`, `kestrel pair` and `kestrel-client --pair` as separate processes on loopback and a private bus, then lists, inspects and revokes the headset with `kestrel`. The daemon's session program is the test binary itself, which pairs and accepts the headset through `kestrel-session-link` and `kestrel-transport`, answers its settings requests and reports the stream's settings, but streams nothing, so the test needs no GPU. It needs the workspace's binaries built, as `cargo nextest run --workspace` does.
+- `crates/kestrel-server/tests/dbus.rs` starts `kestrel-server` on a private bus from `dbus-daemon` (in the dev shell), with its home and XDG directories in a temporary directory, and checks settings, devices, the pairing window, code checks, a session program that cannot start, that the session starts with the daemon and gets the stream settings and `disconnect` over the link, that it starts again for a `name` or `udp-port` change only once no app is connected, a second daemon, the mDNS advertisement, browsed on a port of its own, and making KestrelVR the default OpenXR runtime and restoring the earlier one.
+- `crates/kestrel-cli/tests/end_to_end.rs` runs `kestrel-server`, `kestrel pair` and `kestrel-client --pair` as separate processes on loopback and a private bus, then lists, inspects and revokes the headset with `kestrel`, which disconnects it while the session keeps running. The daemon's session program is the test binary itself, which pairs and accepts headsets one after another through `kestrel-session-link` and `kestrel-transport`, answers its settings requests and reports the stream's settings, but streams nothing, so the test needs no GPU. It needs the workspace's binaries built, as `cargo nextest run --workspace` does.
 - `crates/kestrel-cli/tests/end_to_end.rs` also runs `kestrel doctor --json` without and with a daemon on a private bus and mDNS port, and checks the `mdns` check. `crates/kestrel-doctor` tests the other checks against files in temporary directories.
 - `crates/kestrel-cli/tests/end_to_end.rs` runs `kestrel runtime`, `make-default` and `restore` against a daemon with temporary XDG directories, and checks that `kestrel doctor` then passes `openxr-runtime`. `crates/kestrel-runtime` tests the loader's search order, relative library paths, and replacing and restoring a file, a symbolic link and a missing file.
-- `crates/kestrel-session-link` tests pairing through the link against a transport server and client.
+- `crates/kestrel-session-link` tests pairing through the link against a transport server and client, and the `stream` and `disconnect` messages.
 
 ## Not done
 
 - The OpenVR runtime. WiVRn (`server/active_runtime.cpp`) rewrites `~/.config/openvr/openvrpaths.vrpath` while a headset is connected, with `runtime` set to an xrizer or OpenComposite directory from its settings or a build-time search path, and puts the old file back on disconnect. KestrelVR has no setting for where xrizer is installed yet, and a lasting switch like `MakeDefaultRuntime` would send OpenVR games to xrizer also when the user plays through SteamVR. The plan is an `xrizer` setting and the same record and restore as for OpenXR.
-- The PipeWire sink and microphone source belong to the session, not the daemon, so they go away between sessions.
 - A D-Bus activation file.
 - A choice of interfaces for the mDNS advertisement. With `listen` on `0.0.0.0` it goes out on every IPv4 interface; `listen` on one address limits it to that interface.
 - `kestrel doctor` checks no encode profile apart from H.265 Main 8-bit, so AV1 and H.265 Main 10 go unchecked. It does not check the NVIDIA driver version and power profile or the pressure-vessel variables of architecture.md section 13, and cannot read nftables, iptables or ufw rules without root.
-- A session that started for a headset that did not pair keeps waiting for the next headset; the daemon does not stop idle sessions.
+- A restart for a setting or a new display waits for every app to quit. Nothing tells the user that one is pending.

@@ -1,5 +1,6 @@
-//! Binds the listener, starts the session program when a headset connects,
-//! and relays between the session and the daemon's state until it exits.
+//! Binds the listener, starts the session program on it, and relays between
+//! the session and the daemon's state. The session runs until the daemon
+//! stops, and starts again after it exits or when a restart is due.
 
 use std::io::{self, ErrorKind};
 use std::net::TcpListener;
@@ -44,7 +45,7 @@ enum Ended {
     Normally,
     /// It failed soon after it started; wait before the next one.
     Failed,
-    /// The listen address changed while it ran.
+    /// The listen address changed.
     Rebind,
     Shutdown,
 }
@@ -59,26 +60,15 @@ pub async fn run(
     loop {
         let Some(bound) = &listener else {
             listener = bind(&daemon).await;
-            if listener.is_none() && pause(&mut commands).await == Ended::Shutdown {
+            if listener.is_none() && pause(&mut commands, None).await == Ended::Shutdown {
                 return;
             }
             continue;
         };
         let bound = Arc::clone(bound);
-        let ended = tokio::select! {
-            () = connection_pending(&bound) => {
-                run_session(&daemon, &session, &bound, &mut commands).await
-            }
-            command = commands.recv() => match command {
-                Some(Command::Rebind) => Ended::Rebind,
-                Some(Command::StopSession) => Ended::Normally,
-                Some(Command::Shutdown) | None => Ended::Shutdown,
-            },
-        };
-        let ended = if ended == Ended::Failed {
-            pause(&mut commands).await
-        } else {
-            ended
+        let ended = match run_session(&daemon, &session, &bound, &mut commands).await {
+            Ended::Failed => pause(&mut commands, Some(&bound)).await,
+            ended => ended,
         };
         match ended {
             Ended::Shutdown => return,
@@ -88,18 +78,36 @@ pub async fn run(
     }
 }
 
-/// Waits [`RETRY`], or less for a command that cannot wait.
-async fn pause(commands: &mut mpsc::UnboundedReceiver<Command>) -> Ended {
+/// Waits [`RETRY`], or less for a command that cannot wait. Headsets that
+/// connect to `listener` meanwhile are turned away at once.
+async fn pause(
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+    listener: Option<&Arc<TcpListener>>,
+) -> Ended {
     let deadline = Instant::now() + RETRY;
     loop {
         tokio::select! {
             () = sleep_until(deadline) => return Ended::Normally,
+            () = connection_pending_on(listener) => {
+                if let Some(listener) = listener {
+                    turn_away(listener);
+                }
+            }
             command = commands.recv() => match command {
-                Some(Command::Rebind) => return Ended::Rebind,
-                Some(Command::StopSession) => {}
+                Some(Command::Restart { rebind: true }) => return Ended::Rebind,
+                Some(Command::Restart { rebind: false }) => {}
                 Some(Command::Shutdown) | None => return Ended::Shutdown,
             },
         }
+    }
+}
+
+/// Returns once a headset's connection waits on `listener`, or never
+/// without one.
+async fn connection_pending_on(listener: Option<&Arc<TcpListener>>) {
+    match listener {
+        Some(listener) => connection_pending(listener).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -163,7 +171,7 @@ async fn run_session(
         }
     };
     info!(
-        "a headset is connecting; started {} (pid {})",
+        "started {} (pid {})",
         session.display(),
         child.id().unwrap_or_default()
     );
@@ -175,6 +183,8 @@ async fn run_session(
     let mut kill_at = None;
     let mut stopping = false;
     let mut ended = Ended::Normally;
+    // A restart waits until no app and no headset uses the session.
+    let mut restart = None;
     let status = loop {
         tokio::select! {
             status = child.wait() => break status,
@@ -191,12 +201,9 @@ async fn run_session(
                 }
             }
             command = commands.recv() => match command {
-                Some(Command::Rebind) => {
-                    if ended == Ended::Normally {
-                        ended = Ended::Rebind;
-                    }
+                Some(Command::Restart { rebind }) => {
+                    restart = Some(rebind || restart.unwrap_or(false));
                 }
-                Some(Command::StopSession) => stopping |= terminate(&child, &mut kill_at),
                 Some(Command::Shutdown) | None => {
                     ended = Ended::Shutdown;
                     stopping |= terminate(&child, &mut kill_at);
@@ -208,17 +215,27 @@ async fn run_session(
                 let _ = child.start_kill();
             }
         }
+        if let Some(rebind) = restart
+            && !stopping
+            && daemon.is_session_unused()
+        {
+            info!("starting the session again, which no app or headset uses, to apply the changes");
+            if rebind {
+                ended = Ended::Rebind;
+            }
+            stopping |= terminate(&child, &mut kill_at);
+        }
     };
     let error = exit_error(session, status, stopping);
-    let failed_early = error.is_some() && started.elapsed() < RETRY;
+    let failed_early = !stopping && started.elapsed() < RETRY;
     if error.is_none() {
         info!("the session ended");
     }
     daemon.session_ended(error).await;
-    if failed_early && ended == Ended::Normally {
-        Ended::Failed
-    } else {
-        ended
+    match (ended, restart) {
+        (Ended::Normally, _) if failed_early => Ended::Failed,
+        (Ended::Normally, Some(true)) => Ended::Rebind,
+        _ => ended,
     }
 }
 

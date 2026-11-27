@@ -17,6 +17,8 @@ pub struct Status {
     pub fingerprint: String,
     pub state: String,
     pub headset: Headset,
+    /// OpenXR apps connected to the session.
+    pub apps: u32,
     pub last_error: String,
     pub pairing: bool,
     pub pairing_requests: Vec<PairingRequest>,
@@ -45,7 +47,7 @@ pub fn status(status: &Status, json: bool) -> String {
 pub fn status_text(status: &Status) -> String {
     let headset = &status.headset;
     let session = match status.state.parse() {
-        Ok(SessionState::Idle) => "none; one starts when a headset connects".into(),
+        Ok(SessionState::Idle) => "not running".into(),
         Ok(SessionState::Starting) => "starting".into(),
         Ok(SessionState::Waiting) => "waiting for a headset".into(),
         Ok(SessionState::Streaming) => format!(
@@ -74,8 +76,13 @@ pub fn status_text(status: &Status) -> String {
         1 => "1 headset".to_owned(),
         count => format!("{count} headsets"),
     };
+    let apps = match status.apps {
+        0 => "none".to_owned(),
+        count => count.to_string(),
+    };
     let mut rows = vec![
         ("Session".to_owned(), session),
+        ("Apps".to_owned(), apps),
         ("Listening".to_owned(), listening.to_owned()),
         ("Fingerprint".to_owned(), status.fingerprint.clone()),
         ("Pairing".to_owned(), pairing),
@@ -296,6 +303,7 @@ pub fn status_json(status: &Status) -> String {
         "fingerprint": status.fingerprint,
         "state": status.state,
         "headset": headset,
+        "apps": status.apps,
         "pairing": status.pairing,
         "pairing_requests": requests,
         "paired_devices": status.paired_devices,
@@ -450,6 +458,7 @@ mod tests {
                 address: "10.26.0.80:41000".into(),
                 public_key: "ab".repeat(32),
             },
+            apps: 1,
             last_error: String::new(),
             pairing: true,
             pairing_requests: vec![PairingRequest {
@@ -469,6 +478,7 @@ mod tests {
         assert_eq!(
             status_text(&status()),
             "Session:     streaming to Steam Frame at 10.26.0.80:41000\n\
+             Apps:        1\n\
              Listening:   0.0.0.0:9770\n\
              Fingerprint: c6380a4426eaac917ecd5106ff622781\n\
              Pairing:     on, 1 request waits for its code\n\
@@ -481,12 +491,14 @@ mod tests {
             address: String::new(),
             pairing: false,
             pairing_requests: Vec::new(),
+            apps: 0,
             last_error: "kestrel-session exited with status 1".into(),
             ..status()
         };
         assert_eq!(
             status_text(&idle),
-            "Session:     none; one starts when a headset connects\n\
+            "Session:     not running\n\
+             Apps:        none\n\
              Listening:   not listening\n\
              Fingerprint: c6380a4426eaac917ecd5106ff622781\n\
              Pairing:     off\n\
@@ -543,6 +555,7 @@ mod tests {
         assert_eq!(
             status_text(&streaming),
             "Session:     streaming to Steam Frame at 10.26.0.80:41000\n\
+             Apps:        1\n\
              Listening:   0.0.0.0:9770\n\
              Fingerprint: c6380a4426eaac917ecd5106ff622781\n\
              Pairing:     off\n\

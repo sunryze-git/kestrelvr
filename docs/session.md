@@ -1,15 +1,33 @@
 # Session
 
-`kestrel-session` is the per-headset process of [architecture.md](architecture.md) section 4. It is Monado's IPC service with KestrelVR's instance, HMD and compositor from `server/monado/`, linked with the Rust core in `crates/kestrel-session`, which encodes committed frames with `kestrel-encode` and sends them with `kestrel-transport`.
+`kestrel-session` is the OpenXR runtime process of [architecture.md](architecture.md) section 4. It runs while `kestrel-server` runs, and headsets connect and disconnect under it one at a time ([Connections](#connections)). It is Monado's IPC service with KestrelVR's instance, HMD and compositor from `server/monado/`, linked with the Rust core in `crates/kestrel-session`, which encodes committed frames with `kestrel-encode` and sends them with `kestrel-transport`.
 
 ## Startup
 
-1. Monado's `ipc_server_main` calls `xrt_instance_create`, which calls `start_session`. The Rust core creates the "KestrelVR headset" PipeWire sink and the "KestrelVR headset microphone" source ([Audio](#audio)), opens the key store ([security.md](security.md), "Keys on disk"), listens on the socket `kestrel-server` passed ([server.md](server.md#sessions)), or without the daemon on `--listen` or `KESTREL_LISTEN` (default `0.0.0.0:9770`, `kestrel_proto::DEFAULT_PORT`), creates a Vulkan 1.3 instance and device with `ash` (`vulkan.rs`) on a GPU with a graphics and compute family and an H.265 encode family, with the extensions Monado's compositor helpers load by their KHR names, and blocks until a headset starts a session. The stream is H.265, 10-bit where both sides support it, or AV1 where the headset asks for it and the GPU encodes it ([Bit depth](#bit-depth)), at the eye size from the headset's `Hello` rounded down to even numbers (1832x1920 if it reports none), at the headset's display rate ([Display rate](#display-rate)), with at most two thirds of a megabit per eye frame unless `--bitrate` sets another bitrate: 60 Mbit/s per eye at 90 Hz and 80 Mbit/s at 120 Hz. If the encoder cannot take that size at that rate and bitrate, the session streams the largest size it takes with both sides scaled by the same share ([Eye size](#eye-size)).
-2. `create_system` builds the HMD with that eye size and refresh rate, named after the headset ([What apps see](#what-apps-see)), a left and a right controller (`controller.cpp`), and the system compositor: Monado's `comp_multi` on top of `kestrel::create_system_compositor` (`compositor.cpp`), a `comp_base` target.
-3. The compositor calls `vulkan_device` for the instance and device `start_session` created. C++ passes the handles to `vk_init_from_given` and calls `start_encoders` with the main queue's mutex, which becomes the encoders' `QueueLock`.
-4. Monado creates its IPC socket, `$XDG_RUNTIME_DIR/monado_comp_ipc`, and apps can connect. The socket path must stay under 108 bytes. It has Monado's own name because Steam's pressure-vessel shares only `monado_comp_ipc` and `wivrn/comp_ipc` into a game's container, so a Steam game reaches the session without launch options. A standalone Monado service cannot run beside a session.
+1. Monado's `ipc_server_main` calls `xrt_instance_create`, which calls `start_session`. The Rust core creates the "KestrelVR headset" PipeWire sink and the "KestrelVR headset microphone" source ([Audio](#audio)), opens the key store ([security.md](security.md), "Keys on disk"), listens on the socket `kestrel-server` passed ([server.md](server.md#sessions)), or without the daemon on `--listen` or `KESTREL_LISTEN` (default `0.0.0.0:9770`, `kestrel_proto::DEFAULT_PORT`), creates a Vulkan 1.3 instance and device with `ash` (`vulkan.rs`) on a GPU with a graphics and compute family and an H.265 encode family, with the extensions Monado's compositor helpers load by their KHR names, reads the last headset's display from `display.json` in the key directory, and starts the event thread, which accepts headsets. It returns without waiting for one. The display gives Monado's eye size: the one the headset's `Hello` reported, rounded down to even numbers (1832x1920 if it reported none), at the headset's display rate (90 Hz if it named none). If the encoder cannot take that size at that rate and bitrate, the session uses the largest size it takes with both sides scaled by the same share ([Eye size](#eye-size)). Without the file, apps see 1832x1920 at 90 Hz.
+2. `create_system` builds the HMD with that eye size and refresh rate, named after the last headset ([What apps see](#what-apps-see)), a left and a right controller (`controller.cpp`), and the system compositor: Monado's `comp_multi` on top of `kestrel::create_system_compositor` (`compositor.cpp`), a `comp_base` target.
+3. The compositor calls `vulkan_device` for the instance and device `start_session` created. C++ passes the handles to `vk_init_from_given` and calls `start_encoders` with the main queue's mutex, which becomes the encoders' `QueueLock`. `start_encoders` starts one thread per eye. Each creates its encoder for the first headset.
+4. Monado creates its IPC socket, `$XDG_RUNTIME_DIR/monado_comp_ipc`, and apps can connect, with or without a headset. The socket path must stay under 108 bytes. It has Monado's own name because Steam's pressure-vessel shares only `monado_comp_ipc` and `wivrn/comp_ipc` into a game's container, so a Steam game reaches the session without launch options. A standalone Monado service cannot run beside a session.
 
 The compositor offers apps only the colour formats the encoder reads (8-bit RGBA and BGRA, UNORM or sRGB) and the depth formats.
+
+## Connections
+
+The event thread accepts a headset on the transport server, streams to it until its connection ends, and then waits for the next. Monado and its apps keep running throughout. The thread checks for a headset every 20 ms and holds the server's lock only for the check, so that the link thread can turn pairing on and off in between.
+
+Each headset's stream is set up from its own `Hello` and the settings in effect when it connects: kestrel-server's last `stream` message over the link ([server.md](server.md#link)), or else the command line.
+
+- The eye size is Monado's, whatever the headset asked for, since Monado's HMD keeps the one it was created with.
+- The display rate is the one the headset names ([Display rate](#display-rate)), or Monado's if it names none.
+- The codec is H.265, 10-bit where both sides support it, or AV1 where the headset asks for it and the GPU encodes it ([Bit depth](#bit-depth)).
+- The bitrate is at most two thirds of a megabit per eye frame at that display rate unless `--bitrate` or kestrel-server's `bitrate` sets another: 60 Mbit/s per eye at 90 Hz and 80 Mbit/s at 120 Hz.
+- The foveation share is the one the headset asks for or the PC's ([Foveation](#foveation)), and the alpha band follows [Passthrough](#passthrough).
+
+On a headset's first frame, each eye's encoder thread creates its encoder if the one it has was created with other settings: another picture size, codec, bit depth, alpha band, bitrate, frame rate or quality level. A headset that reconnects with the same settings keeps the encoders, and its first frame of each eye is an IDR picture.
+
+The session saves each headset's display to `display.json` in the key directory once its stream starts: the eye size it reported, its display rate, whether it shows the room, and its device name and vendor id. The next start of the session creates Monado's system from it. If the headset's eye size, blend modes, name or vendor id differ from those Monado's system has, the session logs `apps see another headset's display or name` and sends kestrel-server `display-changed`. The daemon then starts the session again once no app and no headset is connected ([server.md](server.md#sessions)).
+
+A connection ends when the headset sends `Close`, when its link stays lost for the grace period, when another headset replaces it during the grace period (`Closed(Replaced)`, [protocol.md](protocol.md) section 4.8), and when kestrel-server sends `disconnect`. The session then drops the connection, which sends the headset `Close` if it is still there. Frames are no longer encoded, the controllers become untracked with inactive inputs, the head holds its last pose without the tracked flags, and the session reports `waiting`. Apps stay visible and focused, and their frames are dropped, as while a link is lost. Audio played into the sink is dropped and the microphone source plays silence.
 
 ## Threads
 
@@ -21,7 +39,7 @@ The compositor offers apps only the colour formats the encoder reads (8-bit RGBA
 | Multi Client Module | `comp_multi` | `predict_frame` and `layer_commit` of the target, which calls `submit_frame` |
 | Waiter, one per app | `comp_multi` | Waits for the app's GPU work before its layers reach `layer_commit` |
 | `kestrel-encode-left`, `kestrel-encode-right` | Rust core | Encode one eye, report that the GPU is done with the image, send the frame |
-| `kestrel-events` | Rust core | Applies transport events |
+| `kestrel-events` | Rust core | Accepts headsets one after another and applies their transport events |
 | `kestrel-audio-sink` and PipeWire's data thread | `kestrel-audio` | The sink's main loop, and handing each quantum to `kestrel-audio` |
 | `kestrel-audio` | Rust core | Encodes the sink's audio and sends it |
 | Accept, UDP receive, timer, control | `kestrel-transport` | The network session |
@@ -77,8 +95,8 @@ With `XRT_COMPOSITOR_LOG=debug` the session logs the mean and largest CPU and GP
 - `SettingsRequested` is answered as [protocol.md](protocol.md) section 4.9 says ([Settings from the headset](#settings-from-the-headset)).
 - `LinkLost` pauses encoding: `submit_frame` returns at once until `Resumed`.
 - `FrameTimes` feedback goes into the telemetry and, with the frame's commit time, into the pacer. `DisplayTiming` feedback goes into the pacer, which also follows the display rate from it ([Display rate](#display-rate)).
-- `Closed(Replaced)` means a headset without the session's token connected during the grace period ([protocol.md](protocol.md) section 4.8), for example a restarted client process. The session accepts it with the first headset's eye size, since Monado's HMD keeps it, at the display rate the new headset's `Hello` names, and streams to it; Monado and the apps keep running. Each encoder makes its first frame for the new headset an IDR picture.
-- Any other `Closed` sends SIGTERM to the process. Monado's main loop exits and destroys the compositor, which calls `end_session`: the encoder threads stop, the Vulkan device is destroyed, and the stream closes. When Monado stops first, on SIGTERM or SIGINT, `end_session` closes the stream and the headset receives `Close`.
+- `Closed` ends the headset's connection, and the session waits for the next headset ([Connections](#connections)). After `Closed(Replaced)` the replacing headset is the next one.
+- When Monado stops, on SIGTERM or SIGINT, its main loop exits and destroys the compositor, which calls `end_session`: the headset's connection closes and the headset receives `Close`, the encoder threads stop, and the Vulkan device is destroyed. If the transport server fails, the event thread sends the process SIGTERM.
 
 Every bridge function catches panics and returns them as errors. The C++ layer catches `rust::Error` and logs it; `submit_frame` errors are logged once. `predicted_head_motion` and `predict_frame` log the error themselves and answer with the stationary head and a frame one 90 Hz period away.
 
@@ -103,13 +121,13 @@ During the stream the pacer reads the display period of every display timing rec
 - Each encoder thread sets its rate control to the new frame rate before its next frame, without a keyframe ([encode.md](encode.md)).
 - The compositor answers `xrGetDisplayRefreshRateFB` with the new rate and sends each app `XrEventDataDisplayRefreshRateChangedFB`.
 
-Apps' frame timing follows the display period at once, because the pacer places frames on the headset's display times ([Pacing](#pacing)). `xrEnumerateDisplayRefreshRatesFB` lists the rate the stream started at, since Monado hands each app the system's rates when it connects. `xrRequestDisplayRefreshRateFB` changes nothing. The rate is set on the headset, and the stream follows it.
+Apps' frame timing follows the display period at once, because the pacer places frames on the headset's display times ([Pacing](#pacing)). `xrEnumerateDisplayRefreshRatesFB` lists the rate Monado's system was created with, since Monado hands each app the system's rates when it connects. A headset that connects at another rate than the last one changes the rate apps see in the same way. `xrRequestDisplayRefreshRateFB` changes nothing. The rate is set on the headset, and the stream follows it.
 
 In one run on the RX 9070 XT, the headless client named 120 Hz in `Hello`, from the `refresh-millihertz` in its `stream-settings.json`. The session streamed at 120 Hz, created its encoders at 120 frames per second, and its second 5 s window counted 120.2 fps. `kestrel-probe`, run against the session, reported `120 Hz (current 120 Hz)`. In a second run, a client changed for the test switched its tick from 120 to 90 Hz 8 s after starting. The session logged the new rate, both encoders took 90 frames per second 3.6 ms later, and the next full 5 s window counted 90.0 fps. `hello_xr` received the change event (type 1000101000) 12 ms after the session took the rate, and `kestrel-probe`, started after the change, reported `120 Hz (current 90 Hz)`.
 
 ## Eye size
 
-`kestrel_encode::Limits::probe` reads what the GPU's H.265 encoder takes from `vkGetPhysicalDeviceVideoCapabilitiesKHR`: the smallest and largest coded size, the alignment a picture is padded to, the highest level and the most bitrate. `Limits::largest` scales both sides of the headset's eye size by the same share, in steps of 0.1%, until the padded size fits the coded sizes and a level up to the highest allows it at the stream's frame rate and `--bitrate`. The session logs the size it lowered to, streams it, and names it in `Settings` field 2, where the headset and `kestrel status` show it. Where the GPU encodes AV1, the session also rounds the eye size and the foveated picture size down to `Limits::picture_multiple`, 8 pixels across and 2 down on RADV, whatever the codec, because AV1 cannot crop and a headset that takes over may ask for AV1 ([encode.md](encode.md#av1)).
+`kestrel_encode::Limits::probe` reads what the GPU's H.265 encoder takes from `vkGetPhysicalDeviceVideoCapabilitiesKHR`: the smallest and largest coded size, the alignment a picture is padded to, the highest level and the most bitrate. `Limits::largest` scales both sides of the headset's eye size by the same share, in steps of 0.1%, until the padded size fits the coded sizes and a level up to the highest allows it at the stream's frame rate and `--bitrate`. The session logs the size it lowered to, streams it, and names it in `Settings` field 2, where the headset and `kestrel status` show it. Where the GPU encodes AV1, the session also rounds the eye size and the foveated picture size down to `Limits::picture_multiple`, 8 pixels across and 2 down on RADV, whatever the codec, because AV1 cannot crop and a later headset may ask for AV1 ([encode.md](encode.md#av1)).
 
 The display rate can rise mid-stream, so each encoder's level is the lowest that allows the eye size at 144 Hz, the Steam Frame's highest rate, or at the starting rate if that is higher. When no level up to the driver's highest allows that, the level is the driver's highest. The eye size is lowered only for the starting rate.
 
@@ -117,7 +135,7 @@ RADV in Mesa 26.3.1 on the RX 9070 XT lists coded sizes from 384x128 to 8192x435
 
 ## Foveation
 
-With foveation on, the encoder warps each eye into a picture at a share of its width and height, and a band around where the eye looks keeps the eye image's resolution ([encode.md](encode.md#foveation)). The share is the one the headset asks for in `Hello` field 11 (protocol 1.6), or else `--foveation`, and at least 0.5. A headset before protocol 1.6 gets the whole eye. The share stays for the session, like the eye size. A headset that replaces the first gets the same picture size, and one before protocol 1.6 gets the eye scaled uniformly to it without the warp, which it shows stretched to the eye.
+With foveation on, the encoder warps each eye into a picture at a share of its width and height, and a band around where the eye looks keeps the eye image's resolution ([encode.md](encode.md#foveation)). The share is the one the headset asks for in `Hello` field 11 (protocol 1.6), or else `--foveation`, and at least 0.5. A headset before protocol 1.6 gets the whole eye. The share stays for the headset's connection. The next headset gets its own.
 
 The band reaches 0.15 of the eye to each side of its center, or what the headset asks for in `Settings` field 12 (protocol 1.7), from 0.10 to 0.25 and at most a quarter of the share. A wider band would not fit in half of a side's encoded length around the middle of the eye.
 
@@ -135,15 +153,15 @@ Without `--foveation` and without a share from the headset, the session encodes 
 
 ## Bit depth
 
-Before it listens, the session asks `kestrel_encode::Limits::probe` whether the GPU encodes H.265 Main 10 from P010 pictures ([encode.md](encode.md#bit-depth)), and puts H.265 10-bit in its codec set if it does. A headset that decodes and shows 10-bit puts it in its own ([client.md](client.md#10-bit-pictures)), so `Welcome`'s codec set holds it when both sides support it. The stream is then 10-bit unless the headset asks for 8-bit in `Hello` field 12, or leaves the choice to the PC and `--ten-bit` is off. The headset lobby always asks for one of the two ([lobby.md](lobby.md)). A headset that asks for 10-bit gets it whatever `--ten-bit` says. A headset that replaces the current one gets the codec chosen the same way from its own `Hello`. If its bit depth differs, each eye's encoder thread creates its encoder again in that bit depth before the new session's first frame, and the rest of the session stays. If that fails, the eye keeps its old encoder and sends the new headset nothing. A 10-bit headset that gets no pictures reconnects for 8-bit ([client.md](client.md#10-bit-pictures)). Older headsets and PCs have no 10-bit codec, so they stream 8-bit.
+Before it listens, the session asks `kestrel_encode::Limits::probe` whether the GPU encodes H.265 Main 10 from P010 pictures ([encode.md](encode.md#bit-depth)), and puts H.265 10-bit in its codec set if it does. A headset that decodes and shows 10-bit puts it in its own ([client.md](client.md#10-bit-pictures)), so `Welcome`'s codec set holds it when both sides support it. The stream is then 10-bit unless the headset asks for 8-bit in `Hello` field 12, or leaves the choice to the PC and `--ten-bit` is off. The headset lobby always asks for one of the two ([lobby.md](lobby.md)). A headset that asks for 10-bit gets it whatever `--ten-bit` says. Each headset gets the codec chosen the same way from its own `Hello`. If its bit depth differs from the last headset's, each eye's encoder thread creates its encoder again in that bit depth before the headset's first frame ([Connections](#connections)). If that fails, the eye sends the headset nothing. A 10-bit headset that gets no pictures reconnects for 8-bit ([client.md](client.md#10-bit-pictures)). Older headsets and PCs have no 10-bit codec, so they stream 8-bit.
 
-The session also puts AV1 and AV1 10-bit in its codec set where `Limits::av1` and `Limits::av1_ten_bit` say the GPU encodes them, and enables `VK_KHR_video_encode_av1` on its device for them. It streams AV1 only to a headset that asks for it in `Hello` field 12. A headset that leaves the choice to the PC gets H.265 as above. A headset that takes over in another codec gets new encoders, as for another bit depth.
+The session also puts AV1 and AV1 10-bit in its codec set where `Limits::av1` and `Limits::av1_ten_bit` say the GPU encodes them, and enables `VK_KHR_video_encode_av1` on its device for them. It streams AV1 only to a headset that asks for it in `Hello` field 12. A headset that leaves the choice to the PC gets H.265 as above. A headset in another codec gets new encoders, as for another bit depth.
 
 10-bit is on by default. On the RX 9070 XT it took the same GPU encode time as 8-bit, 0.011 ms more for the conversion, and cut banding in a dark gradient clip from a CAMBI of 6.87 to 0.49 at 60 Mbit/s, while text scored slightly higher VMAF at the same bitrate ([results/ten-bit.md](results/ten-bit.md)).
 
 ## Settings from the headset
 
-The bitrate, bitrate mode, least bitrate, pacing and parity bounds a headset of protocol 1.4 or later asks for apply from the next frame: the encoder takes the new bitrate, the congestion controller keeps the send rate between the new least and most, and each FEC block gets parity within the new bounds. The bitrate a headset asks for is held to at most the bitrate the stream started with, `--bitrate` or its default, because the encoder's H.265 level was chosen for that bitrate. The band and the fixed gaze of a headset of protocol 1.7 apply from the next frame too. The eye size and foveation share stay those the session started with, since Monado's HMD and the encoders keep them. The codec stays until another headset takes over ([Bit depth](#bit-depth)). The refresh rate follows the headset's display. The answer names the values in effect. The event thread logs each request with the settings now in effect, and sends those settings to kestrel-server, which shows them in its `StreamSettings` property ([server.md](server.md#stream-settings)). They also go there when a headset starts streaming.
+The bitrate, bitrate mode, least bitrate, pacing and parity bounds a headset of protocol 1.4 or later asks for apply from the next frame: the encoder takes the new bitrate, the congestion controller keeps the send rate between the new least and most, and each FEC block gets parity within the new bounds. The bitrate a headset asks for is held to at most the bitrate the stream started with, `--bitrate` or its default, because the encoder's H.265 level was chosen for that bitrate. The band and the fixed gaze of a headset of protocol 1.7 apply from the next frame too. The eye size and foveation share stay those the connection started with, since Monado's HMD and the encoders keep them. So does the codec ([Bit depth](#bit-depth)). The refresh rate follows the headset's display. The answer names the values in effect. The event thread logs each request with the settings now in effect, and sends those settings to kestrel-server, which shows them in its `StreamSettings` property ([server.md](server.md#stream-settings)). They also go there when a headset starts streaming.
 
 ## Controllers
 
@@ -157,36 +175,37 @@ With `RUST_LOG=kestrel_session::stream=debug` the session logs each change of a 
 
 ## Passthrough
 
-When the first headset's `Hello` sets the alpha-blend bit of its blend set (protocol 1.8), the HMD's blend modes and the system compositor's are `[OPAQUE, ALPHA_BLEND]`, so apps that take the first mode stay opaque. Without the bit apps get only `OPAQUE`. Each picture then carries an alpha band at half resolution below its colour, and the `Settings` after `SessionAccept` name it in field 14 ([passthrough.md](passthrough.md)). The session logs `apps can show the room; each picture carries its alpha at 1/2 resolution`.
+When the display Monado's system was created for shows the room, because that headset's `Hello` set the alpha-blend bit of its blend set (protocol 1.8), the HMD's blend modes and the system compositor's are `[OPAQUE, ALPHA_BLEND]`, so apps that take the first mode stay opaque. Without the bit apps get only `OPAQUE`. Each picture to a headset with the bit then carries an alpha band at half resolution below its colour, and the `Settings` after `SessionAccept` name it in field 14 ([passthrough.md](passthrough.md)). The session logs `apps can show the room; each picture carries its alpha at 1/2 resolution`.
 
 `comp_multi` passes each frame's blend mode in `xrt_layer_frame_data::env_blend_mode`: the focused session's, or else the first visible one's, so an overlay that streams alone chooses it. A frame whose mode is `ALPHA_BLEND` always goes through the squasher, which writes colour premultiplied by alpha, the alpha of layers with `BLEND_TEXTURE_SOURCE_ALPHA`, 1 for other layers, and 0 where no layer covers a pixel. The encoder writes that alpha into the band, and the frame's metadata gets the alpha-blend flag. Other frames get a band of alpha 1.
 
-A headset that replaces the first without the bit makes each encoder thread create its encoder again without the band, as for a change of bit depth. Apps keep `ALPHA_BLEND` in their list, and that headset shows their frames opaque. A headset with the bit that replaces one without it streams opaque, since apps were offered only `OPAQUE`.
+A headset without the bit gets pictures without the band. Apps keep `ALPHA_BLEND` in their list, and that headset shows their frames opaque. A headset with the bit streams opaque while apps were offered only `OPAQUE`, and the session starts again for it once no app and no headset uses it ([Connections](#connections)).
 
 ## What apps see
 
 | OpenXR query | Value |
 |---|---|
-| `xrGetSystemProperties` `systemName` | The device name from the headset's `Hello`, which an OpenXR client fills with its runtime's system name: `SteamVR/OpenXR : cv` from the Steam Frame. `Monado: KestrelVR HMD` if the headset sent none. |
-| `xrGetSystemProperties` `vendorId` | The vendor id from `Hello`: `0x28de` (Valve) from the Steam Frame. Monado's 42 if the headset sent none. |
+| `xrGetSystemProperties` `systemName` | The device name from the last headset's `Hello`, which an OpenXR client fills with its runtime's system name: `SteamVR/OpenXR : cv` from the Steam Frame. `Monado: KestrelVR HMD` if the headset sent none or no headset's display is saved. |
+| `xrGetSystemProperties` `vendorId` | The vendor id from the last headset's `Hello`: `0x28de` (Valve) from the Steam Frame. Monado's 42 if the headset sent none. |
 | `xrGetInstanceProperties` `runtimeName` | Monado's, which holds the Monado revision in `server/monado/monado-rev`; version 0.1.0, the session's. |
 | `xrGetCurrentInteractionProfile` | `/interaction_profiles/oculus/touch_controller` ([Controllers](#controllers)). |
 | `xrGetDisplayRefreshRateFB`, `XrFrameState` `predictedDisplayPeriod` | The headset's display rate and period ([Display rate](#display-rate)). |
-| `xrEnumerateDisplayRefreshRatesFB` | The display rate the stream started at. |
-| `xrEnumerateEnvironmentBlendModes` | `[OPAQUE, ALPHA_BLEND]` when the first headset shows the room ([Passthrough](#passthrough)), else `[OPAQUE]`. |
+| `xrEnumerateDisplayRefreshRatesFB` | The display rate Monado's system was created with. |
+| `xrEnumerateEnvironmentBlendModes` | `[OPAQUE, ALPHA_BLEND]` when the last headset showed the room ([Passthrough](#passthrough)), else `[OPAQUE]`. |
 | `XrSpaceVelocity` from `xrLocateSpace` | The head and grip velocities the headset reported and the aim's derived from the grip's; not valid where the headset reported none. |
+| Head pose tracking flags | Position and orientation valid and tracked while a headset is reachable. Without one, valid but not tracked, at the last pose. |
 
-When another headset replaces the first, the session keeps the first one's name and vendor id, as it keeps its eye size. `hello_xr` against a session streaming to the Frame logs `System Properties: Name=SteamVR/OpenXR : cv VendorId=10462`.
+Another headset that connects gets the same name, vendor id and eye size until the session starts again ([Connections](#connections)). `hello_xr` against a session streaming to the Frame logs `System Properties: Name=SteamVR/OpenXR : cv VendorId=10462`.
 
 ## Audio
 
-At startup the session creates a PipeWire sink, "KestrelVR headset" (node `kestrelvr.headset`), with `kestrel-audio`'s `VirtualSink` ([audio.md](audio.md)). It stays until the session ends, through lost links and resumes, and PipeWire removes it with the process. If PipeWire is not running, the session logs `audio output is off` and does not offer audio output. The sink does not become the default output; play into it by choosing it in the desktop's sound settings, or with `pw-play --target kestrelvr.headset`.
+At startup the session creates a PipeWire sink, "KestrelVR headset" (node `kestrelvr.headset`), with `kestrel-audio`'s `VirtualSink` ([audio.md](audio.md)). It stays until the session ends, through lost links, resumes and reconnects and while no headset is connected, and PipeWire removes it with the process. If PipeWire is not running, the session logs `audio output is off` and does not offer audio output. The sink does not become the default output; play into it by choosing it in the desktop's sound settings, or with `pw-play --target kestrelvr.headset`.
 
 The `kestrel-audio` thread takes each quantum the sink receives. While the headset's link is up and it agreed to audio output, the thread encodes the quantum into 10 ms Opus packets and sends them with `ServerSession::send_audio`. Otherwise it skips the samples, so the timestamps keep counting time. The sink's callback copies each quantum into one of 64 buffers allocated at start and queues it without allocating or logging; a quantum that finds none free is dropped in the same way, and the thread logs the gap in capture times it leaves. The thread keeps the capture time of the last 500 packets to match the headset's playback reports. The CMake build links libpipewire-0.3, which it finds with pkg-config.
 
 ### Microphone
 
-At startup the session also creates a PipeWire source, "KestrelVR headset microphone" (node `kestrelvr.microphone`), with `VirtualSource`, and offers headsets the microphone in `Welcome`. It plays silence until the headset sends its microphone, and goes away with the session like the sink. If PipeWire is not running, the session logs `the microphone is off` and does not offer it.
+At startup the session also creates a PipeWire source, "KestrelVR headset microphone" (node `kestrelvr.microphone`), with `VirtualSource`, and offers headsets the microphone in `Welcome`. It plays silence until a headset sends its microphone, and stays while headsets come and go, like the sink. If PipeWire is not running, the session logs `the microphone is off` and does not offer it.
 
 The microphone is off unless `--microphone` or `KESTREL_MICROPHONE` (`on`, `off`, `true` or `false`) says otherwise ([audio.md](audio.md#microphone)). The first `Settings` sets the microphone field for a headset that offered the microphone. While a session runs, kestrel-server's `microphone` link message overrides the start value, and the event thread sends the headset a `Settings` with the new value and logs `turned the headset's microphone on` or `off`.
 
@@ -194,11 +213,11 @@ The event thread pushes each microphone packet into a `Playout` with a 30 ms tar
 
 ## Stopping
 
-`main.cpp` blocks SIGTERM and SIGINT in every thread before Monado starts, and its signal thread takes them with `sigwait`, so Monado's own handlers never run. While `start_session` waits for a headset, a signal makes it give up within 0.5 s: Monado logs the failed start and the process exits with status 0. Once Monado's main loop runs, a signal calls `ipc_server_stop`, and Monado asks the apps to exit, destroys the compositor and removes its IPC socket. Further signals while it stops change nothing.
+`main.cpp` blocks SIGTERM and SIGINT in every thread before Monado starts, and its signal thread takes them with `sigwait`, so Monado's own handlers never run. A signal before Monado's main loop runs makes the loop stop as it starts, and the process exits with status 0. Once the main loop runs, a signal calls `ipc_server_stop`, and Monado asks the apps to exit, destroys the compositor and removes its IPC socket. Further signals while it stops change nothing.
 
 ## Running
 
-Build as in [spikes/monado.md](spikes/monado.md). `kestrel-server` starts the session when a headset connects and pairs headsets ([server.md](server.md#running)). The session also runs on its own with a headset that has already paired; start it, a client and an app, in that order:
+Build as in [spikes/monado.md](spikes/monado.md). `kestrel-server` starts the session and pairs headsets ([server.md](server.md#running)). The session also runs on its own with a headset that has already paired. Start it first; the client and the app follow in either order:
 
 ```sh
 nix develop --command build/session/kestrel-session
@@ -206,7 +225,7 @@ nix develop --command cargo run --release -p kestrel-client-linux -- 127.0.0.1:9
 nix develop --command env XR_RUNTIME_JSON=$PWD/build/session/openxr_kestrel-dev.json hello_xr -g Vulkan2 -ff Hmd -vc Stereo
 ```
 
-libpipewire finds the PipeWire socket in `$XDG_RUNTIME_DIR`. A session started with another `XDG_RUNTIME_DIR`, to keep its IPC socket apart, needs `PIPEWIRE_RUNTIME_DIR=/run/user/$UID` for its sink. Monado is built without libbsd, so it writes no pid file. A second session in the same `$XDG_RUNTIME_DIR` fails only once its headset connects, when it cannot bind `monado_comp_ipc` (`Address already in use`). A session killed with SIGKILL leaves that socket behind; delete it before the next start. `--snapshot` saves the last decoded image of each eye as `left.ppm` and `right.ppm`. `hello_xr` quits on any input or EOF on stdin, so a scripted run keeps its stdin open, as in [spikes/monado.md](spikes/monado.md). Without `--frames`, the client streams until it is stopped.
+libpipewire finds the PipeWire socket in `$XDG_RUNTIME_DIR`. A session started with another `XDG_RUNTIME_DIR`, to keep its IPC socket apart, needs `PIPEWIRE_RUNTIME_DIR=/run/user/$UID` for its sink. Monado is built without libbsd, so it writes no pid file. A second session in the same `$XDG_RUNTIME_DIR` fails at start, when it cannot bind `monado_comp_ipc` (`Address already in use`). A session killed with SIGKILL leaves that socket behind; delete it before the next start. `--snapshot` saves the last decoded image of each eye as `left.ppm` and `right.ppm`. `hello_xr` quits on any input or EOF on stdin, so a scripted run keeps its stdin open, as in [spikes/monado.md](spikes/monado.md). Without `--frames`, the client streams until it is stopped.
 
 | Flag | Environment | Effect |
 |---|---|---|
@@ -227,7 +246,7 @@ libpipewire finds the PipeWire socket in `$XDG_RUNTIME_DIR`. A session started w
 | `--rate-buffer FRAMES` | `KESTREL_RATE_BUFFER` | The encoder's rate control buffer in frame intervals (default 2). A larger buffer lets single frames take more than their share of the bitrate, and so more time to send. At 50 Mbit/s and level 1, 2 frames raised the lowest frame's VMAF 4K from 89.5 to 94.1 on text at 120 Hz and added at most 0.11 ms to the p99 send time; 4 frames added little ([results/encoder-quality.md](results/encoder-quality.md)). |
 | `--foveation SHARE` | `KESTREL_FOVEATION` | Encode each eye at this share of its width and height, from 0.5 to 1, through the foveation warp ([Foveation](#foveation)). `light` is 0.8, `medium` 0.75, `strong` 0.7, and `off`, the default, encodes the whole eye. At 60 Mbit/s and 90 Hz, 0.7 raised the VMAF 4K mean of text's central third from 99.26 to 99.88, cut the GPU encode time per eye from 2.39 to 1.29 ms at p50 and lowered the whole frame's VMAF 4K from 99.16 to 76.84 ([results/foveation.md](results/foveation.md)). A headset of protocol 1.6 or later can ask for another share. |
 | `--ten-bit on\|off` | `KESTREL_TEN_BIT` | Stream 10-bit to a headset that leaves the bit depth to the PC, where both sides support it ([Bit depth](#bit-depth)). On by default. |
-| | `KESTREL_CONFIG_DIR` | Key store directory instead of `$XDG_CONFIG_HOME/kestrelvr`. Session and client may share one, since their files differ. |
+| | `KESTREL_CONFIG_DIR` | Key store directory instead of `$XDG_CONFIG_HOME/kestrelvr`, which also holds `display.json`. Session and client may share one, since their files differ. |
 
 `--bitrate`, `--bitrate-mode`, `--min-bitrate`, `--pacing`, `--min-parity` and `--max-parity` set what a stream starts with. A headset can change them during the stream ([Settings from the headset](#settings-from-the-headset)). Pacing and parity are rounded to thousandths, as the protocol carries them.
 
@@ -335,4 +354,7 @@ Both `layers` runs streamed at 90 fps per eye with no missing frames. The eye th
 - The controllers have no `XR_EXT_palm_pose` or grip surface pose.
 - After `Error::Timeout` the encoder's GPU work may still read the image, but `layer_commit` releases it anyway.
 - The sink and the source are not made the defaults while a headset streams ([audio.md](audio.md#pipewire)).
-- A session serves one headset at a time and stops when the headset sends `Close` or the grace period runs out.
+- A session serves one headset at a time.
+- While no headset is connected, apps keep rendering at the last display rate and their frames are dropped. Their sessions stay focused, since Monado's IPC server sets the session states.
+- A headset whose display differs from Monado's streams at Monado's eye size until no app runs and the session starts again. A headset that connects for the first time after an install gets 1832x1920 until then.
+- The eye size from `display.json` is lowered to what the encoder takes at that display's rate. A later headset at a higher rate gets the same size, which the encoder may not take; its eyes then send nothing.

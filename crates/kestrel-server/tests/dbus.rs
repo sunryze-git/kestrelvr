@@ -238,27 +238,51 @@ async fn settings_are_checked_stored_and_reset() {
     server.stop();
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn the_bitrate_and_foveation_settings_reach_the_next_session() {
-    let bus = PrivateBus::start();
-    let dir = tempfile::tempdir().expect("temporary directory");
-    let seen = dir.path().join("bitrate");
-    let script = dir.path().join("session");
+/// A session program that appends its `KESTREL_BITRATE` and
+/// `KESTREL_FOVEATION` to `starts` in `dir` when it starts, reports
+/// `reports`, and appends the daemon's messages to `link` in `dir` until it
+/// is stopped.
+fn recording_session(dir: &Path, reports: &[FromSession]) -> std::path::PathBuf {
+    let reports = String::from_utf8(reports.iter().flat_map(encode).collect()).expect("UTF-8");
+    let script = dir.join("session");
     fs::write(
         &script,
         format!(
             "#!/bin/sh\n\
-             printf '%s %s' \"${{KESTREL_BITRATE-unset}}\" \"$KESTREL_FOVEATION\" > '{seen}.tmp'\n\
-             mv '{seen}.tmp' '{seen}'\n\
-             exec sleep 60\n",
-            seen = seen.display(),
+             printf '%s %s\\n' \"${{KESTREL_BITRATE-unset}}\" \"$KESTREL_FOVEATION\" >> '{starts}'\n\
+             printf '%s' '{reports}' >&4\n\
+             exec cat <&4 >> '{link}'\n",
+            starts = dir.join("starts").display(),
+            link = dir.join("link").display(),
         ),
     )
     .expect("script written");
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("executable");
-    let server = Server::start(&bus, &script);
+    script
+}
+
+fn read(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_default()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stream_settings_reach_the_running_session_and_others_restart_it() {
+    let bus = PrivateBus::start();
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let server = Server::start(
+        &bus,
+        &recording_session(dir.path(), &[FromSession::Waiting]),
+    );
     let connection = bus.connect().await;
     let proxy = proxy(&connection).await;
+    let starts = dir.path().join("starts");
+    let link = dir.path().join("link");
+    // The session starts with the daemon, before any headset connects.
+    wait_until("the session", || async {
+        proxy.state().await.expect("state") == "waiting"
+    })
+    .await;
+    assert_eq!(read(&starts), "unset medium\n");
 
     assert_eq!(proxy.settings().await.expect("settings")["bitrate"], "auto");
     assert_eq!(
@@ -273,10 +297,6 @@ async fn the_bitrate_and_foveation_settings_reach_the_next_session() {
         .expect("setting changes");
     assert_eq!(proxy.settings().await.expect("settings")["bitrate"], "70");
     assert_eq!(
-        proxy.settings().await.expect("settings")["foveation"],
-        "medium"
-    );
-    assert_eq!(
         proxy.set_setting("foveation", "heavy").await.unwrap_err(),
         Error::InvalidSetting("The foveation setting takes off, light, medium or strong.".into())
     );
@@ -287,22 +307,79 @@ async fn the_bitrate_and_foveation_settings_reach_the_next_session() {
     let stored = fs::read_to_string(server.config.path().join("settings.json")).expect("file");
     assert!(stored.contains("\"bitrate\": 70"), "{stored}");
     assert!(stored.contains("\"foveation\": \"strong\""), "{stored}");
+    wait_until("the settings on the link", || async {
+        read(&link).contains(
+            "{\"type\":\"stream\",\"bitrate_mbps\":70,\"foveation\":\"strong\",\"ten_bit\":true}",
+        )
+    })
+    .await;
+    proxy.stop_session().await.expect("headset disconnected");
+    wait_until("the disconnect on the link", || async {
+        read(&link).contains("{\"type\":\"disconnect\"}")
+    })
+    .await;
+    assert_eq!(read(&starts), "unset medium\n");
 
-    let address = proxy.address().await.expect("address");
-    let _headset = TcpStream::connect(&address).expect("the daemon listens");
-    wait_until("the session", || async { seen.exists() }).await;
-    assert_eq!(fs::read_to_string(&seen).expect("file"), "70 strong");
-
-    fs::remove_file(&seen).expect("file removed");
+    // The name is part of the transport server, which the session creates
+    // at start.
     proxy
-        .reset_setting("bitrate")
+        .set_setting("name", "test PC")
         .await
-        .expect("setting resets");
-    assert_eq!(proxy.settings().await.expect("settings")["bitrate"], "auto");
-    proxy.stop_session().await.expect("session stops");
-    let _headset = TcpStream::connect(&address).expect("the daemon listens");
-    wait_until("the next session", || async { seen.exists() }).await;
-    assert_eq!(fs::read_to_string(&seen).expect("file"), "unset strong");
+        .expect("setting changes");
+    wait_until("the next session", || async {
+        read(&starts) == "unset medium\n70 strong\n"
+    })
+    .await;
+    server.stop();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_restart_waits_until_no_app_runs() {
+    let bus = PrivateBus::start();
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let line = |message: &FromSession| String::from_utf8(encode(message)).expect("UTF-8");
+    // An app runs until the file `quit` exists.
+    let script = dir.path().join("session");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             echo start >> '{starts}'\n\
+             printf '%s%s' '{waiting}' '{app}' >&4\n\
+             while [ ! -e '{quit}' ]; do sleep 0.05; done\n\
+             printf '%s' '{no_app}' >&4\n\
+             exec sleep 60\n",
+            starts = dir.path().join("starts").display(),
+            quit = dir.path().join("quit").display(),
+            waiting = line(&FromSession::Waiting),
+            app = line(&FromSession::Apps { count: 1 }),
+            no_app = line(&FromSession::Apps { count: 0 }),
+        ),
+    )
+    .expect("script written");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("executable");
+    let server = Server::start(&bus, &script);
+    let connection = bus.connect().await;
+    let proxy = proxy(&connection).await;
+    wait_until("the app", || async {
+        proxy.apps().await.expect("apps") == 1
+    })
+    .await;
+    proxy
+        .set_setting("udp-port", &free_udp_port().to_string())
+        .await
+        .expect("setting changes");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let starts = dir.path().join("starts");
+    assert_eq!(read(&starts), "start\n");
+    assert_eq!(proxy.state().await.expect("state"), "waiting");
+
+    fs::write(dir.path().join("quit"), "").expect("file written");
+    wait_until("the next session", || async {
+        read(&starts) == "start\nstart\n"
+    })
+    .await;
+    assert_eq!(proxy.last_error().await.expect("error"), "");
     server.stop();
 }
 
@@ -554,7 +631,10 @@ async fn a_session_that_cannot_start_turns_the_headset_away() {
     let connection = bus.connect().await;
     let proxy = proxy(&connection).await;
     assert_eq!(proxy.state().await.expect("state"), "idle");
-    assert_eq!(proxy.last_error().await.expect("error"), "");
+    wait_until("the failed start", || async {
+        !proxy.last_error().await.expect("error").is_empty()
+    })
+    .await;
 
     let address = proxy.address().await.expect("address");
     let mut headset = TcpStream::connect(&address).expect("the daemon listens");
@@ -652,10 +732,6 @@ async fn telemetry_follows_the_streaming_session() {
     let server = Server::start(&bus, &streaming_session(dir.path()));
     let connection = bus.connect().await;
     let proxy = proxy(&connection).await;
-    assert_eq!(proxy.telemetry().await.expect("telemetry"), HashMap::new());
-
-    let _headset =
-        TcpStream::connect(proxy.address().await.expect("address")).expect("the daemon listens");
     wait_until("the statistics", || async {
         !proxy.telemetry().await.expect("telemetry").is_empty()
     })

@@ -97,6 +97,11 @@ impl ServerInterface {
     }
 
     #[zbus(property)]
+    fn apps(&self) -> u32 {
+        self.daemon.apps()
+    }
+
+    #[zbus(property)]
     fn last_error(&self) -> String {
         self.daemon.last_error()
     }
