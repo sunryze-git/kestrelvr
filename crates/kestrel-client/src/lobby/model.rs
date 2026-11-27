@@ -1209,8 +1209,9 @@ impl Lobby {
     }
 
     /// Clears the bitrate choice, so streams start at the PC's bitrate.
-    /// During a stream the PC is asked for the most, which it holds to the
-    /// bitrate its stream started with (protocol.md section 4.9).
+    /// During a stream the PC is asked for more than it allows, which it
+    /// answers with the bitrate its stream started with (protocol.md
+    /// section 4.9).
     pub fn use_pc_bitrate(&mut self) {
         self.choices.bitrate_bps = None;
         self.commands.push(Command::SaveChoices(self.choices));

@@ -7,6 +7,7 @@ User-visible changes to KestrelVR. The format follows [Keep a Changelog](https:/
 ### Changed
 
 - The headset draws each eye at the stream's eye resolution. An eye resolution above 100% was scaled down to the panel's size before the headset's lens correction.
+- With the PC's `bitrate` setting on `auto`, a headset can choose up to 200 Mbit/s per eye. Streams still start at the default for their refresh rate.
 
 ### Fixed
 

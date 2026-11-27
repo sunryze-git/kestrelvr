@@ -329,9 +329,18 @@ pub struct Incoming {
     capabilities: Capabilities,
     peer: SocketAddr,
     client_udp: SocketAddr,
+    max_bitrate_bps: Option<u64>,
 }
 
 impl Incoming {
+    /// Lets the client ask for a bitrate up to `max_bitrate_bps`, where that
+    /// is above the bitrate of the settings the session starts with.
+    #[must_use]
+    pub fn with_max_bitrate(mut self, max_bitrate_bps: u64) -> Self {
+        self.max_bitrate_bps = Some(max_bitrate_bps);
+        self
+    }
+
     /// The headset's `Hello`: its capabilities, name, view size and refresh
     /// rates.
     #[must_use]
@@ -363,7 +372,8 @@ impl Incoming {
     /// only, and should be, when the audio set has [`AudioSet::MICROPHONE`].
     /// The least bitrate, pacing and parity default to the
     /// [`ServerConfig`]'s. The settings' bitrate is the most a client may
-    /// ask for. Returns the session and the channel of its events, which
+    /// ask for, unless [`with_max_bitrate`](Self::with_max_bitrate) raised
+    /// it. Returns the session and the channel of its events, which
     /// disconnects after the session ends.
     ///
     /// # Errors
@@ -396,7 +406,10 @@ impl Incoming {
             (&mut settings.min_bitrate_bps, false),
             (&mut settings.bitrate_bps, false),
         );
-        let max_bitrate_bps = settings.bitrate_bps.unwrap_or(config.min_bitrate_bps);
+        let start_bitrate_bps = settings.bitrate_bps.unwrap_or(config.min_bitrate_bps);
+        let max_bitrate_bps = self
+            .max_bitrate_bps
+            .map_or(start_bitrate_bps, |most| most.max(start_bitrate_bps));
         let mut token = [0; 16];
         getrandom::fill(&mut token).map_err(|error| Error::Io(io::Error::other(error)))?;
         let Some((link, link_events)) = self.link.take() else {
@@ -423,6 +436,7 @@ impl Incoming {
             clock: Mutex::new(MinWindow::new()),
             last_datagram_ns: AtomicU64::new(0),
             settings: Mutex::new(settings),
+            start_bitrate_bps,
             max_bitrate_bps,
             generations: AtomicU64::new(0),
             congestion: Mutex::new(Congestion::new()),
@@ -707,11 +721,11 @@ impl ServerSession {
         let session = &self.core;
         let state = session.state();
         let mut current = lock(&session.settings);
-        let next = apply_request(
-            *current,
-            request.for_minor(session.minor),
-            session.max_bitrate_bps,
-        );
+        let mut request = request.for_minor(session.minor);
+        request.bitrate_bps = request
+            .bitrate_bps
+            .map(|asked| asked_bitrate(asked, session.start_bitrate_bps, session.max_bitrate_bps));
+        let next = apply_request(*current, request, session.max_bitrate_bps);
         match &*state {
             LinkState::Closed => return Err(Error::SessionClosed),
             LinkState::Connected { link, .. } => {
@@ -856,6 +870,8 @@ struct SessionCore {
     last_datagram_ns: AtomicU64,
     /// Every field set: what a resumed client gets.
     settings: Mutex<Settings>,
+    /// The bitrate the session started with.
+    start_bitrate_bps: u64,
     /// The most bitrate a client may ask for.
     max_bitrate_bps: u64,
     /// Numbers control connections, so a late report from a replaced one
@@ -1429,6 +1445,17 @@ fn is_reversed<T: PartialOrd>(least: Option<T>, most: Option<T>) -> bool {
     matches!((least, most), (Some(least), Some(most)) if least > most)
 }
 
+/// The bitrate a client means by asking for `asked`: a bitrate above the
+/// most it may ask for stands for the one the session started with
+/// (protocol.md section 4.9).
+fn asked_bitrate(asked: u64, start_bitrate_bps: u64, max_bitrate_bps: u64) -> u64 {
+    if asked > max_bitrate_bps {
+        start_bitrate_bps
+    } else {
+        asked
+    }
+}
+
 /// The settings after a client's `request` (protocol.md section 4.9), with
 /// bitrates held to at most `max_bitrate_bps`.
 fn apply_request(current: Settings, request: Settings, max_bitrate_bps: u64) -> Settings {
@@ -1688,6 +1715,7 @@ fn start_session(
                 hello,
                 capabilities,
                 client_udp,
+                max_bitrate_bps: None,
             }));
         }
         Claim::Busy => link.close(CloseReason::BUSY, Some("another headset is streaming")),
@@ -1984,6 +2012,23 @@ mod tests {
             max_parity: Some(Thousandths(100)),
             ..Settings::default()
         }
+    }
+
+    #[test]
+    fn a_bitrate_above_the_most_asks_for_the_one_the_session_started_with() {
+        assert_eq!(
+            asked_bitrate(120_000_000, 80_000_000, 200_000_000),
+            120_000_000
+        );
+        assert_eq!(
+            asked_bitrate(200_000_000, 80_000_000, 200_000_000),
+            200_000_000
+        );
+        assert_eq!(asked_bitrate(u64::MAX, 80_000_000, 200_000_000), 80_000_000);
+        assert_eq!(
+            asked_bitrate(90_000_000, 50_000_000, 50_000_000),
+            50_000_000
+        );
     }
 
     #[test]
