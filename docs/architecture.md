@@ -123,7 +123,7 @@ Follow WiVRn's split, because it isolates Monado's process-global state per sess
 
 ### Runtime selection
 
-The user makes KestrelVR the default OpenXR runtime from the dashboard or with `kestrel runtime make-default`, and can return to the runtime it replaced ([server.md](server.md#runtime-switching)). It stays the default between sessions, so an app started before a headset connects still finds KestrelVR. `openvrpaths.vrpath` is not switched yet ([server.md](server.md#not-done)). `kestrel doctor` and a `kestrel steam-launch-options` helper print the required `PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1` and filesystem exposure, since missing variables are a recurring packaging bug (WiVRn #1175).
+The user makes KestrelVR the default OpenXR runtime from the dashboard or with `kestrel runtime make-default`, and can return to the runtime it replaced ([server.md](server.md#runtime-switching)). It stays the default between sessions, so an app started before a headset connects still finds KestrelVR. `openvrpaths.vrpath` is not switched yet ([server.md](server.md#not-done)). `kestrel doctor` and a `kestrel steam-launch-options` helper are to print the required `PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1` and filesystem exposure, since missing variables are a recurring packaging bug (WiVRn #1175). Neither does yet.
 
 ### Rejected alternatives
 
@@ -150,7 +150,7 @@ The user makes KestrelVR the default OpenXR runtime from the dashboard or with `
 ### Encode
 
 - Encoder abstraction with backends ordered by preference:
-  1. Vulkan Video (H.265 default; AV1 and H.264 selectable). Cross-vendor, no ffmpeg or CUDA dependency, same `VkDevice` as the compositor.
+  1. Vulkan Video (H.265 default; AV1 selectable). This is the only backend written, and it does not encode H.264. Cross-vendor, no ffmpeg or CUDA dependency, same `VkDevice` as the compositor.
   2. NVENC through CUDA interop, for NVIDIA drivers where Vulkan Video is broken or slower. Document the P2 power-state workaround.
   3. A software fallback (x264) for development and CI, behind a build feature. x264 is GPL-2.0-or-later and compatible with the project license; it stays off by default because it is too slow for users.
 - VAAPI is deliberately not a target: it is the backend with the most distro-specific breakage in both projects (research.md section 7).
@@ -340,8 +340,9 @@ crates/
   kestrel-transport    sockets, pacing, congestion control, clock sync, crypto, session lifecycle
   kestrel-netsim       dev-only relays that add loss, a rate limit, delay and jitter or cut the link, and the named impairment profiles of the loopback harness
   kestrel-telemetry    per-frame stage timestamps, export and opt-in reports
-  kestrel-encode       Encoder trait; vulkan-video and nvenc backends behind features
-  kestrel-decode       Decoder trait; mediacodec, v4l2 and ffmpeg backends behind features
+  kestrel-encode       Vulkan Video encoder (H.265, AV1) and the RGB to YUV conversion; nvenc backend later
+  kestrel-foveation    the foveation warp between an eye image and its smaller encoded picture
+  kestrel-decode       Decoder trait; v4l2 and ffmpeg backends behind features, mediacodec later
   kestrel-audio        Opus and PipeWire
   kestrel-session      Rust core of the per-connection process; staticlib with the cxx bridge
   kestrel-server       binary: daemon with the D-Bus API
@@ -364,11 +365,11 @@ Rule: only `server/monado/`, `kestrel-session`, `kestrel-dashboard` (GTK 4 and l
 
 ### Standards
 
-- Edition 2024, stable toolchain pinned in `rust-toolchain.toml`, MSRV declared in the workspace.
+- Edition 2024, stable toolchain pinned in `rust-toolchain.toml`. No MSRV is declared.
 - `rustfmt` with default settings, checked in CI.
 - Lints in `[workspace.lints]`: `clippy::pedantic` as warnings with a short list of documented allows, `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks` denied, `clippy::unwrap_used` denied outside tests. CI runs `cargo clippy --all-targets -- -D warnings`.
 - `unsafe` only in FFI and platform backends, each block with a `// SAFETY:` comment.
-- C++: C++20, `clang-format` config in the repo (`clang-tidy` is not set up yet), `-Wall -Wextra -Werror` on every build, and the `monado` CI job runs `clang-format --dry-run --Werror` and the `-Werror` build. No streaming logic in C++ beyond what the Monado layer needs.
+- C++: C++20, `clang-format` config in the repo (`clang-tidy` is not set up yet), `-Wall -Wextra -Werror` on the `kestrel-session` target, and the `monado` CI job runs `clang-format --dry-run --Werror` and the `-Werror` build. No streaming logic in C++ beyond what the Monado layer needs.
 - Errors: `thiserror` in libraries, `anyhow` in binaries. Logging and spans: `tracing`.
 - `cargo-deny` checks licenses (an allow list compatible with the project license), advisories and duplicate dependencies.
 - Tests: unit tests per crate, property tests for `kestrel-proto` and `kestrel-fec` (round trips, any-k-of-n recovery), and the loopback harness for transport.
@@ -470,6 +471,8 @@ The headset microphone streams to a PipeWire source while the PC's `microphone` 
 `kestrel-client --openxr` without a server starts in the headset lobby ([lobby.md](lobby.md)): the PCs found over mDNS with their paired state, pairing with the code in large digits, connecting, the errors for a PC that does not answer or refuses the headset, the settings with an Advanced page, address entry on a number pad, and a menu on the left menu button during a stream. The controller's aim ray is the pointer. The lobby blends with the room through `XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND` where the runtime has it, as SteamVR on the Frame does. On the Frame, with nobody wearing it, a screen took 0.28 to 0.48 ms of CPU and 0.34 to 0.40 ms of GPU time at the median when it drew, and a still screen drew 3 of 300 frames. Read backs of every screen from the Frame show the design's layout, with the differences lobby.md lists. The lobby adds 3.0 MB to the stripped client. On a worn Frame, the wearer connected from it with the controller and changed the fovea and fixed gaze during a stream ([results/frame-worn.md](results/frame-worn.md)).
 
 The session streams every layer apps submit, which overlays such as WayVR need. A frame that is one projection layer filling images of the stream's eye size goes to the encoder in place. Every other frame, including those of an `XR_EXTX_overlay` session without a primary app, is composited with Monado's own compute layer squasher into one image per eye ([session.md](session.md#layers)). With a test app's projection layer and two quads at 2160x2160 per eye, compositing took 0.16 ms of GPU time and 0.05 ms of CPU time per frame on average on an RX 9070 XT, and the quads landed within 1.5 pixels of where the app's views put them, with and without the projection layer. In two loopback runs each, `hello_xr`, which takes the in-place path, took 2.07 to 2.14 ms at p50 to encode the first eye with the compositing code and 2.06 to 2.09 ms without it. WayVR streams alone and over a game. Cylinder and equirect2 layers have not been tested.
+
+Not done: opt-in latency reports, and Flatpak and AUR packages. Nothing has run on Intel Arc.
 
 - `kestrel-dashboard` desktop GUI on the same D-Bus API as the CLI, in GTK 4 with libadwaita.
 - Headset UI: a lobby the client draws as an OpenXR quad layer outside a stream. It lists PCs found over mDNS or entered by address, shows the pairing code, the connection state and why a connection failed, and holds the stream settings ([lobby.md](lobby.md), after the spike in [spikes/headset-lobby.md](spikes/headset-lobby.md)).
