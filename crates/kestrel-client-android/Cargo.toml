@@ -1,6 +1,6 @@
 [package]
 name = "kestrel-client-android"
-version = "0.1.0"
+version.workspace = true
 description = "KestrelVR client for Android headsets such as the Quest 3: a NativeActivity that `cargo xtask android-build` packages into an APK"
 edition.workspace = true
 license.workspace = true

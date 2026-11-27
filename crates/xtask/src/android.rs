@@ -2,7 +2,8 @@
 //!
 //! `cargo-ndk` compiles `kestrel-client-android` for arm64-v8a, and the NDK's `llvm-strip`
 //! removes its debug info. `aapt2` links the checked-in
-//! manifest and the lobby's fonts as assets against platform 34's `android.jar`, `zip` adds the
+//! manifest, with the workspace version, and the lobby's fonts as assets against platform 34's
+//! `android.jar`, `zip` adds the
 //! client library and the Khronos OpenXR loader uncompressed, `zipalign` aligns them to 16 KiB
 //! pages and `apksigner` signs the APK with a debug key.
 
@@ -21,6 +22,8 @@ const ABI: &str = "arm64-v8a";
 const MIN_SDK: &str = "32";
 const TARGET_SDK: &str = "34";
 const BUILD_TOOLS: &str = "35.0.0";
+/// The workspace version, which xtask shares with the client.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEV_SHELL: &str = "nix develop .#android --command cargo xtask android-build";
 /// The OpenXR loader's `libopenxr_loader.so`, which the `android` dev shell sets.
 const LOADER_VAR: &str = "KESTREL_OPENXR_LOADER_ANDROID";
@@ -136,6 +139,9 @@ pub fn build(args: impl Iterator<Item = String>) -> Result<()> {
             "--target-sdk-version",
             TARGET_SDK,
         ])
+        .arg("--version-code")
+        .arg(version_code(VERSION)?.to_string())
+        .args(["--version-name", VERSION])
         .arg("-A")
         .arg(stage.join("assets"));
     if !args.release {
@@ -212,4 +218,52 @@ fn copy(from: &Path, to: &Path) -> Result<()> {
     fs::copy(from, to)
         .with_context(|| format!("cannot copy {} to {}", from.display(), to.display()))?;
     Ok(())
+}
+
+/// The APK's `versionCode` for a workspace version: the year, month and patch as two digits
+/// each, so `26.11.0` becomes 261100 and `26.11.1` becomes 261101. Android takes an update
+/// only with a higher code.
+fn version_code(version: &str) -> Result<u32> {
+    let parts: Vec<u32> = version
+        .split('.')
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .with_context(|| format!("the workspace version {version} is not three numbers"))?;
+    let [year, month, patch] = parts[..] else {
+        bail!("the workspace version {version} is not three numbers");
+    };
+    if year > 99 || !(1..=12).contains(&month) || patch > 99 {
+        bail!(
+            "the workspace version {version} is not a release version such as 26.11.0 \
+             (CONTRIBUTING.md, \"Releases\")"
+        );
+    }
+    Ok(year * 10_000 + month * 100 + patch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_codes_rise_with_each_release() {
+        assert_eq!(version_code("26.11.0").unwrap(), 261_100);
+        assert_eq!(version_code("26.11.1").unwrap(), 261_101);
+        assert!(version_code("26.12.0").unwrap() > version_code("26.11.99").unwrap());
+        assert!(version_code("27.1.0").unwrap() > version_code("26.12.0").unwrap());
+    }
+
+    #[test]
+    fn other_versions_have_no_code() {
+        for version in [
+            "0.0.0",
+            "26.13.0",
+            "26.11",
+            "26.11.0-rc1",
+            "100.1.0",
+            "26.11.100",
+        ] {
+            assert!(version_code(version).is_err(), "{version}");
+        }
+    }
 }

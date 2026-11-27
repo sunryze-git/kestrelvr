@@ -2,8 +2,6 @@
 <!-- What each entry is for: docs/quest.md, "Manifest". -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="io.github.sunryze_git.KestrelVR.Client"
-    android:versionCode="1"
-    android:versionName="0.1.0"
     android:installLocation="auto">
 
     <uses-feature android:name="android.hardware.vr.headtracking" android:required="true" android:version="1" />
