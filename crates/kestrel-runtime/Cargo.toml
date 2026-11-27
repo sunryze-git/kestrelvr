@@ -1,6 +1,6 @@
 [package]
 name = "kestrel-runtime"
-version = "0.1.0"
+version.workspace = true
 description = "Finds the active OpenXR runtime as the loader does, and makes KestrelVR's the user's default"
 edition.workspace = true
 license.workspace = true

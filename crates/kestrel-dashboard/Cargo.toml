@@ -1,6 +1,6 @@
 [package]
 name = "kestrel-dashboard"
-version = "0.1.0"
+version.workspace = true
 description = "The KestrelVR desktop dashboard, a GTK client of kestrel-server"
 edition.workspace = true
 license.workspace = true

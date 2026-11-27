@@ -1,6 +1,6 @@
 [package]
 name = "kestrel-server"
-version = "0.1.0"
+version.workspace = true
 description = "KestrelVR daemon: listens for headsets, starts kestrel-session for them, and serves pairing, settings and status on D-Bus"
 edition.workspace = true
 license.workspace = true

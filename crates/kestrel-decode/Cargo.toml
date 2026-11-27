@@ -1,6 +1,6 @@
 [package]
 name = "kestrel-decode"
-version = "0.0.0"
+version.workspace = true
 description = "Client video decoder abstraction with FFmpeg and V4L2 backends"
 edition.workspace = true
 license.workspace = true

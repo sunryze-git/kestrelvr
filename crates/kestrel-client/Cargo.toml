@@ -1,6 +1,6 @@
 [package]
 name = "kestrel-client"
-version = "0.1.0"
+version.workspace = true
 description = "Platform-independent headset client: transport, decoding, presentation and pose upload"
 edition.workspace = true
 license.workspace = true

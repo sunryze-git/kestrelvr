@@ -1,6 +1,6 @@
 [package]
 name = "kestrel-encode"
-version = "0.0.0"
+version.workspace = true
 description = "H.265 Vulkan Video encoder for compositor eye images"
 edition.workspace = true
 license.workspace = true

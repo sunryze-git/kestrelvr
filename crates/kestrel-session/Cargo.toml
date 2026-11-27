@@ -1,6 +1,6 @@
 [package]
 name = "kestrel-session"
-version = "0.1.0"
+version.workspace = true
 description = "Rust core of the per-connection kestrel-session process"
 edition.workspace = true
 license.workspace = true

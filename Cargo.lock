@@ -1931,7 +1931,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-audio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "kestrel-netsim",
@@ -2033,7 +2033,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-decode"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "ffmpeg-next",
  "nix 0.32.0",
@@ -2057,7 +2057,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-encode"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "ash",
@@ -2071,7 +2071,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-fec"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "criterion",
  "proptest",
@@ -2081,14 +2081,14 @@ dependencies = [
 
 [[package]]
 name = "kestrel-foveation"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "kestrel-netsim"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2197,7 +2197,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-test-server"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "ash",

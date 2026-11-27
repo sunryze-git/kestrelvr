@@ -1,6 +1,6 @@
 [package]
 name = "kestrel-probe"
-version = "0.1.0"
+version.workspace = true
 description = "Reports the OpenXR, Vulkan and V4L2 decoder capabilities of a headset or desktop"
 edition.workspace = true
 license.workspace = true
