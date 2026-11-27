@@ -1931,7 +1931,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-audio"
-version = "0.1.0"
+version = "26.11.0"
 dependencies = [
  "anyhow",
  "kestrel-netsim",
@@ -1946,7 +1946,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-cli"
-version = "0.1.0"
+version = "26.11.0"
 dependencies = [
  "clap",
  "futures-util",
@@ -1965,7 +1965,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-client"
-version = "0.1.0"
+version = "26.11.0"
 dependencies = [
  "ash",
  "egui",
@@ -1987,7 +1987,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-client-linux"
-version = "0.1.0"
+version = "26.11.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2012,7 +2012,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-dashboard"
-version = "0.1.0"
+version = "26.11.0"
 dependencies = [
  "async-channel",
  "futures-util",
@@ -2025,7 +2025,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-dbus"
-version = "0.1.0"
+version = "26.11.0"
 dependencies = [
  "serde",
  "zbus",
@@ -2033,7 +2033,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-decode"
-version = "0.1.0"
+version = "26.11.0"
 dependencies = [
  "ffmpeg-next",
  "nix 0.32.0",
@@ -2043,7 +2043,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-doctor"
-version = "0.1.0"
+version = "26.11.0"
 dependencies = [
  "ash",
  "kestrel-encode",
@@ -2057,7 +2057,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-encode"
-version = "0.1.0"
+version = "26.11.0"
 dependencies = [
  "anyhow",
  "ash",
@@ -2071,7 +2071,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-fec"
-version = "0.1.0"
+version = "26.11.0"
 dependencies = [
  "criterion",
  "proptest",
@@ -2081,14 +2081,14 @@ dependencies = [
 
 [[package]]
 name = "kestrel-foveation"
-version = "0.1.0"
+version = "26.11.0"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "kestrel-netsim"
-version = "0.1.0"
+version = "26.11.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2099,7 +2099,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-probe"
-version = "0.1.0"
+version = "26.11.0"
 dependencies = [
  "anyhow",
  "ash",
@@ -2113,7 +2113,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-proto"
-version = "0.1.0"
+version = "26.11.0"
 dependencies = [
  "bitflags 2.13.2",
  "kestrel-foveation",
@@ -2123,7 +2123,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-runtime"
-version = "0.1.0"
+version = "26.11.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2133,7 +2133,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-server"
-version = "0.1.0"
+version = "26.11.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2158,7 +2158,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-session"
-version = "0.1.0"
+version = "26.11.0"
 dependencies = [
  "anyhow",
  "ash",
@@ -2184,7 +2184,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-session-link"
-version = "0.1.0"
+version = "26.11.0"
 dependencies = [
  "kestrel-proto",
  "kestrel-transport",
@@ -2199,7 +2199,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-test-server"
-version = "0.1.0"
+version = "26.11.0"
 dependencies = [
  "anyhow",
  "ash",
@@ -2214,7 +2214,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-transport"
-version = "0.1.0"
+version = "26.11.0"
 dependencies = [
  "chacha20poly1305 0.11.0",
  "curve25519-dalek 5.0.0",
@@ -4653,7 +4653,7 @@ checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "26.11.0"
 dependencies = [
  "anyhow",
  "clap",
