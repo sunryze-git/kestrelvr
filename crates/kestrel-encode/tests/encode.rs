@@ -22,7 +22,7 @@ mod support;
 use ash::vk;
 use kestrel_encode::{
     AlphaBand, BitDepth, Codec, Config, Device, EncodedFrame, Encoder, Error, FrameType,
-    InputImage, Limits, Queue, QueueLock, RateControl, RateControlMode, RawDevice,
+    InputImage, Limits, QpRamp, Queue, QueueLock, RateControl, RateControlMode, RawDevice,
 };
 use kestrel_foveation::{Axis, Foveation};
 use support::{Upload, raw_pix_fmt, to_bytes, yuv420_codes};
@@ -157,6 +157,7 @@ fn av1_takes_only_aligned_pictures() {
         codec: Codec::Av1,
         bit_depth: BitDepth::Eight,
         alpha_band: None,
+        qp_ramp: false,
     };
     assert!(Encoder::new(Arc::clone(&device), 0, config(2160)).is_ok());
     // 2164 pixels would be coded as 2168, which AV1 cannot crop.
@@ -213,6 +214,7 @@ fn foveated_band(bit_depth: BitDepth) {
             codec: case.codec,
             bit_depth: case.bit_depth,
             alpha_band: None,
+            qp_ramp: false,
         },
     )
     .expect("the encoder supports this configuration");
@@ -314,6 +316,7 @@ fn alpha_band(scale: u32, from_source: bool) {
             codec: Codec::H265,
             bit_depth: BitDepth::Eight,
             alpha_band: Some(band),
+            qp_ramp: false,
         },
     )
     .expect("the encoder supports this configuration");
@@ -334,6 +337,7 @@ fn alpha_band(scale: u32, from_source: bool) {
     for _ in 0..FRAMES {
         let input = InputImage {
             alpha: from_source,
+            qp_ramp: None,
             ..upload.input()
         };
         // SAFETY: the upload image is live, in SHADER_READ_ONLY_OPTIMAL with its format and
@@ -428,6 +432,7 @@ fn foveated_alpha_band(codec: Codec) {
             codec,
             bit_depth: BitDepth::Eight,
             alpha_band: Some(band),
+            qp_ramp: false,
         },
     )
     .expect("the encoder supports this configuration");
@@ -449,6 +454,7 @@ fn foveated_alpha_band(codec: Codec) {
         let input = InputImage {
             foveation: Some(foveation),
             alpha: true,
+            qp_ramp: None,
             ..upload.input()
         };
         // SAFETY: the upload image is live, in SHADER_READ_ONLY_OPTIMAL with its format and
@@ -515,6 +521,7 @@ fn encodes_an_av1_picture_larger_than_one_tile() {
                 codec: Codec::Av1,
                 bit_depth,
                 alpha_band: Some(band),
+                qp_ramp: false,
             },
         )
         .expect("the encoder supports this configuration");
@@ -535,6 +542,7 @@ fn encodes_an_av1_picture_larger_than_one_tile() {
         for _ in 0..FRAMES {
             let input = InputImage {
                 alpha: true,
+                qp_ramp: None,
                 ..upload.input()
             };
             // SAFETY: the upload image is live, in SHADER_READ_ONLY_OPTIMAL with its format
@@ -551,6 +559,100 @@ fn encodes_an_av1_picture_larger_than_one_tile() {
         last_luma(&path, Codec::Av1, SIZE as usize, height, FRAMES);
         std::fs::remove_file(&path).expect("the temporary stream can be removed");
     }
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video H.265 encode and ffmpeg; run with --run-ignored only"]
+fn a_qp_ramp_moves_bits_to_its_region() {
+    // A bitrate the content fills, so that the region gains only what rate control moves
+    // to it.
+    let case = Case {
+        width: 1832,
+        height: 1920,
+        format: vk::Format::R8G8B8A8_UNORM,
+        frames: FRAME_RATE as usize,
+        bitrate: 2_000_000,
+        ..Case::STREAMING
+    };
+    let ramp = QpRamp {
+        center: [0.5, 0.5],
+        reach: [0.15, 0.15],
+        length: 0.25,
+        most: 10,
+    };
+    let device = Device::new().expect("a Vulkan device with H.265 encode");
+    assert!(
+        device.quantization_map(),
+        "the GPU takes no quantization maps"
+    );
+    let canvas = Canvas::new(case);
+    // The region's middle, and the top left corner, which has no offset.
+    let crops = [",crop=512:512:660:704", ",crop=256:256:0:0"];
+    let [plain, ramped] = [None, Some(ramp)].map(|qp_ramp| {
+        let mut encoder = Encoder::new(
+            Arc::clone(&device),
+            0,
+            Config {
+                width: case.width,
+                height: case.height,
+                frame_rate: FRAME_RATE,
+                max_frame_rate: FRAME_RATE,
+                bitrate: case.bitrate.into(),
+                rate_control: case.rate_control,
+                quality_level: case.quality_level,
+                codec: case.codec,
+                bit_depth: case.bit_depth,
+                alpha_band: None,
+                qp_ramp: true,
+            },
+        )
+        .expect("the encoder takes QP offsets");
+        let mut upload = Upload::new(&device, case.width, case.height, case.format);
+        let mut stream = Vec::new();
+        for index in 0..case.frames {
+            canvas.upload(&mut upload, index);
+            let input = InputImage {
+                qp_ramp,
+                ..upload.input()
+            };
+            // SAFETY: the upload image is live, in SHADER_READ_ONLY_OPTIMAL with the case's
+            // format and size, owned by the compute family, and written by a copy that has
+            // completed.
+            let frame = unsafe { encoder.encode(&input) }.expect("encoding a frame succeeds");
+            stream.extend_from_slice(&frame.data);
+        }
+        let path = std::env::temp_dir().join(format!(
+            "kestrel-encode-qp-ramp-{}-{}.h265",
+            std::process::id(),
+            qp_ramp.is_some()
+        ));
+        std::fs::write(&path, &stream).expect("the stream can be written to a temporary file");
+        check_decode(&path, case, case.frames);
+        let scores =
+            crops.map(|crop| psnr(&path, &canvas, case, 0..case.frames, [crop, crop]).mean);
+        std::fs::remove_file(&path).expect("the temporary stream can be removed");
+        (scores, stream.len())
+    });
+    println!(
+        "without a ramp: region and corner {:?} dB, {} bytes",
+        plain.0, plain.1
+    );
+    println!(
+        "with a ramp: region and corner {:?} dB, {} bytes",
+        ramped.0, ramped.1
+    );
+    assert!(
+        ramped.0[0] >= plain.0[0] + 1.0,
+        "the region's PSNR rose from {:.2} to only {:.2} dB",
+        plain.0[0],
+        ramped.0[0]
+    );
+    assert!(
+        ramped.1 * 20 <= plain.1 * 21,
+        "the stream grew from {} to {} bytes",
+        plain.1,
+        ramped.1
+    );
 }
 
 /// The mean and largest difference between the alpha band in `luma` and `expected` alpha
@@ -664,6 +766,7 @@ fn recovers_from_an_older_frame_in(codec: Codec) {
             codec: case.codec,
             bit_depth: case.bit_depth,
             alpha_band: None,
+            qp_ramp: false,
         },
     )
     .expect("the encoder supports this configuration");
@@ -765,6 +868,7 @@ fn follows_a_bitrate_change_without_a_keyframe() {
             rate_control: RateControl::default(),
             quality_level: 0,
             alpha_band: None,
+            qp_ramp: false,
         },
     )
     .expect("the encoder supports this configuration");
@@ -864,6 +968,7 @@ fn keeps_the_quality_level_and_vbr_through_a_bitrate_change() {
                 rate_control,
                 quality_level,
                 alpha_band: None,
+                qp_ramp: false,
             },
             |index| {
                 if index == lower_at {
@@ -969,6 +1074,7 @@ fn follows_a_frame_rate_change_without_a_keyframe() {
             rate_control: RateControl::default(),
             quality_level: 0,
             alpha_band: None,
+            qp_ramp: false,
         },
     )
     .expect("the encoder supports this configuration");
@@ -1089,6 +1195,7 @@ fn rejects_what_the_device_cannot_use() {
         rate_control: RateControl::default(),
         quality_level: 0,
         alpha_band: None,
+        qp_ramp: false,
     };
     assert!(matches!(
         Encoder::new(Arc::clone(&owner), 0, config),
@@ -1141,6 +1248,7 @@ fn the_limits_say_which_sizes_an_encoder_takes() {
                 rate_control: RateControl::default(),
                 quality_level: 0,
                 alpha_band: None,
+                qp_ramp: false,
             },
         )
     };
@@ -1176,6 +1284,7 @@ fn the_limits_say_which_sizes_an_encoder_takes() {
                 codec: Codec::H265,
                 bit_depth: BitDepth::Eight,
                 alpha_band: None,
+                qp_ramp: false,
             },
         )
         .expect("the session's defaults encode");
@@ -1224,6 +1333,7 @@ fn wrap_in_raw_device_with(
         compute_queue: with_lock(owner.compute_queue()),
         encode_queues: owner.encode_queues().iter().map(with_lock).collect(),
         av1: owner.av1(),
+        quantization_map: owner.quantization_map(),
     };
     // SAFETY: the handles belong to `owner`, which outlives the returned device in the tests,
     // and every submission to them goes through `lock`.
@@ -1326,6 +1436,7 @@ fn encode_stream(
             codec: case.codec,
             bit_depth: case.bit_depth,
             alpha_band: None,
+            qp_ramp: false,
         },
     )
     .expect("the encoder supports this configuration");

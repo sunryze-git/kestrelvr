@@ -14,7 +14,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::builder::BoolishValueParser;
 use clap::{ArgAction, Parser, ValueEnum};
-use kestrel_encode::{BitDepth, Limits, RateControl, RateControlMode};
+use kestrel_encode::{BitDepth, Limits, QpRamp, RateControl, RateControlMode};
 use kestrel_foveation::Level;
 use kestrel_proto::control::{
     AlphaFormat, AudioSet, BitrateMode, BlendSet, Capabilities, Codec, CodecSet, FecSet,
@@ -74,6 +74,13 @@ const LEVEL_1_ENCODE_PS_PER_PIXEL: u64 = 490;
 /// none. On text at 120 Hz two frames raised the lowest frame's VMAF 4K
 /// from 89.5 to 94.1 without a longer send time (results/encoder-quality.md).
 const RATE_BUFFER_FRAMES: u32 = 2;
+
+/// `--qp-ramp` unless set (results/qp-ramp.md).
+const QP_RAMP: u8 = 8;
+
+/// The distance past the band, as a share of the picture, over which the QP
+/// returns to rate control's.
+const QP_RAMP_LENGTH: f32 = 0.25;
 
 /// The share of each eye's width and height encoded when neither the
 /// command line nor the headset names one.
@@ -182,6 +189,11 @@ struct Args {
         value_parser = BoolishValueParser::new()
     )]
     ten_bit: bool,
+    /// How far a foveated H.265 frame's QP drops inside its full-resolution
+    /// band, from 0 to 20, so that more of the bitrate goes to where the eye
+    /// looks. 0 leaves every block to rate control.
+    #[arg(long, env = "KESTREL_QP_RAMP", default_value_t = QP_RAMP, value_parser = clap::value_parser!(u8).range(..=20))]
+    qp_ramp: u8,
 }
 
 /// `--rate-control`.
@@ -271,6 +283,8 @@ pub struct StreamOptions {
     pub foveation: Thousandths,
     /// See `--ten-bit`.
     pub ten_bit: bool,
+    /// See `--qp-ramp`.
+    pub qp_ramp: u8,
 }
 
 impl StreamOptions {
@@ -346,6 +360,7 @@ impl Default for StreamOptions {
             encoder_limits: None,
             foveation: FOVEATION,
             ten_bit: true,
+            qp_ramp: QP_RAMP,
         }
     }
 }
@@ -389,6 +404,7 @@ pub fn bind(audio: AudioSet, encoder_limits: Limits) -> Result<(Listening, Strea
             encoder_limits: Some(encoder_limits),
             foveation: args.foveation.unwrap_or(FOVEATION),
             ten_bit: args.ten_bit,
+            qp_ramp: args.qp_ramp,
         },
     ))
 }
@@ -835,7 +851,33 @@ impl Connection {
                     rows: band.rows,
                 }
             }),
+            qp_ramp: self.ramps_qp(),
         }
+    }
+
+    /// Whether frames carry a QP ramp around their band: in a foveated H.265
+    /// stream on a GPU that takes one, unless `--qp-ramp` is 0.
+    fn ramps_qp(&self) -> bool {
+        let foveated = self.picture != (self.config.eye_width, self.config.eye_height);
+        let h265 = matches!(
+            self.session.settings().codec,
+            Some(Codec::H265 | Codec::H265TenBit)
+        );
+        let takes_ramps = self
+            .options
+            .encoder_limits
+            .is_some_and(|limits| limits.qp_ramp());
+        foveated && h265 && takes_ramps && self.options.qp_ramp > 0
+    }
+
+    /// The QP ramp of a frame encoded through `warp`.
+    pub fn qp_ramp(&self, warp: Option<&Foveation>) -> Option<QpRamp> {
+        let warp = warp.filter(|_| self.ramps_qp())?;
+        Some(QpRamp::around_band(
+            warp,
+            QP_RAMP_LENGTH,
+            self.options.qp_ramp,
+        ))
     }
 
     /// The warp of `eye`'s frame with `fov`, displayed at server time

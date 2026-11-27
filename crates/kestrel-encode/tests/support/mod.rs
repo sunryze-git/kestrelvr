@@ -286,6 +286,7 @@ impl Upload {
             wait: None,
             foveation: None,
             alpha: false,
+            qp_ramp: None,
         }
     }
 }

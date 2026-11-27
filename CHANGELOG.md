@@ -4,6 +4,10 @@ User-visible changes to KestrelVR. The format follows [Keep a Changelog](https:/
 
 ## [Unreleased]
 
+### Added
+
+- Foveated H.265 streams spend more of their bitrate where the eye looks, on GPUs with `VK_KHR_video_encode_quantization_map`. `kestrel-session --qp-ramp` sets how much, and 0 turns it off.
+
 ### Changed
 
 - The headset draws each eye at the stream's eye resolution. An eye resolution above 100% was scaled down to the panel's size before the headset's lens correction.

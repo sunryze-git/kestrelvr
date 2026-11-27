@@ -164,6 +164,7 @@ fn input_image(eye: &ffi::EyeImage) -> InputImage {
         wait: None,
         foveation: None,
         alpha: false,
+        qp_ramp: None,
     }
 }
 
@@ -246,6 +247,7 @@ impl Worker {
             let input = InputImage {
                 foveation: warp,
                 alpha: alpha_blend,
+                qp_ramp: connection.qp_ramp(warp.as_ref()),
                 ..job.input
             };
             let encode_start_ns = monotonic_ns();

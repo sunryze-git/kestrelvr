@@ -48,7 +48,8 @@ use anyhow::{Context, Result, bail, ensure};
 use ash::vk;
 use clap::{Parser, ValueEnum};
 use kestrel_encode::{
-    BitDepth, Codec, Config, Device, Encoder, FrameType, InputImage, RateControl, RateControlMode,
+    BitDepth, Codec, Config, Device, Encoder, FrameType, InputImage, QpRamp, RateControl,
+    RateControlMode,
 };
 use kestrel_foveation::{Axis, Foveation, encoded_len};
 use serde_json::json;
@@ -103,6 +104,13 @@ struct Args {
     /// Score an 8-bit stream against a 10-bit reference, as a 10-bit stream is.
     #[arg(long)]
     ten_bit_reference: bool,
+    /// Raise the QP of blocks by up to this much with their distance from the frame's center:
+    /// from the band's edge with --foveation, else from --fovea of the frame to each side.
+    #[arg(long)]
+    qp_ramp: Option<u8>,
+    /// The distance, as a share of the picture, over which --qp-ramp reaches its most.
+    #[arg(long, default_value_t = 0.25)]
+    qp_ramp_length: f32,
 }
 
 impl Args {
@@ -121,6 +129,20 @@ impl Args {
         } else {
             BitDepth::Eight
         }
+    }
+
+    /// The QP ramp for frames encoded through `foveation`.
+    fn qp_ramp(&self, foveation: Option<&Foveation>) -> Option<QpRamp> {
+        let most = self.qp_ramp?;
+        Some(foveation.map_or(
+            QpRamp {
+                center: [0.5; 2],
+                reach: [self.fovea; 2],
+                length: self.qp_ramp_length,
+                most,
+            },
+            |foveation| QpRamp::around_band(foveation, self.qp_ramp_length, most),
+        ))
     }
 
     /// The warp and the encoded picture size for a frame of `width` by `height`.
@@ -270,8 +292,10 @@ fn encode(args: &Args, width: u32, height: u32) -> Result<Vec<FrameRecord>> {
             codec: Codec::H265,
             bit_depth: args.bit_depth(),
             alpha_band: None,
+            qp_ramp: args.qp_ramp.is_some(),
         },
     )?;
+    let qp_ramp = args.qp_ramp(foveation.as_ref().map(|(foveation, _, _)| foveation));
     let mut upload = Upload::new(&device, width, height, vk::Format::R8G8B8A8_UNORM);
     let (mut decoder, mut source) = decode_source(args)?;
     let mut stream = BufWriter::new(File::create(args.out.join("stream.h265"))?);
@@ -286,6 +310,7 @@ fn encode(args: &Args, width: u32, height: u32) -> Result<Vec<FrameRecord>> {
         let frame = unsafe {
             encoder.encode(&InputImage {
                 foveation: foveation.map(|(foveation, _, _)| foveation),
+                qp_ramp,
                 ..upload.input()
             })
         }?;

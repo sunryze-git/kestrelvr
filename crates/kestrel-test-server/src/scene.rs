@@ -166,6 +166,7 @@ impl EyeScene {
             wait: None,
             foveation: None,
             alpha: false,
+            qp_ramp: None,
         })
     }
 

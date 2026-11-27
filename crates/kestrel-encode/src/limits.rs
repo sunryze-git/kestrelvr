@@ -11,8 +11,13 @@ use crate::h265;
 
 /// What the device's H.265 encoder takes: the coded sizes, the alignment a picture is rounded up
 /// to, the highest level, the most bitrate, the number of quality levels and whether it encodes
-/// Main 10. Also whether the device encodes AV1 at 8 and 10 bits.
+/// Main 10. Also whether the device encodes AV1 at 8 and 10 bits, and whether its H.265 encoder
+/// takes a [`QpRamp`](crate::QpRamp).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is a separate capability of the device"
+)]
 pub struct Limits {
     pub(crate) min_coded: vk::Extent2D,
     pub(crate) max_coded: vk::Extent2D,
@@ -25,6 +30,7 @@ pub struct Limits {
     pub(crate) av1_ten_bit: bool,
     /// The multiple of the AV1 encoder's picture sides, which AV1 cannot crop.
     pub(crate) av1_alignment: vk::Extent2D,
+    pub(crate) qp_ramp: bool,
 }
 
 impl Limits {
@@ -47,27 +53,45 @@ impl Limits {
         physical_device: vk::PhysicalDevice,
     ) -> Result<Self, Error> {
         let video_queue = khr::video_queue::Instance::load(entry, instance);
+        // SAFETY: the caller guarantees the handles belong together.
+        let maps = unsafe { device::takes_quantization_maps(instance, physical_device) };
         let h265_limits = |depth| {
             let profile = Profile::new(Codec::H265, depth);
-            match caps::video_capabilities(&video_queue, physical_device, &profile)? {
-                (video, encode, CodecCapabilities::H265(h265)) => {
-                    Ok((Self::from_capabilities(&video, &encode, &h265), profile))
+            match caps::video_capabilities(&video_queue, physical_device, &profile, maps)? {
+                (video, encode, CodecCapabilities::H265(h265), max_qp_drop) => {
+                    let map = caps::quantization_map(
+                        &video_queue,
+                        physical_device,
+                        &profile,
+                        &encode,
+                        max_qp_drop,
+                    )?;
+                    let limits = Self {
+                        qp_ramp: map.is_some(),
+                        ..Self::from_capabilities(&video, &encode, &h265)
+                    };
+                    Ok((limits, profile))
                 }
                 _ => unreachable!("an H.265 profile has H.265 capabilities"),
             }
         };
         let (limits, _) = h265_limits(BitDepth::Eight)?;
-        let ten_bit = h265_limits(BitDepth::Ten)
+        let ten_bit_qp_ramp = h265_limits(BitDepth::Ten)
             .and_then(|(ten_bit_limits, profile)| {
-                if ten_bit_limits != limits {
+                let sizes = Self {
+                    qp_ramp: limits.qp_ramp,
+                    ..ten_bit_limits
+                };
+                if sizes != limits {
                     return Err(Error::Unsupported(
                         "Main 10 has other limits than Main".into(),
                     ));
                 }
-                caps::check_input(&video_queue, instance, physical_device, &profile)
+                caps::check_input(&video_queue, instance, physical_device, &profile)?;
+                Ok(ten_bit_limits.qp_ramp)
             })
             .inspect_err(|error| tracing::debug!("no 10-bit encoding: {error}"))
-            .is_ok();
+            .ok();
         // SAFETY: the caller guarantees the handles belong together.
         let av1_device = unsafe { device::encodes_av1(instance, physical_device) };
         let av1 = |depth| {
@@ -75,9 +99,10 @@ impl Limits {
                 return None;
             }
             let profile = Profile::new(Codec::Av1, depth);
-            let alignment = match caps::video_capabilities(&video_queue, physical_device, &profile)
-            {
-                Ok((video, encode, CodecCapabilities::Av1(av1))) => {
+            let capabilities =
+                caps::video_capabilities(&video_queue, physical_device, &profile, false);
+            let alignment = match capabilities {
+                Ok((video, encode, CodecCapabilities::Av1(av1), _)) => {
                     av1_alignment(&video, &encode, &av1)
                 }
                 Ok(_) => unreachable!("an AV1 profile has AV1 capabilities"),
@@ -94,7 +119,8 @@ impl Limits {
         let (eight, ten) = (av1(BitDepth::Eight), av1(BitDepth::Ten));
         let av1_alignment = [eight, ten].into_iter().flatten().fold(EVEN, max_extent);
         Ok(Self {
-            ten_bit,
+            ten_bit: ten_bit_qp_ramp.is_some(),
+            qp_ramp: limits.qp_ramp && ten_bit_qp_ramp.unwrap_or(true),
             av1: eight.is_some(),
             av1_ten_bit: ten.is_some(),
             av1_alignment,
@@ -127,7 +153,16 @@ impl Limits {
             av1: false,
             av1_ten_bit: false,
             av1_alignment: EVEN,
+            qp_ramp: false,
         }
+    }
+
+    /// Whether an H.265 encoder takes [`Config::qp_ramp`](crate::Config::qp_ramp), at every
+    /// bit depth it encodes, on a device created with
+    /// [`QUANTIZATION_MAP_DEVICE_EXTENSION`](crate::QUANTIZATION_MAP_DEVICE_EXTENSION).
+    #[must_use]
+    pub fn qp_ramp(&self) -> bool {
+        self.qp_ramp
     }
 
     /// Whether the encoder takes [`BitDepth::Ten`] for H.265.
@@ -296,6 +331,7 @@ mod tests {
             width: 8,
             height: 2,
         },
+        qp_ramp: true,
     };
 
     const BITRATE: u64 = 50_000_000;

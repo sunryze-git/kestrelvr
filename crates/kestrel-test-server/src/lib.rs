@@ -153,6 +153,7 @@ fn encoder_config(config: &Config, codec: Codec) -> kestrel_encode::Config {
             BitDepth::Eight
         },
         alpha_band: None,
+        qp_ramp: false,
     }
 }
 

@@ -17,12 +17,13 @@ mod encoder;
 mod error;
 mod h265;
 mod limits;
+mod qp_ramp;
 mod zeroed;
 
 pub use caps::{BitDepth, Codec};
 pub use device::{
-    AV1_DEVICE_EXTENSION, Device, Queue, QueueLock, REQUIRED_DEVICE_EXTENSIONS, RawDevice,
-    encodes_av1,
+    AV1_DEVICE_EXTENSION, Device, QUANTIZATION_MAP_DEVICE_EXTENSION, Queue, QueueLock,
+    REQUIRED_DEVICE_EXTENSIONS, RawDevice, encodes_av1, takes_quantization_maps,
 };
 pub use encoder::{
     AlphaBand, Config, EncodedFrame, Encoder, FrameType, InputImage, RateControl, RateControlMode,
@@ -30,3 +31,4 @@ pub use encoder::{
 };
 pub use error::Error;
 pub use limits::Limits;
+pub use qp_ramp::QpRamp;

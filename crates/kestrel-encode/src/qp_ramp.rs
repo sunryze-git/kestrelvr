@@ -1,0 +1,188 @@
+//! QP offsets that favour a region of the picture over the blocks around it.
+
+use kestrel_foveation::Foveation;
+
+/// Codes a region of the picture more finely than the blocks around it, so that rate control
+/// spends more of a frame's bits on the region. The region is a rectangle, as the
+/// full-resolution band of a foveation warp is. Its blocks get a QP `most` below rate
+/// control's, and the offset shrinks to 0 with a block's distance from the region. A frame
+/// that needs less than the bitrate then loses nothing outside the region.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QpRamp {
+    /// The region's center, as fractions of the picture's width and height.
+    pub center: [f32; 2],
+    /// How far the region reaches to each side of its center, as fractions of the picture's
+    /// width and height.
+    pub reach: [f32; 2],
+    /// The distance past the region, as a fraction of the picture, over which the offset
+    /// shrinks to 0. Above 0.
+    pub length: f32,
+    /// How far below rate control's QP the region is coded. Held to what the driver takes.
+    pub most: u8,
+}
+
+impl QpRamp {
+    /// A ramp around the full-resolution band of `foveation`, where the band lies in the
+    /// picture.
+    #[must_use]
+    pub fn around_band(foveation: &Foveation, length: f32, most: u8) -> Self {
+        let axes = [foveation.x, foveation.y];
+        let source = axes.map(|axis| axis.center);
+        let center = foveation.encoded_of(source);
+        let edges = [-1.0, 1.0].map(|side| {
+            foveation.encoded_of([0, 1].map(|axis| source[axis] + side * axes[axis].fovea))
+        });
+        let reach = [0, 1].map(|axis| {
+            let before = center[axis] - edges[0][axis];
+            let after = edges[1][axis] - center[axis];
+            before.max(after).clamp(0.0, 1.0)
+        });
+        Self {
+            center: center.map(|position| position.clamp(0.0, 1.0)),
+            reach,
+            length,
+            most,
+        }
+    }
+
+    pub(crate) fn is_valid(&self) -> bool {
+        let fractions = self.center.iter().chain(&self.reach);
+        fractions
+            .into_iter()
+            .all(|value| (0.0..=1.0).contains(value))
+            && self.length.is_finite()
+            && self.length > 0.0
+    }
+
+    /// The offset of a block centered at `position`, fractions of the picture's width and
+    /// height, where the region's is `-most`.
+    fn offset_at(&self, position: [f32; 2], most: i16) -> i16 {
+        let past = (0..2)
+            .map(|axis| ((position[axis] - self.center[axis]).abs() - self.reach[axis]).max(0.0))
+            .fold(0.0, f32::max);
+        let share = 1.0 - (past / self.length).min(1.0);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a share of an offset of at most 255"
+        )]
+        let offset = (share * f32::from(most)).round() as i16;
+        -offset
+    }
+
+    /// Writes the offset of each block into `row`, the map's row `block_row`. Blocks are
+    /// `block` pixels wide and high and the picture's colour is `picture` pixels. The driver
+    /// takes offsets down to `-largest`. Blocks below the colour, where an alpha band lies,
+    /// are coded as finely as the region.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "picture sizes are far below f32's integer precision"
+    )]
+    pub(crate) fn write_row(
+        &self,
+        row: &mut [i16],
+        block_row: u32,
+        block: (u32, u32),
+        picture: (u32, u32),
+        largest: i16,
+    ) {
+        let most = i16::from(self.most).min(largest);
+        let center = |index: u32, block: u32, picture: u32| {
+            (index as f32 + 0.5) * block as f32 / picture as f32
+        };
+        let y = center(block_row, block.1, picture.1);
+        for (column, offset) in (0..).zip(row) {
+            *offset = if y < 1.0 {
+                self.offset_at([center(column, block.0, picture.0), y], most)
+            } else {
+                -most
+            };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RAMP: QpRamp = QpRamp {
+        center: [0.5, 0.25],
+        reach: [0.125, 0.125],
+        length: 0.25,
+        most: 8,
+    };
+
+    fn row(block_row: u32, largest: i16) -> Vec<i16> {
+        let mut row = vec![1; 16];
+        RAMP.write_row(&mut row, block_row, (64, 64), (1024, 1024), largest);
+        row
+    }
+
+    #[test]
+    fn the_region_is_coded_finer_and_the_offset_shrinks_past_it() {
+        // Row 3 crosses the region, whose columns are 6 to 9.
+        assert_eq!(
+            row(3, 51),
+            [0, 0, -1, -3, -5, -7, -8, -8, -8, -8, -7, -5, -3, -1, 0, 0]
+        );
+        // Row 9 is 0.22 below the region.
+        assert!(row(9, 51)[6..10].iter().all(|&offset| offset == -1));
+        assert_eq!(row(15, 51), [0; 16]);
+    }
+
+    #[test]
+    fn rows_below_the_colour_are_coded_as_finely_as_the_region() {
+        assert_eq!(row(16, 51), [-8; 16]);
+    }
+
+    #[test]
+    fn offsets_stay_within_what_the_driver_takes() {
+        let row = row(3, 5);
+        assert_eq!(row[6..10], [-5; 4]);
+        assert!(row.iter().all(|offset| (-5..=0).contains(offset)));
+    }
+
+    #[test]
+    fn a_ramp_around_a_warp_covers_the_band_in_the_picture() {
+        let axis = |center| kestrel_foveation::Axis {
+            center,
+            scale: 0.5,
+            fovea: 0.1,
+        };
+        let foveation = Foveation {
+            x: axis(0.5),
+            y: axis(0.4),
+        };
+        let ramp = QpRamp::around_band(&foveation, 0.25, 6);
+        assert_eq!(ramp.center, foveation.encoded_of([0.5, 0.4]));
+        // A tenth of the eye to each side is a fifth of a picture half its size.
+        assert!((ramp.reach[0] - 0.2).abs() < 1e-5, "{:?}", ramp.reach);
+        assert!((ramp.reach[1] - 0.2).abs() < 1e-5, "{:?}", ramp.reach);
+        assert!(ramp.is_valid());
+    }
+
+    #[test]
+    fn a_ramp_needs_a_length_and_fractions() {
+        assert!(RAMP.is_valid());
+        assert!(
+            !QpRamp {
+                length: 0.0,
+                ..RAMP
+            }
+            .is_valid()
+        );
+        assert!(
+            !QpRamp {
+                center: [1.5, 0.5],
+                ..RAMP
+            }
+            .is_valid()
+        );
+        assert!(
+            !QpRamp {
+                reach: [f32::NAN, 0.5],
+                ..RAMP
+            }
+            .is_valid()
+        );
+    }
+}
