@@ -10,7 +10,7 @@ nix develop --command cargo xtask frame-build
 
 The first run downloads the pinned SDK sysroot (775 MB, 2.5 GB unpacked) from `repo.steampowered.com` into `target/steamrt4-sdk-arm64/`, checks its SHA-256 and unpacks it. Later runs reuse it. The command builds `kestrel-client-linux` with only its `v4l2` feature, so the client decodes with the Frame's V4L2 decoder and leaves out the default FFmpeg decoder, which the SLR4 lacks. It prints the path of each binary, currently `target/aarch64-unknown-linux-gnu/release/kestrel-probe` and `target/aarch64-unknown-linux-gnu/release/kestrel-client`.
 
-The client's audio ([audio.md](audio.md)) adds two native parts. libopus is compiled from source with CMake and the sysroot's `clang` and linked statically. The PipeWire bindings are generated with bindgen from the sysroot's headers, found with `pkg-config` in the sysroot, and the client links the sysroot's `libpipewire-0.3.so.0` dynamically; SLR4 ships it (1.4.2). `cargo xtask` sets the target's `CC`, `AR`, `CFLAGS`, bindgen and `pkg-config` variables for this.
+The client's audio ([audio.md](audio.md)) adds two native parts. libopus is compiled from source with CMake and the host's `clang` against the sysroot and linked statically. The PipeWire bindings are generated with bindgen from the sysroot's headers, found with `pkg-config` in the sysroot, and the client links the sysroot's `libpipewire-0.3.so.0` dynamically; SLR4 ships it (1.4.2). `cargo xtask` sets the target's `CC`, `AR`, `CFLAGS`, bindgen and `pkg-config` variables for this.
 
 Outside the Nix shell, the build needs `curl`, `sha256sum`, `tar`, `cmake`, `pkg-config`, `ar`, an unwrapped `clang` with libclang, `ld.lld` and the `aarch64-unknown-linux-gnu` Rust target. Set `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER` if `clang` on `PATH` is a wrapper that adds host library paths, as the Nix one does; the build also uses it as the C compiler and as bindgen's `clang`.
 
@@ -86,26 +86,26 @@ Run outside SLR4, the probe still reports Vulkan and V4L2, and reports OpenXR as
 
 ## Test the hardware decoder
 
-`--decode` adds a decode test to the report. The probe decodes a bundled clip with the `v4l2` backend of `kestrel-decode` ([decode.md](decode.md)): 60 frames of H.265 Main at 2160x2160 with a keyframe every 30. It reads each picture back through a CPU mapping of its dmabuf and compares it with a hash of libavcodec's decode of the same clip. Use it as a launch option (`%command% --decode --output kestrel-probe.txt`) or from a terminal:
+`--decode` adds a decode test to the report. The probe decodes two bundled clips with the `v4l2` backend of `kestrel-decode` ([decode.md](decode.md)), H.265 Main and then AV1 Main 10-bit, each 60 frames at 2160x2160 with a keyframe every 30. It reads each picture back through a CPU mapping of its dmabuf and compares it with a hash of a software decode of the same clip (libavcodec for H.265, libdav1d for AV1). Use it as a launch option (`%command% --decode --output kestrel-probe.txt`) or from a terminal:
 
 ```sh
 ./kestrel-probe --decode --output kestrel-probe.txt
 ```
 
-The decode test does not need SLR4. Its section of the report holds:
+The decode test does not need SLR4. The report has a section for each clip, which holds:
 
 | Line | Expected on a working decoder |
 |---|---|
 | device | the Iris decoder node, driver `iris_driver` |
 | pictures | 60 of 60 access units |
 | decode time | time from receiving an access unit to its picture; well under the 11.1 ms frame time at 90 Hz |
-| layout | `NV12 2160x2160`, modifier `0x0`, chroma offset at least stride times 2160 |
+| layout | `NV12 2160x2160` for H.265 and `P010 2160x2160` for AV1, modifier `0x0`, chroma offset at least stride times 2160 |
 | pictures match | 60, none differ |
 | resume after flush | 0 drained (1 or more if the decoder holds pictures back), first picture frame 30, 30 pictures |
 | corrupt frame 1 | a keyframe request at frame 1, 0 pictures before the keyframe, recovered at frame 30. No request means the decoder does not report damaged input. |
 
-On the Frame all of these held ([results/frame-probe.md](results/frame-probe.md)).
+On the Frame all of these held ([results/frame-probe.md](results/frame-probe.md), [results/frame-av1.md](results/frame-av1.md)).
 
 A different first picture after the flush, pictures that differ, or a missing keyframe request each point at a part of [decode.md](decode.md) that the Frame does not behave as assumed.
 
-Not yet tested on a Frame: the compatibility tool's name in the Steam UI, whether a relative `--output` path lands in the shortcut's start-in directory (from a shell it lands in the working directory), the probe without SteamVR running, and an OpenXR session that renders frames, which needs the headset worn. The OpenXR session reports 72 Hz as the only refresh rate.
+Not yet tested on a Frame: the compatibility tool's name in the Steam UI, whether a relative `--output` path lands in the shortcut's start-in directory (from a shell it lands in the working directory), and the probe without SteamVR running. The probe's OpenXR session runs no frames, and in its run it listed 72 Hz as the only refresh rate. SteamVR sets the rate per application ([above](#steamvr-settings-per-binary-name)).
