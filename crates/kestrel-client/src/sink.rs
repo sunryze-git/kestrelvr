@@ -1,8 +1,8 @@
 use kestrel_decode::DecodedFrame;
-use kestrel_proto::Fov;
 use kestrel_proto::control::AlphaFormat;
 use kestrel_proto::feedback::FrameTimes;
 use kestrel_proto::frame::FrameMetadata;
+use kestrel_proto::{Fov, ViewSize};
 use kestrel_transport::Eye;
 
 /// A failure the sink reports, such as a lost window or OpenXR session.
@@ -63,6 +63,9 @@ pub struct EyeView<'a> {
     /// `Settings`. Frames with `FrameFlags::ALPHA_BLEND` hold their alpha
     /// there.
     pub alpha: Option<AlphaFormat>,
+    /// The stream's eye size, from the session's `Settings`. A foveated
+    /// picture is smaller, and its warp undoes to this size.
+    pub eye_size: Option<ViewSize>,
 }
 
 /// Where decoded eye images are shown: an OpenXR swapchain on a headset, a

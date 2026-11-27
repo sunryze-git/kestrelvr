@@ -73,7 +73,7 @@ These entries come from WiVRn's manifest and Meta's documentation. The probe APK
 
 ## Client behaviour on the Quest
 
-- **Eye size base.** The base is the runtime's recommended 1680x1760, because the Android client leaves `HeadsetOptions::panels` empty. The panel's native 2064x2208 is too much at 120 Hz: two decoders at that size fell behind on 7 to 12% of frames. Whether Horizon OS lets an app read `/sys/class/drm` is unknown, and the client does not rely on it. The lobby's eye resolution setting scales from this base, and passing the panel size instead is a one-line change in `kestrel-client-android`.
+- **Eye size base.** The base is the runtime's recommended 1680x1760, because the Android client leaves `HeadsetOptions::panels` empty. The panel's native 2064x2208 is too much at 120 Hz: two decoders at that size fell behind on 7 to 12% of frames. Whether Horizon OS lets an app read `/sys/class/drm` is unknown, and the client does not rely on it. The lobby's eye resolution setting scales from this base, and passing the panel size instead is a one-line change in `kestrel-client-android`. The eye swapchains take the stream's eye size, so a resolution above 100% reaches the display. At 125%, 2104x2200, the stream is about the panel's size.
 - **Display rate.**
   - The runtime offers 72, 80, 90 and 120 Hz and picks the starting rate itself. In both probe runs it switched from 90 Hz to 72 Hz 25 to 27 ms after the session became focused, without a request.
   - The lobby requests the saved rate when it starts. `XrSink` requests it again once the session is focused, and again when `XrEventDataDisplayRefreshRateChangedFB` reports a rate it did not ask for ([client.md](client.md#display-rate)).

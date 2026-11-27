@@ -90,6 +90,14 @@ fn which(program: &str) -> PathBuf {
         .unwrap_or_else(|| panic!("{program} is not on PATH; run the test in the dev shell"))
 }
 
+/// The width and height of a binary PPM.
+fn ppm_size(path: &Path) -> (usize, usize) {
+    let bytes = fs::read(path).expect("the snapshot exists");
+    let mut header = bytes.splitn(4, u8::is_ascii_whitespace);
+    assert_eq!(header.next(), Some(&b"P6"[..]));
+    (parse(header.next()), parse(header.next()))
+}
+
 /// The mean of each colour channel of a binary PPM.
 fn mean_rgb(path: &Path) -> [f64; 3] {
     let bytes = fs::read(path).expect("the snapshot exists");
@@ -199,6 +207,11 @@ fn presents_the_stream_through_openxr() {
         report.controller_poses > 0,
         "no controller poses reached the server"
     );
+
+    // The swapchains take the stream's 1832 pixels across in place of the
+    // simulated headset's 320. Its largest image height is below the
+    // stream's 1920.
+    assert_eq!(ppm_size(&snapshots.join("left.ppm")).0, 1832);
 
     // The test server tints the left eye red-ward and the right eye blue-ward;
     // the snapshots are read back from the swapchains.
