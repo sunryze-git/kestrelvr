@@ -28,8 +28,24 @@
 - Catmull-Rom raised the whole frame's VMAF 4K mean by 5.8 on text at a share of 0.75 and by 6.1 at 0.6. On film it raised it by 1.5 and 3.2.
 - The center changed by 0.02 or less. The band's texels are copied, and both filters return a texel unchanged at its center.
 
+## Steam Frame
+
+2026-11-27, Frame worn, SteamOS 0.5.10, H.265 10-bit at 2704x2704 per eye and 120 Hz, share 0.75, eye swapchains of 2704x2704. A test build switched the filter every 10 s and logged how long the renderer's draw of both eyes took, which includes waiting for the GPU. 1200 draws per setting.
+
+| Filter | Draw, p50 / p90 / p99 ms |
+|---|---|
+| One sample | 6.68 / 6.83 / 7.02 |
+| Catmull-Rom, 9 samples | 7.99 / 8.13 / 8.23 |
+| Catmull-Rom without the 4 corner samples | 7.74 / 7.86 / 8.07 |
+| The same, only where a pixel covers less than 0.8 of a texel | 7.66 / 7.78 / 7.90 |
+
+- The refresh interval at 120 Hz is 8.3 ms. With the 9-sample filter the stream ran at about 117 fps, and the session measured 31.5 ms from commit to presented at p50, of which 12.5 ms were to the end of decoding. The headset's fan ran hard.
+- The two cheaper forms saved 0.3 ms or less, so the filter keeps its 9 samples and the renderer drops it when draws do not fit the interval ([client.md](../client.md#foveation)).
+- With that, the client logged the switch to one sample 1.4 s after the stream started. The session then measured 18.9 ms from commit to presented at p50, of which 8.5 ms were to the end of decoding, at 119.8 fps. The content was a nearly still scene at 0.1 Mbit/s.
+- With the old client and 2160x2160 swapchains, the same eye size at 120 Hz took 23.0 ms to presented and 12.2 ms to decoded ([frame-worn.md](frame-worn.md)).
+
 ## Not measured
 
-- The filter's cost on the headset's GPU. The shader takes 9 samples per pixel outside the band and 1 inside it.
+- The draw time at other eye sizes and refresh rates on the Frame, and on other headsets.
 - How the periphery looks through the Frame's lenses with either filter.
 - The tool filters each plane on its own. The headset's sampler filters chroma bilinearly to luma's size first, so its chroma differs slightly from the tool's.

@@ -570,6 +570,10 @@ impl FrameSink for XrSink {
         eyes: [Option<EyeView<'_>>; 2],
     ) -> Result<i64, SinkError> {
         let display_time = xr::Time::from_nanos(timing.predicted_display_time);
+        if let Ok(period_ns) = u64::try_from(timing.predicted_display_period_ns) {
+            self.renderer
+                .set_frame_period(Duration::from_nanos(period_ns));
+        }
         let eyes = match eyes {
             [Some(left), Some(right)] if self.should_render && views_are_valid(&[left, right]) => {
                 Some([left, right])
