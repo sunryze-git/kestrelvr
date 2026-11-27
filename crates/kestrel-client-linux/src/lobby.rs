@@ -22,9 +22,9 @@ use kestrel_client::xr::{self, Headset, HeadsetOptions, XrPoses, XrSink};
 use kestrel_client::{
     Client, EyeView, FrameOutcome, FrameSink, FrameTiming, PoseSource, SinkError, settings,
 };
-use kestrel_proto::Hand;
 use kestrel_proto::control::{AudioSet, BlendSet, Capabilities, FecSet, TrackingSet};
 use kestrel_proto::input::{Buttons, ControllerInput, Haptics, InputRecord};
+use kestrel_proto::{Hand, ViewSize};
 use kestrel_transport::{ClientConfig, ClientKeys, XrClock, keys};
 
 use crate::audio::{Audio, Playing};
@@ -455,6 +455,10 @@ impl FrameSink for LobbyFrames<'_, '_> {
         self.sink.set_refresh_rate(millihertz);
     }
 
+    fn set_eye_size(&mut self, size: ViewSize) {
+        self.sink.set_eye_size(size);
+    }
+
     fn wait_frame(&mut self) -> Result<FrameTiming, SinkError> {
         let timing = self.sink.wait_frame()?;
         self.lobby
@@ -552,9 +556,9 @@ mod tests {
     use kestrel_client::display::{EyeBase, EyeBaseSource};
     use kestrel_client::lobby::Connection;
     use kestrel_client::lobby::address::Key;
+    use kestrel_proto::PoseFlags;
     use kestrel_proto::control::{BitrateMode, CloseReason, Codec, CodecSet, Settings};
     use kestrel_proto::input::EyeGaze;
-    use kestrel_proto::{PoseFlags, ViewSize};
     use kestrel_transport::{CloseCause, Server, ServerConfig, ServerEvent, ServerKeys};
 
     use super::*;

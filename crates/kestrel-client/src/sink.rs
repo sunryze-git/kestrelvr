@@ -1,4 +1,5 @@
 use kestrel_decode::DecodedFrame;
+use kestrel_proto::ViewSize;
 use kestrel_proto::control::AlphaFormat;
 use kestrel_proto::feedback::FrameTimes;
 use kestrel_proto::frame::FrameMetadata;
@@ -58,6 +59,10 @@ pub struct EyeView<'a> {
 pub trait FrameSink {
     /// Called when the session's display refresh rate is known or changes.
     fn set_refresh_rate(&mut self, _millihertz: u32) {}
+
+    /// Called when the size of the eye images the session streams is known
+    /// or changes.
+    fn set_eye_size(&mut self, _size: ViewSize) {}
 
     /// Blocks until the next frame should be composed, like `xrWaitFrame`.
     ///

@@ -92,12 +92,17 @@ impl Decoder for FakeDecoder {
 struct RecordingSink {
     shown: Vec<(Eye, u32)>,
     refresh_millihertz: Option<u32>,
+    eye_size: Option<ViewSize>,
     fails_pictures: bool,
 }
 
 impl FrameSink for RecordingSink {
     fn set_refresh_rate(&mut self, millihertz: u32) {
         self.refresh_millihertz = Some(millihertz);
+    }
+
+    fn set_eye_size(&mut self, size: ViewSize) {
+        self.eye_size = Some(size);
     }
 
     fn wait_frame(&mut self) -> Result<FrameTiming, SinkError> {
@@ -417,6 +422,13 @@ impl Harness {
 fn presents_frames_and_reports_their_stages() {
     let mut harness = Harness::new();
     assert_eq!(harness.sink.refresh_millihertz, Some(90_000));
+    assert_eq!(
+        harness.sink.eye_size,
+        Some(ViewSize {
+            width: 64,
+            height: 64,
+        })
+    );
     for index in 0..10 {
         for eye in Eye::BOTH {
             let kind = if index == 0 { b'K' } else { b'P' };

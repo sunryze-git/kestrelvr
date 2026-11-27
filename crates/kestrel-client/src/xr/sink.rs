@@ -7,6 +7,8 @@ use std::fmt;
 use std::thread;
 use std::time::Duration;
 
+use ash::vk::{self, Handle as _};
+use kestrel_proto::ViewSize;
 use kestrel_proto::feedback;
 use kestrel_proto::frame::{FrameFlags, FrameMetadata};
 use openxr as xr;
@@ -14,7 +16,7 @@ use openxr as xr;
 use super::input::to_posef;
 #[cfg(feature = "lobby")]
 use super::panel::Panel;
-use super::renderer::{Picture, Renderer, Target};
+use super::renderer::{Picture, Renderer, Target, color_range};
 use super::{Call as _, Error};
 use crate::sink::{EyeView, FrameSink, FrameTiming, PictureError, SinkError};
 
@@ -71,6 +73,7 @@ pub struct XrSink {
     /// Show the room behind the lobby where the runtime can.
     passthrough: bool,
     swapchains: [EyeSwapchain; 2],
+    eye_images: EyeImages,
     renderer: Renderer,
     #[cfg(feature = "lobby")]
     panel: Option<Panel>,
@@ -87,6 +90,38 @@ pub(crate) struct EyeSwapchain {
     pub swapchain: xr::Swapchain<xr::Vulkan>,
     pub targets: Vec<Target>,
     pub device: ash::Device,
+    extent: vk::Extent2D,
+}
+
+/// What the eye swapchains are created with.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EyeImages {
+    pub format: vk::Format,
+    pub usage: xr::SwapchainUsageFlags,
+    /// The largest width and height the runtime allows both views.
+    pub max_size: (u32, u32),
+}
+
+impl EyeImages {
+    /// The swapchain size for eye images of `size`: the same, within the
+    /// runtime's largest.
+    pub(crate) fn extent(&self, size: ViewSize) -> vk::Extent2D {
+        vk::Extent2D {
+            width: u32::from(size.width).min(self.max_size.0),
+            height: u32::from(size.height).min(self.max_size.1),
+        }
+    }
+
+    /// Swapchains of `extent` for both eyes.
+    pub(crate) fn swapchains(
+        &self,
+        device: &ash::Device,
+        session: &xr::Session<xr::Vulkan>,
+        extent: vk::Extent2D,
+    ) -> Result<[EyeSwapchain; 2], Error> {
+        let create = || EyeSwapchain::new(device, session, self.format, self.usage, extent);
+        Ok([create()?, create()?])
+    }
 }
 
 #[derive(Debug, Default)]
@@ -108,8 +143,8 @@ pub(crate) struct SinkParts {
     pub space: xr::Space,
     pub blend_modes: Vec<xr::EnvironmentBlendMode>,
     pub swapchains: [EyeSwapchain; 2],
+    pub eye_images: EyeImages,
     pub renderer: Renderer,
-    pub capture: bool,
 }
 
 impl XrSink {
@@ -123,6 +158,7 @@ impl XrSink {
             blend_modes: parts.blend_modes,
             passthrough: false,
             swapchains: parts.swapchains,
+            eye_images: parts.eye_images,
             renderer: parts.renderer,
             #[cfg(feature = "lobby")]
             panel: None,
@@ -130,7 +166,11 @@ impl XrSink {
             running: false,
             session_state: xr::SessionState::UNKNOWN,
             should_render: false,
-            capture: if parts.capture {
+            capture: if parts
+                .eye_images
+                .usage
+                .contains(xr::SwapchainUsageFlags::TRANSFER_SRC)
+            {
                 Capture::Idle
             } else {
                 Capture::Unavailable
@@ -456,6 +496,31 @@ impl XrSink {
 }
 
 impl FrameSink for XrSink {
+    fn set_eye_size(&mut self, size: ViewSize) {
+        let extent = self.eye_images.extent(size);
+        if self.swapchains[0].extent == extent {
+            return;
+        }
+        let created = self
+            .eye_images
+            .swapchains(&self.swapchains[0].device, &self.session, extent);
+        match created {
+            Ok(swapchains) => {
+                // Monado's client compositor may still have work queued that uses the
+                // swapchains this replaces.
+                self.renderer.wait_idle();
+                self.swapchains = swapchains;
+                tracing::info!("eye swapchains {}x{}", extent.width, extent.height);
+            }
+            Err(error) => tracing::warn!(
+                "cannot create eye swapchains of {}x{}, so the stream is scaled to the \
+                 ones in use: {error}",
+                extent.width,
+                extent.height
+            ),
+        }
+    }
+
     fn set_refresh_rate(&mut self, millihertz: u32) {
         #[expect(
             clippy::cast_precision_loss,
@@ -537,6 +602,56 @@ impl Drop for XrSink {
 }
 
 impl EyeSwapchain {
+    /// Creates a swapchain of `extent` and a view of each of its images.
+    pub(crate) fn new(
+        device: &ash::Device,
+        session: &xr::Session<xr::Vulkan>,
+        format: vk::Format,
+        usage: xr::SwapchainUsageFlags,
+        extent: vk::Extent2D,
+    ) -> Result<Self, Error> {
+        let swapchain = session
+            .create_swapchain(&xr::SwapchainCreateInfo {
+                create_flags: xr::SwapchainCreateFlags::EMPTY,
+                usage_flags: usage,
+                format: u32::try_from(format.as_raw()).expect("swapchain formats are positive"),
+                sample_count: 1,
+                width: extent.width,
+                height: extent.height,
+                face_count: 1,
+                array_size: 1,
+                mip_count: 1,
+            })
+            .call("xrCreateSwapchain")?;
+        let images = swapchain
+            .enumerate_images()
+            .call("xrEnumerateSwapchainImages")?;
+        let mut eye = Self {
+            swapchain,
+            targets: Vec::with_capacity(images.len()),
+            device: device.clone(),
+            extent,
+        };
+        for image in images {
+            let image = vk::Image::from_raw(image);
+            let view_info = vk::ImageViewCreateInfo::default()
+                .image(image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(format)
+                .subresource_range(color_range());
+            // SAFETY: the runtime created the image on `device` with `format`. On failure,
+            // dropping `eye` destroys the views made so far.
+            let view =
+                unsafe { device.create_image_view(&view_info, None) }.call("vkCreateImageView")?;
+            eye.targets.push(Target {
+                image,
+                view,
+                extent,
+            });
+        }
+        Ok(eye)
+    }
+
     /// Acquires the next image and waits until it can be drawn into.
     pub(crate) fn acquire(&mut self) -> Result<Target, Error> {
         let index = self

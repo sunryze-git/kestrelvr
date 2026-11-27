@@ -465,6 +465,9 @@ impl Client {
                     if let Some(refresh) = info.settings.refresh_millihertz {
                         sink.set_refresh_rate(refresh);
                     }
+                    if let Some(size) = info.settings.view_size {
+                        sink.set_eye_size(size);
+                    }
                     // A resumed session continues the same streams, and the
                     // transport passes on frames from the resumed stream's
                     // keyframe before this event is handled. Restarting the
@@ -514,6 +517,11 @@ impl Client {
             && current.refresh_millihertz != Some(refresh)
         {
             sink.set_refresh_rate(refresh);
+        }
+        if let Some(size) = settings.view_size
+            && current.view_size != Some(size)
+        {
+            sink.set_eye_size(size);
         }
         let codec_changed = settings.codec.is_some() && settings.codec != current.codec;
         *current = current.merged(settings);

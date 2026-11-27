@@ -4,6 +4,10 @@ User-visible changes to KestrelVR. The format follows [Keep a Changelog](https:/
 
 ## [Unreleased]
 
+### Changed
+
+- The headset draws each eye at the stream's eye resolution. An eye resolution above 100% was scaled down to the panel's size before the headset's lens correction.
+
 ### Fixed
 
 - AV1 with Passthrough on now streams on GPUs whose AV1 encoder needs picture heights in multiples of more than 2. The eye's encoder failed to start there, and that eye showed nothing.
