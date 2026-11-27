@@ -64,4 +64,5 @@ The dashboard should feel like a native Linux app made with care: consistent spa
 ## Git
 
 - One commit per logical change. Short imperative subject; a body only when the why is not obvious.
+- A change users would notice adds a line under Unreleased in [CHANGELOG.md](CHANGELOG.md), in the same commit, under Added, Changed, Deprecated, Removed, Fixed or Security.
 - Contributions are GPL-3.0-or-later. Code taken from WiVRn or other GPL projects keeps its copyright header, and the commit names its origin.
