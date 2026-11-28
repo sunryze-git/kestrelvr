@@ -21,6 +21,7 @@ kestrel-encode.workspace = true
 kestrel-foveation.workspace = true
 kestrel-proto.workspace = true
 kestrel-session-link.workspace = true
+kestrel-solarxr.workspace = true
 kestrel-transport.workspace = true
 libc.workspace = true
 nix = { workspace = true, features = ["signal"] }

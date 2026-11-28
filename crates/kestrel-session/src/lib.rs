@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use anyhow::{Context, Result, anyhow};
 use kestrel_proto::input::{Buttons, Haptics};
 use kestrel_proto::{Hand, PoseFlags};
+use kestrel_solarxr::TrackerRole;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use tracing::level_filters::LevelFilter;
@@ -30,6 +31,7 @@ mod microphone;
 mod pacing;
 pub mod pose;
 mod recovery;
+mod slimevr;
 mod stream;
 pub mod telemetry;
 pub mod vulkan;
@@ -124,6 +126,31 @@ mod ffi {
         trigger: f32,
         squeeze: f32,
         thumbstick: [f32; 2],
+    }
+
+    /// A SlimeVR tracker apps get as a Monado device, one per SteamVR
+    /// tracker toggle in SlimeVR.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum TrackerRole {
+        Waist,
+        Chest,
+        LeftKnee,
+        RightKnee,
+        LeftFoot,
+        RightFoot,
+        LeftElbow,
+        RightElbow,
+        LeftHand,
+        RightHand,
+    }
+
+    /// A tracker's latest pose from SlimeVR, in the head pose's space.
+    /// SlimeVR sends no velocities, and the pose is not predicted. Without
+    /// a pose, `valid` is false and `pose` is the stage origin.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct TrackerPose {
+        pose: Pose,
+        valid: bool,
     }
 
     /// What the headset streams. Monado's HMD and compositor are set up
@@ -294,6 +321,20 @@ mod ffi {
         /// encode.
         fn send_haptics(hand: ControllerHand, duration_ns: i64, frequency_hz: f32, amplitude: f32);
 
+        /// The SlimeVR trackers Monado creates a device for, one per entry:
+        /// every role with `--slimevr`, else none. Monado lists its devices
+        /// to apps once, so this does not change while the session runs.
+        fn tracker_roles() -> Vec<TrackerRole>;
+
+        /// The name of `role`'s tracker device, which is also its serial.
+        /// It contains "Tracker", is the same in every session and fits
+        /// `XRT_DEVICE_NAME_LEN`.
+        fn tracker_name(role: TrackerRole) -> String;
+
+        /// The latest pose of `role`'s tracker, while SlimeVR gives apps
+        /// one. Safe to call from any thread.
+        fn tracker_pose(role: TrackerRole) -> TrackerPose;
+
         /// Stops the encoders, destroys the Vulkan device and closes the
         /// stream. Monado must no longer use the device.
         fn end_session();
@@ -333,6 +374,8 @@ struct Session {
     _audio: Option<AudioOutput>,
     /// The PipeWire source, removed when the session ends.
     _microphone: Option<MicrophoneSource>,
+    /// The SlimeVR client with `--slimevr`, stopped when the session ends.
+    _slimevr: Option<slimevr::Running>,
 }
 
 fn start_session() -> Result<ffi::StreamConfig> {
@@ -350,6 +393,7 @@ fn start_session() -> Result<ffi::StreamConfig> {
                 | MicrophoneSource::capabilities(microphone.as_ref()),
             vulkan.encode_limits()?,
         )?;
+        let slimevr = options.slimevr.then(slimevr::Running::start).transpose()?;
         let display_file = kestrel_transport::keys::default_dir()
             .map(|dir| DisplayFile::in_dir(&dir))
             .ok();
@@ -373,6 +417,7 @@ fn start_session() -> Result<ffi::StreamConfig> {
             stream,
             _audio: audio,
             _microphone: microphone,
+            _slimevr: slimevr,
         });
         Ok(config)
     })
@@ -592,6 +637,79 @@ fn controller_hand(hand: ffi::ControllerHand) -> Result<Hand> {
     }
 }
 
+fn tracker_roles() -> Vec<ffi::TrackerRole> {
+    let roles = guarded(|| {
+        Ok(if slimevr::is_on() {
+            TrackerRole::ALL.map(bridge_tracker_role).to_vec()
+        } else {
+            Vec::new()
+        })
+    });
+    roles.unwrap_or_else(|error| {
+        error!("{error:#}");
+        Vec::new()
+    })
+}
+
+fn tracker_name(role: ffi::TrackerRole) -> String {
+    let name = guarded(|| Ok(slimevr::tracker_name(tracker_role(role)?).to_owned()));
+    name.unwrap_or_else(|error| {
+        error!("{error:#}");
+        format!("KestrelVR Tracker {}", role.repr)
+    })
+}
+
+fn tracker_pose(role: ffi::TrackerRole) -> ffi::TrackerPose {
+    let pose = guarded(|| Ok(slimevr::pose(tracker_role(role)?)));
+    let pose = pose.unwrap_or_else(|error| {
+        error!("{error:#}");
+        None
+    });
+    match pose {
+        Some(pose) => ffi::TrackerPose {
+            pose: ffi::Pose {
+                orientation: [
+                    pose.orientation.x,
+                    pose.orientation.y,
+                    pose.orientation.z,
+                    pose.orientation.w,
+                ],
+                position: [pose.position.x, pose.position.y, pose.position.z],
+            },
+            valid: true,
+        },
+        None => ffi::TrackerPose {
+            pose: ffi::Pose {
+                orientation: [0.0, 0.0, 0.0, 1.0],
+                position: [0.0; 3],
+            },
+            valid: false,
+        },
+    }
+}
+
+fn tracker_role(role: ffi::TrackerRole) -> Result<TrackerRole> {
+    TrackerRole::ALL
+        .into_iter()
+        .find(|&known| bridge_tracker_role(known) == role)
+        .ok_or_else(|| anyhow!("Monado named tracker role {}", role.repr))
+}
+
+fn bridge_tracker_role(role: TrackerRole) -> ffi::TrackerRole {
+    match role {
+        TrackerRole::Waist => ffi::TrackerRole::Waist,
+        TrackerRole::Chest => ffi::TrackerRole::Chest,
+        TrackerRole::LeftKnee => ffi::TrackerRole::LeftKnee,
+        TrackerRole::RightKnee => ffi::TrackerRole::RightKnee,
+        TrackerRole::LeftFoot => ffi::TrackerRole::LeftFoot,
+        TrackerRole::RightFoot => ffi::TrackerRole::RightFoot,
+        TrackerRole::LeftElbow => ffi::TrackerRole::LeftElbow,
+        TrackerRole::RightElbow => ffi::TrackerRole::RightElbow,
+        TrackerRole::LeftHand => ffi::TrackerRole::LeftHand,
+        TrackerRole::RightHand => ffi::TrackerRole::RightHand,
+    }
+}
+
 fn controller_buttons(buttons: Buttons) -> ffi::ControllerButtons {
     ffi::ControllerButtons {
         primary_click: buttons.contains(Buttons::PRIMARY_CLICK),
@@ -703,6 +821,25 @@ mod tests {
         assert_eq!(record(0, 0.0), (0, 0.0));
         assert_eq!(record(20_000_000, 0.0), (0, 0.0));
         assert_eq!(record(20_000_000, 1.5), (20_000_000, 1.0));
+    }
+
+    #[test]
+    fn tracker_roles_cross_the_bridge_in_order() {
+        for (repr, role) in (0..).zip(TrackerRole::ALL) {
+            let bridged = bridge_tracker_role(role);
+            assert_eq!(bridged.repr, repr);
+            assert_eq!(tracker_role(bridged).expect("a known role"), role);
+        }
+        let unknown = ffi::TrackerRole { repr: 10 };
+        assert!(tracker_role(unknown).is_err());
+        assert_eq!(tracker_name(unknown), "KestrelVR Tracker 10");
+        assert!(!tracker_pose(unknown).valid);
+    }
+
+    #[test]
+    fn without_slimevr_there_are_no_trackers() {
+        assert_eq!(tracker_roles(), []);
+        assert!(!tracker_pose(ffi::TrackerRole::Waist).valid);
     }
 
     #[test]

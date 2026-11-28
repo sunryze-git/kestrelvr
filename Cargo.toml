@@ -45,6 +45,7 @@ kestrel-netsim = { path = "crates/kestrel-netsim" }
 kestrel-proto = { path = "crates/kestrel-proto" }
 kestrel-runtime = { path = "crates/kestrel-runtime" }
 kestrel-session-link = { path = "crates/kestrel-session-link" }
+kestrel-solarxr = { path = "crates/kestrel-solarxr" }
 kestrel-test-server = { path = "crates/kestrel-test-server" }
 kestrel-transport = { path = "crates/kestrel-transport" }
 libc = "0.2"

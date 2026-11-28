@@ -61,14 +61,17 @@ impl Controllers {
     }
 
     /// Adds poses sampled at `time_ns` on the server's clock. Samples older
-    /// than the newest one are dropped.
-    pub fn push_pose(&mut self, time_ns: i64, pose: &ControllerPose) {
+    /// than the newest one are dropped. Returns whether the poses were
+    /// added.
+    pub fn push_pose(&mut self, time_ns: i64, pose: &ControllerPose) -> bool {
         let hand = &mut self.hands[pose.hand as usize];
         let grip = Motion::reported(pose.grip, &pose.velocity, pose.flags);
-        if hand.grip.push(time_ns, &grip) {
+        let added = hand.grip.push(time_ns, &grip);
+        if added {
             hand.aim.push(time_ns, &aim_motion(&grip, pose.aim));
             hand.flags = pose.flags;
         }
+        added
     }
 
     /// Takes buttons and axes sampled at `time_ns` on the server's clock,

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::builder::BoolishValueParser;
@@ -26,6 +26,7 @@ use kestrel_proto::frame::{AlphaBand, Foveation};
 use kestrel_proto::input::{Haptics, InputRecord};
 use kestrel_proto::{DEFAULT_PORT, Fov, ViewSize};
 use kestrel_session_link::{FromSession, Headset, SessionLink, SharedServer, StreamSettings};
+use kestrel_solarxr::FedDevice;
 use kestrel_transport::{
     ClockOffset, Error, Eye, Incoming, Server, ServerConfig, ServerEvent, ServerKeys,
     ServerSession, keys, monotonic_ns,
@@ -38,6 +39,7 @@ use crate::ffi::{self, HeadsetIdentity, HeadsetViews, StreamConfig};
 use crate::gaze::{self, GazeFilter};
 use crate::pacing::HeadsetTiming;
 use crate::pose::Motion;
+use crate::slimevr::{self, StateReport};
 use crate::telemetry::{self, ClientTimes, LinkState, Telemetry};
 use crate::{HEAD_POSES, audio, controllers, foveation, frame_pacer, microphone, recovery};
 
@@ -109,6 +111,7 @@ const GAZE_LOG_INTERVAL_NS: i64 = 1_000_000_000;
     version,
     about = "KestrelVR session: Monado's OpenXR service streaming to one headset"
 )]
+#[allow(clippy::struct_excessive_bools)]
 struct Args {
     /// TCP address headsets connect to. UDP binds the same IP. Ignored when
     /// kestrel-server passes its listener.
@@ -163,6 +166,16 @@ struct Args {
         value_parser = BoolishValueParser::new()
     )]
     microphone: bool,
+    /// Give apps the SlimeVR server's trackers as devices. The session's
+    /// device list is fixed when it starts, so changing this takes a new
+    /// session.
+    #[arg(
+        long,
+        env = "KESTREL_SLIMEVR",
+        action = ArgAction::SetTrue,
+        value_parser = BoolishValueParser::new()
+    )]
+    slimevr: bool,
     /// The encoder's quality level, from 0 to the driver's most less one.
     /// Higher levels may take more GPU time per frame. Without it, level 1
     /// where both eyes' encode fits in half the frame interval, else 0.
@@ -273,6 +286,7 @@ enum RateMode {
 /// What the stream is set up with: the command line's settings and what
 /// the GPU's encoder takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct StreamOptions {
     /// See `--pad-frames`.
     pub pad_frames: bool,
@@ -282,6 +296,8 @@ pub struct StreamOptions {
     pub bitrate_mode: BitrateMode,
     /// See `--microphone`.
     pub microphone: bool,
+    /// See `--slimevr`.
+    pub slimevr: bool,
     /// See `--rate-control`, `--vbr-peak` and `--rate-buffer`.
     pub rate_control: RateControl,
     /// See `--quality-level`. `None` takes [`default_quality_level`], held
@@ -365,6 +381,7 @@ impl Default for StreamOptions {
             bitrate_bps: None,
             bitrate_mode: BitrateMode::Adaptive,
             microphone: false,
+            slimevr: false,
             rate_control: RateControl {
                 mode: RateControlMode::Cbr,
                 buffer_frames: RATE_BUFFER_FRAMES,
@@ -413,6 +430,7 @@ pub fn bind(audio: AudioSet, encoder_limits: Limits) -> Result<(Listening, Strea
                 RateMode::Fixed => BitrateMode::Fixed,
             },
             microphone: args.microphone,
+            slimevr: args.slimevr,
             rate_control: args.rate_control(),
             quality_level: args.quality_level,
             encoder_limits: Some(encoder_limits),
@@ -552,6 +570,8 @@ struct StreamState {
     connection: RwLock<Option<Arc<Connection>>>,
     /// The process is ending on Monado's request.
     ending: AtomicBool,
+    /// The SlimeVR client's state as kestrel-server last heard it.
+    slimevr: Mutex<StateReport>,
 }
 
 /// One headset's connection, and what the encoders and the event thread
@@ -637,7 +657,9 @@ impl Stream {
             display_file,
             connection: RwLock::new(None),
             ending: AtomicBool::new(false),
+            slimevr: Mutex::new(StateReport::default()),
         });
+        state.report_slimevr();
         thread::Builder::new()
             .name("kestrel-events".into())
             .spawn({
@@ -830,8 +852,21 @@ impl StreamState {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         *controllers() = Controllers::new();
+        slimevr::feed_untracked();
         info!("waiting for the next headset");
         report(self.link.as_deref(), &FromSession::Waiting);
+    }
+
+    /// Tells kestrel-server the SlimeVR client's state if it changed.
+    fn report_slimevr(&self) {
+        let due = self
+            .slimevr
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .due(Instant::now());
+        if let Some(message) = due {
+            report(self.link.as_deref(), &message);
+        }
     }
 }
 
@@ -1183,6 +1218,7 @@ fn next_headset(state: &Weak<StreamState>) -> Result<Option<(Incoming, Codec)>> 
         if state.ending.load(Ordering::Relaxed) {
             return Ok(None);
         }
+        state.report_slimevr();
         let accepted = state
             .server
             .lock()
@@ -1504,6 +1540,8 @@ fn handle_events(events: &Receiver<ServerEvent>, state: &Weak<StreamState>) {
             return;
         }
         connection.follow_microphone(state.options);
+        slimevr::expire_stale_poses();
+        state.report_slimevr();
         let now_ns = monotonic_ns();
         let live = {
             let mut telemetry = connection.telemetry();
@@ -1531,13 +1569,16 @@ fn handle_input(
     match record {
         InputRecord::HeadPose(head) => {
             if let Some(at_ns) = server_ns(head.time) {
-                HEAD_POSES
+                let added = HEAD_POSES
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push(
                         at_ns,
                         &Motion::reported(head.pose, &head.velocity, head.flags),
                     );
+                if added {
+                    slimevr::feed(FedDevice::Head, head.pose, head.flags);
+                }
             }
         }
         InputRecord::EyeGaze(gaze) => {
@@ -1548,8 +1589,10 @@ fn handle_input(
             }
         }
         InputRecord::ControllerPose(pose) => {
-            if let Some(at_ns) = server_ns(pose.time) {
-                controllers().push_pose(at_ns, pose);
+            if let Some(at_ns) = server_ns(pose.time)
+                && controllers().push_pose(at_ns, pose)
+            {
+                slimevr::feed(slimevr::controller(pose.hand), pose.grip, pose.flags);
             }
         }
         InputRecord::ControllerInput(input) => {
@@ -1624,6 +1667,7 @@ fn handle_event(event: &ServerEvent, connection: &Connection) {
         ServerEvent::LinkLost => {
             info!("link lost; pausing encoding until the headset resumes");
             connection.link_up.store(false, Ordering::Relaxed);
+            slimevr::feed_untracked();
             report(connection.link.as_deref(), &FromSession::LinkLost);
         }
         ServerEvent::Resumed => {
@@ -1691,7 +1735,6 @@ fn client_times(times: &FrameTimes, clock: ClockOffset) -> ClientTimes {
 mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;
-    use std::time::Instant;
 
     use kestrel_netsim::{TcpProxy, UdpProxy};
     use kestrel_proto::control::{ProtocolVersion, Thousandths};
@@ -1699,7 +1742,7 @@ mod tests {
     use kestrel_proto::frame::{FrameFlags, FrameMetadata};
     use kestrel_proto::input::{Buttons, ControllerInput, ControllerPose};
     use kestrel_proto::{Fov, Hand, Pose, PoseFlags, Velocity};
-    use kestrel_session_link::{StreamDefaults, ToSession};
+    use kestrel_session_link::{SlimeVrState, StreamDefaults, ToSession};
     use kestrel_transport::{
         Client, ClientConfig, ClientEvent, ClientKeys, ClientReceivers, XrClock,
     };
@@ -2104,6 +2147,13 @@ mod tests {
                 .expect("a message")
         };
         assert_eq!(next(), FromSession::Waiting);
+        assert_eq!(
+            next(),
+            FromSession::SlimeVr {
+                state: SlimeVrState::Off,
+                trackers: 0
+            }
+        );
         let FromSession::Streaming { headset } = next() else {
             panic!("expected the streaming report");
         };
@@ -2362,14 +2412,16 @@ mod tests {
                 .expect("the session reads the link");
         }
 
-        /// The next report other than statistics and pairing.
+        /// The next report other than statistics, pairing and SlimeVR.
         fn next(&mut self) -> FromSession {
             loop {
                 let line = self.reports.next().expect("a line").expect("readable");
                 let message = kestrel_session_link::decode(&line).expect("a message");
                 if !matches!(
                     message,
-                    FromSession::Telemetry(_) | FromSession::Pairing { .. }
+                    FromSession::Telemetry(_)
+                        | FromSession::Pairing { .. }
+                        | FromSession::SlimeVr { .. }
                 ) {
                     return message;
                 }
