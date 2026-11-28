@@ -351,6 +351,7 @@ crates/
   kestrel-server       binary: daemon with the D-Bus API
   kestrel-dbus         the D-Bus API: names, types, errors and the client proxy
   kestrel-session-link channel between kestrel-server and the session it starts
+  kestrel-solarxr      SolarXR client for SlimeVR trackers; no native dependencies
   kestrel-cli          binary: `kestrel` command line client
   kestrel-doctor       the checks behind `kestrel doctor`
   kestrel-runtime      finds the active OpenXR runtime as the loader does and makes KestrelVR's the default
@@ -428,7 +429,7 @@ Codec patents: Mesa's default `all_free` build excludes H.264 and H.265 encode, 
 - **Server:** Nix flake (first, since it is the development environment), AUR, then Flatpak. The Flatpak must document which features it cannot provide (`uinput` forwarding, as WiVRn found). A systemd user unit runs `kestrel-server` (`crates/kestrel-server/kestrel-server.service`).
 - **Steam Frame client:** an ARM64 build cross-compiled against the pinned Steam Linux Runtime 4 SDK sysroot (`cargo xtask frame-build`, see [frame.md](frame.md)), shipped as an archive the user adds as a non-Steam game. A Steam store listing later; WiVRn's experience shows it needs a store video and release automation.
 - **Android clients:** from phase 4, a signed APK on GitHub releases. A Meta Horizon Store listing is optional, since Meta stops accepting new Quest 2 app submissions after December 2027.
-- **`kestrel doctor`:** checks Vulkan ICDs and video encode capabilities per GPU, codec availability in Mesa, NVIDIA driver version and power-state profile, firewall ports, mDNS reachability, PipeWire, active runtime JSON, pressure-vessel variables, and xrizer/OpenComposite presence. Most of ALVR's Linux troubleshooting page is detectable this way. The Vulkan, H.265 encode, firewall, mDNS, PipeWire, OpenXR runtime and OpenVR runtime checks are written ([server.md](server.md#kestrel-doctor)); the other checks are still to be written.
+- **`kestrel doctor`:** checks Vulkan ICDs and video encode capabilities per GPU, codec availability in Mesa, NVIDIA driver version and power-state profile, firewall ports, mDNS reachability, PipeWire, active runtime JSON, pressure-vessel variables, and xrizer/OpenComposite presence. Most of ALVR's Linux troubleshooting page is detectable this way. The Vulkan, H.265 encode, firewall, mDNS, PipeWire, OpenXR runtime, OpenVR runtime and SlimeVR checks are written ([server.md](server.md#kestrel-doctor)); the other checks are still to be written.
 
 ## 14. Roadmap
 
@@ -486,7 +487,7 @@ Not done: opt-in latency reports, and Flatpak and AUR packages. Nothing has run 
 
 ### Phase 4: features and headsets
 
-Status: eye-tracked foveation is implemented. On a worn Frame the band followed the gaze, and at a share of 0.8 the wearer did not notice foveation ([results/frame-worn.md](results/frame-worn.md)). The client reads the gaze through the cross-vendor `XR_EXT_eye_gaze_interaction` and sends it with the head pose (protocol 1.7). The session filters it, predicts it to each frame's display time and centers each eye's band where it meets that eye's image, falling back to a fixed center the headset chooses when no tracked gaze comes ([session.md](session.md#foveation)). The headset lobby sets the band's size and the fixed center, and tints the band in the stream while it does ([lobby.md](lobby.md#foveation-calibration)). On loopback, a scripted gaze circling 14 degrees moved the left eye's band center between 0.40 and 0.60 of the image.
+Status: eye-tracked foveation is implemented. On a worn Frame the band followed the gaze, and at a share of 0.8 the wearer did not notice foveation ([results/frame-worn.md](results/frame-worn.md)). The client reads the gaze through the cross-vendor `XR_EXT_eye_gaze_interaction` and sends it with the head pose (protocol 1.7). The session filters it, predicts it to each frame's display time and centers each eye's band where it meets that eye's image, falling back to a fixed center the headset chooses when no tracked gaze comes ([session.md](session.md#foveation)). The headset lobby sets the band's size and the fixed center, and tints the band in the stream while it does ([lobby.md](lobby.md#foveation-calibration)). On loopback, a scripted gaze circling 14 degrees moved the left eye's band center between 0.40 and 0.60 of the image. With the `slimevr` setting on, the session gives apps SlimeVR Server v21's computed trackers as Monado tracker devices ([slimevr.md](slimevr.md)). They have not been tried with a headset yet.
 
 - Eye-tracked foveation on the Frame.
 - Passthrough during a stream: apps that alpha-blend their frames show the room, with each frame's alpha in a band below its picture (protocol 1.8, [passthrough.md](passthrough.md)). On a worn Frame, WayVR's panels showed over the room, alone and over a game ([results/frame-worn-2.md](results/frame-worn-2.md)).

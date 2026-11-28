@@ -2,7 +2,7 @@
 
 SlimeVR full-body trackers reach apps through the SlimeVR server on the PC. The server fuses the trackers' IMU data into a skeleton and serves it over SolarXR, a FlatBuffers protocol ([SlimeVR/SolarXR-Protocol](https://github.com/SlimeVR/SolarXR-Protocol)), on a WebSocket at port 21110 and, on Linux, on a Unix socket. KestrelVR's session connects to the Unix socket and gives apps the trackers as Monado devices next to the headset. It also sends the headset and controller poses back, which SlimeVR needs to place the skeleton.
 
-This is a plan. The `kestrel-solarxr` crate holds the client for server 21. The session does not use it yet, and talks to SlimeVR only on a spike branch ([Spike](#spike)).
+The session runs the `kestrel-solarxr` client while the `slimevr` setting is on. It speaks to server 21 only. The rewrite is the next step ([Order of work](#order-of-work)).
 
 Versions referred to below:
 
@@ -103,7 +103,7 @@ A new crate, `kestrel-solarxr`, holds the SolarXR client. It has no native depen
 - A table from each schema's `BodyPart` to one body part type, leaving out the finger bones.
 - Reconnecting while the session runs.
 
-The client runs on its own thread in `kestrel-session` and keeps the latest pose of each tracker and bone. The poses it sends back come from the session's pose history, and only while the headset is tracked.
+The client runs on its own thread in `kestrel-session` and keeps the latest pose of each tracker and bone. The session feeds it the head pose and each controller's grip pose as the headset reports them. A pose goes to SlimeVR while it is valid and its orientation tracked, as Monado's feeder does. Otherwise SlimeVR hears that the device is not tracked. It also hears that for a device the headset has not reported for 250 ms, which happens when a controller turns off, and for all three while the link is lost or no headset is connected (`crates/kestrel-session/src/slimevr.rs`).
 
 Monado's driver stays off. The decision rests on three things:
 
@@ -113,15 +113,21 @@ Monado's driver stays off. The decision rests on three things:
 
 ### Devices
 
-`create_system` adds one body device and a fixed number of generic tracker devices after the controllers. Each is a thin C++ device in `server/monado`, like `controller.cpp`, that reads its pose from the Rust client. Monado's device list cannot change after `create_system` (`oxr_xdev.c`), so trackers that connect later take free slots, and a slot without a tracker reports no valid pose. How many slots to create is open: apps may list every slot.
+With `slimevr` on, `create_system` adds ten generic tracker devices after the controllers, one per SteamVR tracker toggle: the waist, the chest, and the left and right knee, foot, elbow and hand (`TrackerRole` in `kestrel-solarxr`, `server/monado/tracker.cpp`). Monado's device list cannot change after `create_system` (`oxr_xdev.c`). Each role has its device from the start, so a tracker SlimeVR adds later already has one. A device gives the pose of the computed tracker with its role while the user has the role's toggle on, and no valid pose otherwise. The body part table follows Monado's driver. The hip and the waist count as the waist, the chest and the upper chest as the chest, the upper leg as the knee, and the upper arm and the shoulder as the elbow.
 
-`XRT_FEATURE_OPENXR_BODY_TRACKING_FB` turns on `XR_FB_body_tracking`. `XRT_FEATURE_OPENXR_BODY_TRACKING_FULL_BODY_META`, which depends on it and is on by default, turns on `XR_META_body_tracking_full_body`. Monado has `XR_HTCX_vive_tracker_interaction` always off, so OpenXR apps reach single trackers only through `XR_MNDX_xdev_space`. It has no body part field, only each device's name and serial.
+Each device's name and serial is `KestrelVR Tracker` and its role, such as `KestrelVR Tracker Left Knee`. xrizer makes an OpenVR generic tracker only of a device whose name contains `tracker` (`create_monado_generic_trackers`, `src/input/devices.rs` at xrizer `a6c27cc`). It gives the tracker no role and fills its other properties from the Vive Tracker profile, so OpenVR apps tell trackers apart only by serial. A device without a pose still counts as a connected tracker in OpenVR, with `bPoseIsValid` false in each frame's pose.
+
+A device's pose is SlimeVR's latest, in the session's stage space, without prediction or velocities. Monado's driver also passes the poses through untransformed, and SlimeVR's skeleton follows the head pose fed to it ([Server 21](#server-21)).
+
+There is no body device yet. xrizer does not read `XR_FB_body_tracking`, so it would serve only OpenXR apps. `XRT_FEATURE_OPENXR_BODY_TRACKING_FB` turns on `XR_FB_body_tracking`. `XRT_FEATURE_OPENXR_BODY_TRACKING_FULL_BODY_META`, which depends on it and is on by default, turns on `XR_META_body_tracking_full_body`. Monado has `XR_HTCX_vive_tracker_interaction` always off, so OpenXR apps reach single trackers only through `XR_MNDX_xdev_space`. It has no body part field, only each device's name and serial.
 
 ### Setting
 
-A `slimevr` setting, off by default, turns the client on. `kestrel config set slimevr on` and a switch on the dashboard's settings page change it. The session's device list is fixed when it starts, so changing `slimevr` restarts the session, as `name` does.
+A `slimevr` setting, off by default, turns the client on. `kestrel config set slimevr on` and the SlimeVR Trackers switch on the dashboard's settings page change it. The session's device list is fixed when it starts, so changing `slimevr` restarts the session once no app runs, as `name` does. Until then the running session keeps its client.
 
-The session reports the client's state in a `FromSession` message: no server found, the driver setting is off in the rewrite, or connected with its server and tracker count. `kestrel status` and the dashboard show it. `kestrel doctor` checks for the SlimeVR sockets.
+The session reports the client's state in a `slimevr` message on the link ([server.md](server.md#link)): `off`, `no-server`, `unsupported-server` or `connected`, with the number of trackers apps get a pose for. It sends one at start, then one on each change, checked at most every 500 ms. The daemon shows it as the `SlimeVR` property, and `kestrel status` and the dashboard show it.
+
+`kestrel doctor` connects to `SlimeVRRpc` and sends nothing. It tells server 21 from the rewrite by the `SlimeVRInput` socket file next to it, without connecting, because server 21 queues a second `SlimeVRInput` client behind the session's (`UnixSocketBridge.run` accepts the next client only after the current one has gone).
 
 ## Spike
 
@@ -135,11 +141,16 @@ Branch `spike/solarxr-driver`, which is not for merging, turns on `drv_solarxr` 
 ## Tests
 
 - `kestrel-solarxr` unit tests: framing (a length under 4, over the limit, split across reads and timeouts), the socket search order, the server detector, decoding bundles that `flatc` built from each schema, and the feeder's protobuf messages. No SlimeVR server is needed.
-- A fake server in the crate's tests serves `SlimeVRRpc`, and `SlimeVRInput` for server 21, from a temporary directory, for reconnecting and late trackers.
+- A fake server in the crate's tests serves `SlimeVRRpc`, and `SlimeVRInput` for server 21, from a temporary directory, for reconnecting, late trackers and the poses each role gives while its toggle is on.
+- `kestrel-session` unit tests: the tracker names, the state report, and a device the headset stops reporting counting as not tracked.
+- `crates/kestrel-server/tests/dbus.rs` checks the `slimevr` setting, that changing it restarts the session with `KESTREL_SLIMEVR`, and that a fake session's `slimevr` message shows in the `SlimeVR` property. `kestrel-doctor` tests its SlimeVR check against listeners in temporary directories.
+- The session with its tracker devices has not run with a headset or an app yet.
 - Server 21 and the rewrite on the PC with real trackers, with an OpenXR app that lists `XR_MNDX_xdev_space` devices and reads `XR_FB_body_tracking`. Which app to use is open: `hello_xr` does neither.
 - VRChat through xrizer with full-body tracking, against each server.
 
 ## Order of work
+
+Steps 1 to 3 are done.
 
 1. A spike on a branch that is not merged: Monado's driver in the session as WiVRn wires it, against server 21, to see what apps and xrizer get ([Spike](#spike)).
 2. `kestrel-solarxr` with schema 21, its tests and the fake server.

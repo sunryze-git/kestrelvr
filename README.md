@@ -12,7 +12,7 @@ KestrelVR is early in development. It streams OpenXR apps, including Beat Saber 
 - [Server](docs/server.md) and [dashboard](docs/dashboard.md): the daemon, the `kestrel` CLI and the desktop GUI
 - [Steam Frame builds](docs/frame.md): cross-building and running on the headset
 - [Quest client](docs/quest.md): plan for the Android client on the Quest 3 and 3S
-- [SlimeVR trackers](docs/slimevr.md): plan for full-body trackers through SolarXR
+- [SlimeVR trackers](docs/slimevr.md): full-body trackers from SlimeVR Server v21 through SolarXR
 - [Contributing](CONTRIBUTING.md)
 
 ## Install

@@ -65,12 +65,13 @@ Once the daemon has bound the `listen` setting, it starts the session program, b
 | `KESTREL_BITRATE` | The `bitrate` setting, unset if `auto` |
 | `KESTREL_FOVEATION` | The `foveation` setting |
 | `KESTREL_TEN_BIT` | The `ten-bit` setting |
+| `KESTREL_SLIMEVR` | The `slimevr` setting, `on` or `off` |
 
 The session runs as [session.md](session.md) describes: apps can connect to it at once, and it accepts headsets on the listener with `Server::from_listener`, one after another, until the daemon stops it. When a headset disconnects, fails to pair, or its link stays lost for the 30 s grace period, the session waits for the next headset, and its apps keep running.
 
 If the program cannot be started, the daemon sets `LastError` and tries again 5 s later, and meanwhile closes each connection that arrives, so the headset fails at once instead of timing out. If the session exits with a status other than 0 or a signal other than the daemon's SIGTERM, `LastError` names it. The daemon starts the session again when it exits, and waits 5 s first if it exited within 5 s of its start. Stopping the daemon sends the session SIGTERM, and SIGKILL 10 s later if it is still running.
 
-`StopSession` and revoking the streaming headset end the headset's connection, through the link, and leave the session running. `microphone`, `bitrate`, `foveation` and `ten-bit` reach the running session over the link: the microphone at once, the others from the next headset on. `listen`, `udp-port`, `advertised-udp-port` and `name` belong to the session's transport server, which it creates at start. For them the daemon starts the session again, binding a new `listen` address first, once the session reports no app and no headset. It does the same when the session reports that a headset's display differs from the one Monado's system was created for ([session.md](session.md#connections)). Until then the session keeps running with what it started with.
+`StopSession` and revoking the streaming headset end the headset's connection, through the link, and leave the session running. `microphone`, `bitrate`, `foveation` and `ten-bit` reach the running session over the link: the microphone at once, the others from the next headset on. `listen`, `udp-port`, `advertised-udp-port` and `name` belong to the session's transport server, which it creates at start, and `slimevr` decides which devices Monado's system has. For them the daemon starts the session again, binding a new `listen` address first, once the session reports no app and no headset. It does the same when the session reports that a headset's display differs from the one Monado's system was created for ([session.md](session.md#connections)). Until then the session keeps running with what it started with.
 
 ### Link
 
@@ -94,6 +95,7 @@ Each side writes one JSON object per line. The daemon's first message is always 
 | Session | `link-lost`, `link-up` | | The headset's link was lost or resumed |
 | Session | `telemetry` | The fields of `kestrel_session_link::Telemetry` | The stream's statistics over the last second, sent about once a second while a headset streams or its link is lost |
 | Session | `settings` | The fields of `kestrel_session_link::StreamSettings` | The settings the stream runs with, sent when a headset starts streaming, after each change the headset asks for, and when the headset's display rate changes |
+| Session | `slimevr` | `state`, `trackers` | The SlimeVR client's state, `off`, `no-server`, `unsupported-server` or `connected`, and the number of trackers apps get a pose for ([slimevr.md](slimevr.md#setting)). Sent at start and on each change. |
 
 The session writes with `MSG_NOSIGNAL`, because the C++ `main` of `kestrel-session` does not ignore SIGPIPE. If the daemon closes the link, the session turns pairing off and keeps running.
 
@@ -169,6 +171,7 @@ All are read-only and announce changes with `PropertiesChanged`, except `Version
 | `Telemetry` | `a{sd}` | The stream's statistics over the last second ([Telemetry](#telemetry)); empty unless `State` is `streaming` or `link-lost` |
 | `StreamSettings` | `a{ss}` | The settings the stream runs with ([Stream settings](#stream-settings)); empty unless `State` is `streaming` or `link-lost` |
 | `OpenXRRuntime` | `(bsssb)` | Whether the active OpenXR runtime is KestrelVR's, its name from its manifest, the path of that manifest, the path of KestrelVR's manifest, and whether `RestorePreviousRuntime` has a runtime to return to ([Runtime switching](#runtime-switching)). A path is empty when there is no such file. |
+| `SlimeVR` | `(su)` | The session's SlimeVR client: `off` (no session runs, or it runs with `slimevr` off), `no-server`, `unsupported-server` (a server that is not server 21) or `connected`, and the number of trackers apps get a pose for ([slimevr.md](slimevr.md)) |
 
 Device names are empty when the headset sent none.
 
@@ -239,12 +242,13 @@ The daemon keeps the settings that were set in `settings.json` in the key direct
 | `bitrate` | `auto` | Each eye's bitrate in Mbit/s, 10 to 200: fixed, or the most in adaptive mode. `auto` leaves the session's default of two thirds of a megabit per frame at the display rate the stream starts at, 60 Mbit/s at 90 Hz and 80 at 120 Hz, which holds when the display rate changes during the stream ([session.md](session.md#running)). A headset can ask for another bitrate during the stream. The session holds what it asks for to at most this one, or with `auto` to 200 Mbit/s ([session.md](session.md#settings-from-the-headset)). |
 | `foveation` | `medium` | `light`, `medium` or `strong` encodes each eye at 0.8, 0.75 or 0.7 of its width and height, and `off` encodes the whole eye, with the edges at lower resolution and the center at full resolution ([session.md](session.md#foveation)). A headset of protocol 1.6 or later can choose its own, and from 1.7 also the band's size and the fixed center it uses without eye tracking, which have no daemon setting. Medium by default, between the 0.8 a wearer did not notice ([results/frame-worn.md](results/frame-worn.md)) and the 0.7 that blurred the edges more than it sharpened the center at 60 Mbit/s ([results/foveation.md](results/foveation.md)). Applies from the next headset on. |
 | `ten-bit` | `on` | `on` streams H.265 10-bit to a headset that leaves the bit depth to the PC, where the GPU encodes Main 10 and the headset decodes and shows it ([session.md](session.md#bit-depth)). A headset can ask for 8-bit or 10-bit itself, and the headset lobby always does. On by default, since 10-bit cost no encode time and cut banding in gradients ([results/ten-bit.md](results/ten-bit.md)). Applies from the next headset on. |
+| `slimevr` | `off` | `on` gives apps a tracker for each SteamVR tracker toggle of SlimeVR Server v21 on this PC and sends SlimeVR the headset and controller poses ([slimevr.md](slimevr.md)). Off by default, since it adds ten tracker devices that apps list. Applies when the session starts again ([Sessions](#sessions)). |
 
 ## kestrel
 
 | Command | Effect |
 |---|---|
-| `kestrel status [--json] [--watch]` | Session state, the number of apps connected to it, listening address, key fingerprint, pairing with each waiting request, the number of paired headsets, whether the `microphone` setting is on, the last error if there is one and, while a headset streams, the stream's settings and statistics. `--watch` prints it again on each change, about once a second while a headset streams; with `--json`, one object per line |
+| `kestrel status [--json] [--watch]` | Session state, the number of apps connected to it, listening address, key fingerprint, pairing with each waiting request, the number of paired headsets, whether the `microphone` setting is on, SlimeVR's state, the last error if there is one and, while a headset streams, the stream's settings and statistics. `--watch` prints it again on each change, about once a second while a headset streams; with `--json`, one object per line |
 | `kestrel pair [--timeout SECONDS]` | Turns pairing on (5 minutes by default), prompts for the code of each request and exits once a headset has paired |
 | `kestrel pair stop` | Turns pairing off and turns away the waiting requests |
 | `kestrel pair reject ID` | Turns away a request, by the number `kestrel status` shows |
@@ -281,6 +285,7 @@ Fingerprint: c6380a4426eaac917ecd5106ff622781
 Pairing:     off
 Paired:      1 headset
 Microphone:  off
+SlimeVR:     connected, 6 trackers
 
 Stream:    H.265 10-bit, 2160x2160 per eye at 90 Hz
 Bitrate:   adaptive, 10 to 60 Mbit/s per eye
@@ -309,12 +314,13 @@ commit to presented      9.55     14.00
 | `pipewire` | A connection to PipeWire's socket, `PIPEWIRE_REMOTE` (default `pipewire-0`) in `PIPEWIRE_RUNTIME_DIR` or `XDG_RUNTIME_DIR` |
 | `openxr-runtime` | The manifest the OpenXR loader would use (`XR_RUNTIME_JSON`, else `openxr/1/active_runtime.x86_64.json` or `openxr/1/active_runtime.json` in `XDG_CONFIG_HOME`, `XDG_CONFIG_DIRS` and `/etc`, as [Runtime switching](#runtime-switching) describes), that its library exists, and whether it is `libopenxr_kestrel.so` |
 | `openvr-runtime` | The first `runtime` in `~/.config/openvr/openvrpaths.vrpath`: that it has `bin/linux64/vrclient.so`, and whether its path names xrizer or OpenComposite |
+| `slimevr` | A `SlimeVRRpc` socket that accepts a connection, in the directories the session searches ([slimevr.md](slimevr.md#sockets)), and whether a `SlimeVRInput` socket sits next to it, which means server 21. It warns when the `slimevr` setting is on and no server answers, when the server is not server 21, and when server 21 answers with the setting off. |
 
-The checks run in the `kestrel` process, in the `kestrel-doctor` crate, so they work while the daemon is down; only the mDNS and firewall checks read the daemon's settings, and without the daemon the firewall check uses the defaults. They are not on the D-Bus API: the daemon keeps Vulkan out of its process (architecture.md section 4), and the Vulkan checks load it; the dashboard can link `kestrel-doctor` the same way. `KESTREL_MDNS_PORT` changes the port the mDNS check browses on, as it does for the daemon.
+The checks run in the `kestrel` process, in the `kestrel-doctor` crate, so they work while the daemon is down; only the mDNS, firewall and SlimeVR checks read the daemon's settings, and without the daemon the firewall check uses the defaults. They are not on the D-Bus API: the daemon keeps Vulkan out of its process (architecture.md section 4), and the Vulkan checks load it; the dashboard can link `kestrel-doctor` the same way. `KESTREL_MDNS_PORT` changes the port the mDNS check browses on, as it does for the daemon.
 
 ## Tests
 
-- `crates/kestrel-server/tests/dbus.rs` starts `kestrel-server` on a private bus from `dbus-daemon` (in the dev shell), with its home and XDG directories in a temporary directory, and checks settings, devices, the pairing window, code checks, a session program that cannot start, that the session starts with the daemon and gets the stream settings and `disconnect` over the link, that it starts again for a `name` or `udp-port` change only once no app is connected, a second daemon, the mDNS advertisement, browsed on a port of its own, and making KestrelVR the default OpenXR runtime and restoring the earlier one.
+- `crates/kestrel-server/tests/dbus.rs` starts `kestrel-server` on a private bus from `dbus-daemon` (in the dev shell), with its home and XDG directories in a temporary directory, and checks settings, devices, the pairing window, code checks, a session program that cannot start, that the session starts with the daemon and gets the stream settings and `disconnect` over the link, that it starts again for a `name`, `udp-port` or `slimevr` change only once no app is connected, the `SlimeVR` property a session reports, a second daemon, the mDNS advertisement, browsed on a port of its own, and making KestrelVR the default OpenXR runtime and restoring the earlier one.
 - `crates/kestrel-cli/tests/end_to_end.rs` runs `kestrel-server`, `kestrel pair` and `kestrel-client --pair` as separate processes on loopback and a private bus, then lists, inspects and revokes the headset with `kestrel`, which disconnects it while the session keeps running. The daemon's session program is the test binary itself, which pairs and accepts headsets one after another through `kestrel-session-link` and `kestrel-transport`, answers its settings requests and reports the stream's settings, but streams nothing, so the test needs no GPU. It needs the workspace's binaries built, as `cargo nextest run --workspace` does.
 - `crates/kestrel-cli/tests/end_to_end.rs` also runs `kestrel doctor --json` without and with a daemon on a private bus and mDNS port, and checks the `mdns` check. `crates/kestrel-doctor` tests the other checks against files in temporary directories.
 - `crates/kestrel-cli/tests/end_to_end.rs` runs `kestrel runtime`, `make-default` and `restore` against a daemon with temporary XDG directories, and checks that `kestrel doctor` then passes `openxr-runtime`. `crates/kestrel-runtime` tests the loader's search order, relative library paths, and replacing and restoring a file, a symbolic link and a missing file.
