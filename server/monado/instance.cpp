@@ -1,6 +1,7 @@
 #include "compositor.h"
 #include "controller.h"
 #include "hmd.h"
+#include "tracker.h"
 
 #include "kestrel-session-bridge/lib.h"
 #include "rust/cxx.h"
@@ -79,6 +80,16 @@ xrt_result_t create_system(xrt_instance *xinst, xrt_system **out_xsys,
     xrt_device *right = kestrel::create_controller(&origin, kestrel::ControllerHand::Right);
     xsysd->static_xdevs[xsysd->static_xdev_count++] = left;
     xsysd->static_xdevs[xsysd->static_xdev_count++] = right;
+    // Monado lists its devices to apps once, so every tracker SlimeVR may give a pose for has a
+    // device from the start. The space overseer attaches the devices in static_xdevs.
+    for (const kestrel::TrackerRole role : kestrel::tracker_roles()) {
+        if (xsysd->static_xdev_count == XRT_SYSTEM_MAX_DEVICES) {
+            U_LOG_E("Monado takes at most %d devices; leaving out the remaining SlimeVR trackers",
+                    XRT_SYSTEM_MAX_DEVICES);
+            break;
+        }
+        xsysd->static_xdevs[xsysd->static_xdev_count++] = kestrel::create_tracker(&origin, role);
+    }
     xrt_result_t xret = b_system_devices_static_finalize(bsysds, left, right, nullptr);
     if (xret != XRT_SUCCESS) {
         return fail(xret);

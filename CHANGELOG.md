@@ -7,6 +7,7 @@ User-visible changes to KestrelVR. The format follows [Keep a Changelog](https:/
 ### Added
 
 - Foveated H.265 streams spend more of their bitrate where the eye looks, on GPUs with `VK_KHR_video_encode_quantization_map`. `kestrel-session --qp-ramp` sets how much, and 0 turns it off. AV1 streams do the same with `--av1-qp-ramp`, which is off unless set.
+- SlimeVR full-body trackers. With the `slimevr` setting on, apps get a tracker for each SteamVR tracker toggle in SlimeVR Server v21 (waist, chest, knees, feet, elbows and hands), and SlimeVR gets the headset and controller poses. Turn it on with `kestrel config set slimevr on` or the SlimeVR Trackers switch on the dashboard. `kestrel status` and the dashboard show whether SlimeVR is connected and how many trackers apps get.
 
 ### Changed
 

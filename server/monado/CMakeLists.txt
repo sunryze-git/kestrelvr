@@ -72,7 +72,14 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3)
 
 add_executable(
-    kestrel-session main.cpp instance.cpp hmd.cpp controller.cpp compositor.cpp squasher.cpp
+    kestrel-session
+    main.cpp
+    instance.cpp
+    hmd.cpp
+    controller.cpp
+    tracker.cpp
+    compositor.cpp
+    squasher.cpp
 )
 target_compile_options(kestrel-session PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(
