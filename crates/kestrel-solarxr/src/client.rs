@@ -13,7 +13,7 @@ use nix::sys::socket::{MsgFlags, send};
 use crate::feeder::{self, Status as FeedStatus};
 use crate::frame::{FrameReader, RECEIVE_LIMIT, SERVER21_SEND_LIMIT, write_frame};
 use crate::socket::{INPUT_SOCKET, RPC_SOCKET, SocketDirs};
-use crate::{Bone, FedDevice, Pose, SteamVrTrackers, Tracker, v21};
+use crate::{Bone, FedDevice, Pose, SteamVrTrackers, Tracker, TrackerRole, v21};
 
 /// How long a blocking read waits before the thread checks whether to stop.
 const READ_TIMEOUT: Duration = Duration::from_millis(100);
@@ -170,6 +170,32 @@ impl Client {
             steam_vr_trackers: state.steam_vr_trackers,
             updated_at: state.updated_at,
         }
+    }
+
+    /// The latest pose of the computed tracker that has `role`, while the
+    /// client is connected and the user has turned on the role's SteamVR
+    /// tracker toggle. Of two trackers with the role, the one with the lower
+    /// id and a pose counts. Cheap enough to call for every frame.
+    #[must_use]
+    pub fn pose(&self, role: TrackerRole) -> Option<Pose> {
+        let state = lock(&self.state);
+        if !matches!(state.status, Status::Connected { .. })
+            || !state
+                .steam_vr_trackers
+                .is_some_and(|toggles| toggles.enabled(role))
+        {
+            return None;
+        }
+        state
+            .trackers
+            .values()
+            .filter(|tracker| tracker.body_part.and_then(TrackerRole::of) == Some(role))
+            .find_map(|tracker| {
+                Some(Pose {
+                    orientation: tracker.orientation?,
+                    position: tracker.position?,
+                })
+            })
     }
 
     /// Gives the client the latest pose of `device`, or `None` while it is

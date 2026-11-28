@@ -10,7 +10,7 @@ use crate::frame::{FrameReader, RECEIVE_LIMIT, write_frame};
 use crate::socket::{INPUT_SOCKET, RPC_SOCKET, SocketDirs};
 use crate::v21::server::{Requests, data_feed_update, decode_requests, settings_response};
 use crate::v21::{TrackerInfo, TrackerUpdate};
-use crate::{BodyPart, FedDevice, Pose, Quat, SteamVrTrackers, Vec3};
+use crate::{BodyPart, FedDevice, Pose, Quat, SteamVrTrackers, TrackerRole, Vec3};
 
 const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -284,6 +284,56 @@ fn reads_trackers_bones_and_toggles() {
     assert_eq!(tracker.body_part, Some(BodyPart::LeftUpperLeg));
     assert_eq!(tracker.orientation, knee(1.0).rotation);
     assert_eq!(tracker.position, knee(1.0).position);
+}
+
+#[test]
+fn gives_poses_by_role_while_its_toggle_is_on() {
+    let dir = TempDir::new().expect("temp dir");
+    let server = FakeServer21::listen(dir.path());
+    let client = Client::start(config(override_dir(dir.path()))).expect("start");
+    let mut connection = server.accept();
+    connection.handshake();
+
+    let mut hip = knee(0.5);
+    hip.id = 3;
+    connection.send(&data_feed_update(
+        &[
+            info(3, BodyPart::Hip, "Computed hip"),
+            info(4, BodyPart::LeftUpperLeg, "Computed left knee"),
+        ],
+        &[],
+    ));
+    connection.send(&data_feed_update(&[hip, knee(1.0)], &[]));
+    wait_for(&client, "both poses", |s| {
+        s.trackers.len() == 2 && s.trackers.iter().all(|t| t.orientation.is_some())
+    });
+    assert_eq!(
+        client.pose(TrackerRole::LeftKnee),
+        None,
+        "before the settings"
+    );
+
+    let knee_only = SteamVrTrackers {
+        left_knee: true,
+        ..SteamVrTrackers::default()
+    };
+    connection.send(&settings_response(knee_only));
+    wait_for(&client, "the toggles", |s| {
+        s.steam_vr_trackers == Some(knee_only)
+    });
+    let expected = Pose {
+        orientation: knee(1.0).rotation.expect("rotation"),
+        position: knee(1.0).position.expect("position"),
+    };
+    assert_eq!(client.pose(TrackerRole::LeftKnee), Some(expected));
+    assert_eq!(client.pose(TrackerRole::Waist), None, "toggle off");
+    assert_eq!(client.pose(TrackerRole::RightKnee), None, "no tracker");
+
+    connection.send(&settings_response(SteamVrTrackers::default()));
+    wait_for(&client, "the knee turned off", |s| {
+        s.steam_vr_trackers == Some(SteamVrTrackers::default())
+    });
+    assert_eq!(client.pose(TrackerRole::LeftKnee), None);
 }
 
 #[test]
