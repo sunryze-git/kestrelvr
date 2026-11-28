@@ -23,6 +23,7 @@ struct Instance {
     xrt_instance base;
     kestrel::StreamConfig config;
     kestrel::HeadsetIdentity headset;
+    kestrel::HeadsetViews views;
 };
 
 // Apps see the headset's own name and vendor id through xrGetSystemProperties, without the
@@ -68,7 +69,7 @@ xrt_result_t create_system(xrt_instance *xinst, xrt_system **out_xsys,
     std::snprintf(origin.name, XRT_TRACKING_NAME_LEN, "KestrelVR");
     const Instance &inst = instance(xinst);
     const kestrel::StreamConfig &config = inst.config;
-    xrt_device *head = kestrel::create_hmd(&origin, config, inst.headset);
+    xrt_device *head = kestrel::create_hmd(&origin, config, inst.headset, inst.views);
     if (head == nullptr) {
         return fail(XRT_ERROR_DEVICE_CREATION_FAILED);
     }
@@ -139,6 +140,7 @@ extern "C" xrt_result_t xrt_instance_create(xrt_instance_info * /*ii*/, xrt_inst
     try {
         inst->config = kestrel::start_session();
         inst->headset = kestrel::headset_identity();
+        inst->views = kestrel::headset_views();
     } catch (const rust::Error &error) {
         U_LOG_E("Cannot start the session: %s", error.what());
         delete inst;

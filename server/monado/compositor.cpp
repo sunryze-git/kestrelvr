@@ -271,8 +271,8 @@ void stream_in_place(Compositor &c, const comp_layer &layer, int64_t display_tim
 // The views the head device predicts for the display time, as Monado's
 // compositor renders them.
 std::optional<std::array<EyeView, 2>> predicted_views(xrt_device &head, int64_t display_time_ns) {
-    // Monado's default IPD, which its state tracker and compositor use.
-    const xrt_vec3 eye_relation{0.063F, 0.0F, 0.0F};
+    // The HMD places the eyes at the headset's IPD and ignores this relation.
+    const xrt_vec3 eye_relation{};
     xrt_space_relation head_relation{};
     std::array<xrt_fov, XRT_MAX_VIEWS> fovs{};
     std::array<xrt_pose, XRT_MAX_VIEWS> eye_poses{};

@@ -5,7 +5,7 @@
 ## Startup
 
 1. Monado's `ipc_server_main` calls `xrt_instance_create`, which calls `start_session`. The Rust core creates the "KestrelVR headset" PipeWire sink and the "KestrelVR headset microphone" source ([Audio](#audio)), opens the key store ([security.md](security.md), "Keys on disk"), listens on the socket `kestrel-server` passed ([server.md](server.md#sessions)), or without the daemon on `--listen` or `KESTREL_LISTEN` (default `0.0.0.0:9770`, `kestrel_proto::DEFAULT_PORT`), creates a Vulkan 1.3 instance and device with `ash` (`vulkan.rs`) on a GPU with a graphics and compute family and an H.265 encode family, with the extensions Monado's compositor helpers load by their KHR names, reads the last headset's display from `display.json` in the key directory, and starts the event thread, which accepts headsets. It returns without waiting for one. The display gives Monado's eye size: the one the headset's `Hello` reported, rounded down to even numbers (1832x1920 if it reported none), at the headset's display rate (90 Hz if it named none). If the encoder cannot take that size at that rate and bitrate, the session uses the largest size it takes with both sides scaled by the same share ([Eye size](#eye-size)). Without the file, apps see 1832x1920 at 90 Hz.
-2. `create_system` builds the HMD with that eye size and refresh rate, named after the last headset ([What apps see](#what-apps-see)), a left and a right controller (`controller.cpp`), and the system compositor: Monado's `comp_multi` on top of `kestrel::create_system_compositor` (`compositor.cpp`), a `comp_base` target.
+2. `create_system` builds the HMD with that eye size and refresh rate and the last headset's fields of view and IPD ([Views](#views)), named after the last headset ([What apps see](#what-apps-see)), a left and a right controller (`controller.cpp`), and the system compositor: Monado's `comp_multi` on top of `kestrel::create_system_compositor` (`compositor.cpp`), a `comp_base` target.
 3. The compositor calls `vulkan_device` for the instance and device `start_session` created. C++ passes the handles to `vk_init_from_given` and calls `start_encoders` with the main queue's mutex, which becomes the encoders' `QueueLock`. `start_encoders` starts one thread per eye. Each creates its encoder for the first headset.
 4. Monado creates its IPC socket, `$XDG_RUNTIME_DIR/monado_comp_ipc`, and apps can connect, with or without a headset. The socket path must stay under 108 bytes. It has Monado's own name because Steam's pressure-vessel shares only `monado_comp_ipc` and `wivrn/comp_ipc` into a game's container, so a Steam game reaches the session without launch options. A standalone Monado service cannot run beside a session.
 
@@ -17,7 +17,7 @@ The event thread accepts a headset on the transport server, streams to it until 
 
 Each headset's stream is set up from its own `Hello` and the settings in effect when it connects: kestrel-server's last `stream` message over the link ([server.md](server.md#link)), or else the command line.
 
-- The eye size is Monado's, whatever the headset asked for, since Monado's HMD keeps the one it was created with.
+- The eye size, fields of view and IPD are Monado's, whatever the headset reported, since Monado's HMD keeps the ones it was created with.
 - The display rate is the one the headset names ([Display rate](#display-rate)), or Monado's if it names none.
 - The codec is H.265, 10-bit where both sides support it, or AV1 where the headset asks for it and the GPU encodes it ([Bit depth](#bit-depth)).
 - The bitrate starts at two thirds of a megabit per eye frame at that display rate unless `--bitrate` or kestrel-server's `bitrate` sets another: 60 Mbit/s per eye at 90 Hz and 80 Mbit/s at 120 Hz. Without either, a headset can ask for up to 200 Mbit/s per eye ([Settings from the headset](#settings-from-the-headset)).
@@ -25,7 +25,7 @@ Each headset's stream is set up from its own `Hello` and the settings in effect 
 
 On a headset's first frame, each eye's encoder thread creates its encoder if the one it has was created with other settings: another picture size, codec, bit depth, alpha band, bitrate, frame rate or quality level. A headset that reconnects with the same settings keeps the encoders, and its first frame of each eye is an IDR picture.
 
-The session saves each headset's display to `display.json` in the key directory once its stream starts: the eye size it reported, its display rate, whether it shows the room, and its device name and vendor id. The next start of the session creates Monado's system from it. If the headset's eye size, blend modes, name or vendor id differ from those Monado's system has, the session logs `apps see another headset's display or name` and sends kestrel-server `display-changed`. The daemon then starts the session again once no app and no headset is connected ([server.md](server.md#sessions)).
+The session saves each headset's display to `display.json` in the key directory once its stream starts: the eye size it reported, its display rate, whether it shows the room, its device name and vendor id, and its fields of view and IPD. The next start of the session creates Monado's system from it. If the headset's eye size, blend modes, name, vendor id, fields of view or IPD differ from those Monado's system has, the session logs `apps see another headset's display, name or views` and sends kestrel-server `display-changed`. The daemon then starts the session again once no app and no headset is connected ([server.md](server.md#sessions)).
 
 A connection ends when the headset sends `Close`, when its link stays lost for the grace period, when another headset replaces it during the grace period (`Closed(Replaced)`, [protocol.md](protocol.md) section 4.8), and when kestrel-server sends `disconnect`. The session then drops the connection, which sends the headset `Close` if it is still there. Frames are no longer encoded, the controllers become untracked with inactive inputs, the head holds its last pose without the tracked flags, and the session reports `waiting`. Apps stay visible and focused, and their frames are dropped, as while a link is lost. Audio played into the sink is dropped and the microphone source plays silence.
 
@@ -78,7 +78,7 @@ Nothing is copied and the squasher is not used. The layer's alpha is ignored, as
 
 Every other frame goes through `comp_render_cs_layers` in Monado's `comp_render_cs.c`, the compute layer squasher of Monado's own compositor. `LayerSquasher` (`squasher.cpp`) sets it up with `render_resources` and `render_compute` on the session's device. It draws the projection, quad, cylinder and equirect2 layers in order into two R8G8B8A8 images of the stream's eye size. It applies each layer's sub-image, eye visibility, colour scale and bias, and the `BLEND_TEXTURE_SOURCE_ALPHA` and `UNPREMULTIPLIED_ALPHA` flags. Layers in view space follow the head. Pixels that no layer covers are black, and a frame without layers streams as a black frame, which is what an app that submits no layers asks the headset to show. The session's Monado build leaves out cube and equirect1 layers, so apps cannot submit them.
 
-If the frame has a projection layer, it is rendered for the views of the first one, so that layer is sampled without reprojection and any later projection layer is reprojected to those views. Otherwise it is rendered for the views the head device predicts for the display time, with Monado's default eye distance of 63 mm, as Monado's compositor does. The frame metadata carries the views the frame was rendered for.
+If the frame has a projection layer, it is rendered for the views of the first one, so that layer is sampled without reprojection and any later projection layer is reprojected to those views. Otherwise it is rendered for the views the head device predicts for the display time ([Views](#views)), as Monado's compositor does. The frame metadata carries the views the frame was rendered for.
 
 The squasher samples sRGB swapchains through sRGB views, blends in linear light and writes sRGB-encoded values. The encoder reads those through an R8G8B8A8_UNORM view and passes them through unchanged. The squasher reads UNORM swapchains as linear colour, as Monado's compositor does. A UNORM swapchain therefore looks darker in place than composited, because the in-place path passes its values to the encoder unchanged. A background of 30 in a UNORM swapchain came out as 96 composited.
 
@@ -124,6 +124,15 @@ During the stream the pacer reads the display period of every display timing rec
 Apps' frame timing follows the display period at once, because the pacer places frames on the headset's display times ([Pacing](#pacing)). `xrEnumerateDisplayRefreshRatesFB` lists the rate Monado's system was created with, since Monado hands each app the system's rates when it connects. A headset that connects at another rate than the last one changes the rate apps see in the same way. `xrRequestDisplayRefreshRateFB` changes nothing. The rate is set on the headset, and the stream follows it.
 
 In one run on the RX 9070 XT, the headless client named 120 Hz in `Hello`, from the `refresh-millihertz` in its `stream-settings.json`. The session streamed at 120 Hz, created its encoders at 120 frames per second, and its second 5 s window counted 120.2 fps. `kestrel-probe`, run against the session, reported `120 Hz (current 120 Hz)`. In a second run, a client changed for the test switched its tick from 120 to 90 Hz 8 s after starting. The session logged the new rate, both encoders took 90 frames per second 3.6 ms later, and the next full 5 s window counted 90.0 fps. `hello_xr` received the change event (type 1000101000) 12 ms after the session took the rate, and `kestrel-probe`, started after the change, reported `120 Hz (current 90 Hz)`.
+
+## Views
+
+The HMD takes each eye's field of view and the IPD from `Hello` fields 14 and 15, which a headset of protocol 1.9 or later sends ([protocol.md](protocol.md) section 4.5).
+
+- Each eye's field of view, which may be asymmetric, is what `xrLocateViews` reports for that eye and what the visibility mask is built from. The session ignores the pair, with a warning, if an edge of either is a right angle or more from the view direction, or left is not left of right, or down is not below up, since OpenXR rejects such a view in a projection layer. Without them each eye has a symmetric 100° horizontal field of view and the vertical angles Monado's `u_device_setup_split_side_by_side` derives from it.
+- The IPD sets where `xrLocateViews` and the compositor's predicted views place the eyes. Monado's state tracker passes the HMD its fixed `OXR_DEBUG_IPD_MM` (63 by default) as the eye distance, so the HMD's `get_view_poses` uses the headset's instead. The session ignores an IPD outside 30 to 100 mm with a warning. Without one the eyes are 63 mm apart.
+
+They come from the last headset's display in `display.json`, like the eye size ([Connections](#connections)).
 
 ## Eye size
 
@@ -193,6 +202,7 @@ A headset without the bit gets pictures without the band. Apps keep `ALPHA_BLEND
 | `xrGetCurrentInteractionProfile` | `/interaction_profiles/oculus/touch_controller` ([Controllers](#controllers)). |
 | `xrGetDisplayRefreshRateFB`, `XrFrameState` `predictedDisplayPeriod` | The headset's display rate and period ([Display rate](#display-rate)). |
 | `xrEnumerateDisplayRefreshRatesFB` | The display rate Monado's system was created with. |
+| `xrLocateViews` | The last headset's fields of view, and eye poses at its IPD ([Views](#views)). |
 | `xrEnumerateEnvironmentBlendModes` | `[OPAQUE, ALPHA_BLEND]` when the last headset showed the room ([Passthrough](#passthrough)), else `[OPAQUE]`. |
 | `XrSpaceVelocity` from `xrLocateSpace` | The head and grip velocities the headset reported and the aim's derived from the grip's; not valid where the headset reported none. |
 | Head pose tracking flags | Position and orientation valid and tracked while a headset is reachable. Without one, valid but not tracked, at the last pose. |
@@ -355,6 +365,7 @@ Both `layers` runs streamed at 90 fps per eye with no missing frames. The eye th
 - A headset that asks for H.264 gets H.265.
 - An eye size near the encoder's limit at the starting rate can exceed the driver's highest H.265 level when the display rate rises, as 4206x4206 does at 144 Hz. How the Steam Frame's decoder takes such a stream has not been tested.
 - After the display rate changes, `xrEnumerateDisplayRefreshRatesFB` keeps listing the starting rate.
+- An IPD change during the session, such as from the Quest 3's IPD wheel, does not reach the HMD. The eyes stay where the session's first `Hello` put them until the next session.
 - The controllers have no `XR_EXT_palm_pose` or grip surface pose.
 - After `Error::Timeout` the encoder's GPU work may still read the image, but `layer_commit` releases it anyway.
 - The sink and the source are not made the defaults while a headset streams ([audio.md](audio.md#pipewire)).

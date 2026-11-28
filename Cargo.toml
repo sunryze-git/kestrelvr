@@ -11,6 +11,7 @@ publish = false
 
 [workspace.dependencies]
 adw = { package = "libadwaita", version = "0.9", features = ["gio_v2_80", "v1_6"] }
+android-activity = "0.6"
 anyhow = "1.0"
 async-channel = "2.5"
 ash = { git = "https://github.com/ash-rs/ash", rev = "80e5856982af6651d56337f9a10e46308145c2d2" }
@@ -31,6 +32,7 @@ glam = "0.34"
 gtk = { package = "gtk4", version = "0.11", features = ["v4_16"] }
 hkdf = "0.13"
 hmac = "0.13"
+jni = "0.22"
 kestrel-audio = { path = "crates/kestrel-audio" }
 kestrel-client = { path = "crates/kestrel-client" }
 kestrel-dbus = { path = "crates/kestrel-dbus" }
@@ -47,9 +49,11 @@ kestrel-test-server = { path = "crates/kestrel-test-server" }
 kestrel-transport = { path = "crates/kestrel-transport" }
 libc = "0.2"
 mdns-sd = { version = "0.22", default-features = false }
+ndk = { version = "0.9", default-features = false }
 nix = "0.32"
 openxr = { version = "0.22", default-features = false, features = ["loaded"] }
 opus = "0.4"
+paranoid-android = "0.2"
 pipewire = { version = "0.10", features = ["v0_3_50"] }
 png = "0.18"
 proptest = "1.12"

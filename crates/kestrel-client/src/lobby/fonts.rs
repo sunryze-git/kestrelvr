@@ -3,6 +3,8 @@
 //! Mono. `SteamOS` ships Adwaita, and Steam Linux Runtime 4 shows the host's
 //! fonts in `/run/host/fonts`. The runtime itself ships `DejaVu` in
 //! `/usr/share/fonts/truetype/dejavu`, Debian's path for `fonts-dejavu-core`.
+//! Fonts that are not files in a directory, such as APK assets, are passed
+//! as bytes to [`Fonts::from_bytes`].
 //! egui's own fonts are left out, so their licences do not apply to the
 //! client.
 
@@ -131,6 +133,19 @@ impl Fonts {
         Ok(Self { faces })
     }
 
+    /// `DejaVu` from the contents of `DejaVuSans.ttf`, `DejaVuSans-Bold.ttf`
+    /// and `DejaVuSansMono.ttf`.
+    #[must_use]
+    pub fn from_bytes(regular: Vec<u8>, bold: Vec<u8>, mono: Vec<u8>) -> Self {
+        Self {
+            faces: Faces::DejaVu {
+                regular,
+                bold,
+                mono,
+            },
+        }
+    }
+
     /// egui's font definitions with only these fonts.
     #[must_use]
     pub fn definitions(&self) -> FontDefinitions {
@@ -174,4 +189,47 @@ fn weighted(font: &[u8], weight: f32) -> FontData {
         coords: VariationCoords::new([(b"wght", weight)]),
         ..FontTweak::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_each_font_has_its_bytes(fonts: &Fonts) {
+        let definitions = fonts.definitions();
+        for name in ["regular", "bold", "mono"] {
+            assert_eq!(definitions.font_data[name].bytes(), name.as_bytes());
+        }
+        assert_eq!(
+            definitions.families[&FontFamily::Name(BOLD_FAMILY.into())],
+            ["bold"]
+        );
+    }
+
+    #[test]
+    fn from_bytes_keeps_each_font_in_its_role() {
+        let fonts = Fonts::from_bytes(b"regular".to_vec(), b"bold".to_vec(), b"mono".to_vec());
+        assert_each_font_has_its_bytes(&fonts);
+    }
+
+    #[test]
+    fn from_dir_reads_each_file() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        for (file, contents) in [
+            (DEJAVU_REGULAR, "regular"),
+            (DEJAVU_BOLD, "bold"),
+            (DEJAVU_MONO, "mono"),
+        ] {
+            fs::write(dir.path().join(file), contents).expect("a font file");
+        }
+        assert_each_font_has_its_bytes(&Fonts::from_dir(dir.path()).expect("the fonts"));
+    }
+
+    #[test]
+    fn from_dir_names_the_missing_file() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        fs::write(dir.path().join(DEJAVU_REGULAR), "regular").expect("a font file");
+        let error = Fonts::from_dir(dir.path()).expect_err("the bold font is missing");
+        assert_eq!(error.path, dir.path().join(DEJAVU_BOLD));
+    }
 }

@@ -266,6 +266,8 @@ fn hello() -> ControlMessage {
         foveation: None,
         codec: None,
         blend: kestrel_proto::control::BlendSet::empty(),
+        eye_fovs: None,
+        ipd_micrometers: None,
     })
 }
 

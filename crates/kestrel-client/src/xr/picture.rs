@@ -2,6 +2,7 @@
 //! come from.
 
 use ash::vk;
+#[cfg(target_os = "linux")]
 use kestrel_decode::{DRM_FORMAT_NV12, DRM_FORMAT_P010};
 
 /// A two-plane 4:2:0 picture format.
@@ -59,6 +60,7 @@ impl PictureFormat {
     }
 
     /// The format of a dmabuf with DRM fourcc `fourcc`.
+    #[cfg(target_os = "linux")]
     pub(crate) fn of_drm_fourcc(fourcc: u32) -> Option<Self> {
         match fourcc {
             DRM_FORMAT_NV12 => Some(Self::Nv12),
@@ -76,4 +78,15 @@ pub enum PictureMemory {
     System,
     /// Linear dmabufs, which the renderer imports and samples in place.
     Dmabuf,
+    /// Android hardware buffers, which the renderer imports and samples in
+    /// place.
+    HardwareBuffer,
+}
+
+/// A `Y'CbCr` conversion and the format features it needs of every image
+/// sampled through it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Conversion {
+    pub conversion: vk::SamplerYcbcrConversion,
+    pub features: vk::FormatFeatureFlags,
 }

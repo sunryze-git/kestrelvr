@@ -23,6 +23,9 @@ layout(push_constant) uniform PushConstants {
     // The picture's width, the colour's height, the decoded height and the alpha image's
     // height, in texels.
     vec4 sizes;
+    // The size of the image the picture is sampled from, in texels. A decoder's buffer can be
+    // larger than its picture.
+    vec2 image_size;
 } pc;
 
 const uint WARPED = 1u;
@@ -73,7 +76,7 @@ float warp(float source, float center, float scale, vec4 sides) {
 // `at` keeps edges sharper than the sampler's bilinear filter. Each of its 9 samples is a bilinear
 // one placed between two texels, which weighs them as the filter does.
 vec3 colour_at(vec2 at) {
-    vec2 size = pc.sizes.xz;
+    vec2 size = pc.image_size;
     vec2 position = at * pc.sizes.xy;
     vec2 covered = max(abs(dFdx(position)), abs(dFdy(position)));
     if ((pc.flags & CUBIC) == 0u || all(greaterThanEqual(covered, vec2(ENLARGED)))) {
@@ -86,7 +89,7 @@ vec3 colour_at(vec2 at) {
     vec2 after = t * t * (-0.5 + 0.5 * t);
     vec2 middle_at = first + t * (0.5 + t * (2.0 - 1.5 * t)) / middle;
     // The rows below the colour hold the alpha band.
-    vec2 last = vec2(size.x, pc.sizes.y) - 0.5;
+    vec2 last = pc.sizes.xy - 0.5;
     vec2 xs[3] = vec2[](
         vec2(first.x - 1.0, before.x), vec2(middle_at.x, middle.x), vec2(first.x + 2.0, after.x));
     vec2 ys[3] = vec2[](
@@ -125,7 +128,7 @@ float alpha_texel(ivec2 texel) {
     texel = clamp(texel, ivec2(0), ivec2(strip_width - 1, int(pc.sizes.w) - 1));
     int strip = texel.y / rows;
     vec2 at = vec2(strip * strip_width + texel.x, pc.alpha_band.x + float(texel.y - strip * rows));
-    return dot(texture(picture, (at + 0.5) / pc.sizes.xz).rgb, BT709_LUMA);
+    return dot(texture(picture, (at + 0.5) / pc.image_size).rgb, BT709_LUMA);
 }
 
 // The alpha at picture position `at`, a fraction of the colour's width and height, filtered

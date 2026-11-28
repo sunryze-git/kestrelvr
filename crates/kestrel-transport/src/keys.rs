@@ -386,19 +386,7 @@ impl Store {
 
     /// Blocks until no other thread or process is updating the list.
     fn lock_list(&self) -> Result<Flock<File>, KeyStoreError> {
-        let io_error = |source| KeyStoreError::Io {
-            path: self.lock.clone(),
-            source,
-        };
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .open(&self.lock)
-            .map_err(io_error)?;
-        Flock::lock(file, FlockArg::LockExclusive)
-            .map_err(|(_, errno)| io_error(io::Error::from(errno)))
+        lock(&self.lock)
     }
 
     fn update_list<T: Serialize + DeserializeOwned>(
@@ -424,24 +412,26 @@ impl Store {
 
 fn load_or_create_key(path: &Path) -> Result<SecretKey, KeyStoreError> {
     if read_checked(path, Access::Secret)?.is_none() {
-        let dir = path.parent().unwrap_or(Path::new("."));
-        let secret = SecretKey::generate().map_err(|source| KeyStoreError::Io {
-            path: path.to_owned(),
-            source,
-        })?;
-        let temp = write_temp(dir, path, secret.bytes())?;
-        // A link, unlike a rename, keeps a key another process created first.
-        let linked = fs::hard_link(&temp, path);
-        let _ = fs::remove_file(&temp);
-        match linked {
-            Ok(()) => return Ok(secret),
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-            Err(source) => {
-                return Err(KeyStoreError::Io {
+        // The lock keeps a key another process created first. A hard link would too, but
+        // Android's SELinux policy denies `link` in an app's data directory.
+        let mut lock_path = path.as_os_str().to_owned();
+        lock_path.push(".lock");
+        let _lock = lock(Path::new(&lock_path))?;
+        if read_checked(path, Access::Secret)?.is_none() {
+            let dir = path.parent().unwrap_or(Path::new("."));
+            let secret = SecretKey::generate().map_err(|source| KeyStoreError::Io {
+                path: path.to_owned(),
+                source,
+            })?;
+            let temp = write_temp(dir, path, secret.bytes())?;
+            fs::rename(&temp, path).map_err(|source| {
+                let _ = fs::remove_file(&temp);
+                KeyStoreError::Io {
                     path: path.to_owned(),
                     source,
-                });
-            }
+                }
+            })?;
+            return Ok(secret);
         }
     }
     let bytes = read_checked(path, Access::Secret)?.ok_or_else(|| KeyStoreError::BadKey {
@@ -454,6 +444,23 @@ fn load_or_create_key(path: &Path) -> Result<SecretKey, KeyStoreError> {
             path: path.to_owned(),
         })?;
     Ok(SecretKey(Zeroizing::new(key)))
+}
+
+/// Takes an exclusive `flock` on the lock file at `path`, creating it with mode 0600.
+fn lock(path: &Path) -> Result<Flock<File>, KeyStoreError> {
+    let io_error = |source| KeyStoreError::Io {
+        path: path.to_owned(),
+        source,
+    };
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(io_error)?;
+    Flock::lock(file, FlockArg::LockExclusive)
+        .map_err(|(_, errno)| io_error(io::Error::from(errno)))
 }
 
 /// Reads `path` after checking who owns it and who may access it. Returns

@@ -102,6 +102,8 @@ mod tests {
             foveation,
             codec: None,
             blend: BlendSet::empty(),
+            eye_fovs: None,
+            ipd_micrometers: None,
         }
     }
 

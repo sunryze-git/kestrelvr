@@ -11,7 +11,7 @@ use crate::codec::{FieldReader, FieldValue, FieldWriter, Put, Reader, exact};
 use crate::datagram::StreamId;
 use crate::error::{DecodeError, EncodeError};
 use crate::frame::AlphaBand;
-use crate::types::ViewSize;
+use crate::types::{Fov, ViewSize};
 
 /// Largest value of the frame length field.
 pub const MAX_FRAME_LEN: u32 = 65_536;
@@ -197,7 +197,7 @@ impl Capabilities {
 }
 
 /// Client to server, first message on every connection.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Hello {
     pub version: ProtocolVersion,
     pub capabilities: Capabilities,
@@ -224,6 +224,11 @@ pub struct Hello {
     /// The blend modes the headset can show besides opaque. Added in
     /// protocol 1.8.
     pub blend: BlendSet,
+    /// Each eye's field of view, left first, `XrView::fov` from
+    /// `xrLocateViews`. Added in protocol 1.9.
+    pub eye_fovs: Option<[Fov; 2]>,
+    /// The distance between the eyes in micrometers. Added in protocol 1.9.
+    pub ipd_micrometers: Option<u32>,
 }
 
 /// Server to client, accepting a [`Hello`] with the same major version.
@@ -601,6 +606,24 @@ trait Body: Sized {
 
 impl Hello {
     const AUDIO: u16 = 9;
+
+    /// `self` without the optional fields protocol minor version `minor`
+    /// lacks, as a peer of that version sends it.
+    #[must_use]
+    pub fn for_minor(self, minor: u16) -> Self {
+        let mut hello = self;
+        if minor < 1 {
+            hello.vendor_id = None;
+        }
+        if minor < 5 {
+            hello.display_refresh_millihertz = None;
+        }
+        if minor < 9 {
+            hello.eye_fovs = None;
+            hello.ipd_micrometers = None;
+        }
+        hello
+    }
 }
 
 impl Body for Hello {
@@ -614,7 +637,9 @@ impl Body for Hello {
         fields.put_opt(10, self.display_refresh_millihertz.as_ref())?;
         fields.put_opt(11, self.foveation.as_ref())?;
         fields.put_opt(12, self.codec.as_ref())?;
-        fields.put_opt(13, Some(&self.blend).filter(|blend| !blend.is_empty()))
+        fields.put_opt(13, Some(&self.blend).filter(|blend| !blend.is_empty()))?;
+        fields.put_opt(14, self.eye_fovs.as_ref())?;
+        fields.put_opt(15, self.ipd_micrometers.as_ref())
     }
 
     fn read(fields: &FieldReader<'_>) -> Result<Self, DecodeError> {
@@ -629,6 +654,8 @@ impl Body for Hello {
             foveation: fields.optional(11)?,
             codec: fields.optional(12)?,
             blend: fields.optional(13)?.unwrap_or_else(BlendSet::empty),
+            eye_fovs: fields.optional(14)?,
+            ipd_micrometers: fields.optional(15)?,
         })
     }
 }
@@ -831,7 +858,7 @@ impl Body for RecoveryRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ControlMessage {
     Hello(Hello),
     Welcome(Welcome),
@@ -858,7 +885,7 @@ pub enum ControlMessage {
 }
 
 /// A frame taken off the control stream.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Received {
     Message(ControlMessage),
     /// A message type from a newer minor version. The receiver ignores it.
@@ -1092,7 +1119,7 @@ mod tests {
 
     use super::*;
     use crate::codec::put_record;
-    use crate::types::strategy::view_size;
+    use crate::types::strategy::{fov, view_size};
 
     fn version() -> impl Strategy<Value = ProtocolVersion> {
         (any::<u16>(), any::<u16>()).prop_map(|(major, minor)| ProtocolVersion { major, minor })
@@ -1206,6 +1233,8 @@ mod tests {
                 any::<Option<u32>>(),
                 thousandths(),
                 any::<u32>(),
+                proptest::option::of([fov(), fov()]),
+                any::<Option<u32>>(),
             )
                 .prop_map(
                     |(
@@ -1218,6 +1247,8 @@ mod tests {
                         display,
                         foveation,
                         blend,
+                        eye_fovs,
+                        ipd_micrometers,
                     )| {
                         ControlMessage::Hello(Hello {
                             version,
@@ -1230,6 +1261,8 @@ mod tests {
                             foveation,
                             codec: None,
                             blend: BlendSet::from_bits_retain(blend),
+                            eye_fovs,
+                            ipd_micrometers,
                         })
                     }
                 ),
@@ -1318,6 +1351,8 @@ mod tests {
             foveation: None,
             codec: None,
             blend: BlendSet::empty(),
+            eye_fovs: None,
+            ipd_micrometers: None,
         });
         #[rustfmt::skip]
         let expected = [
@@ -1489,6 +1524,8 @@ mod tests {
             foveation: None,
             codec: None,
             blend: BlendSet::ALPHA_BLEND,
+            eye_fovs: None,
+            ipd_micrometers: None,
         };
         let frame = encode(&ControlMessage::Hello(hello.clone()));
         assert_eq!(frame[frame.len() - 8..], [13, 0, 4, 0, 1, 0, 0, 0]);
@@ -1537,6 +1574,8 @@ mod tests {
             foveation: None,
             codec: Some(Codec::H265TenBit),
             blend: BlendSet::empty(),
+            eye_fovs: None,
+            ipd_micrometers: None,
         };
         let frame = encode(&ControlMessage::Hello(hello.clone()));
         assert_eq!(frame[frame.len() - 5..], [12, 0, 1, 0, 2]);
@@ -1576,6 +1615,8 @@ mod tests {
             foveation: None,
             codec: None,
             blend: BlendSet::empty(),
+            eye_fovs: None,
+            ipd_micrometers: None,
         };
         let frame = encode(&ControlMessage::Hello(older.clone()));
         assert!(!frame.windows(4).any(|header| header == [10, 0, 4, 0]));
@@ -1607,6 +1648,93 @@ mod tests {
         );
     }
 
+    fn eye_views_hello() -> Hello {
+        Hello {
+            version: ProtocolVersion::CURRENT,
+            capabilities: Capabilities {
+                codecs: CodecSet::H265,
+                fec: FecSet::empty(),
+                tracking: TrackingSet::empty(),
+                audio: AudioSet::empty(),
+            },
+            device_name: None,
+            view_size: ViewSize {
+                width: 2,
+                height: 2,
+            },
+            refresh_rates_millihertz: Vec::new(),
+            vendor_id: Some(0x2833),
+            display_refresh_millihertz: Some(90_000),
+            foveation: None,
+            codec: None,
+            blend: BlendSet::empty(),
+            eye_fovs: Some([
+                Fov {
+                    angle_left: -1.0,
+                    angle_right: 0.75,
+                    angle_up: 1.0,
+                    angle_down: -1.25,
+                },
+                Fov {
+                    angle_left: -0.75,
+                    angle_right: 1.0,
+                    angle_up: 1.0,
+                    angle_down: -1.25,
+                },
+            ]),
+            ipd_micrometers: Some(63_500),
+        }
+    }
+
+    #[test]
+    fn eye_fields_of_view_and_ipd_are_fields_14_and_15_of_hello() {
+        let hello = eye_views_hello();
+        let frame = encode(&ControlMessage::Hello(hello.clone()));
+        #[rustfmt::skip]
+        let fovs = [
+            14, 0, 32, 0,
+            0, 0, 0x80, 0xbf, 0, 0, 0x40, 0x3f, 0, 0, 0x80, 0x3f, 0, 0, 0xa0, 0xbf,
+            0, 0, 0x40, 0xbf, 0, 0, 0x80, 0x3f, 0, 0, 0x80, 0x3f, 0, 0, 0xa0, 0xbf,
+        ];
+        assert!(frame.windows(fovs.len()).any(|record| record == fovs));
+        assert!(
+            frame
+                .windows(8)
+                .any(|record| record == [15, 0, 4, 0, 0x0c, 0xf8, 0, 0])
+        );
+        assert_eq!(
+            decode_frame(&frame),
+            Ok(Some((
+                Received::Message(ControlMessage::Hello(hello)),
+                frame.len()
+            )))
+        );
+    }
+
+    #[test]
+    fn a_minor_8_peer_sends_no_eye_views() {
+        let hello = eye_views_hello();
+        assert_eq!(hello.clone().for_minor(9), hello);
+        assert_eq!(
+            hello.clone().for_minor(8),
+            Hello {
+                eye_fovs: None,
+                ipd_micrometers: None,
+                ..hello.clone()
+            }
+        );
+        assert_eq!(
+            hello.clone().for_minor(4),
+            Hello {
+                display_refresh_millihertz: None,
+                eye_fovs: None,
+                ipd_micrometers: None,
+                ..hello.clone()
+            }
+        );
+        assert_eq!(hello.clone().for_minor(0).vendor_id, None);
+    }
+
     #[test]
     fn audio_set_is_field_9_of_hello_and_6_of_welcome() {
         let capabilities = Capabilities {
@@ -1629,6 +1757,8 @@ mod tests {
             foveation: None,
             codec: None,
             blend: BlendSet::empty(),
+            eye_fovs: None,
+            ipd_micrometers: None,
         }));
         let welcome = encode(&ControlMessage::Welcome(Welcome {
             version: ProtocolVersion::CURRENT,

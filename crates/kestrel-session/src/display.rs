@@ -7,13 +7,14 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use kestrel_proto::Fov;
 use kestrel_proto::control::{BlendSet, Hello};
 use serde::{Deserialize, Serialize};
 
 use crate::stream::hello_refresh_millihertz;
 
 /// What a headset's `Hello` says about its display and its runtime.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct Display {
     /// Each eye's size as the headset reported it, 0 if it reported none.
@@ -26,6 +27,36 @@ pub struct Display {
     /// The device name of the headset's runtime.
     pub name: Option<String>,
     pub vendor_id: Option<u32>,
+    /// Each eye's field of view, left first, if the headset named them.
+    pub eye_fovs: Option<[EyeFov; 2]>,
+    /// The distance between the eyes, if the headset named it.
+    pub ipd_micrometers: Option<u32>,
+}
+
+/// An eye's field of view as `Hello` carries it: `XrFovf`'s half-angles in
+/// radians.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[expect(
+    clippy::struct_field_names,
+    reason = "the fields are named as in XrFovf and kestrel_proto::Fov"
+)]
+pub struct EyeFov {
+    pub angle_left: f32,
+    pub angle_right: f32,
+    pub angle_up: f32,
+    pub angle_down: f32,
+}
+
+impl From<Fov> for EyeFov {
+    fn from(fov: Fov) -> Self {
+        Self {
+            angle_left: fov.angle_left,
+            angle_right: fov.angle_right,
+            angle_up: fov.angle_up,
+            angle_down: fov.angle_down,
+        }
+    }
 }
 
 impl Display {
@@ -37,6 +68,8 @@ impl Display {
             alpha_blend: hello.blend.contains(BlendSet::ALPHA_BLEND),
             name: hello.device_name.clone(),
             vendor_id: hello.vendor_id,
+            eye_fovs: hello.eye_fovs.map(|fovs| fovs.map(EyeFov::from)),
+            ipd_micrometers: hello.ipd_micrometers,
         }
     }
 }
@@ -112,10 +145,32 @@ mod tests {
             alpha_blend: true,
             name: Some("SteamVR/OpenXR : cv".into()),
             vendor_id: Some(0x28de),
+            eye_fovs: Some(
+                [EyeFov {
+                    angle_left: -0.9,
+                    angle_right: 0.8,
+                    angle_up: 0.85,
+                    angle_down: -0.9,
+                }; 2],
+            ),
+            ipd_micrometers: Some(64_500),
         };
         file.save(&display).unwrap();
         assert_eq!(file.load().unwrap(), Some(display));
         fs::write(dir.path().join("display.json"), "{}").unwrap();
         assert!(file.load().is_err());
+    }
+
+    #[test]
+    fn a_display_saved_without_views_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = DisplayFile::in_dir(dir.path());
+        fs::write(
+            dir.path().join("display.json"),
+            r#"{"eye-width": 2160, "eye-height": 2160, "alpha-blend": false}"#,
+        )
+        .unwrap();
+        let display = file.load().unwrap().unwrap();
+        assert_eq!((display.eye_fovs, display.ipd_micrometers), (None, None));
     }
 }

@@ -28,6 +28,21 @@
             }
           )
         );
+      # The Khronos OpenXR loader for Android, which the Quest APK ships.
+      openxrLoaderAndroid =
+        pkgs:
+        pkgs.runCommand "openxr-loader-android-1.1.65"
+          {
+            nativeBuildInputs = [ pkgs.unzip ];
+            src = pkgs.fetchurl {
+              url = "https://repo1.maven.org/maven2/org/khronos/openxr/openxr_loader_for_android/1.1.65/openxr_loader_for_android-1.1.65.aar";
+              hash = "sha256-opjDJghbCRgchSNfsE03UQk5vTCTjtQyLAk8CXgOhkM=";
+            };
+          }
+          ''
+            mkdir -p $out/lib/arm64-v8a
+            unzip -j $src jni/arm64-v8a/libopenxr_loader.so -d $out/lib/arm64-v8a
+          '';
     in
     {
       packages = forAllSystems (pkgs: {
@@ -36,6 +51,7 @@
           version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
           rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
         };
+        openxr-loader-android = openxrLoaderAndroid pkgs;
       });
 
       devShells = forAllSystems (pkgs: {
@@ -98,6 +114,52 @@
             }''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
           '';
         };
+
+        android =
+          let
+            # The Android SDK is unfree, and androidenv builds it only after its license is accepted.
+            androidPkgs = import nixpkgs {
+              inherit (pkgs.stdenv.hostPlatform) system;
+              overlays = [ rust-overlay.overlays.default ];
+              config = {
+                allowUnfree = true;
+                android_sdk.accept_license = true;
+              };
+            };
+            ndkVersion = "27.3.13750724";
+            androidComposition = androidPkgs.androidenv.composeAndroidPackages {
+              platformVersions = [ "34" ];
+              buildToolsVersions = [ "35.0.0" ];
+              includeNDK = true;
+              ndkVersions = [ ndkVersion ];
+              includeEmulator = false;
+              includeSystemImages = false;
+              includeCmake = false;
+            };
+            androidSdk = "${androidComposition.androidsdk}/libexec/android-sdk";
+          in
+          androidPkgs.mkShell {
+            packages = with androidPkgs; [
+              (rust-bin.fromRustupToolchainFile ./rust-toolchain.toml)
+              androidComposition.androidsdk
+              cargo-ndk
+              # opusic-sys in kestrel-audio builds libopus with CMake
+              cmake
+              # apksigner and keytool
+              jdk17
+              # `cargo xtask android-build` adds the native libraries to the APK
+              zip
+            ];
+            env = {
+              ANDROID_HOME = androidSdk;
+              ANDROID_NDK_ROOT = "${androidSdk}/ndk/${ndkVersion}";
+              ANDROID_NDK_HOME = "${androidSdk}/ndk/${ndkVersion}";
+              JAVA_HOME = androidPkgs.jdk17.home;
+              # What `cargo xtask android-build` packages besides the client
+              KESTREL_OPENXR_LOADER_ANDROID = "${openxrLoaderAndroid pkgs}/lib/arm64-v8a/libopenxr_loader.so";
+              KESTREL_FONT_DIR = "${pkgs.dejavu_fonts}/share/fonts/truetype";
+            };
+          };
       });
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt);

@@ -19,7 +19,7 @@ use kestrel_proto::feedback::{
     AudioCapture, AudioPlayback, DisplayTiming, FeedbackRecord, FrameTimes,
 };
 use kestrel_proto::input::{Buttons, ControllerInput, Haptics, HeadPose, InputRecord};
-use kestrel_proto::{Hand, Pose, PoseFlags, Velocity};
+use kestrel_proto::{Fov, Hand, Pose, PoseFlags, Velocity};
 use kestrel_transport::{
     AudioPacket, ClientEvent, CloseCause, Error, Eye, ReassemblyStats, ServerEvent, XrClock,
     monotonic_ns,
@@ -501,6 +501,37 @@ fn hello_names_the_display_rate_the_render_loop_reported_last() {
     link.udp.set_blackhole(false);
     let incoming = link.server.accept().expect("client comes back");
     assert_eq!(incoming.hello().display_refresh_millihertz, Some(120_000));
+}
+
+#[test]
+fn hello_carries_the_eye_views_between_peers_of_version_1_9() {
+    let eye_fovs = [
+        Fov {
+            angle_left: -0.9,
+            angle_right: 0.8,
+            angle_up: 0.85,
+            angle_down: -0.95,
+        },
+        Fov {
+            angle_left: -0.8,
+            angle_right: 0.9,
+            angle_up: 0.85,
+            angle_down: -0.95,
+        },
+    ];
+    let views = |server_minor: u16, client_minor: u16| {
+        let link = Link::new(37, |config| config.protocol_minor = server_minor);
+        let mut config = link.client_config();
+        config.eye_fovs = Some(eye_fovs);
+        config.ipd_micrometers = Some(64_000);
+        config.protocol_minor = client_minor;
+        let _client = link.connect(config);
+        let incoming = link.server.accept().expect("client arrives");
+        (incoming.hello().eye_fovs, incoming.hello().ipd_micrometers)
+    };
+    assert_eq!(views(9, 9), (Some(eye_fovs), Some(64_000)));
+    assert_eq!(views(8, 9), (None, None));
+    assert_eq!(views(9, 8), (None, None));
 }
 
 #[test]

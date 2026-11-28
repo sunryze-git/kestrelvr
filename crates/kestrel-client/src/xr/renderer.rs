@@ -4,27 +4,33 @@
 //! `G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16` image for a 10-bit stream, that
 //! the fragment shader samples through a `VkSamplerYcbcrConversion`, undoing
 //! the frame's foveation warp. Each format has its own conversion and
-//! pipeline. Frames in
-//! system memory, from the `ffmpeg` decoder, are copied into an image of the
-//! renderer's through a staging buffer. Frames in dmabufs, from the `v4l2`
-//! decoder, are sampled where the decoder wrote them ([`Imports`]). A frame is
-//! drawn with one submission that the CPU waits for, so every buffer and
-//! image can be reused, and every dmabuf handed back to its decoder, right
+//! pipeline. Frames in system memory, from the `ffmpeg` decoder, are copied
+//! into an image of the renderer's through a staging buffer. Frames in
+//! dmabufs, from the `v4l2` decoder, are sampled where the decoder wrote them
+//! (the `import` module), and so are frames in Android hardware buffers, from
+//! the `mediacodec` decoder (the `hardware_buffer` module). A frame is drawn
+//! with one submission that the CPU waits for, so every buffer and image can
+//! be reused, and every decoder buffer handed back to its decoder, right
 //! after.
 
 use std::io::Cursor;
 use std::time::{Duration, Instant};
 
 use ash::vk::{self, TaggedStructure as _};
-use kestrel_decode::{DRM_FORMAT_MOD_LINEAR, DecodedFrame, FrameStorage};
+#[cfg(target_os = "linux")]
+use kestrel_decode::DRM_FORMAT_MOD_LINEAR;
+use kestrel_decode::{DecodedFrame, FrameStorage};
 use kestrel_foveation::{Foveation, ShaderWarp};
 use kestrel_proto::control::AlphaFormat;
 use kestrel_proto::frame::AlphaBand;
 
 use super::gpu::Gpu;
-use super::import::{self, Conversion, Imports};
+#[cfg(target_os = "android")]
+use super::hardware_buffer::HardwareBufferImports;
+#[cfg(target_os = "linux")]
+use super::import::{self, Imports};
 use super::memory::{self, HostBuffer, ReadBack};
-use super::picture::{PictureFormat, PictureMemory};
+use super::picture::{Conversion, PictureFormat, PictureMemory};
 use super::sink::EyeImage;
 use super::{Call as _, Error};
 
@@ -68,9 +74,16 @@ pub(crate) struct Picture<'a> {
 }
 
 /// Bytes of `eye.frag`'s push constants: the warp, whether to apply it,
-/// show its band and draw alpha, the alpha band's layout and the picture's
-/// sizes.
-const PUSH_CONSTANTS_SIZE: u32 = 96;
+/// show its band and draw alpha, the alpha band's layout, the picture's
+/// sizes and the size of the image it is sampled from.
+const PUSH_CONSTANTS_SIZE: u32 = 104;
+
+#[cfg(target_os = "linux")]
+const SHOWN_STORAGE: &str = "the OpenXR renderer shows frames in system memory or dmabufs";
+#[cfg(target_os = "android")]
+const SHOWN_STORAGE: &str = "the OpenXR renderer shows frames in system memory or hardware buffers";
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const SHOWN_STORAGE: &str = "the OpenXR renderer shows frames in system memory";
 
 pub(crate) struct Renderer {
     device: ash::Device,
@@ -88,7 +101,11 @@ pub(crate) struct Renderer {
     /// texture's view.
     texture_bound: [bool; 2],
     /// `None` where the GPU cannot import dmabufs.
+    #[cfg(target_os = "linux")]
     imports: Option<Imports>,
+    /// `None` where the GPU cannot import hardware buffers.
+    #[cfg(target_os = "android")]
+    hardware_buffers: Option<HardwareBufferImports>,
     /// Tint each warped picture's full-resolution band and mark its center.
     show_band: bool,
     /// The display's refresh interval, once the frame loop knows it.
@@ -153,13 +170,39 @@ enum Source {
     /// `copy` is set.
     Texture { copy: bool },
     /// An imported dmabuf, by its index in [`Imports`].
+    #[cfg(target_os = "linux")]
     Dmabuf(usize),
+    /// An imported hardware buffer, by its index in
+    /// [`HardwareBufferImports`].
+    #[cfg(target_os = "android")]
+    HardwareBuffer(usize),
+}
+
+/// An eye's picture, ready to draw.
+#[derive(Debug, Clone, Copy)]
+struct Prepared {
+    source: Source,
+    binding: Binding,
+}
+
+/// What an eye's draw binds.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Binding {
+    pipeline: vk::Pipeline,
+    layout: vk::PipelineLayout,
+    set: vk::DescriptorSet,
+    /// The size of the image the picture is sampled from, in texels. A
+    /// decoder's buffer can be larger than its picture.
+    image_size: [u32; 2],
+    /// Whether the sampler filters linearly, which the Catmull-Rom filter
+    /// needs.
+    filters_linearly: bool,
 }
 
 /// What draws pictures of one format: the `Y'CbCr` conversion and sampler
 /// they are sampled through, a descriptor set per eye and the pipeline.
-struct PicturePipeline {
-    conversion: Conversion,
+pub(crate) struct PicturePipeline {
+    pub conversion: Conversion,
     /// The largest picture the GPU copies into an image of this format.
     max_upload_extent: vk::Extent2D,
     sampler: vk::Sampler,
@@ -244,7 +287,10 @@ impl Renderer {
             pipelines: [None, None],
             textures: [None, None],
             texture_bound: [false; 2],
+            #[cfg(target_os = "linux")]
             imports: None,
+            #[cfg(target_os = "android")]
+            hardware_buffers: None,
             show_band: false,
             frame_period: None,
             filter_budget: FilterBudget::new(),
@@ -282,12 +328,17 @@ impl Renderer {
             PicturePipeline::new(gpu, PictureFormat::P010, self.target_format)
                 .inspect_err(|error| tracing::info!("no 10-bit pictures: {error}"))
                 .ok();
-        if gpu.imports_dmabufs {
+        #[cfg(target_os = "linux")]
+        if gpu.imports_buffers {
             let conversions = self
                 .pipelines
                 .each_ref()
                 .map(|pipeline| pipeline.as_ref().map(|pipeline| pipeline.conversion));
             self.imports = Some(Imports::new(gpu, conversions));
+        }
+        #[cfg(target_os = "android")]
+        if gpu.imports_buffers {
+            self.hardware_buffers = Some(HardwareBufferImports::new(gpu, self.target_format));
         }
         Ok(())
     }
@@ -295,17 +346,27 @@ impl Renderer {
     /// Whether the renderer draws `format` pictures that a decoder leaves in
     /// `memory`.
     pub fn samples(&self, format: PictureFormat, memory: PictureMemory) -> bool {
-        if self.pipelines[format.index()].is_none() {
-            return false;
-        }
+        let has_pipeline = self.pipelines[format.index()].is_some();
         match memory {
-            PictureMemory::System => true,
-            PictureMemory::Dmabuf => self.imports.as_ref().is_some_and(|imports| {
-                imports
-                    .supports(format)
-                    .inspect_err(|error| tracing::info!("{error}"))
-                    .is_ok()
-            }),
+            PictureMemory::System => has_pipeline,
+            #[cfg(target_os = "linux")]
+            PictureMemory::Dmabuf => {
+                has_pipeline
+                    && self.imports.as_ref().is_some_and(|imports| {
+                        imports
+                            .supports(format)
+                            .inspect_err(|error| tracing::info!("{error}"))
+                            .is_ok()
+                    })
+            }
+            // The decoder's external format is known only from its first
+            // buffer, which then gets a pipeline of its own.
+            #[cfg(target_os = "android")]
+            PictureMemory::HardwareBuffer => self.hardware_buffers.is_some(),
+            #[cfg(not(target_os = "linux"))]
+            PictureMemory::Dmabuf => false,
+            #[cfg(not(target_os = "android"))]
+            PictureMemory::HardwareBuffer => false,
         }
     }
 
@@ -368,10 +429,10 @@ impl Renderer {
     ) -> Result<Option<[EyeImage; 2]>, Error> {
         // Everything that can fail on the host happens before recording, so a
         // failure never leaves the command buffer recording.
-        let mut sources = [None; 2];
+        let mut prepared = [None; 2];
         for (eye, picture) in pictures.iter().enumerate() {
             if let Some(picture) = picture {
-                sources[eye] = Some(
+                prepared[eye] = Some(
                     self.prepare(eye, *picture)
                         .map_err(|error| Error::Picture(Box::new(error)))?,
                 );
@@ -385,15 +446,10 @@ impl Renderer {
 
         let layouts = pictures.map(|picture| picture.map(PictureLayout::of));
         let drawn = self
-            .record(sources, layouts, targets, read_backs.as_ref())
+            .record(prepared, layouts, targets, read_backs.as_ref())
             .and_then(|()| self.submit_and_wait());
-        if drawn.is_ok()
-            && let Some(imports) = &mut self.imports
-        {
-            imports.finish_draw(sources.into_iter().filter_map(|source| match source {
-                Some((Source::Dmabuf(index), _)) => Some(index),
-                _ => None,
-            }));
+        if drawn.is_ok() {
+            self.finish_imports(prepared.map(|prepared| prepared.map(|prepared| prepared.source)));
         }
         let images = read_backs.map(|buffers| {
             let images = drawn.as_ref().ok().map(|()| {
@@ -412,9 +468,30 @@ impl Renderer {
         Ok(images.flatten())
     }
 
+    /// Tells the imports that the GPU has finished a draw that sampled
+    /// `sources`.
+    fn finish_imports(&mut self, sources: [Option<Source>; 2]) {
+        #[cfg(target_os = "linux")]
+        if let Some(imports) = &mut self.imports {
+            imports.finish_draw(sources.into_iter().filter_map(|source| match source {
+                Some(Source::Dmabuf(index)) => Some(index),
+                _ => None,
+            }));
+        }
+        #[cfg(target_os = "android")]
+        if let Some(imports) = &mut self.hardware_buffers {
+            imports.finish_draw(sources.into_iter().filter_map(|source| match source {
+                Some(Source::HardwareBuffer(index)) => Some(index),
+                _ => None,
+            }));
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let _ = sources;
+    }
+
     fn record(
         &self,
-        sources: [Option<(Source, PictureFormat)>; 2],
+        prepared: [Option<Prepared>; 2],
         layouts: [Option<PictureLayout>; 2],
         targets: [Target; 2],
         read_backs: Option<&[ReadBack; 2]>,
@@ -426,32 +503,24 @@ impl Renderer {
         // SAFETY: the previous submission finished, so the buffer is not in use.
         unsafe { device.begin_command_buffer(command_buffer, &begin_info) }
             .call("vkBeginCommandBuffer")?;
-        for (eye, source) in sources.iter().enumerate() {
-            match (
-                source.map(|(source, _)| source),
-                &self.textures[eye],
-                &self.imports,
-            ) {
-                (Some(Source::Texture { copy: true }), Some(texture), _) => {
-                    // SAFETY: the command buffer is recording and the GPU is idle.
-                    unsafe { texture.record_copy(device, command_buffer) };
-                }
-                (Some(Source::Dmabuf(index)), _, Some(imports)) => {
-                    // SAFETY: the command buffer is recording on the renderer's queue.
-                    unsafe { imports.record_acquire(command_buffer, index) };
-                }
-                _ => {}
+        let sources = prepared.map(|prepared| prepared.map(|prepared| prepared.source));
+        for (eye, source) in sources.into_iter().enumerate() {
+            if let (Some(Source::Texture { copy: true }), Some(texture)) =
+                (source, &self.textures[eye])
+            {
+                // SAFETY: the command buffer is recording and the GPU is idle.
+                unsafe { texture.record_copy(device, command_buffer) };
             }
+            // SAFETY: the command buffer is recording on the renderer's queue.
+            unsafe { self.record_acquire(source) };
         }
         for (eye, target) in targets.iter().enumerate() {
-            let shown = sources[eye].map(|(_, format)| format);
-            self.record_draw(eye, *target, shown, layouts[eye]);
+            let binding = prepared[eye].map(|prepared| prepared.binding);
+            self.record_draw(*target, binding, layouts[eye]);
         }
         for source in sources {
-            if let (Some((Source::Dmabuf(index), _)), Some(imports)) = (source, &self.imports) {
-                // SAFETY: the command buffer is recording, after the acquire and the draws.
-                unsafe { imports.record_release(command_buffer, index) };
-            }
+            // SAFETY: the command buffer is recording, after the acquire and the draws.
+            unsafe { self.record_release(source) };
         }
         for (buffer, target) in read_backs.into_iter().flatten().zip(targets) {
             // SAFETY: the command buffer is recording, after the draws.
@@ -459,6 +528,57 @@ impl Renderer {
         }
         // SAFETY: the command buffer is recording.
         unsafe { device.end_command_buffer(command_buffer) }.call("vkEndCommandBuffer")
+    }
+
+    /// Records taking an imported picture over from its decoder.
+    ///
+    /// # Safety
+    ///
+    /// The command buffer must be recording on the renderer's queue.
+    unsafe fn record_acquire(&self, source: Option<Source>) {
+        match source {
+            #[cfg(target_os = "linux")]
+            Some(Source::Dmabuf(index)) => {
+                if let Some(imports) = &self.imports {
+                    // SAFETY: the caller guarantees the command buffer is recording.
+                    unsafe { imports.record_acquire(self.command_buffer, index) };
+                }
+            }
+            #[cfg(target_os = "android")]
+            Some(Source::HardwareBuffer(index)) => {
+                if let Some(imports) = &self.hardware_buffers {
+                    // SAFETY: the caller guarantees the command buffer is recording.
+                    unsafe { imports.record_acquire(self.command_buffer, index) };
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Records handing an imported picture back to its decoder.
+    ///
+    /// # Safety
+    ///
+    /// The command buffer must be recording on the renderer's queue, after
+    /// [`record_acquire`](Self::record_acquire) for the same source.
+    unsafe fn record_release(&self, source: Option<Source>) {
+        match source {
+            #[cfg(target_os = "linux")]
+            Some(Source::Dmabuf(index)) => {
+                if let Some(imports) = &self.imports {
+                    // SAFETY: the caller guarantees the order and that the buffer is recording.
+                    unsafe { imports.record_release(self.command_buffer, index) };
+                }
+            }
+            #[cfg(target_os = "android")]
+            Some(Source::HardwareBuffer(index)) => {
+                if let Some(imports) = &self.hardware_buffers {
+                    // SAFETY: the caller guarantees the order and that the buffer is recording.
+                    unsafe { imports.record_release(self.command_buffer, index) };
+                }
+            }
+            _ => {}
+        }
     }
 
     fn submit_and_wait(&self) -> Result<(), Error> {
@@ -485,13 +605,26 @@ impl Renderer {
     }
 
     /// Makes `picture` ready to sample for `eye` and points the eye's
-    /// descriptor set of the picture's format at it.
-    fn prepare(
-        &mut self,
-        eye: usize,
-        picture: Picture<'_>,
-    ) -> Result<(Source, PictureFormat), Error> {
+    /// descriptor set of the picture's pipeline at it.
+    fn prepare(&mut self, eye: usize, picture: Picture<'_>) -> Result<Prepared, Error> {
         let frame = picture.frame;
+        let picture_size = [frame.width, frame.height];
+        #[cfg(target_os = "android")]
+        if let FrameStorage::HardwareBuffer(buffer) = &frame.storage {
+            let imports = self.hardware_buffers.as_mut().ok_or_else(|| {
+                Error::Unsupported(
+                    "the headset GPU cannot sample decoded hardware buffers; it lacks \
+                     VK_ANDROID_external_memory_android_hardware_buffer"
+                        .to_owned(),
+                )
+            })?;
+            let (index, binding) = imports.prepare(eye, frame, buffer)?;
+            return Ok(Prepared {
+                source: Source::HardwareBuffer(index),
+                binding,
+            });
+        }
+        #[cfg(target_os = "linux")]
         if let FrameStorage::Dmabuf(dmabuf) = &frame.storage {
             let imports = self.imports.as_mut().ok_or_else(|| {
                 Error::Unsupported(
@@ -505,13 +638,13 @@ impl Renderer {
             let view = imports.view(index);
             self.write_descriptor(eye, format, view)?;
             self.texture_bound[eye] = false;
-            return Ok((Source::Dmabuf(index), format));
+            return Ok(Prepared {
+                source: Source::Dmabuf(index),
+                binding: self.pipeline(format)?.binding(eye, picture_size),
+            });
         }
-        let planes = Planes::of(&frame.storage).ok_or_else(|| {
-            Error::Unsupported(
-                "the OpenXR renderer shows frames in system memory or dmabufs".to_owned(),
-            )
-        })?;
+        let planes = Planes::of(&frame.storage)
+            .ok_or_else(|| Error::Unsupported(SHOWN_STORAGE.to_owned()))?;
         let copy = self.stage(eye, picture, &planes)?;
         if !self.texture_bound[eye] {
             let view = self.textures[eye]
@@ -521,7 +654,10 @@ impl Renderer {
             self.write_descriptor(eye, planes.format, view)?;
             self.texture_bound[eye] = true;
         }
-        Ok((Source::Texture { copy }, planes.format))
+        Ok(Prepared {
+            source: Source::Texture { copy },
+            binding: self.pipeline(planes.format)?.binding(eye, picture_size),
+        })
     }
 
     fn write_descriptor(
@@ -530,16 +666,8 @@ impl Renderer {
         format: PictureFormat,
         view: vk::ImageView,
     ) -> Result<(), Error> {
-        let image_info = [vk::DescriptorImageInfo::default()
-            .image_view(view)
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-        let write = vk::WriteDescriptorSet::default()
-            .dst_set(self.pipeline(format)?.sets[eye])
-            .dst_binding(0)
-            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .image_info(&image_info);
-        // SAFETY: no submitted command buffer uses the set; each draw waits for the GPU.
-        unsafe { self.device.update_descriptor_sets(&[write], &[]) };
+        self.pipeline(format)?
+            .write_descriptor(&self.device, eye, view);
         Ok(())
     }
 
@@ -587,16 +715,9 @@ impl Renderer {
         Ok(true)
     }
 
-    /// Records the draw of `eye` into `target`: its picture, of format
-    /// `shown` and laid out as `layout` says, or a clear to black without
-    /// one.
-    fn record_draw(
-        &self,
-        eye: usize,
-        target: Target,
-        shown: Option<PictureFormat>,
-        layout: Option<PictureLayout>,
-    ) {
+    /// Records a draw into `target`: the picture `binding` samples, laid out
+    /// as `layout` says, or a clear to black without one.
+    fn record_draw(&self, target: Target, binding: Option<Binding>, layout: Option<PictureLayout>) {
         let device = &self.device;
         let command_buffer = self.command_buffer;
         let range = color_range();
@@ -639,39 +760,38 @@ impl Renderer {
             min_depth: 0.0,
             max_depth: 1.0,
         };
-        // `prepare` found the pipeline of every format shown.
-        let pipeline = shown.and_then(|format| self.pipelines[format.index()].as_ref());
         // SAFETY: the command buffer is recording on a graphics queue; the target, pipeline and
-        // descriptor set are valid, and the set points at a picture when one is shown.
+        // descriptor set are valid, and the set points at the picture `prepare` made ready.
         unsafe {
             device.cmd_pipeline_barrier2(
                 command_buffer,
                 &vk::DependencyInfo::default().image_memory_barriers(&[to_attachment]),
             );
             device.cmd_begin_rendering(command_buffer, &rendering);
-            if let Some(pipeline) = pipeline {
+            if let Some(binding) = binding {
                 device.cmd_push_constants(
                     command_buffer,
-                    pipeline.pipeline_layout,
+                    binding.layout,
                     vk::ShaderStageFlags::FRAGMENT,
                     0,
                     &push_constants(
                         layout.unwrap_or_default(),
                         self.show_band,
-                        pipeline.filters_linearly && self.filter_budget.sharp,
+                        binding.filters_linearly && self.filter_budget.sharp,
+                        binding.image_size,
                     ),
                 );
                 device.cmd_bind_pipeline(
                     command_buffer,
                     vk::PipelineBindPoint::GRAPHICS,
-                    pipeline.pipeline,
+                    binding.pipeline,
                 );
                 device.cmd_bind_descriptor_sets(
                     command_buffer,
                     vk::PipelineBindPoint::GRAPHICS,
-                    pipeline.pipeline_layout,
+                    binding.layout,
                     0,
-                    &[pipeline.sets[eye]],
+                    &[binding.set],
                     &[],
                 );
                 device.cmd_set_viewport(command_buffer, 0, &[viewport]);
@@ -713,7 +833,14 @@ impl Drop for Renderer {
             texture.destroy(device);
         }
         // The imported images use the conversions destroyed below.
-        self.imports = None;
+        #[cfg(target_os = "linux")]
+        {
+            self.imports = None;
+        }
+        #[cfg(target_os = "android")]
+        {
+            self.hardware_buffers = None;
+        }
         for pipeline in self.pipelines.iter().flatten() {
             pipeline.destroy(device);
         }
@@ -730,6 +857,40 @@ impl PicturePipeline {
     /// Creates the conversion, sampler, descriptor sets and pipeline that
     /// draw `format` pictures into images of `target_format`.
     fn new(gpu: &Gpu, format: PictureFormat, target_format: vk::Format) -> Result<Self, Error> {
+        let sampling = picture_sampling(gpu, format)?;
+        let conversion_info = vk::SamplerYcbcrConversionCreateInfo::default()
+            .format(format.vk_format())
+            .ycbcr_model(vk::SamplerYcbcrModelConversion::YCBCR_709)
+            .ycbcr_range(vk::SamplerYcbcrRange::ITU_FULL)
+            .x_chroma_offset(sampling.chroma_offset)
+            .y_chroma_offset(sampling.chroma_offset)
+            .chroma_filter(sampling.filter);
+        let upload = image_support(gpu, format, None)?;
+        let mut pipeline = Self::with_conversion(
+            &gpu.device,
+            target_format,
+            &conversion_info,
+            combined_image_sampler_descriptor_count(gpu, format, upload.descriptor_count),
+        )?;
+        pipeline.conversion.features = sampling.features;
+        pipeline.max_upload_extent = vk::Extent2D {
+            width: upload.max_extent.width,
+            height: upload.max_extent.height,
+        };
+        Ok(pipeline)
+    }
+
+    /// Creates the conversion `conversion_info` describes and the sampler,
+    /// descriptor sets and pipeline that draw through it into images of
+    /// `target_format`. One combined image sampler of the picture format
+    /// takes `descriptor_count` descriptors. Nothing is uploaded into images
+    /// of the format.
+    pub(crate) fn with_conversion(
+        device: &ash::Device,
+        target_format: vk::Format,
+        conversion_info: &vk::SamplerYcbcrConversionCreateInfo<'_>,
+        descriptor_count: u32,
+    ) -> Result<Self, Error> {
         let mut pipeline = Self {
             conversion: Conversion {
                 conversion: vk::SamplerYcbcrConversion::null(),
@@ -744,8 +905,10 @@ impl PicturePipeline {
             pipeline_layout: vk::PipelineLayout::null(),
             pipeline: vk::Pipeline::null(),
         };
-        if let Err(error) = pipeline.create(gpu, format, target_format) {
-            pipeline.destroy(&gpu.device);
+        if let Err(error) =
+            pipeline.create(device, target_format, conversion_info, descriptor_count)
+        {
+            pipeline.destroy(device);
             return Err(error);
         }
         Ok(pipeline)
@@ -753,25 +916,17 @@ impl PicturePipeline {
 
     fn create(
         &mut self,
-        gpu: &Gpu,
-        format: PictureFormat,
+        device: &ash::Device,
         target_format: vk::Format,
+        conversion_info: &vk::SamplerYcbcrConversionCreateInfo<'_>,
+        descriptor_count: u32,
     ) -> Result<(), Error> {
-        let device = &gpu.device;
-        let sampling = picture_sampling(gpu, format)?;
-        let (chroma_offset, filter) = (sampling.chroma_offset, sampling.filter);
-        let conversion_info = vk::SamplerYcbcrConversionCreateInfo::default()
-            .format(format.vk_format())
-            .ycbcr_model(vk::SamplerYcbcrModelConversion::YCBCR_709)
-            .ycbcr_range(vk::SamplerYcbcrRange::ITU_FULL)
-            .x_chroma_offset(chroma_offset)
-            .y_chroma_offset(chroma_offset)
-            .chroma_filter(filter);
-        // SAFETY: `conversion_info` is valid and the device enables samplerYcbcrConversion.
+        let filter = conversion_info.chroma_filter;
+        // SAFETY: `conversion_info` and its chain are valid and the device enables
+        // samplerYcbcrConversion.
         self.conversion.conversion =
-            unsafe { device.create_sampler_ycbcr_conversion(&conversion_info, None) }
+            unsafe { device.create_sampler_ycbcr_conversion(conversion_info, None) }
                 .call("vkCreateSamplerYcbcrConversion")?;
-        self.conversion.features = sampling.features;
         let mut conversion =
             vk::SamplerYcbcrConversionInfo::default().conversion(self.conversion.conversion);
         let sampler_info = vk::SamplerCreateInfo::default()
@@ -800,18 +955,9 @@ impl PicturePipeline {
         self.set_layout = unsafe { device.create_descriptor_set_layout(&layout_info, None) }
             .call("vkCreateDescriptorSetLayout")?;
 
-        let upload = image_support(gpu, format, None)?;
-        self.max_upload_extent = vk::Extent2D {
-            width: upload.max_extent.width,
-            height: upload.max_extent.height,
-        };
         let pool_sizes = [vk::DescriptorPoolSize {
             ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            descriptor_count: 2 * combined_image_sampler_descriptor_count(
-                gpu,
-                format,
-                upload.descriptor_count,
-            ),
+            descriptor_count: 2 * descriptor_count,
         }];
         let pool_info = vk::DescriptorPoolCreateInfo::default()
             .max_sets(2)
@@ -844,7 +990,36 @@ impl PicturePipeline {
         Ok(())
     }
 
-    fn destroy(&self, device: &ash::Device) {
+    /// What `eye`'s draw binds, for a picture sampled from an image of
+    /// `image_size` texels.
+    pub(crate) fn binding(&self, eye: usize, image_size: [u32; 2]) -> Binding {
+        Binding {
+            pipeline: self.pipeline,
+            layout: self.pipeline_layout,
+            set: self.sets[eye],
+            image_size,
+            filters_linearly: self.filters_linearly,
+        }
+    }
+
+    /// Points `eye`'s descriptor set at `view`, which must have been created
+    /// with this pipeline's conversion.
+    pub(crate) fn write_descriptor(&self, device: &ash::Device, eye: usize, view: vk::ImageView) {
+        let image_info = [vk::DescriptorImageInfo::default()
+            .image_view(view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let write = vk::WriteDescriptorSet::default()
+            .dst_set(self.sets[eye])
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&image_info);
+        // SAFETY: no submitted command buffer uses the set; each draw waits for the GPU.
+        unsafe { device.update_descriptor_sets(&[write], &[]) };
+    }
+
+    /// Destroys the objects, which no submitted work may use. Views created
+    /// with the conversion must be gone.
+    pub(crate) fn destroy(&self, device: &ash::Device) {
         // SAFETY: no submitted work uses the objects; null handles are ignored.
         unsafe {
             device.destroy_pipeline(self.pipeline, None);
@@ -1114,14 +1289,16 @@ impl Texture {
     }
 }
 
-/// `eye.frag`'s push constants for a picture encoded through `warp`, with
-/// its band shown if `show_band` is set. A picture without a warp has no
-/// band. `cubic` enlarges it with the shader's Catmull-Rom filter, which needs a
-/// sampler that filters linearly.
+/// `eye.frag`'s push constants for a picture laid out as `layout` says, in
+/// an image of `image_size` texels, with the warp's band shown if
+/// `show_band` is set. A picture without a warp has no band. `cubic`
+/// enlarges it with the shader's Catmull-Rom filter, which needs a sampler
+/// that filters linearly.
 fn push_constants(
     layout: PictureLayout,
     show_band: bool,
     cubic: bool,
+    image_size: [u32; 2],
 ) -> [u8; PUSH_CONSTANTS_SIZE as usize] {
     const WARPED: u32 = 1;
     const SHOW_BAND: u32 = 2;
@@ -1169,6 +1346,8 @@ fn push_constants(
         layout.colour_height,
         layout.height,
         band.alpha_height,
+        image_size[0],
+        image_size[1],
     ]
     .map(|value| value as f32);
     for (chunk, value) in bytes[64..].as_chunks_mut::<4>().0.iter_mut().zip(floats) {
@@ -1256,10 +1435,7 @@ fn picture_sampling(gpu: &Gpu, format: PictureFormat) -> Result<Sampling, Error>
         _ => properties.optimal_tiling_features,
     };
     let required = vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::TRANSFER_DST;
-    let linear = gpu
-        .imports_dmabufs
-        .then(|| linear_modifier_features(gpu, format))
-        .flatten();
+    let linear = linear_modifier_features(gpu, format);
     let name = format.name();
     let features = uploaded & linear.unwrap_or(uploaded);
     let chroma_offset = if features.contains(vk::FormatFeatureFlags::MIDPOINT_CHROMA_SAMPLES) {
@@ -1301,26 +1477,39 @@ fn picture_sampling(gpu: &Gpu, format: PictureFormat) -> Result<Sampling, Error>
     })
 }
 
-/// The features of `format` with `DRM_FORMAT_MOD_LINEAR`, if the GPU lists
-/// that modifier for it.
+/// The features of `format` with `DRM_FORMAT_MOD_LINEAR`, if the GPU
+/// imports dmabufs and lists that modifier for it.
+#[cfg(target_os = "linux")]
 fn linear_modifier_features(gpu: &Gpu, format: PictureFormat) -> Option<vk::FormatFeatureFlags> {
+    if !gpu.imports_buffers {
+        return None;
+    }
     import::modifier_properties(&gpu.instance, gpu.physical_device, format)
         .into_iter()
         .find(|properties| properties.drm_format_modifier == DRM_FORMAT_MOD_LINEAR)
         .map(|properties| properties.drm_format_modifier_tiling_features)
 }
 
+/// Pictures are sampled from dmabufs only on Linux.
+#[cfg(not(target_os = "linux"))]
+fn linear_modifier_features(_gpu: &Gpu, _format: PictureFormat) -> Option<vk::FormatFeatureFlags> {
+    None
+}
+
 /// How many descriptors the implementation uses for one combined image
 /// sampler of `format`, given `uploaded` for its upload images; descriptor
 /// pools must count them all.
 fn combined_image_sampler_descriptor_count(gpu: &Gpu, format: PictureFormat, uploaded: u32) -> u32 {
-    if !gpu.imports_dmabufs {
-        return uploaded;
+    #[cfg(target_os = "linux")]
+    if gpu.imports_buffers {
+        // The linear layout may be missing, which the first import reports.
+        let linear = image_support(gpu, format, Some(DRM_FORMAT_MOD_LINEAR))
+            .map_or(1, |support| support.descriptor_count);
+        return uploaded.max(linear);
     }
-    // The linear layout may be missing, which the first import reports.
-    let linear = image_support(gpu, format, Some(DRM_FORMAT_MOD_LINEAR))
-        .map_or(1, |support| support.descriptor_count);
-    uploaded.max(linear)
+    #[cfg(not(target_os = "linux"))]
+    let _ = (gpu, format);
+    uploaded
 }
 
 /// What the GPU supports for images of one format and layout.
@@ -1434,6 +1623,7 @@ pub(crate) mod tests {
     };
 
     use super::*;
+    use crate::xr::foreign;
 
     #[test]
     fn spirv_matches_source() {
@@ -2187,7 +2377,7 @@ pub(crate) mod tests {
     #[ignore = "needs a GPU with Vulkan 1.3 that imports dmabufs"]
     fn samples_nv12_dmabufs_in_place() {
         let gpu = Gpu::standalone().expect("a Vulkan 1.3 GPU");
-        assert!(gpu.imports_dmabufs, "the GPU cannot import dmabufs");
+        assert!(gpu.imports_buffers, "the GPU cannot import dmabufs");
         let format = vk::Format::R8G8B8A8_SRGB;
         let mut renderer = Renderer::new(&gpu, format).expect("renderer");
         let test_targets = [0, 1].map(|_| TestTarget::new(&renderer, format, TEST_EXTENT));
@@ -2219,7 +2409,7 @@ pub(crate) mod tests {
             assert_eq!(renderer.imports.as_ref().map(Imports::len), Some(1));
         }
 
-        for _ in 0..=import::IDLE_DRAWS {
+        for _ in 0..=foreign::IDLE_DRAWS {
             renderer
                 .draw(
                     [None, None],
@@ -2241,7 +2431,7 @@ pub(crate) mod tests {
     #[ignore = "needs a GPU with Vulkan 1.3 that imports P010 dmabufs"]
     fn samples_p010_dmabufs_in_place() {
         let gpu = Gpu::standalone().expect("a Vulkan 1.3 GPU");
-        assert!(gpu.imports_dmabufs, "the GPU cannot import dmabufs");
+        assert!(gpu.imports_buffers, "the GPU cannot import dmabufs");
         let format = vk::Format::R8G8B8A8_SRGB;
         let mut renderer = Renderer::new(&gpu, format).expect("renderer");
         assert!(renderer.samples(PictureFormat::P010, PictureMemory::Dmabuf));
@@ -2416,7 +2606,7 @@ pub(crate) mod tests {
         use kestrel_decode::{AccessUnit, Decoder as _};
 
         let gpu = Gpu::standalone().expect("a Vulkan 1.3 GPU");
-        assert!(gpu.imports_dmabufs, "the GPU cannot import dmabufs");
+        assert!(gpu.imports_buffers, "the GPU cannot import dmabufs");
         let format = vk::Format::R8G8B8A8_SRGB;
         let mut renderer = Renderer::new(&gpu, format).expect("renderer");
         let extent = vk::Extent2D {

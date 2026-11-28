@@ -60,7 +60,7 @@ Cargo prints the path of the binary, under `target/aarch64-unknown-linux-gnu/rel
   ./kestrel_client-<hash> --ignored --test-threads 1 --nocapture renderer
 ```
 
-The Main 10 renderer tests are `samples_v4l2_main_10_pictures_like_uploaded_copies`, which needs Iris to decode Main 10 into P010, `samples_p010_dmabufs_in_place` and `draws_p010_pictures_as_bt709_colour`; the first prints the decoder's answer to the Main 10 check and the decode time. The three 8-bit renderer tests pass on Turnip ([results/frame-client.md](results/frame-client.md)). The same binary holds the lobby's headset test, which draws every lobby screen into a quad layer and reads it back ([lobby.md](lobby.md#tests)). Copy it as `kestrel-client`, so SteamVR applies the client's settings, and run it with `--ignored --exact xr::panel::tests::lobby_screens_on_the_headset --nocapture`. SLR4 and SteamOS 0.5.10 ship no Khronos validation layer, so they ran without one.
+The Main 10 renderer tests are `samples_v4l2_main_10_pictures_like_uploaded_copies`, which needs Iris to decode Main 10 into P010, `samples_p010_dmabufs_in_place` and `draws_p010_pictures_as_bt709_colour`; the first prints the decoder's answer to the Main 10 check and the decode time. The three 8-bit renderer tests pass on Turnip ([results/frame-client.md](results/frame-client.md)). The same binary holds the lobby's headset test, which draws every lobby screen into a quad layer and reads it back ([lobby.md](lobby.md#tests)). Copy it as `kestrel-client`, so SteamVR applies the client's settings, and run it with `--ignored --exact xr::panel::tests::headset::lobby_screens_on_the_headset --nocapture`. SLR4 and SteamOS 0.5.10 ship no Khronos validation layer, so they ran without one.
 
 ## Run the probe on the Frame
 

@@ -1,7 +1,7 @@
 [package]
 name = "kestrel-decode"
 version.workspace = true
-description = "Client video decoder abstraction with FFmpeg and V4L2 backends"
+description = "Client video decoder abstraction with FFmpeg, V4L2 and MediaCodec backends"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -9,15 +9,23 @@ publish.workspace = true
 
 [features]
 ffmpeg = ["dep:ffmpeg-next"]
+mediacodec = ["dep:ndk", "dep:tracing"]
 v4l2 = ["dep:nix", "dep:tracing"]
 
 [dependencies]
 ffmpeg-next = { workspace = true, optional = true }
 thiserror.workspace = true
+tracing = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { workspace = true, optional = true, features = ["fs", "ioctl", "mman", "poll"] }
-tracing = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+ndk = { workspace = true, optional = true, features = ["api-level-28", "media", "nativewindow"] }
+
+# The `mediacodec` state machine's tests build on every platform.
+[dev-dependencies]
+tracing.workspace = true
 
 [lints]
 workspace = true

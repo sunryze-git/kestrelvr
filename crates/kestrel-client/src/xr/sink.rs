@@ -8,9 +8,8 @@ use std::thread;
 use std::time::Duration;
 
 use ash::vk::{self, Handle as _};
-use kestrel_proto::ViewSize;
-use kestrel_proto::feedback;
 use kestrel_proto::frame::{FrameFlags, FrameMetadata};
+use kestrel_proto::{Fov, ViewSize, feedback};
 use openxr as xr;
 
 use super::input::to_posef;
@@ -18,7 +17,7 @@ use super::input::to_posef;
 use super::panel::Panel;
 use super::renderer::{Picture, Renderer, Target, color_range};
 use super::{Call as _, Error};
-use crate::sink::{EyeView, FrameSink, FrameTiming, PictureError, SinkError};
+use crate::sink::{EyeView, EyeViews, FrameSink, FrameTiming, PictureError, SinkError};
 
 pub(crate) const VIEW_CONFIGURATION: xr::ViewConfigurationType =
     xr::ViewConfigurationType::PRIMARY_STEREO;
@@ -81,6 +80,9 @@ pub struct XrSink {
     running: bool,
     session_state: xr::SessionState,
     should_render: bool,
+    /// The display refresh rate the client asked for last, in Hz as the
+    /// runtime lists it.
+    requested_refresh_hz: Option<f32>,
     capture: Capture,
     counts: FrameCounts,
 }
@@ -166,6 +168,7 @@ impl XrSink {
             running: false,
             session_state: xr::SessionState::UNKNOWN,
             should_render: false,
+            requested_refresh_hz: None,
             capture: if parts
                 .eye_images
                 .usage
@@ -239,9 +242,39 @@ impl XrSink {
         }
     }
 
+    /// [`wait_frame`](FrameSink::wait_frame) with `idle` in place of its
+    /// sleep: while the session is not running, the sink calls `idle` with
+    /// the interval to wait before it checks the runtime's events again.
+    /// A caller with its own event loop can poll it there, such as Android's
+    /// `NativeActivity` glue in `android-activity`, which holds the
+    /// activity's lifecycle callbacks until they are polled. An error from
+    /// `idle` ends the wait and is returned.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `idle` fails, an OpenXR call fails or the runtime ends the
+    /// session.
+    pub fn wait_frame_with(
+        &mut self,
+        mut idle: impl FnMut(Duration) -> Result<(), SinkError>,
+    ) -> Result<FrameTiming, SinkError> {
+        while !self.poll_events()? {
+            idle(IDLE_POLL_INTERVAL)?;
+        }
+        let state = self.waiter.wait().call("xrWaitFrame")?;
+        self.stream.begin().call("xrBeginFrame")?;
+        self.counts.waited += 1;
+        self.should_render = state.should_render;
+        Ok(FrameTiming {
+            predicted_display_time: state.predicted_display_time.as_nanos(),
+            predicted_display_period_ns: state.predicted_display_period.as_nanos(),
+        })
+    }
+
     /// Handles pending runtime events and returns whether the session is
     /// running.
     fn poll_events(&mut self) -> Result<bool, Error> {
+        let mut check_refresh_rate = false;
         while let Some(event) = self
             .instance
             .poll_event(&mut self.events)
@@ -259,6 +292,7 @@ impl XrSink {
                                 .call("xrBeginSession")?;
                             self.running = true;
                         }
+                        xr::SessionState::FOCUSED => check_refresh_rate = true,
                         xr::SessionState::STOPPING => {
                             self.session.end().call("xrEndSession")?;
                             self.running = false;
@@ -270,13 +304,23 @@ impl XrSink {
                     }
                 }
                 xr::Event::InstanceLossPending(_) => return Err(Error::SessionEnded),
-                xr::Event::DisplayRefreshRateChangedFB(change) => tracing::info!(
-                    "the display refresh rate changed from {} to {} Hz",
-                    change.from_display_refresh_rate(),
-                    change.to_display_refresh_rate()
-                ),
+                xr::Event::DisplayRefreshRateChangedFB(change) => {
+                    let to = change.to_display_refresh_rate();
+                    tracing::info!(
+                        "the display refresh rate changed from {} to {to} Hz",
+                        change.from_display_refresh_rate(),
+                    );
+                    check_refresh_rate |= self
+                        .requested_refresh_hz
+                        .is_some_and(|requested| !same_rate_hz(requested, to));
+                }
                 _ => {}
             }
+        }
+        // The Quest 3's runtime switches the display to a rate of its own
+        // about 25 ms after the session becomes focused (docs/quest.md).
+        if check_refresh_rate {
+            self.restore_requested_refresh_rate();
         }
         Ok(self.running)
     }
@@ -462,6 +506,42 @@ fn view_is_valid(metadata: &FrameMetadata) -> bool {
 }
 
 impl XrSink {
+    /// Asks for `rate` unless the display runs at it already.
+    fn request_refresh_rate(&self, rate: f32) {
+        if self
+            .display_refresh_millihertz()
+            .is_some_and(|current| feedback::same_refresh_rate(current, to_millihertz(rate)))
+        {
+            return;
+        }
+        match self.session.request_display_refresh_rate(rate) {
+            Ok(()) => tracing::info!("display refresh rate set to {rate} Hz"),
+            Err(error) => {
+                tracing::warn!("cannot set the display refresh rate to {rate} Hz: {error}");
+            }
+        }
+    }
+
+    /// Asks again for the rate the client requested last, if the runtime
+    /// still offers it. SteamVR lists only the rate it displays at, so once
+    /// its own settings switch the display, the requested rate is no longer
+    /// offered and the client keeps SteamVR's.
+    fn restore_requested_refresh_rate(&mut self) {
+        let Some(rate) = self.requested_refresh_hz else {
+            return;
+        };
+        if !self
+            .refresh_rates()
+            .iter()
+            .any(|offered| same_rate_hz(*offered, rate))
+        {
+            tracing::info!("the runtime no longer offers {rate} Hz; keeping its rate");
+            self.requested_refresh_hz = None;
+            return;
+        }
+        self.request_refresh_rate(rate);
+    }
+
     /// The rates `XR_FB_display_refresh_rate` offers now, in Hz; empty
     /// without it. SteamVR lists only the rate it displays at, which
     /// changes when it switches the display to the client's own rate.
@@ -485,14 +565,26 @@ impl XrSink {
             .get_display_refresh_rate()
             .inspect_err(|error| tracing::warn!("xrGetDisplayRefreshRateFB failed: {error}"))
             .ok()?;
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "display refresh rates are small positive numbers"
-        )]
-        let millihertz = (hz * 1000.0).round() as u32;
+        let millihertz = to_millihertz(hz);
         (millihertz > 0).then_some(millihertz)
     }
+}
+
+/// A rate in Hz, as `XR_FB_display_refresh_rate` gives it, in millihertz.
+fn to_millihertz(hz: f32) -> u32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "display refresh rates are small positive numbers"
+    )]
+    let millihertz = (hz * 1000.0).round() as u32;
+    millihertz
+}
+
+/// Whether two rates in Hz are the same display mode, as
+/// [`feedback::same_refresh_rate`] decides for millihertz.
+fn same_rate_hz(a: f32, b: f32) -> bool {
+    feedback::same_refresh_rate(to_millihertz(a), to_millihertz(b))
 }
 
 impl FrameSink for XrSink {
@@ -528,39 +620,75 @@ impl FrameSink for XrSink {
         )]
         let wanted = millihertz as f32 / 1000.0;
         let offered = self.refresh_rates();
-        let Some(&rate) = offered.iter().find(|rate| (*rate - wanted).abs() < 0.5) else {
+        let Some(&rate) = offered.iter().find(|rate| same_rate_hz(**rate, wanted)) else {
             if !offered.is_empty() {
                 tracing::warn!(
                     "cannot switch the display to {wanted} Hz; the runtime offers {offered:?} Hz"
                 );
             }
+            self.requested_refresh_hz = None;
             return;
         };
-        if self
-            .display_refresh_millihertz()
-            .is_some_and(|current| feedback::same_refresh_rate(current, millihertz))
-        {
-            return;
+        self.requested_refresh_hz = Some(rate);
+        self.request_refresh_rate(rate);
+    }
+
+    /// The views `xrLocateViews` reports for now. The IPD is the distance
+    /// between the two eye positions, known once the runtime tracks them.
+    fn eye_views(&self) -> Option<EyeViews> {
+        let now = xr::Time::from_nanos(super::now(&self.instance));
+        let (flags, views) = self
+            .session
+            .locate_views(VIEW_CONFIGURATION, now, &self.space)
+            .inspect_err(|error| tracing::warn!("xrLocateViews failed: {error}"))
+            .ok()?;
+        let [left, right] = views.as_slice() else {
+            return None;
+        };
+        let fov = |view: &xr::View| Fov {
+            angle_left: view.fov.angle_left,
+            angle_right: view.fov.angle_right,
+            angle_up: view.fov.angle_up,
+            angle_down: view.fov.angle_down,
+        };
+        let ipd_micrometers = flags.contains(xr::ViewStateFlags::POSITION_VALID).then(|| {
+            let (a, b) = (left.pose.position, right.pose.position);
+            let meters = ((a.x - b.x).powi(2) + (a.y - b.y).powi(2) + (a.z - b.z).powi(2)).sqrt();
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "a distance between eyes is a small positive number"
+            )]
+            let micrometers = (meters * 1_000_000.0).round() as u32;
+            micrometers
+        });
+        Some(EyeViews {
+            fovs: [fov(left), fov(right)],
+            ipd_micrometers,
+        })
+    }
+
+    /// What `xrGetDisplayRefreshRateFB` reports while the session is
+    /// focused and the display runs at the rate the client requested, or at
+    /// any rate if it requested none. `None` otherwise, since a rate read
+    /// earlier can be one the runtime is about to leave.
+    fn settled_refresh_millihertz(&self) -> Option<u32> {
+        if self.session_state != xr::SessionState::FOCUSED {
+            return None;
         }
-        match self.session.request_display_refresh_rate(rate) {
-            Ok(()) => tracing::info!("display refresh rate set to {rate} Hz"),
-            Err(error) => {
-                tracing::warn!("cannot set the display refresh rate to {rate} Hz: {error}");
+        let current = self.display_refresh_millihertz()?;
+        match self.requested_refresh_hz {
+            Some(requested) if !feedback::same_refresh_rate(current, to_millihertz(requested)) => {
+                None
             }
+            _ => Some(current),
         }
     }
 
     fn wait_frame(&mut self) -> Result<FrameTiming, SinkError> {
-        while !self.poll_events()? {
-            thread::sleep(IDLE_POLL_INTERVAL);
-        }
-        let state = self.waiter.wait().call("xrWaitFrame")?;
-        self.stream.begin().call("xrBeginFrame")?;
-        self.counts.waited += 1;
-        self.should_render = state.should_render;
-        Ok(FrameTiming {
-            predicted_display_time: state.predicted_display_time.as_nanos(),
-            predicted_display_period_ns: state.predicted_display_period.as_nanos(),
+        self.wait_frame_with(|interval| {
+            thread::sleep(interval);
+            Ok(())
         })
     }
 
@@ -680,7 +808,6 @@ impl Drop for EyeSwapchain {
 
 #[cfg(test)]
 mod tests {
-    use kestrel_proto::Fov;
     use kestrel_proto::Pose;
     use kestrel_proto::frame::FrameFlags;
 
@@ -703,6 +830,14 @@ mod tests {
             reference: None,
             foveation: None,
         }
+    }
+
+    #[test]
+    fn rates_in_hz_match_the_display_mode_they_name() {
+        assert_eq!(to_millihertz(72.0), 72_000);
+        assert_eq!(to_millihertz(89.999_99), 90_000);
+        assert!(same_rate_hz(120.0, 119.88));
+        assert!(!same_rate_hz(72.0, 80.0));
     }
 
     #[test]

@@ -103,6 +103,10 @@ pub fn run(
         headset.sink.set_refresh_rate(chosen);
     }
     config.display_refresh_millihertz = headset.sink.display_refresh_millihertz();
+    if let Some(views) = headset.sink.eye_views() {
+        config.eye_fovs = Some(views.fovs);
+        config.ipd_micrometers = views.ipd_micrometers;
+    }
     config.device_name = Some(headset.system_name().to_owned());
     if args.passthrough && headset.sink.has_passthrough() {
         config.blend = BlendSet::ALPHA_BLEND;

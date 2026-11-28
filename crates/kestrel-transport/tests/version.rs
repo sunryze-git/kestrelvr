@@ -118,6 +118,8 @@ fn server_turns_away_a_newer_major_version() {
             foveation: None,
             codec: None,
             blend: kestrel_proto::control::BlendSet::empty(),
+            eye_fovs: None,
+            ipd_micrometers: None,
         }),
     );
     let reply = receive(&mut stream, &mut Vec::new());

@@ -5,29 +5,19 @@
 //! the image is kept for later frames in the same buffer. A buffer is known by
 //! the inode of its dmabuf, which every frame's file descriptor shares and
 //! which `kestrel-decode` checks is distinct per buffer. Images of buffers that no frame
-//! has used for a while are destroyed.
-//!
-//! The decoder writes a buffer outside Vulkan, so the renderer acquires the
-//! image from `VK_QUEUE_FAMILY_FOREIGN_EXT` before sampling it and releases it
-//! back afterwards, within the same submission.
+//! has used for a while are destroyed. Each draw takes the images it samples
+//! over from the decoder as [`foreign`](super::foreign) describes.
 
 use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, IntoRawFd as _, OwnedFd};
 
 use ash::vk::{self, TaggedStructure as _};
 use kestrel_decode::{DRM_FORMAT_MOD_LINEAR, DecodedFrame, Dmabuf};
 
+use super::foreign::{self, FOREIGN_LAYOUT};
 use super::gpu::Gpu;
-use super::picture::PictureFormat;
+use super::picture::{Conversion, PictureFormat};
 use super::renderer::color_range;
 use super::{Call as _, Error};
-
-/// Draws after which an image no frame has used is destroyed. The decoders
-/// cycle through about ten buffers each, so a buffer in use comes back well
-/// within this.
-pub(crate) const IDLE_DRAWS: u64 = 120;
-
-/// The layout the image is in while the decoder owns it.
-const FOREIGN_LAYOUT: vk::ImageLayout = vk::ImageLayout::GENERAL;
 
 pub(crate) struct Imports {
     device: ash::Device,
@@ -60,14 +50,6 @@ struct Imported {
 struct BufferId {
     device: u64,
     inode: u64,
-}
-
-/// A `Y'CbCr` conversion and the format features it needs of every image
-/// sampled through it.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Conversion {
-    pub conversion: vk::SamplerYcbcrConversion,
-    pub features: vk::FormatFeatureFlags,
 }
 
 /// Everything about a picture's layout that the image is created with.
@@ -162,20 +144,14 @@ impl Imports {
     /// `command_buffer` must be recording on the renderer's queue.
     pub unsafe fn record_acquire(&self, command_buffer: vk::CommandBuffer, index: usize) {
         let image = &self.images[index];
-        let barrier = vk::ImageMemoryBarrier2::default()
-            .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
-            .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
-            .old_layout(image.foreign_layout)
-            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-            .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
-            .dst_queue_family_index(self.queue_family)
-            .image(image.image)
-            .subresource_range(color_range());
-        // SAFETY: the caller guarantees the command buffer is recording.
+        // SAFETY: the caller guarantees the command buffer is recording on the renderer's queue.
         unsafe {
-            self.device.cmd_pipeline_barrier2(
+            foreign::record_acquire(
+                &self.device,
                 command_buffer,
-                &vk::DependencyInfo::default().image_memory_barriers(&[barrier]),
+                image.image,
+                image.foreign_layout,
+                self.queue_family,
             );
         }
     }
@@ -188,19 +164,14 @@ impl Imports {
     /// `command_buffer` must be recording on the renderer's queue, after
     /// [`record_acquire`](Self::record_acquire) for the same image.
     pub unsafe fn record_release(&self, command_buffer: vk::CommandBuffer, index: usize) {
-        let barrier = vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
-            .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-            .new_layout(FOREIGN_LAYOUT)
-            .src_queue_family_index(self.queue_family)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
-            .image(self.images[index].image)
-            .subresource_range(color_range());
-        // SAFETY: the caller guarantees the command buffer is recording.
+        // SAFETY: the caller guarantees the command buffer is recording on the renderer's queue,
+        // after the acquire.
         unsafe {
-            self.device.cmd_pipeline_barrier2(
+            foreign::record_release(
+                &self.device,
                 command_buffer,
-                &vk::DependencyInfo::default().image_memory_barriers(&[barrier]),
+                self.images[index].image,
+                self.queue_family,
             );
         }
     }
@@ -215,7 +186,7 @@ impl Imports {
         let now = self.draws;
         let device = &self.device;
         self.images.retain(|image| {
-            let keep = now - image.last_used <= IDLE_DRAWS;
+            let keep = !foreign::is_idle(image.last_used, now);
             if !keep {
                 // SAFETY: the GPU has finished every draw that used the image.
                 unsafe { image.destroy(device) };

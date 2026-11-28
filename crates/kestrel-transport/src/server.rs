@@ -341,8 +341,9 @@ impl Incoming {
         self
     }
 
-    /// The headset's `Hello`: its capabilities, name, view size and refresh
-    /// rates.
+    /// The headset's `Hello`: its capabilities, name, view size, refresh
+    /// rates and eye views, without the fields this server's minor version
+    /// lacks.
     #[must_use]
     pub fn hello(&self) -> &Hello {
         &self.hello
@@ -1706,13 +1707,14 @@ fn start_session(
             }
         }
         Claim::New => {
+            let minor = hello.version.minor.min(core.config.protocol_minor);
             let _ = incoming.send(Ok(Incoming {
                 core: Arc::clone(core),
                 peer: link.peer(),
                 link: Some((link, link_events)),
                 keys,
                 client_key,
-                hello,
+                hello: hello.for_minor(minor),
                 capabilities,
                 client_udp,
                 max_bitrate_bps: None,

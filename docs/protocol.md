@@ -2,7 +2,7 @@
 
 This is the wire format between `kestrel-session` on the PC (server) and the headset client (client). The design behind it is in [architecture.md](architecture.md) section 6, and the threat model in [security.md](security.md).
 
-This document is version 1.8, which `kestrel-proto` and `kestrel-transport` implement. The TCP-only wired mode is not part of it.
+This document is version 1.9, which `kestrel-proto` and `kestrel-transport` implement. The TCP-only wired mode is not part of it.
 
 ## 1. Conventions
 
@@ -32,6 +32,7 @@ The protocol version is a major and a minor number, both `u16`.
 | 6 | foveation: the share the client asks for in `Hello` (section 4.5), the share in `Settings` (section 4.9) and the warp in frame metadata (section 5.3) |
 | 7 | eye gaze: its bit in the tracking set (section 4.5), the eye gaze record (section 6), and the band and fixed gaze fields of `Settings` (section 4.9) |
 | 8 | passthrough: the blend set in `Hello` (section 4.5), the alpha field of `Settings` (section 4.9), and the alpha-blend flag and alpha band in frames (section 5.3) |
+| 9 | the headset's eyes: each eye's field of view and the IPD in `Hello` (section 4.5) |
 
 These parts are frozen across all major versions, so any two builds can recognize a mismatch: the control framing (section 4.1), message types `0x0001` to `0x0003`, field 1 of `Hello` and `Welcome`, and fields 1 to 3 of `Close`.
 
@@ -83,6 +84,7 @@ A peer that receives a malformed frame, or a message it does not expect in the c
 | `thousandths` | `u16`, a share from 0 to 1 in thousandths: 250 is 0.25 |
 | `gaze_offset` | right and up from straight ahead in the head's view space, each `i16` in tenths of a degree: -50 up is 5 degrees down |
 | `alpha_format` | the alpha band's scale, `u8`, 2 or 4, then the height of the picture above the band, `u16` |
+| `fov[2]` | two fov (section 5.3), the left eye's first: 32 bytes |
 
 ### 4.3 Message types
 
@@ -153,6 +155,8 @@ Before `AuthResponse`, only `Hello`, `Welcome`, `Close`, the pairing messages, `
 | 11 | foveation share the client asks for (section 4.9) | `thousandths` | no |
 | 12 | codec the client asks for, from the table below | `u8` | no |
 | 13 | blend set: the blend modes the headset shows besides opaque | `u32` | no |
+| 14 | field of view of each eye | `fov[2]` | no |
+| 15 | IPD, the distance between the eyes, micrometers | `u32` | no |
 
 `Welcome`:
 
@@ -174,6 +178,8 @@ Field 11 is from version 1.6. The client leaves it out to let the server choose.
 Field 13 is from version 1.8. Bit 0 means the headset shows the room behind frames that an app alpha-blends (`XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND`). Other bits are reserved. A client leaves the field out when the set is empty. A server of version 1.8 or later that streams alpha to such a headset sets `Settings` field 14.
 
 Field 12 has no protocol version of its own. The client leaves it out to let the server choose, and sets it to ask for a codec of the shared codec set, such as H.265 or AV1, 8-bit or 10-bit. A server whose own codec set holds a 10-bit codec streams the asked codec when both sides support it. `kestrel-session` streams an asked H.265 or AV1 codec and chooses for itself when asked for H.264. Older servers skip the field as an unknown tag and have no 10-bit codec, so a client learns from `Welcome`'s codec set whether the server reads it, and from `Settings` field 1 which codec it streams.
+
+Fields 14 and 15 are from version 1.9. An OpenXR client takes them from `xrLocateViews` for its primary stereo view configuration: field 14 from each view's `fov`, and field 15 from the distance between the two views' positions. It leaves out field 15 while the runtime does not report the positions as valid (`XR_VIEW_STATE_POSITION_VALID_BIT`). The server renders for these fields of view and places the eyes at this distance. Without them it chooses its own.
 
 Fields 2 to 4 and 6 of `Welcome` hold the bitwise AND of both sides' sets; an absent audio field is an empty set. Unknown bits are kept, so a newer peer's bits pass through an older one unchanged.
 

@@ -1,6 +1,7 @@
 //! The network side: the transport session of the headset being streamed to
 //! and the thread that applies its events.
 
+use std::f32::consts::FRAC_PI_2;
 use std::mem;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::num::NonZeroI64;
@@ -32,8 +33,8 @@ use kestrel_transport::{
 use tracing::{debug, info, warn};
 
 use crate::controller::Controllers;
-use crate::display::{Display, DisplayFile};
-use crate::ffi::{HeadsetIdentity, StreamConfig};
+use crate::display::{Display, DisplayFile, EyeFov};
+use crate::ffi::{self, HeadsetIdentity, HeadsetViews, StreamConfig};
 use crate::gaze::{self, GazeFilter};
 use crate::pacing::HeadsetTiming;
 use crate::pose::Motion;
@@ -85,6 +86,12 @@ const QP_RAMP_LENGTH: f32 = 0.25;
 /// The share of each eye's width and height encoded when neither the
 /// command line nor the headset names one.
 const FOVEATION: Thousandths = Thousandths::ONE;
+/// Distance between the eyes when the headset names none or an implausible
+/// one: Monado's default, `OXR_DEBUG_IPD_MM`.
+const DEFAULT_IPD_M: f32 = 0.063;
+
+/// Distances between the eyes a headset may name, in micrometers.
+const IPD_RANGE_MICROMETERS: RangeInclusive<u32> = 30_000..=100_000;
 
 /// How long the event thread waits for an event before checking whether a
 /// telemetry summary is due.
@@ -535,6 +542,8 @@ struct StreamState {
     config: StreamConfig,
     /// The name and vendor id Monado's system has, like `config`.
     identity: HeadsetIdentity,
+    /// The fields of view and IPD Monado's system has, like `config`.
+    views: HeadsetViews,
     /// The options from the command line. kestrel-server's settings replace
     /// some of them for each headset.
     options: StreamOptions,
@@ -601,6 +610,7 @@ impl Stream {
     ) -> Result<Self> {
         let Listening { server, link } = listening;
         let (config, identity) = monado_display(display, options);
+        let views = headset_views(display);
         info!(
             "apps see {}x{} per eye at {} Hz",
             config.eye_width,
@@ -622,6 +632,7 @@ impl Stream {
             link,
             config,
             identity,
+            views,
             options,
             display_file,
             connection: RwLock::new(None),
@@ -647,6 +658,10 @@ impl Stream {
 
     pub fn identity(&self) -> HeadsetIdentity {
         self.state.identity.clone()
+    }
+
+    pub fn views(&self) -> HeadsetViews {
+        self.state.views
     }
 
     /// The current headset's connection. The first frame of each eye sent
@@ -790,10 +805,11 @@ impl StreamState {
                 self.config.eye_height,
                 self.config.alpha_blend,
             )
-            || identity != self.identity;
+            || identity != self.identity
+            || headset_views(display) != self.views;
         if differs {
             info!(
-                "apps see another headset's display or name; the session takes this headset's \
+                "apps see another headset's display, name or views; the session takes this headset's \
                  {}x{} per eye when it starts again",
                 config.eye_width, config.eye_height
             );
@@ -1376,6 +1392,57 @@ fn headset_identity(display: &Display) -> HeadsetIdentity {
         vendor_id: display.vendor_id.unwrap_or_default(),
         has_vendor_id: display.vendor_id.is_some(),
     }
+}
+
+/// Each eye's field of view and the distance between the eyes of a headset
+/// with `display`, which `Hello` carries from protocol 1.9. Values the runtime would reject in a
+/// projection layer, and an IPD outside [`IPD_RANGE_MICROMETERS`], are left
+/// out for Monado's defaults.
+fn headset_views(display: &Display) -> HeadsetViews {
+    let fovs = display.eye_fovs.filter(|fovs| {
+        let valid = fovs.iter().all(fov_is_valid);
+        if !valid {
+            warn!("the headset named fields of view {fovs:?}; using the default 100°");
+        }
+        valid
+    });
+    let ipd_micrometers = display.ipd_micrometers.filter(|ipd| {
+        let plausible = IPD_RANGE_MICROMETERS.contains(ipd);
+        if !plausible {
+            warn!("the headset named an IPD of {ipd} µm; using 63 mm");
+        }
+        plausible
+    });
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "IPDs in micrometers are far below f32's integer precision"
+    )]
+    let ipd_m = ipd_micrometers.map_or(DEFAULT_IPD_M, |ipd| ipd as f32 / 1_000_000.0);
+    let bridge_fov = |fov: &EyeFov| ffi::Fov {
+        angle_left: fov.angle_left,
+        angle_right: fov.angle_right,
+        angle_up: fov.angle_up,
+        angle_down: fov.angle_down,
+    };
+    HeadsetViews {
+        fovs: fovs.unwrap_or_default().each_ref().map(bridge_fov),
+        has_fovs: fovs.is_some(),
+        ipd_m,
+    }
+}
+
+/// Whether OpenXR takes `fov` in a projection view: each edge less than a
+/// right angle from the view direction, left of right and below up.
+fn fov_is_valid(fov: &EyeFov) -> bool {
+    let angles = [
+        fov.angle_left,
+        fov.angle_right,
+        fov.angle_up,
+        fov.angle_down,
+    ];
+    angles.iter().all(|angle| angle.abs() < FRAC_PI_2)
+        && fov.angle_left < fov.angle_right
+        && fov.angle_down < fov.angle_up
 }
 
 /// `codec` at the configured bitrate and mode with the foveation share, the
@@ -2423,6 +2490,24 @@ mod tests {
     }
 
     #[test]
+    fn a_headset_with_another_ipd_changes_the_display() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = DisplayFile::in_dir(dir.path());
+        let mut linked = Linked::new(Some(file.clone()));
+        assert_eq!(linked.next(), FromSession::Waiting);
+        let mut config = client_config(linked.address, &linked.keys);
+        config.ipd_micrometers = Some(68_000);
+        let (_client, _receivers) = linked.connect(config);
+        assert_eq!(linked.next(), FromSession::DisplayChanged);
+        wait_until("the IPD saved", || {
+            file.load()
+                .unwrap()
+                .and_then(|display| display.ipd_micrometers)
+                == Some(68_000)
+        });
+    }
+
+    #[test]
     fn controllers_reach_monado_and_haptics_reach_the_headset() {
         let keys = paired_keys();
         let server =
@@ -2515,6 +2600,8 @@ mod tests {
             foveation: None,
             codec: None,
             blend: BlendSet::empty(),
+            eye_fovs: None,
+            ipd_micrometers: None,
         }
     }
 
@@ -2688,6 +2775,58 @@ mod tests {
         };
         let name = headset_identity(&Display::of(&long)).name;
         assert_eq!(name.len(), 254, "cut before the two-byte character at 254");
+    }
+
+    #[test]
+    fn views_come_from_hello_or_fall_back_to_monados() {
+        let left = Fov {
+            angle_left: -0.9,
+            angle_right: 0.75,
+            angle_up: 0.8,
+            angle_down: -0.95,
+        };
+        let right = Fov {
+            angle_left: -0.75,
+            angle_right: 0.9,
+            ..left
+        };
+        let views = |eye_fovs, ipd_micrometers| {
+            headset_views(&Display::of(&Hello {
+                eye_fovs,
+                ipd_micrometers,
+                ..hello(2160, 2160)
+            }))
+        };
+
+        let sent = views(Some([left, right]), Some(64_500));
+        assert!(sent.has_fovs);
+        assert_eq!(sent.fovs[0].angle_left, -0.9);
+        assert_eq!(sent.fovs[1].angle_right, 0.9);
+        assert!((sent.ipd_m - 0.0645).abs() < 1e-7);
+
+        // A headset of protocol 1.8 or older names neither.
+        let none = views(None, None);
+        assert!(!none.has_fovs);
+        assert_eq!(none.ipd_m, DEFAULT_IPD_M);
+
+        let backwards = Fov {
+            angle_left: 0.75,
+            angle_right: -0.9,
+            ..left
+        };
+        let wide = Fov {
+            angle_up: 1.6,
+            ..left
+        };
+        let unknown = Fov {
+            angle_down: f32::NAN,
+            ..left
+        };
+        for fov in [backwards, wide, unknown] {
+            assert!(!views(Some([left, fov]), None).has_fovs, "{fov:?}");
+        }
+        assert_eq!(views(None, Some(0)).ipd_m, DEFAULT_IPD_M);
+        assert_eq!(views(None, Some(200_000)).ipd_m, DEFAULT_IPD_M);
     }
 
     #[test]
