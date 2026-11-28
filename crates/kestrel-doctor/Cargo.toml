@@ -1,7 +1,7 @@
 [package]
 name = "kestrel-doctor"
 version.workspace = true
-description = "Checks that a PC can run KestrelVR: GPU encode, firewall, mDNS, PipeWire and the OpenXR and OpenVR runtimes"
+description = "Checks that a PC can run KestrelVR: GPU encode, firewall, mDNS, PipeWire, the OpenXR and OpenVR runtimes and SlimeVR"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -12,6 +12,7 @@ ash.workspace = true
 kestrel-encode.workspace = true
 kestrel-proto.workspace = true
 kestrel-runtime.workspace = true
+kestrel-solarxr.workspace = true
 mdns-sd.workspace = true
 serde.workspace = true
 serde_json.workspace = true

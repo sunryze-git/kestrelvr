@@ -2070,6 +2070,7 @@ dependencies = [
  "kestrel-encode",
  "kestrel-proto",
  "kestrel-runtime",
+ "kestrel-solarxr",
  "mdns-sd",
  "serde",
  "serde_json",

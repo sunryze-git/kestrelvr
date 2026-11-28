@@ -1,6 +1,7 @@
 //! The checks behind `kestrel doctor` (docs/server.md): whether this PC can
 //! encode, can be reached and found by a headset, and hands OpenXR and
-//! OpenVR apps to KestrelVR. Each check passes, warns or fails with a
+//! OpenVR apps to KestrelVR, and whether a SlimeVR server can give them
+//! trackers. Each check passes, warns or fails with a
 //! one-line reason and, unless it passes, a one-line fix.
 //!
 //! Nothing here changes the system. Vulkan is loaded at run time, so the
@@ -11,6 +12,7 @@ mod mdns;
 mod openvr;
 mod openxr;
 mod pipewire;
+mod slimevr;
 mod vulkan;
 
 use std::collections::HashMap;
@@ -118,6 +120,7 @@ pub struct Environment {
     pub pipewire_runtime_dir: Option<PathBuf>,
     pub pipewire_remote: Option<OsString>,
     pub vk_driver_files: Option<OsString>,
+    pub slimevr_socket_dir: Option<PathBuf>,
 }
 
 impl Environment {
@@ -136,6 +139,7 @@ impl Environment {
             pipewire_runtime_dir: path("PIPEWIRE_RUNTIME_DIR").map(PathBuf::from),
             pipewire_remote: path("PIPEWIRE_REMOTE"),
             vk_driver_files: path("VK_DRIVER_FILES").or_else(|| path("VK_ICD_FILENAMES")),
+            slimevr_socket_dir: path("SLIMEVR_SOCKET_DIR").map(PathBuf::from),
         }
     }
 
@@ -192,5 +196,6 @@ pub fn run(options: &Options) -> Vec<Check> {
     checks.push(pipewire::check(environment));
     checks.push(openxr::check(environment));
     checks.push(openvr::check(environment));
+    checks.push(slimevr::check(environment, settings));
     checks
 }
