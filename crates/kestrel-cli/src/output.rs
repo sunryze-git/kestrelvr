@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 use kestrel_dbus::{
-    Device, Headset, OpenXrRuntime, PairingRequest, SessionState, stream_settings, telemetry,
+    Device, Headset, OpenXrRuntime, PairingRequest, SessionState, SlimeVr, SlimeVrState,
+    stream_settings, telemetry,
 };
 use serde_json::{Value, json};
 
@@ -25,6 +26,10 @@ pub struct Status {
     pub paired_devices: usize,
     /// Whether the `microphone` setting is on.
     pub microphone: bool,
+    /// Whether the `slimevr` setting is on.
+    pub slimevr_enabled: bool,
+    /// The `SlimeVR` property.
+    pub slimevr: SlimeVr,
     /// The `Telemetry` property.
     pub telemetry: HashMap<String, f64>,
     /// The `StreamSettings` property.
@@ -98,6 +103,7 @@ pub fn status_text(status: &Status) -> String {
         "Microphone".to_owned(),
         if status.microphone { "on" } else { "off" }.to_owned(),
     ));
+    rows.push(("SlimeVR".to_owned(), slimevr_text(status)));
     if !status.last_error.is_empty() {
         rows.push(("Last error".to_owned(), status.last_error.clone()));
     }
@@ -107,6 +113,35 @@ pub fn status_text(status: &Status) -> String {
         text.push_str(&stream_text(&status.stream_settings, &status.telemetry));
     }
     text
+}
+
+/// The SlimeVR row: the setting, and the session's client while one runs.
+/// The session keeps its client until it starts again, so a client can run
+/// while the setting is already off.
+fn slimevr_text(status: &Status) -> String {
+    match (status.slimevr_enabled, slimevr_client_text(status)) {
+        (false, None) => "off".to_owned(),
+        (false, Some(client)) => format!("{client}; off when the session starts again"),
+        (true, None) => "on, waiting for the session".to_owned(),
+        (true, Some(client)) => client,
+    }
+}
+
+/// The session's client, or `None` while no session runs one.
+fn slimevr_client_text(status: &Status) -> Option<String> {
+    Some(match status.slimevr.state.parse() {
+        Ok(SlimeVrState::Off) => return None,
+        Ok(SlimeVrState::NoServer) => "no SlimeVR server found".to_owned(),
+        Ok(SlimeVrState::UnsupportedServer) => {
+            "the SlimeVR server is not server 21, the only one supported".to_owned()
+        }
+        Ok(SlimeVrState::Connected) => match status.slimevr.trackers {
+            0 => "connected, no trackers".to_owned(),
+            1 => "connected, 1 tracker".to_owned(),
+            count => format!("connected, {count} trackers"),
+        },
+        Err(_) => status.slimevr.state.clone(),
+    })
 }
 
 /// The rows of the settings the stream runs with, as far as the daemon
@@ -308,6 +343,11 @@ pub fn status_json(status: &Status) -> String {
         "pairing_requests": requests,
         "paired_devices": status.paired_devices,
         "microphone": status.microphone,
+        "slimevr": {
+            "enabled": status.slimevr_enabled,
+            "state": status.slimevr.state,
+            "trackers": status.slimevr.trackers,
+        },
         "last_error": status.last_error,
         "telemetry": status.telemetry.iter().collect::<std::collections::BTreeMap<_, _>>(),
         "stream_settings": status
@@ -468,6 +508,8 @@ mod tests {
             }],
             paired_devices: 1,
             microphone: false,
+            slimevr_enabled: false,
+            slimevr: SlimeVr::default(),
             telemetry: HashMap::new(),
             stream_settings: HashMap::new(),
         }
@@ -484,7 +526,8 @@ mod tests {
              Pairing:     on, 1 request waits for its code\n\
              Request 4:   a headset at 10.26.0.81:5000\n\
              Paired:      1 headset\n\
-             Microphone:  off\n"
+             Microphone:  off\n\
+             SlimeVR:     off\n"
         );
         let idle = Status {
             state: "idle".into(),
@@ -504,8 +547,43 @@ mod tests {
              Pairing:     off\n\
              Paired:      1 headset\n\
              Microphone:  off\n\
+             SlimeVR:     off\n\
              Last error:  kestrel-session exited with status 1\n"
         );
+    }
+
+    #[test]
+    fn the_slimevr_row_follows_the_setting_and_the_session() {
+        let slimevr = |enabled: bool, state: &str, trackers: u32| {
+            let status = Status {
+                slimevr_enabled: enabled,
+                slimevr: SlimeVr {
+                    state: state.into(),
+                    trackers,
+                },
+                ..status()
+            };
+            let value: Value = serde_json::from_str(&status_json(&status)).unwrap();
+            assert_eq!(
+                value["slimevr"],
+                json!({ "enabled": enabled, "state": state, "trackers": trackers })
+            );
+            slimevr_text(&status)
+        };
+        assert_eq!(slimevr(false, "off", 0), "off");
+        assert_eq!(
+            slimevr(false, "connected", 6),
+            "connected, 6 trackers; off when the session starts again"
+        );
+        assert_eq!(slimevr(true, "off", 0), "on, waiting for the session");
+        assert_eq!(slimevr(true, "no-server", 0), "no SlimeVR server found");
+        assert_eq!(
+            slimevr(true, "unsupported-server", 0),
+            "the SlimeVR server is not server 21, the only one supported"
+        );
+        assert_eq!(slimevr(true, "connected", 6), "connected, 6 trackers");
+        assert_eq!(slimevr(true, "connected", 1), "connected, 1 tracker");
+        assert_eq!(slimevr(true, "connected", 0), "connected, no trackers");
     }
 
     #[test]
@@ -561,6 +639,7 @@ mod tests {
              Pairing:     off\n\
              Paired:      1 headset\n\
              Microphone:  off\n\
+             SlimeVR:     off\n\
              \n\
              Stream:    H.265 8-bit, 2160x2160 per eye at 90 Hz\n\
              Bitrate:   adaptive, 10 to 60 Mbit/s per eye\n\

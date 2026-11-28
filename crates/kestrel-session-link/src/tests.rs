@@ -43,6 +43,21 @@ fn messages_are_tagged_json_lines() {
 }
 
 #[test]
+fn slimevr_state_is_flat() {
+    let message = FromSession::SlimeVr {
+        state: SlimeVrState::UnsupportedServer,
+        trackers: 0,
+    };
+    let line = encode(&message);
+    assert_eq!(
+        line,
+        b"{\"type\":\"slimevr\",\"state\":\"unsupported-server\",\"trackers\":0}\n"
+    );
+    let text = std::str::from_utf8(&line).unwrap();
+    assert_eq!(decode::<FromSession>(text.trim_end()).unwrap(), message);
+}
+
+#[test]
 fn telemetry_is_flat_with_its_latencies_in_a_list() {
     let telemetry = FromSession::Telemetry(Telemetry {
         frame_rate: 90.0,

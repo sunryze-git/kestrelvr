@@ -10,10 +10,12 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use kestrel_dbus::{Error, ServerProxy, telemetry};
+use kestrel_dbus::{Error, ServerProxy, SlimeVr, telemetry};
 use kestrel_proto::control::ProtocolVersion;
 use kestrel_proto::discovery::{Advertisement, SERVICE_TYPE};
-use kestrel_session_link::{FromSession, Headset, Stage, StageLatency, Telemetry, encode};
+use kestrel_session_link::{
+    FromSession, Headset, SlimeVrState, Stage, StageLatency, Telemetry, encode,
+};
 use kestrel_transport::{PublicKey, ServerKeys};
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use nix::sys::signal::{Signal, kill};
@@ -235,6 +237,95 @@ async fn settings_are_checked_stored_and_reset() {
         proxy.settings().await.expect("settings")["advertised-udp-port"],
         ""
     );
+
+    assert_eq!(proxy.settings().await.expect("settings")["slimevr"], "off");
+    assert_eq!(
+        proxy.set_setting("slimevr", "yes").await.unwrap_err(),
+        Error::InvalidSetting("The slimevr setting takes on or off.".into())
+    );
+    proxy
+        .set_setting("slimevr", "on")
+        .await
+        .expect("setting changes");
+    assert_eq!(proxy.settings().await.expect("settings")["slimevr"], "on");
+    let stored = fs::read_to_string(server.config.path().join("settings.json")).expect("file");
+    assert!(stored.contains("\"slimevr\": true"), "{stored}");
+    proxy
+        .reset_setting("slimevr")
+        .await
+        .expect("setting resets");
+    assert_eq!(proxy.settings().await.expect("settings")["slimevr"], "off");
+    server.stop();
+}
+
+/// A session program that appends its `KESTREL_SLIMEVR` to `starts` in
+/// `dir` when it starts, and reports a connected SlimeVR client with three
+/// trackers when that is `on`, as kestrel-session would.
+fn slimevr_session(dir: &Path) -> std::path::PathBuf {
+    let line = |message: &FromSession| String::from_utf8(encode(message)).expect("UTF-8");
+    let script = dir.join("session");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$KESTREL_SLIMEVR\" >> '{starts}'\n\
+             printf '%s' '{waiting}' >&4\n\
+             if [ \"$KESTREL_SLIMEVR\" = on ]; then printf '%s' '{connected}' >&4; fi\n\
+             exec cat <&4 > /dev/null\n",
+            starts = dir.join("starts").display(),
+            waiting = line(&FromSession::Waiting),
+            connected = line(&FromSession::SlimeVr {
+                state: SlimeVrState::Connected,
+                trackers: 3,
+            }),
+        ),
+    )
+    .expect("script written");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("executable");
+    script
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_slimevr_setting_restarts_the_session_and_its_client_shows() {
+    let bus = PrivateBus::start();
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let server = Server::start(&bus, &slimevr_session(dir.path()));
+    let connection = bus.connect().await;
+    let proxy = proxy(&connection).await;
+    let starts = dir.path().join("starts");
+    let slimevr = || async { proxy.slimevr().await.expect("SlimeVR") };
+    wait_until("the session", || async {
+        proxy.state().await.expect("state") == "waiting"
+    })
+    .await;
+    assert_eq!(read(&starts), "off\n");
+    assert_eq!(slimevr().await, SlimeVr::default());
+
+    // The session's devices are fixed when it starts.
+    proxy
+        .set_setting("slimevr", "on")
+        .await
+        .expect("setting changes");
+    wait_until("the SlimeVR client", || async {
+        slimevr().await.state == "connected"
+    })
+    .await;
+    assert_eq!(read(&starts), "off\non\n");
+    assert_eq!(slimevr().await.trackers, 3);
+
+    // A session that ends takes its client with it.
+    proxy
+        .set_setting("slimevr", "off")
+        .await
+        .expect("setting changes");
+    wait_until("the next session", || async {
+        read(&starts) == "off\non\noff\n"
+    })
+    .await;
+    wait_until("the SlimeVR client to go", || async {
+        slimevr().await == SlimeVr::default()
+    })
+    .await;
     server.stop();
 }
 

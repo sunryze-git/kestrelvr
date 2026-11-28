@@ -116,6 +116,13 @@ pub enum FromSession {
     /// The settings in effect, sent when a headset starts streaming and
     /// whenever it changes them.
     Settings(StreamSettings),
+    /// The SlimeVR client's state, sent at start and whenever it changes.
+    #[serde(rename = "slimevr")]
+    SlimeVr {
+        state: SlimeVrState,
+        /// Trackers apps get a pose from now.
+        trackers: u32,
+    },
 }
 
 /// The settings a stream runs with.
@@ -260,6 +267,21 @@ impl Stage {
             Self::Microphone => "microphone",
         }
     }
+}
+
+/// Where the session's SlimeVR client stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SlimeVrState {
+    /// The `slimevr` setting is off, so the session has no tracker devices.
+    Off,
+    /// No SlimeVR server answers.
+    NoServer,
+    /// A SlimeVR server answers, but not one the client speaks to: the
+    /// rewrite, which has no `SlimeVRInput` socket.
+    UnsupportedServer,
+    /// Connected to SlimeVR server 21.
+    Connected,
 }
 
 /// How a pairing request ended.

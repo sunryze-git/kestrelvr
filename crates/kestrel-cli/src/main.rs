@@ -280,6 +280,8 @@ async fn run(command: ServerCommand) -> Result<(), Failure> {
 }
 
 async fn read_status(server: &ServerProxy<'_>) -> Result<output::Status, Failure> {
+    let settings = server.settings().await?;
+    let on = |key: &str| settings.get(key).is_some_and(|value| value == "on");
     Ok(output::Status {
         version: server.version().await?,
         address: server.address().await?,
@@ -291,11 +293,9 @@ async fn read_status(server: &ServerProxy<'_>) -> Result<output::Status, Failure
         pairing: server.pairing().await?,
         pairing_requests: server.pairing_requests().await?,
         paired_devices: server.devices().await?.len(),
-        microphone: server
-            .settings()
-            .await?
-            .get("microphone")
-            .is_some_and(|value| value == "on"),
+        microphone: on("microphone"),
+        slimevr_enabled: on("slimevr"),
+        slimevr: server.slimevr().await?,
         telemetry: server.telemetry().await?,
         stream_settings: server.stream_settings().await?,
     })

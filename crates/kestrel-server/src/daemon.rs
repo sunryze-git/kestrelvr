@@ -11,11 +11,11 @@ use std::time::Duration;
 use kestrel_dbus::{
     Device, Error, OBJECT_PATH, OpenXrRuntime, PairingRequest, PairingResult, SessionState,
 };
-use kestrel_dbus::{stream_settings, telemetry};
+use kestrel_dbus::{SlimeVr, stream_settings, telemetry};
 use kestrel_proto::control::ProtocolVersion;
 use kestrel_proto::discovery::{Advertisement, Fingerprint};
 use kestrel_session_link::{
-    FromSession, Headset, PairingOutcome, StreamSettings, Telemetry, ToSession,
+    FromSession, Headset, PairingOutcome, SlimeVrState, StreamSettings, Telemetry, ToSession,
 };
 use kestrel_transport::{PairingCode, PublicKey, ServerKeys};
 use tokio::sync::{mpsc, oneshot};
@@ -83,6 +83,9 @@ struct State {
     stream_settings: HashMap<String, String>,
     /// The `OpenXRRuntime` property.
     openxr_runtime: OpenXrRuntime,
+    /// The session's SlimeVR client and how many tracker roles apps get a
+    /// pose for.
+    slimevr: (SlimeVrState, u32),
 }
 
 #[derive(Debug)]
@@ -118,6 +121,7 @@ enum Change {
     Telemetry,
     StreamSettings,
     OpenXrRuntime,
+    SlimeVr,
 }
 
 /// A signal to emit after the state is unlocked.
@@ -180,6 +184,7 @@ impl Daemon {
                 telemetry: HashMap::new(),
                 stream_settings: HashMap::new(),
                 openxr_runtime: runtime.status(),
+                slimevr: (SlimeVrState::Off, 0),
             }),
             keys,
             settings_path,
@@ -280,6 +285,14 @@ impl Daemon {
 
     pub fn openxr_runtime(&self) -> OpenXrRuntime {
         self.state().openxr_runtime.clone()
+    }
+
+    pub fn slimevr(&self) -> SlimeVr {
+        let (state, trackers) = self.state().slimevr;
+        SlimeVr {
+            state: slimevr_state(state).as_str().to_owned(),
+            trackers,
+        }
     }
 
     /// Reads the active OpenXR runtime again and announces a change.
@@ -529,7 +542,10 @@ impl Daemon {
         self.advertise();
         match key {
             settings::LISTEN => self.command(Command::Restart { rebind: true }),
-            settings::UDP_PORT | settings::ADVERTISED_UDP_PORT | settings::NAME => {
+            settings::UDP_PORT
+            | settings::ADVERTISED_UDP_PORT
+            | settings::NAME
+            | settings::SLIMEVR => {
                 self.command(Command::Restart { rebind: false });
             }
             _ => {}
@@ -690,6 +706,10 @@ impl Daemon {
                         }
                     }
                 }
+                FromSession::SlimeVr {
+                    state: client,
+                    trackers,
+                } => state.set_slimevr(client, trackers, &mut announcements),
             }
         }
         self.announce(announcements).await;
@@ -735,6 +755,7 @@ impl Daemon {
             state.pairing_applied.clear();
             state.set_session(SessionState::Idle, None, &mut announcements);
             state.set_apps(0, &mut announcements);
+            state.set_slimevr(SlimeVrState::Off, 0, &mut announcements);
             for request in std::mem::take(&mut state.requests) {
                 announcements.change(Change::PairingRequests);
                 announcements.finished(
@@ -804,6 +825,7 @@ impl Daemon {
                 Change::Telemetry => interface.telemetry_changed(emitter).await,
                 Change::StreamSettings => interface.stream_settings_changed(emitter).await,
                 Change::OpenXrRuntime => interface.open_x_r_runtime_changed(emitter).await,
+                Change::SlimeVr => interface.slime_v_r_changed(emitter).await,
             };
             if let Err(error) = sent {
                 debug!("cannot announce a property change: {error}");
@@ -853,6 +875,37 @@ impl State {
             self.apps = count;
             announcements.change(Change::Apps);
         }
+    }
+
+    fn set_slimevr(
+        &mut self,
+        client: SlimeVrState,
+        trackers: u32,
+        announcements: &mut Announcements,
+    ) {
+        if self.slimevr == (client, trackers) {
+            return;
+        }
+        let tracker_count = match trackers {
+            1 => "1 tracker".to_owned(),
+            count => format!("{count} trackers"),
+        };
+        if self.slimevr.0 == client {
+            debug!("SlimeVR gives apps {tracker_count}");
+        } else {
+            match client {
+                SlimeVrState::Off => info!("the SlimeVR client is off"),
+                SlimeVrState::NoServer => info!("no SlimeVR server found"),
+                SlimeVrState::UnsupportedServer => {
+                    info!("the SlimeVR server is not server 21, the only one supported");
+                }
+                SlimeVrState::Connected => {
+                    info!("connected to SlimeVR, which gives apps {tracker_count}");
+                }
+            }
+        }
+        self.slimevr = (client, trackers);
+        announcements.change(Change::SlimeVr);
     }
 
     fn set_error(&mut self, error: String, announcements: &mut Announcements) {
@@ -1029,6 +1082,16 @@ fn stream_setting_values(settings: &StreamSettings) -> HashMap<String, String> {
     .into_iter()
     .map(|(key, value)| (key.to_owned(), value))
     .collect()
+}
+
+/// The `SlimeVR` property's name for the session's state.
+fn slimevr_state(state: SlimeVrState) -> kestrel_dbus::SlimeVrState {
+    match state {
+        SlimeVrState::Off => kestrel_dbus::SlimeVrState::Off,
+        SlimeVrState::NoServer => kestrel_dbus::SlimeVrState::NoServer,
+        SlimeVrState::UnsupportedServer => kestrel_dbus::SlimeVrState::UnsupportedServer,
+        SlimeVrState::Connected => kestrel_dbus::SlimeVrState::Connected,
+    }
 }
 
 /// `value` with at most three decimals and no trailing zeros.

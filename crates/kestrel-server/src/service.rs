@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use kestrel_dbus::{Device, Error, Headset, OpenXrRuntime, PairingRequest};
+use kestrel_dbus::{Device, Error, Headset, OpenXrRuntime, PairingRequest, SlimeVr};
 use zbus::interface;
 use zbus::message::Header;
 use zbus::object_server::SignalEmitter;
@@ -139,6 +139,11 @@ impl ServerInterface {
     #[zbus(property, name = "OpenXRRuntime")]
     fn openxr_runtime(&self) -> OpenXrRuntime {
         self.daemon.openxr_runtime()
+    }
+
+    #[zbus(property, name = "SlimeVR")]
+    fn slimevr(&self) -> SlimeVr {
+        self.daemon.slimevr()
     }
 
     #[zbus(signal)]

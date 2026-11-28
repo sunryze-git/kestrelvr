@@ -379,6 +379,10 @@ fn kestrel_pair_pairs_the_desktop_client_and_revoke_unpairs_it() {
     assert_eq!(status["headset"]["public_key"], client_key.as_str());
     assert_eq!(status["pairing"], false);
     assert_eq!(status["microphone"], false);
+    assert_eq!(
+        status["slimevr"],
+        serde_json::json!({ "enabled": false, "state": "off", "trackers": 0 })
+    );
     cli.wait_for_status("the statistics", |status| {
         status["telemetry"]["frame-rate"] == 90.0
     });

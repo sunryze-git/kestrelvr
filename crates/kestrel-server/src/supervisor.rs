@@ -274,6 +274,10 @@ fn spawn(
         "KESTREL_TEN_BIT",
         crate::settings::on_off(settings.ten_bit()),
     );
+    process.env(
+        "KESTREL_SLIMEVR",
+        crate::settings::on_off(settings.slimevr()),
+    );
     process
         .fd_mappings(vec![
             FdMapping {

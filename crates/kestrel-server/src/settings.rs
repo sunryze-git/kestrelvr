@@ -22,9 +22,10 @@ pub const MICROPHONE: &str = "microphone";
 pub const BITRATE: &str = "bitrate";
 pub const FOVEATION: &str = "foveation";
 pub const TEN_BIT: &str = "ten-bit";
+pub const SLIMEVR: &str = "slimevr";
 
 /// Every setting, in the order `kestrel config get` lists them.
-pub const KEYS: [&str; 9] = [
+pub const KEYS: [&str; 10] = [
     LISTEN,
     UDP_PORT,
     ADVERTISED_UDP_PORT,
@@ -34,6 +35,7 @@ pub const KEYS: [&str; 9] = [
     BITRATE,
     FOVEATION,
     TEN_BIT,
+    SLIMEVR,
 ];
 
 /// Longest server name, in bytes.
@@ -68,6 +70,8 @@ pub struct Settings {
     foveation: Option<Foveation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ten_bit: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    slimevr: Option<bool>,
 }
 
 /// The foveation setting's values: off, or a strength the session and the
@@ -159,6 +163,13 @@ impl Settings {
         self.ten_bit.unwrap_or(true)
     }
 
+    /// Whether the session gives apps the trackers of the SlimeVR server on
+    /// this PC and sends that server the headset and controller poses
+    /// (docs/slimevr.md). Off unless set.
+    pub fn slimevr(&self) -> bool {
+        self.slimevr.unwrap_or(false)
+    }
+
     /// The settings a running session applies to the next headset.
     pub fn stream_defaults(&self) -> StreamDefaults {
         StreamDefaults {
@@ -190,6 +201,7 @@ impl Settings {
                 .map_or_else(|| AUTO.to_owned(), |mbps| mbps.to_string()),
             FOVEATION => self.foveation().name().to_owned(),
             TEN_BIT => on_off(self.ten_bit()).into(),
+            SLIMEVR => on_off(self.slimevr()).into(),
             _ => return None,
         })
     }
@@ -239,6 +251,13 @@ impl Settings {
                     _ => return Err(format!("The {TEN_BIT} setting takes on or off.")),
                 });
             }
+            SLIMEVR => {
+                self.slimevr = Some(match value {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(format!("The {SLIMEVR} setting takes on or off.")),
+                });
+            }
             BITRATE => {
                 self.bitrate = if value == AUTO {
                     None
@@ -286,6 +305,7 @@ impl Settings {
             BITRATE => self.bitrate = None,
             FOVEATION => self.foveation = None,
             TEN_BIT => self.ten_bit = None,
+            SLIMEVR => self.slimevr = None,
             _ => return Err(unknown(key)),
         }
         Ok(())
@@ -368,6 +388,8 @@ mod tests {
         assert_eq!(values[MICROPHONE], "off");
         assert_eq!(values[BITRATE], "auto");
         assert_eq!(values[FOVEATION], "medium");
+        assert_eq!(values[TEN_BIT], "on");
+        assert_eq!(values[SLIMEVR], "off");
         assert_eq!(values.len(), KEYS.len());
         assert_eq!(settings.fixed_udp_port(), None);
     }
@@ -436,6 +458,23 @@ mod tests {
         assert!(settings.set(TEN_BIT, "10").is_err());
         settings.reset(TEN_BIT).unwrap();
         assert!(settings.ten_bit());
+    }
+
+    #[test]
+    fn slimevr_is_off_unless_turned_on() {
+        let mut settings = Settings::default();
+        assert!(!settings.slimevr());
+        assert_eq!(settings.values()[SLIMEVR], "off");
+        settings.set(SLIMEVR, " on ").unwrap();
+        assert!(settings.slimevr());
+        assert_eq!(settings.values()[SLIMEVR], "on");
+        assert_eq!(
+            settings.set(SLIMEVR, "yes").unwrap_err(),
+            "The slimevr setting takes on or off."
+        );
+        assert!(settings.slimevr());
+        settings.reset(SLIMEVR).unwrap();
+        assert_eq!(settings, Settings::default());
     }
 
     #[test]

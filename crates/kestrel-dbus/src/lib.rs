@@ -65,6 +65,73 @@ pub struct OpenXrRuntime {
     pub can_restore: bool,
 }
 
+/// The session's SlimeVR client, as the `SlimeVR` property shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct SlimeVr {
+    /// A [`SlimeVrState`] name.
+    pub state: String,
+    /// The number of tracker roles apps get a pose for now.
+    pub trackers: u32,
+}
+
+impl Default for SlimeVr {
+    fn default() -> Self {
+        Self {
+            state: SlimeVrState::Off.as_str().to_owned(),
+            trackers: 0,
+        }
+    }
+}
+
+/// Where the session's SlimeVR client stands, as the `SlimeVR` property
+/// names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlimeVrState {
+    /// No session runs, or it runs with the `slimevr` setting off.
+    Off,
+    /// No SlimeVR server answers.
+    NoServer,
+    /// A SlimeVR server answers, but not server 21, the one the client
+    /// speaks to.
+    UnsupportedServer,
+    /// Connected to SlimeVR server 21.
+    Connected,
+}
+
+impl SlimeVrState {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::NoServer => "no-server",
+            Self::UnsupportedServer => "unsupported-server",
+            Self::Connected => "connected",
+        }
+    }
+}
+
+impl fmt::Display for SlimeVrState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SlimeVrState {
+    type Err = UnknownState;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        [
+            Self::Off,
+            Self::NoServer,
+            Self::UnsupportedServer,
+            Self::Connected,
+        ]
+        .into_iter()
+        .find(|state| state.as_str() == text)
+        .ok_or_else(|| UnknownState(text.to_owned()))
+    }
+}
+
 /// What the session is doing, as the `State` property names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
@@ -388,10 +455,32 @@ pub trait Server {
     #[zbus(property, name = "OpenXRRuntime")]
     fn openxr_runtime(&self) -> zbus::Result<OpenXrRuntime>;
 
+    /// The session's SlimeVR client and the trackers apps get from it.
+    /// Its state is `off` while no session runs.
+    #[zbus(property, name = "SlimeVR")]
+    fn slimevr(&self) -> zbus::Result<SlimeVr>;
+
     #[zbus(signal)]
     fn pairing_requested(&self, id: u64, name: String, address: String) -> zbus::Result<()>;
 
     /// `result` is a [`PairingResult`] name.
     #[zbus(signal)]
     fn pairing_finished(&self, id: u64, result: String, message: String) -> zbus::Result<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slimevr_states_read_back_from_their_names() {
+        for state in ["off", "no-server", "unsupported-server", "connected"] {
+            assert_eq!(state.parse::<SlimeVrState>().unwrap().as_str(), state);
+        }
+        assert_eq!(
+            "rewrite".parse::<SlimeVrState>(),
+            Err(UnknownState("rewrite".into()))
+        );
+        assert_eq!(SlimeVr::default().state, "off");
+    }
 }
