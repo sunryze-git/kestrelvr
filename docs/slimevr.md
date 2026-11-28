@@ -117,20 +117,19 @@ The session reports the client's state in a `FromSession` message: no server fou
 
 ## Spike
 
-Branch `spike/solarxr-driver`, which is not for merging, turns on `drv_solarxr` and `XRT_FEATURE_OPENXR_BODY_TRACKING_FB` and wires the driver into `create_system` as WiVRn does. It wraps the system devices' destroy function so the feeder lets go of the head and controllers before Monado frees them. Runs on 2026-11-28, with server 21 on the same PC and no trackers or headset connected:
+Branch `spike/solarxr-driver`, which is not for merging, turns on `drv_solarxr` and `XRT_FEATURE_OPENXR_BODY_TRACKING_FB` and wires the driver into `create_system` as WiVRn does. It wraps the system devices' destroy function so the feeder lets go of the head and controllers before Monado frees them. Runs on 2026-11-28, with server 21 on the same PC. The first three had no trackers or headset connected:
 
 - Without a SlimeVR server, the driver logged the three paths it tried and created no devices, and the session ran and exited with status 0.
-- With server 21, the driver enumerated 11 synthetic trackers and registered the HMD and both controllers with the feeder on `SlimeVRInput`. The first bundle held one `DataFeedUpdate`, and `SettingsResponse` came in a later one, which set the bone mask to `0x4`, `NECK` alone, since every SteamVR tracker toggle in that SlimeVR config was off. The feeder let go of all three devices before they were freed, and the session exited with status 0.
+- With server 21, the driver enumerated 11 synthetic trackers and registered the HMD and both controllers with the feeder on `SlimeVRInput`. The first bundle held one `DataFeedUpdate`, and `SettingsResponse` came in a later one, which set the bone mask to `0x4`, `NECK` alone, since every SteamVR tracker toggle was off. With `automaticSharedTrackersToggling` on, SlimeVR turns a toggle on when a tracker is assigned to its body part. The feeder let go of all three devices before they were freed, and the session exited with status 0.
 - `monado-ctl` listed 15 devices over IPC: the HMD, both controllers, `SolarXR IPC Connection` (the body device) and `SolarXR Tracker "Computed right hand"` through `"Computed head"`, for both hands, elbows, feet and knees, the hip, the chest and the head.
-
-No app has read the trackers' poses yet.
+- VRChat through Proton and xrizer, started from Steam with `kestrel-server` running the spike's session, used the SlimeVR trackers for full-body tracking. SlimeVR had turned on the SteamVR toggles for the waist, chest, knees and feet.
 
 ## Tests
 
 - `kestrel-solarxr` unit tests: framing (a length under 4, over the limit, split across reads), the socket search order in a temporary runtime directory, the server detector, and decoding bundles of each schema. The bundles are built with the generated builders, so no SlimeVR server is needed.
 - A fake server in the crate's tests serves `SlimeVRRpc`, and `SlimeVRInput` for server 21, from a temporary directory, for reconnecting and late trackers.
 - Server 21 and the rewrite on the PC with real trackers, with an OpenXR app that lists `XR_MNDX_xdev_space` devices and reads `XR_FB_body_tracking`. Which app to use is open: `hello_xr` does neither.
-- VRChat through xrizer, to see whether it gets full-body trackers.
+- VRChat through xrizer with full-body tracking, against each server.
 
 ## Order of work
 
@@ -142,6 +141,6 @@ No app has read the trackers' poses yet.
 ## Open questions
 
 - SolarXR's coordinate frame, and how it lines up with the session's stage origin once SlimeVR has the head pose.
-- xrizer creates OpenVR generic trackers from `XR_MNDX_xdev_space` devices (`create_monado_generic_trackers`, filtered by `XRIZER_TRACKER_SERIALS`). Whether it gives them roles, and whether it reads `XR_FB_body_tracking` at all, is open. If it does neither, OpenVR apps need a mapping in KestrelVR.
+- xrizer creates OpenVR generic trackers from `XR_MNDX_xdev_space` devices (`create_monado_generic_trackers`, filtered by `XRIZER_TRACKER_SERIALS`). VRChat tracks the body with them ([Spike](#spike)). Whether xrizer gives them roles, and whether it reads `XR_FB_body_tracking` at all, is open. OpenVR apps that need roles may need a mapping in KestrelVR.
 - Whether the rewrite accepts a client that reads the data feed without the handshake.
 - Whether the rewrite's schema is final for its first release.
