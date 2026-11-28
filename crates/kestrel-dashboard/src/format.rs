@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 
-use kestrel_dbus::{OpenXrRuntime, SessionState, stream_settings, telemetry};
+use kestrel_dbus::{OpenXrRuntime, SessionState, SlimeVrState, stream_settings, telemetry};
 
 use crate::bridge::Snapshot;
 
@@ -29,6 +29,27 @@ pub fn openxr_runtime(runtime: &OpenXrRuntime) -> String {
         "None, so OpenXR apps find no runtime".to_owned()
     } else {
         format!("{name}, from {}", runtime.manifest)
+    }
+}
+
+/// The SlimeVR row of the status page: the setting, and the session's
+/// client while one runs. The session keeps its client until it starts
+/// again, so a client can run while the setting is already off.
+pub fn slimevr(snapshot: &Snapshot) -> String {
+    let enabled = snapshot.settings.get("slimevr").map(String::as_str) == Some("on");
+    let state = snapshot.slimevr.state.parse();
+    match (enabled, state) {
+        (false, Ok(SlimeVrState::Off)) => "Off".to_owned(),
+        (false, _) => "Off when the session starts again".to_owned(),
+        (true, Ok(SlimeVrState::Off)) => "Waiting for the session".to_owned(),
+        (true, Ok(SlimeVrState::NoServer)) => "No server found".to_owned(),
+        (true, Ok(SlimeVrState::UnsupportedServer)) => "Needs SlimeVR Server v21".to_owned(),
+        (true, Ok(SlimeVrState::Connected)) => match snapshot.slimevr.trackers {
+            0 => "Connected, no trackers".to_owned(),
+            1 => "1 tracker".to_owned(),
+            count => format!("{count} trackers"),
+        },
+        (true, Err(_)) => snapshot.slimevr.state.clone(),
     }
 }
 
@@ -283,7 +304,7 @@ pub fn breakdown(values: &HashMap<String, f64>) -> Option<Breakdown> {
 
 #[cfg(test)]
 mod tests {
-    use kestrel_dbus::{Device, Headset};
+    use kestrel_dbus::{Device, Headset, SlimeVr};
 
     use super::*;
 
@@ -470,6 +491,35 @@ mod tests {
     fn every_stage_has_a_label() {
         let labelled: Vec<&str> = STAGE_LABELS.iter().map(|(stage, _)| *stage).collect();
         assert_eq!(labelled, telemetry::STAGES);
+    }
+
+    #[test]
+    fn slimevr_shows_the_setting_and_the_sessions_client() {
+        let row = |setting: &str, state: &str, trackers: u32| {
+            slimevr(&Snapshot {
+                settings: [("slimevr".to_owned(), setting.to_owned())].into(),
+                slimevr: SlimeVr {
+                    state: state.into(),
+                    trackers,
+                },
+                ..snapshot("waiting")
+            })
+        };
+        assert_eq!(slimevr(&snapshot("waiting")), "Off");
+        assert_eq!(row("off", "off", 0), "Off");
+        assert_eq!(
+            row("off", "connected", 6),
+            "Off when the session starts again"
+        );
+        assert_eq!(row("on", "off", 0), "Waiting for the session");
+        assert_eq!(row("on", "no-server", 0), "No server found");
+        assert_eq!(
+            row("on", "unsupported-server", 0),
+            "Needs SlimeVR Server v21"
+        );
+        assert_eq!(row("on", "connected", 6), "6 trackers");
+        assert_eq!(row("on", "connected", 1), "1 tracker");
+        assert_eq!(row("on", "connected", 0), "Connected, no trackers");
     }
 
     #[test]

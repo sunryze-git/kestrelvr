@@ -420,6 +420,7 @@ struct Pc {
     pairing: ValueRow,
     devices: ValueRow,
     microphone: ValueRow,
+    slimevr: ValueRow,
     version: ValueRow,
 }
 
@@ -429,11 +430,13 @@ impl Pc {
         let pairing = ValueRow::new("Pairing");
         let devices = ValueRow::new("Paired headsets");
         let microphone = ValueRow::new("Headset microphone");
+        let slimevr = ValueRow::new("SlimeVR");
         let version = ValueRow::new("kestrel-server version");
         for (row, page) in [
             (&pairing, "pairing"),
             (&devices, "devices"),
             (&microphone, "settings"),
+            (&slimevr, "settings"),
         ] {
             row.row.set_activatable(true);
             row.row
@@ -444,7 +447,14 @@ impl Pc {
             });
         }
         let group = adw::PreferencesGroup::builder().title("This PC").build();
-        for row in [&address, &pairing, &devices, &microphone, &version] {
+        for row in [
+            &address,
+            &pairing,
+            &devices,
+            &microphone,
+            &slimevr,
+            &version,
+        ] {
             group.add(&row.row);
         }
         Self {
@@ -453,6 +463,7 @@ impl Pc {
             pairing,
             devices,
             microphone,
+            slimevr,
             version,
         }
     }
@@ -477,6 +488,7 @@ impl Pc {
                 _ => "Off",
             },
         );
+        self.slimevr.set(&format::slimevr(snapshot));
         self.version.set(&snapshot.version);
     }
 }

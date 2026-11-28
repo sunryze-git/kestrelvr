@@ -28,7 +28,12 @@ const FOVEATION: [(&str, &str); 4] = [
     ("medium", "Medium"),
     ("strong", "Strong"),
 ];
-/// The on and off settings, with their titles and subtitles.
+/// The on and off settings of each group, with their titles and subtitles.
+const BODY_TRACKING: [(&str, &str, &str); 1] = [(
+    "slimevr",
+    "SlimeVR Trackers",
+    "Gives apps the trackers from the SlimeVR server on this PC",
+)];
 const PRIVACY: [(&str, &str, &str); 2] = [
     (
         "microphone",
@@ -116,6 +121,12 @@ impl SettingsPage {
                  next session.",
             )
             .build();
+        let body = adw::PreferencesGroup::builder()
+            .title("Full-Body Tracking")
+            .description(
+                "Changes apply when the session starts again, which waits until no app runs.",
+            )
+            .build();
         let privacy = adw::PreferencesGroup::builder()
             .title("Privacy")
             .description("Both are off by default. Changes take effect at once.")
@@ -137,6 +148,7 @@ impl SettingsPage {
         page.add(&name);
         page.add(&network);
         page.add(&stream);
+        page.add(&body);
         page.add(&privacy);
         page.add(&runtime_group);
         page.add(&other);
@@ -157,12 +169,14 @@ impl SettingsPage {
              lowers banding in the video's gradients",
         );
         stream.add(&ten_bit.row);
-        let mut switches: BTreeMap<_, _> = PRIVACY
-            .iter()
-            .map(|(key, title, subtitle)| {
-                let switch = SwitchSetting::new(context, key, title, subtitle);
-                privacy.add(&switch.row);
-                ((*key).to_owned(), switch)
+        let mut switches: BTreeMap<_, _> = [(&body, &BODY_TRACKING[..]), (&privacy, &PRIVACY[..])]
+            .into_iter()
+            .flat_map(|(group, known)| {
+                known.iter().map(move |(key, title, subtitle)| {
+                    let switch = SwitchSetting::new(context, key, title, subtitle);
+                    group.add(&switch.row);
+                    ((*key).to_owned(), switch)
+                })
             })
             .collect();
         switches.insert("ten-bit".to_owned(), ten_bit);

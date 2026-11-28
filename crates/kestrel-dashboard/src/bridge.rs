@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use kestrel_dbus::{
-    BUS_NAME, Device, Headset, OBJECT_PATH, OpenXrRuntime, PairingRequest, ServerProxy,
+    BUS_NAME, Device, Headset, OBJECT_PATH, OpenXrRuntime, PairingRequest, ServerProxy, SlimeVr,
 };
 use tokio::sync::mpsc;
 use zbus::Connection;
@@ -42,6 +42,7 @@ pub struct Snapshot {
     pub telemetry: HashMap<String, f64>,
     pub stream_settings: HashMap<String, String>,
     pub openxr_runtime: OpenXrRuntime,
+    pub slimevr: SlimeVr,
 }
 
 /// What the worker tells the UI.
@@ -266,6 +267,7 @@ async fn read_snapshot(server: &ServerProxy<'_>) -> zbus::Result<Snapshot> {
         telemetry: server.telemetry().await?,
         stream_settings: server.stream_settings().await?,
         openxr_runtime: server.openxr_runtime().await?,
+        slimevr: server.slimevr().await?,
     })
 }
 
@@ -284,6 +286,7 @@ async fn update(server: &ServerProxy<'_>, snapshot: &mut Snapshot, name: &str) -
         "Telemetry" => snapshot.telemetry = server.telemetry().await?,
         "StreamSettings" => snapshot.stream_settings = server.stream_settings().await?,
         "OpenXRRuntime" => snapshot.openxr_runtime = server.openxr_runtime().await?,
+        "SlimeVR" => snapshot.slimevr = server.slimevr().await?,
         _ => {}
     }
     Ok(())
