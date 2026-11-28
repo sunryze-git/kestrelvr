@@ -38,6 +38,14 @@ Server 21 serves three sockets: `SlimeVRDriver` for its SteamVR driver, `SlimeVR
 
 A client asks for a data feed with `StartDataFeed`, and gets `DataFeedUpdate` messages with the skeleton's bones, each device's trackers, and `synthetic_trackers`, the computed trackers SlimeVR derives from the skeleton: head, chest, waist, knees, feet, elbows and hands. `SettingsRequest` returns `SettingsResponse`, whose `steam_vr_trackers` holds the user's toggles for which SteamVR trackers to show. Poses go back to SlimeVR as protobuf on `SlimeVRInput`, the format the SteamVR driver uses. `SlimeVRInput` accepts one client at a time. The pose feed leaves out each tracker's name and body part unless the feed asks for them, so a client asks once in a while with `PollDataFeed`. Server 21 builds a broken bundle for a connection with more than one data feed (`DataFeedHandler.sendDataFeedUpdate`), so a client starts one.
 
+`kestrel-solarxr` ran against server 21.1.0 with real trackers on 2026-11-28, with no VR session running. It showed:
+
+- `synthetic_trackers` also holds the trackers fed on `SlimeVRInput`, each with a `device_id`. They were WiVRn's `Meta Quest 3` and the spike's two controllers, with the last poses fed. The client skips trackers with a `device_id`, as Monado's driver does.
+- `Computed left knee` has body part `LEFT_UPPER_LEG`, `Computed chest` has `UPPER_CHEST`, and the elbows have `LEFT_UPPER_ARM` and `RIGHT_UPPER_ARM`.
+- No synthetic tracker carried `raw_angular_velocity`.
+- The input bridge keeps its trackers across connections by tracker id, and ignores a `TrackerAdded` for an id it already has (`ProtobufBridge.trackerAddedReceived`). A head pose fed for id 0 moved WiVRn's `Meta Quest 3` tracker, and the computed head followed it. After status `DISCONNECTED`, the skeleton went back to the origin and the fed tracker kept its last pose.
+- Server 21 keeps a fed tracker's settings in `vrconfig.yml` under its serial (`SteamVRBridge.createNewTracker`). The client sends the serials Monado's driver sends for the session's devices, `KestrelVR HMD`, `KestrelVR Left Controller` and `KestrelVR Right Controller`.
+
 ### Rewrite
 
 The rewrite's only Unix socket is `SlimeVRRpc` (`server/desktop/src/main/java/dev/slimevr/desktop/ipc/ipc.kt`). It drops a connection whose frame payload, the length minus 4, is over 256 KiB. Its schema is not compatible with schema 21:

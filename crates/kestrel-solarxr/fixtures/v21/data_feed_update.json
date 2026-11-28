@@ -28,6 +28,11 @@
             "rotation": { "x": 0, "y": 0, "z": 0, "w": 1 },
             "raw_angular_velocity": { "x": 1, "y": 2, "z": 3 },
             "linear_acceleration": { "x": 9, "y": 9, "z": 9 }
+          },
+          {
+            "tracker_id": {},
+            "rotation": { "x": 0, "y": 0, "z": 0, "w": 1 },
+            "raw_angular_velocity": { "x": 1, "y": 2, "z": 3 }
           }
         ],
         "bones": [

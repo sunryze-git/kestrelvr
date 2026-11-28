@@ -10,7 +10,7 @@ use crate::frame::{FrameReader, RECEIVE_LIMIT, write_frame};
 use crate::socket::{INPUT_SOCKET, RPC_SOCKET, SocketDirs};
 use crate::v21::server::{Requests, data_feed_update, decode_requests, settings_response};
 use crate::v21::{TrackerInfo, TrackerUpdate};
-use crate::{BodyPart, FedDevice, Pose, Quat, SteamVrTrackers, TrackerId, Vec3};
+use crate::{BodyPart, FedDevice, Pose, Quat, SteamVrTrackers, Vec3};
 
 const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -153,10 +153,7 @@ fn wait_for(client: &Client, what: &str, done: impl Fn(&Snapshot) -> bool) -> Sn
 
 fn knee(rotation_w: f32) -> TrackerUpdate {
     TrackerUpdate {
-        id: TrackerId {
-            device: None,
-            tracker: 4,
-        },
+        id: 4,
         info: None,
         rotation: Some(Quat {
             x: 0.0,
@@ -175,10 +172,7 @@ fn knee(rotation_w: f32) -> TrackerUpdate {
 
 fn info(tracker: u8, body_part: BodyPart, name: &str) -> TrackerUpdate {
     TrackerUpdate {
-        id: TrackerId {
-            device: None,
-            tracker,
-        },
+        id: tracker,
         info: Some(TrackerInfo {
             body_part: Some(body_part),
             name: name.into(),
@@ -303,7 +297,7 @@ fn picks_up_trackers_added_later() {
     connection.send(&data_feed_update(&[knee(1.0)], &[]));
     wait_for(&client, "one tracker", |s| s.trackers.len() == 1);
     let mut foot = knee(0.5);
-    foot.id.tracker = 6;
+    foot.id = 6;
     connection.send(&data_feed_update(&[knee(0.5), foot], &[]));
     let snapshot = wait_for(&client, "two trackers", |s| s.trackers.len() == 2);
     assert_eq!(snapshot.trackers[0].orientation, knee(0.5).rotation);

@@ -4,7 +4,7 @@
 //! fields, its type and then its value.
 
 use crate::flatbuf::{DecodeError, Table, TableValue, Value};
-use crate::{BodyPart, Bone, Quat, SteamVrTrackers, TrackerId, Vec3};
+use crate::{BodyPart, Bone, Quat, SteamVrTrackers, Vec3};
 
 /// `DataFeedMessage` union members.
 mod data_feed_message {
@@ -104,7 +104,8 @@ pub fn poll_info_and_settings() -> Vec<u8> {
 /// A synthetic tracker in a `DataFeedUpdate`, with the fields it carried.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrackerUpdate {
-    pub id: TrackerId,
+    /// `TrackerId.tracker_num`.
+    pub id: u8,
     pub info: Option<TrackerInfo>,
     pub rotation: Option<Quat>,
     pub position: Option<Vec3>,
@@ -158,7 +159,7 @@ fn data_feed_update(update: Table<'_>) -> Result<DataFeedUpdate, DecodeError> {
     Ok(DataFeedUpdate {
         trackers: update
             .tables(1)?
-            .map(|tracker| tracker.and_then(tracker_update))
+            .filter_map(|tracker| tracker.and_then(tracker_update).transpose())
             .collect::<Result<_, _>>()?,
         bones: update
             .tables(2)?
@@ -179,14 +180,15 @@ fn vec3(table: Table<'_>, id: u16) -> Result<Option<Vec3>, DecodeError> {
 
 /// `TrackerData { tracker_id, info, status, rotation, position,
 /// raw_angular_velocity, .. }`.
-fn tracker_update(tracker: Table<'_>) -> Result<TrackerUpdate, DecodeError> {
-    // TrackerId { device_id: DeviceId, tracker_num }. Synthetic trackers have
-    // no device.
+fn tracker_update(tracker: Table<'_>) -> Result<Option<TrackerUpdate>, DecodeError> {
+    // TrackerId { device_id: DeviceId, tracker_num }. Server 21 also lists the
+    // trackers fed to it among the synthetic trackers, with the device it made
+    // for each, so a tracker with a device is skipped.
     let id = tracker.table(0)?;
-    let id = TrackerId {
-        device: id.map(|id| id.u8(0)).transpose()?.flatten(),
-        tracker: id.map(|id| id.u8(1)).transpose()?.flatten().unwrap_or(0),
-    };
+    if id.map(|id| id.u8(0)).transpose()?.flatten().is_some() {
+        return Ok(None);
+    }
+    let id = id.map(|id| id.u8(1)).transpose()?.flatten().unwrap_or(0);
     // TrackerInfo { imu_type, body_part, .., display_name (7), .. }
     let info = tracker
         .table(1)?
@@ -197,13 +199,13 @@ fn tracker_update(tracker: Table<'_>) -> Result<TrackerUpdate, DecodeError> {
             })
         })
         .transpose()?;
-    Ok(TrackerUpdate {
+    Ok(Some(TrackerUpdate {
         id,
         info,
         rotation: quat(tracker, 3)?,
         position: vec3(tracker, 4)?,
         angular_velocity: vec3(tracker, 5)?,
-    })
+    }))
 }
 
 /// `Bone { body_part, rotation_g, bone_length, head_position_g }`. A bone
@@ -306,10 +308,7 @@ pub mod server {
         let trackers = trackers
             .iter()
             .map(|tracker| {
-                let mut id = TableValue::new().with(1, Value::U8(tracker.id.tracker));
-                if let Some(device) = tracker.id.device {
-                    id = id.with(0, Value::U8(device));
-                }
+                let id = TableValue::new().with(1, Value::U8(tracker.id));
                 let mut table = TableValue::new().with(0, Value::Table(id));
                 if let Some(info) = &tracker.info {
                     let mut info_table =
@@ -401,10 +400,7 @@ mod tests {
             update.trackers,
             [
                 TrackerUpdate {
-                    id: TrackerId {
-                        device: None,
-                        tracker: 3,
-                    },
+                    id: 3,
                     info: Some(TrackerInfo {
                         body_part: Some(BodyPart::LeftUpperLeg),
                         name: "Computed left knee".into(),
@@ -423,10 +419,7 @@ mod tests {
                     angular_velocity: None,
                 },
                 TrackerUpdate {
-                    id: TrackerId {
-                        device: Some(2),
-                        tracker: 0,
-                    },
+                    id: 0,
                     info: None,
                     rotation: Some(Quat {
                         x: 0.0,

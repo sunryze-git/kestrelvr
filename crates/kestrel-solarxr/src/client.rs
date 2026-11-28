@@ -13,7 +13,7 @@ use nix::sys::socket::{MsgFlags, send};
 use crate::feeder::{self, Status as FeedStatus};
 use crate::frame::{FrameReader, RECEIVE_LIMIT, SERVER21_SEND_LIMIT, write_frame};
 use crate::socket::{INPUT_SOCKET, RPC_SOCKET, SocketDirs};
-use crate::{Bone, FedDevice, Pose, SteamVrTrackers, Tracker, TrackerId, v21};
+use crate::{Bone, FedDevice, Pose, SteamVrTrackers, Tracker, v21};
 
 /// How long a blocking read waits before the thread checks whether to stop.
 const READ_TIMEOUT: Duration = Duration::from_millis(100);
@@ -74,7 +74,7 @@ pub struct Snapshot {
 #[derive(Debug)]
 struct State {
     status: Status,
-    trackers: BTreeMap<TrackerId, Tracker>,
+    trackers: BTreeMap<u8, Tracker>,
     bones: Vec<Bone>,
     steam_vr_trackers: Option<SteamVrTrackers>,
     updated_at: Option<Instant>,

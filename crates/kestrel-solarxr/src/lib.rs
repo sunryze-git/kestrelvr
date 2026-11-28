@@ -102,18 +102,11 @@ impl BodyPart {
     }
 }
 
-/// Identifies a tracker within one server's data feed. Trackers SlimeVR
-/// computes from the skeleton have no device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct TrackerId {
-    pub device: Option<u8>,
-    pub tracker: u8,
-}
-
 /// A tracker SlimeVR computes from its skeleton, such as "Computed left knee".
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tracker {
-    pub id: TrackerId,
+    /// The tracker's number in the server's data feed.
+    pub id: u8,
     /// `None` until the server has named the tracker, or when its body part is
     /// one this crate does not know.
     pub body_part: Option<BodyPart>,
