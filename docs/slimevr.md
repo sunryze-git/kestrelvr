@@ -1,0 +1,147 @@
+# SlimeVR trackers
+
+SlimeVR full-body trackers reach apps through the SlimeVR server on the PC. The server fuses the trackers' IMU data into a skeleton and serves it over SolarXR, a FlatBuffers protocol ([SlimeVR/SolarXR-Protocol](https://github.com/SlimeVR/SolarXR-Protocol)), on a WebSocket at port 21110 and, on Linux, on a Unix socket. KestrelVR's session connects to the Unix socket and gives apps the trackers as Monado devices next to the headset. It also sends the headset and controller poses back, which SlimeVR needs to place the skeleton.
+
+This is a plan. The session does not talk to SlimeVR yet, except on a spike branch ([Spike](#spike)).
+
+Versions referred to below:
+
+| Name | Version |
+|---|---|
+| Monado | `8b259763`, the commit `server/monado/monado-rev` pins |
+| WiVRn | v26.9 (`2529e0bf`), built with `WIVRN_FEATURE_SOLARXR` |
+| SlimeVR Server 21 | v21.1.0, the Kotlin server in nixpkgs |
+| Rewrite | SlimeVR-Server branch `server-rewrite` at `06a54e1` (2026-11-27) |
+| Schema 21 | SolarXR-Protocol `00c38a6`. That v21.1.0 bundles exactly this commit is unverified. |
+| Schema rewrite | SolarXR-Protocol `77cabf5`, the rewrite's submodule |
+
+## Sockets
+
+Both servers listen on a socket named `SlimeVRRpc` for SolarXR. Each frame is a little-endian u32 length, which counts its own 4 bytes, followed by one `MessageBundle`.
+
+The servers choose the socket's directory in this order:
+
+1. `$SLIMEVR_SOCKET_DIR`
+2. Inside pressure-vessel only, when `PRESSURE_VESSEL_RUNTIME` is set: `$XDG_DATA_HOME/dev.slimevr.SlimeVR`, or `~/.local/share/dev.slimevr.SlimeVR`
+3. `$XDG_RUNTIME_DIR`
+4. `java.io.tmpdir`
+
+For the rewrite this is `getSocketDirectory` in `server/desktop/src/main/java/dev/slimevr/platform.kt`. For server 21 it comes from disassembling `io.eiren.util.OperatingSystem` in the v21.1.0 jar.
+
+Monado's driver tries `<runtime>/SlimeVRRpc`, where `<runtime>` is `$XDG_RUNTIME_DIR`, else `$XDG_CACHE_HOME`, else the literal `~/.cache` (`u_file_get_runtime_dir`). It then tries `<runtime>/.flatpak/dev.slimevr.SlimeVR/xdg-run/SlimeVRRpc` for the Flatpak, and then the data directory, also outside pressure-vessel (`solarxr_ipc_socket_find` in `drivers/solarxr/solarxr_ipc_socket.c`). It does not read `SLIMEVR_SOCKET_DIR` and never tries `java.io.tmpdir`. KestrelVR's client tries `$SLIMEVR_SOCKET_DIR`, `$XDG_RUNTIME_DIR`, the Flatpak directory and the data directory, in that order.
+
+## The two servers
+
+### Server 21
+
+Server 21 serves three sockets: `SlimeVRDriver` for its SteamVR driver, `SlimeVRInput` and `SlimeVRRpc`. Its log names all three at startup. It resets a connection that sends a frame longer than 1024 bytes.
+
+A client asks for a data feed with `StartDataFeed`, and gets `DataFeedUpdate` messages with the skeleton's bones, each device's trackers, and `synthetic_trackers`, the computed trackers SlimeVR derives from the skeleton: head, chest, waist, knees, feet, elbows and hands. `SettingsRequest` returns `SettingsResponse`, whose `steam_vr_trackers` holds the user's toggles for which SteamVR trackers to show. Poses go back to SlimeVR as protobuf on `SlimeVRInput`, the format the SteamVR driver uses. `SlimeVRInput` accepts one client at a time.
+
+### Rewrite
+
+The rewrite's only Unix socket is `SlimeVRRpc` (`server/desktop/src/main/java/dev/slimevr/desktop/ipc/ipc.kt`). It drops a connection whose frame payload, the length minus 4, is over 256 KiB. Its schema is not compatible with schema 21:
+
+- `MessageBundle` field 2 is `driver_msgs`. In schema 21 it is `pub_sub_msgs`.
+- The `RpcMessage` union is renumbered, and `SettingsRequest` and `SettingsResponse` are gone.
+- `RpcMessageHeader` has a `reply_to` field at id 1.
+- `DataFeedConfig` and `DataFeedUpdate` fields have moved, and `synthetic_trackers` is gone.
+- `BodyPart` is renumbered. It drops `CHEST`, `WAIST`, `LEFT_HIP` and `RIGHT_HIP`, and adds `LOWER_CHEST`, `UPPER_WAIST` and `LOWER_WAIST`.
+
+A driver uses `driver_protocol` messages on the same socket instead of `SlimeVRInput` (`server/core/src/main/java/dev/slimevr/solarxr/driver/`). While the rewrite's driver setting is on, it sends `HandshakeAvailable` to each connection. The driver answers with `HandshakeRequest { driver_name, bone_mask }`, and the server replies `ACCEPTED`, `REJECTED_UNNAMED`, `REJECTED_DUPLICATE` or `REJECTED_DISABLED`. The driver then adds its own devices with `AddTrackerRequest` and sends `UpdateTrackerPosition`, `UpdateTrackerStatus` and `UpdateTrackerBattery`. After an accepted handshake with a `bone_mask`, the server sends the skeleton as `SkeletonUpdate` and battery changes as `BoneBatteryUpdate`. `SkeletonUpdate` carries velocities only while the driver setting `sendVelocity` is on, and it is off by default.
+
+### Telling them apart
+
+A `SlimeVRInput` socket in the same directory as `SlimeVRRpc` that accepts a connection means server 21. Server 21 deletes its socket files only on a clean exit, so a file alone can be left over from a crash. Otherwise the client waits for `HandshakeAvailable` and decodes with the rewrite's schema. A rewrite server with its driver setting off sends no `HandshakeAvailable`, and the session reports that the driver setting is off.
+
+## Monado's driver
+
+Monado has a SolarXR driver, `drv_solarxr` (`src/xrt/drivers/solarxr/`, 2991 lines of C). WiVRn's Monado patches do not touch it. WiVRn uses it like this:
+
+1. `XRT_BUILD_DRIVER_SOLARXR` follows `WIVRN_FEATURE_SOLARXR`, which is on by default, and `XRT_FEATURE_OPENXR_BODY_TRACKING_FB` is on (`server/CMakeLists.txt`). With the option on, `wivrn-server` links `drv_solarxr`.
+2. When a headset connects, after its own devices, `wivrn_session` calls `solarxr_device_create_xdevs` with the HMD's tracking origin and the free device slots.
+3. The first device returned becomes `static_roles.body`, and `solarxr_device_set_feeder_devices` gives it every earlier device to send to SlimeVR.
+4. Its destructor calls `solarxr_device_clear_feeder_devices` before it destroys any device.
+
+`solarxr_device_create_xdevs` connects to `SlimeVRRpc` and waits up to `SOLARXR_STARTUP_TIMEOUT_MS` (an environment variable, default 4000 ms) for the first frame. It returns no devices if the connection fails, if no frame comes, or if that frame is not a bundle with exactly one `DataFeedUpdate`. Otherwise it creates:
+
+- One body device, `XRT_DEVICE_FB_BODY_TRACKING` of type `XRT_DEVICE_TYPE_BODY_TRACKER`, with the inputs `XRT_INPUT_FB_BODY_TRACKING` and `XRT_INPUT_META_FULL_BODY_TRACKING`.
+- One `XRT_DEVICE_VIVE_TRACKER` of type `XRT_DEVICE_TYPE_GENERIC_TRACKER` per synthetic tracker without a `device_id`, with one `XRT_INPUT_GENERIC_TRACKER_POSE` input, up to 32 or the free slots minus one, whichever is fewer. With `SOLARXR_RAW_TRACKERS` set it creates them from the physical trackers instead.
+
+A tracker gives poses only after a `SettingsResponse` has arrived, and only while its body part is on in the `steam_vr_trackers` toggles. `NECK` is always on and `HEAD` always off. A tracker without a body part never gives poses.
+
+The driver works only with server 21. It hard-codes schema 21's field ids and union numbers, builds its requests as fixed byte layouts, and sends poses on `SlimeVRInput`. It has these faults at this commit:
+
+- It reads only the first data feed message of each bundle (`data_feed_msgs.data[0]`).
+- It stores the trackers' linear acceleration as their linear velocity.
+- Its thread exits on a `recv()` error, spins when SlimeVR closes the socket cleanly, and never reconnects. SlimeVR has to be running before the session starts, and a SlimeVR restart loses the trackers until the next session.
+- It counts trackers once, at startup.
+
+A feeder reports every device with orientation tracking over `SlimeVRInput`. It maps HMDs to SlimeVR's `HMD` role, left and right controllers to `LEFT_CONTROLLER` and `RIGHT_CONTROLLER`, any-hand controllers to `GENERIC_CONTROLLER`, and everything else to `NONE`. It sends a pose whenever the orientation is valid, once per data feed bundle from SlimeVR, with status `OK` while the orientation is tracked and `DISCONNECTED` otherwise. KestrelVR's HMD keeps its last pose valid but untracked while no headset is connected (`server/monado/hmd.cpp`), so SlimeVR would get a frozen head marked `DISCONNECTED`. Whether SlimeVR uses that pose is unverified.
+
+[Monado MR !2956](https://gitlab.freedesktop.org/monado/monado/-/merge_requests/2956) ports the driver to the rewrite's schema and `driver_protocol`. Its state and the Monado commit it targets are unverified.
+
+## Design
+
+### Client crate
+
+A new crate, `kestrel-solarxr`, holds the SolarXR client. It has no native dependencies, so its tests run with plain `cargo test`. It contains:
+
+- The socket search and the framing, with each server's frame limit.
+- Bindings generated with `flatc` from schema 21 and the rewrite's schema, checked in with the SolarXR-Protocol commit each came from. The `flatbuffers` crate reads them. The Rust bindings in SolarXR-Protocol's `protocol/rust` are not published on crates.io.
+- A server detector, as in [Telling them apart](#telling-them-apart).
+- For server 21: `StartDataFeed`, `SettingsRequest` and the protobuf feeder on `SlimeVRInput`.
+- For the rewrite: the handshake and `driver_protocol` feeding.
+- A table from each schema's `BodyPart` to one body part type.
+- Reconnecting while the session runs.
+
+The client runs on its own thread in `kestrel-session` and keeps the latest pose of each tracker and bone. The poses it sends back come from the session's pose history, and only while the headset is tracked.
+
+Monado's driver stays off. The decision rests on three things:
+
+- It cannot read the rewrite's schema.
+- The parsing has to be tested. architecture.md section 11 asks for unit tests per crate, and `server/monado` has no C++ test setup.
+- Its blocking start, missing reconnect and fixed tracker count would each need patches to Monado.
+
+### Devices
+
+`create_system` adds one body device and a fixed number of generic tracker devices after the controllers. Each is a thin C++ device in `server/monado`, like `controller.cpp`, that reads its pose from the Rust client. Monado's device list cannot change after `create_system` (`oxr_xdev.c`), so trackers that connect later take free slots, and a slot without a tracker reports no valid pose. How many slots to create is open: apps may list every slot.
+
+`XRT_FEATURE_OPENXR_BODY_TRACKING_FB` turns on `XR_FB_body_tracking`. `XRT_FEATURE_OPENXR_BODY_TRACKING_FULL_BODY_META`, which depends on it and is on by default, turns on `XR_META_body_tracking_full_body`. Monado has `XR_HTCX_vive_tracker_interaction` always off, so OpenXR apps reach single trackers only through `XR_MNDX_xdev_space`. It has no body part field, only each device's name and serial.
+
+### Setting
+
+A `slimevr` setting, off by default, turns the client on. `kestrel config set slimevr on` and a switch on the dashboard's settings page change it. The session's device list is fixed when it starts, so changing `slimevr` restarts the session, as `name` does.
+
+The session reports the client's state in a `FromSession` message: no server found, the driver setting is off in the rewrite, or connected with its server and tracker count. `kestrel status` and the dashboard show it. `kestrel doctor` checks for the SlimeVR sockets.
+
+## Spike
+
+Branch `spike/solarxr-driver`, which is not for merging, turns on `drv_solarxr` and `XRT_FEATURE_OPENXR_BODY_TRACKING_FB` and wires the driver into `create_system` as WiVRn does. It wraps the system devices' destroy function so the feeder lets go of the head and controllers before Monado frees them. Runs on 2026-11-28, with server 21 on the same PC and no trackers or headset connected:
+
+- Without a SlimeVR server, the driver logged the three paths it tried and created no devices, and the session ran and exited with status 0.
+- With server 21, the driver enumerated 11 synthetic trackers and registered the HMD and both controllers with the feeder on `SlimeVRInput`. The first bundle held one `DataFeedUpdate`, and `SettingsResponse` came in a later one, which set the bone mask to `0x4`, `NECK` alone, since every SteamVR tracker toggle in that SlimeVR config was off. The feeder let go of all three devices before they were freed, and the session exited with status 0.
+- `monado-ctl` listed 15 devices over IPC: the HMD, both controllers, `SolarXR IPC Connection` (the body device) and `SolarXR Tracker "Computed right hand"` through `"Computed head"`, for both hands, elbows, feet and knees, the hip, the chest and the head.
+
+No app has read the trackers' poses yet.
+
+## Tests
+
+- `kestrel-solarxr` unit tests: framing (a length under 4, over the limit, split across reads), the socket search order in a temporary runtime directory, the server detector, and decoding bundles of each schema. The bundles are built with the generated builders, so no SlimeVR server is needed.
+- A fake server in the crate's tests serves `SlimeVRRpc`, and `SlimeVRInput` for server 21, from a temporary directory, for reconnecting and late trackers.
+- Server 21 and the rewrite on the PC with real trackers, with an OpenXR app that lists `XR_MNDX_xdev_space` devices and reads `XR_FB_body_tracking`. Which app to use is open: `hello_xr` does neither.
+- VRChat through xrizer, to see whether it gets full-body trackers.
+
+## Order of work
+
+1. A spike on a branch that is not merged: Monado's driver in the session as WiVRn wires it, against server 21, to see what apps and xrizer get ([Spike](#spike)).
+2. `kestrel-solarxr` with schema 21, its tests and the fake server.
+3. The session's devices, the `slimevr` setting and the status.
+4. The rewrite's schema and `driver_protocol`.
+
+## Open questions
+
+- SolarXR's coordinate frame, and how it lines up with the session's stage origin once SlimeVR has the head pose.
+- xrizer creates OpenVR generic trackers from `XR_MNDX_xdev_space` devices (`create_monado_generic_trackers`, filtered by `XRIZER_TRACKER_SERIALS`). Whether it gives them roles, and whether it reads `XR_FB_body_tracking` at all, is open. If it does neither, OpenVR apps need a mapping in KestrelVR.
+- Whether the rewrite accepts a client that reads the data feed without the handshake.
+- Whether the rewrite's schema is final for its first release.

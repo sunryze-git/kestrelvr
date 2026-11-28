@@ -307,6 +307,7 @@ Pose prediction targets the predicted display time computed from measured stage 
 - Samples are timestamped in headset time, converted with the clock sync, and stored in a pose history on the server. The plugin answers Monado's pose queries by extrapolating to the requested time, with a cap on extrapolation distance.
 - Prediction tuning is automatic from telemetry, with a manual override.
 - Later, in order: hand tracking (`XR_EXT_hand_tracking`, `XR_EXT_hand_interaction`), eye gaze (`XR_EXT_eye_gaze_interaction`, used for foveation and forwarded to apps), then face and body through the same input path.
+- SlimeVR full-body trackers come from the SlimeVR server on the PC over SolarXR, as Monado devices in the session ([slimevr.md](slimevr.md)).
 
 ## 10. Audio
 
@@ -490,6 +491,7 @@ Status: eye-tracked foveation is implemented. On a worn Frame the band followed 
 - Eye-tracked foveation on the Frame.
 - Passthrough during a stream: apps that alpha-blend their frames show the room, with each frame's alpha in a band below its picture (protocol 1.8, [passthrough.md](passthrough.md)). On a worn Frame, WayVR's panels showed over the room, alone and over a game ([results/frame-worn-2.md](results/frame-worn-2.md)).
 - Hand tracking on Quest.
+- SlimeVR full-body trackers through SolarXR ([slimevr.md](slimevr.md)).
 - NVIDIA (Vulkan Video and NVENC) once hardware or a regular tester is available.
 - More headsets as testers appear: Quest 2, Quest 3/3S, Pico 4, Galaxy XR. This brings the Android client with its `mediacodec` decoder and APK packaging.
 - Steam store listing for the Frame client.
