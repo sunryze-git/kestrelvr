@@ -1,0 +1,50 @@
+{
+  "data_feed_msgs": [
+    {
+      "message_type": "DataFeedUpdate",
+      "message": {
+        "devices": [
+          {
+            "id": { "id": 2 },
+            "custom_name": "ankle",
+            "trackers": [{ "tracker_id": { "device_id": { "id": 2 } } }]
+          }
+        ],
+        "synthetic_trackers": [
+          {
+            "tracker_id": { "tracker_num": 3 },
+            "info": {
+              "imu_type": "BNO085",
+              "body_part": "LEFT_UPPER_LEG",
+              "is_computed": true,
+              "display_name": "Computed left knee"
+            },
+            "status": "OK",
+            "rotation": { "x": 0, "y": 0.5, "z": 0, "w": 0.75 },
+            "position": { "x": 0.25, "y": 0.5, "z": -0.125 }
+          },
+          {
+            "tracker_id": { "device_id": { "id": 2 } },
+            "rotation": { "x": 0, "y": 0, "z": 0, "w": 1 },
+            "raw_angular_velocity": { "x": 1, "y": 2, "z": 3 },
+            "linear_acceleration": { "x": 9, "y": 9, "z": 9 }
+          }
+        ],
+        "bones": [
+          {
+            "body_part": "HIP",
+            "rotation_g": { "x": 0, "y": 0, "z": 0, "w": 1 },
+            "bone_length": 0.25,
+            "head_position_g": { "x": 0, "y": 1, "z": 0 }
+          },
+          {
+            "body_part": "LEFT_THUMB_PROXIMAL",
+            "rotation_g": { "x": 0, "y": 0, "z": 0, "w": 1 },
+            "head_position_g": { "x": 0, "y": 0, "z": 0 }
+          }
+        ],
+        "index": 0
+      }
+    }
+  ]
+}

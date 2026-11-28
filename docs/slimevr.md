@@ -2,7 +2,7 @@
 
 SlimeVR full-body trackers reach apps through the SlimeVR server on the PC. The server fuses the trackers' IMU data into a skeleton and serves it over SolarXR, a FlatBuffers protocol ([SlimeVR/SolarXR-Protocol](https://github.com/SlimeVR/SolarXR-Protocol)), on a WebSocket at port 21110 and, on Linux, on a Unix socket. KestrelVR's session connects to the Unix socket and gives apps the trackers as Monado devices next to the headset. It also sends the headset and controller poses back, which SlimeVR needs to place the skeleton.
 
-This is a plan. The session does not talk to SlimeVR yet, except on a spike branch ([Spike](#spike)).
+This is a plan. The `kestrel-solarxr` crate holds the client for server 21. The session does not use it yet, and talks to SlimeVR only on a spike branch ([Spike](#spike)).
 
 Versions referred to below:
 
@@ -12,7 +12,7 @@ Versions referred to below:
 | WiVRn | v26.9 (`2529e0bf`), built with `WIVRN_FEATURE_SOLARXR` |
 | SlimeVR Server 21 | v21.1.0, the Kotlin server in nixpkgs |
 | Rewrite | SlimeVR-Server branch `server-rewrite` at `06a54e1` (2026-11-27) |
-| Schema 21 | SolarXR-Protocol `00c38a6`. That v21.1.0 bundles exactly this commit is unverified. |
+| Schema 21 | SolarXR-Protocol `00c38a6`, the `solarxr-protocol` submodule commit at SlimeVR-Server tag v21.1.0 |
 | Schema rewrite | SolarXR-Protocol `77cabf5`, the rewrite's submodule |
 
 ## Sockets
@@ -36,7 +36,7 @@ Monado's driver tries `<runtime>/SlimeVRRpc`, where `<runtime>` is `$XDG_RUNTIME
 
 Server 21 serves three sockets: `SlimeVRDriver` for its SteamVR driver, `SlimeVRInput` and `SlimeVRRpc`. Its log names all three at startup. It resets a connection that sends a frame longer than 1024 bytes.
 
-A client asks for a data feed with `StartDataFeed`, and gets `DataFeedUpdate` messages with the skeleton's bones, each device's trackers, and `synthetic_trackers`, the computed trackers SlimeVR derives from the skeleton: head, chest, waist, knees, feet, elbows and hands. `SettingsRequest` returns `SettingsResponse`, whose `steam_vr_trackers` holds the user's toggles for which SteamVR trackers to show. Poses go back to SlimeVR as protobuf on `SlimeVRInput`, the format the SteamVR driver uses. `SlimeVRInput` accepts one client at a time.
+A client asks for a data feed with `StartDataFeed`, and gets `DataFeedUpdate` messages with the skeleton's bones, each device's trackers, and `synthetic_trackers`, the computed trackers SlimeVR derives from the skeleton: head, chest, waist, knees, feet, elbows and hands. `SettingsRequest` returns `SettingsResponse`, whose `steam_vr_trackers` holds the user's toggles for which SteamVR trackers to show. Poses go back to SlimeVR as protobuf on `SlimeVRInput`, the format the SteamVR driver uses. `SlimeVRInput` accepts one client at a time. The pose feed leaves out each tracker's name and body part unless the feed asks for them, so a client asks once in a while with `PollDataFeed`. Server 21 builds a broken bundle for a connection with more than one data feed (`DataFeedHandler.sendDataFeedUpdate`), so a client starts one.
 
 ### Rewrite
 
@@ -88,11 +88,11 @@ A feeder reports every device with orientation tracking over `SlimeVRInput`. It 
 A new crate, `kestrel-solarxr`, holds the SolarXR client. It has no native dependencies, so its tests run with plain `cargo test`. It contains:
 
 - The socket search and the framing, with each server's frame limit.
-- Bindings generated with `flatc` from schema 21 and the rewrite's schema, checked in with the SolarXR-Protocol commit each came from. The `flatbuffers` crate reads them. The Rust bindings in SolarXR-Protocol's `protocol/rust` are not published on crates.io.
+- A FlatBuffers reader and writer for the tables the client uses, without `unsafe`. `flatc`'s Rust output for all of schema 21 is about 32,000 lines, with `unsafe` in every accessor. Fixtures that `flatc` builds from JSON against each schema check the field ids (`crates/kestrel-solarxr/fixtures`).
 - A server detector, as in [Telling them apart](#telling-them-apart).
 - For server 21: `StartDataFeed`, `SettingsRequest` and the protobuf feeder on `SlimeVRInput`.
 - For the rewrite: the handshake and `driver_protocol` feeding.
-- A table from each schema's `BodyPart` to one body part type.
+- A table from each schema's `BodyPart` to one body part type, leaving out the finger bones.
 - Reconnecting while the session runs.
 
 The client runs on its own thread in `kestrel-session` and keeps the latest pose of each tracker and bone. The poses it sends back come from the session's pose history, and only while the headset is tracked.
@@ -126,7 +126,7 @@ Branch `spike/solarxr-driver`, which is not for merging, turns on `drv_solarxr` 
 
 ## Tests
 
-- `kestrel-solarxr` unit tests: framing (a length under 4, over the limit, split across reads), the socket search order in a temporary runtime directory, the server detector, and decoding bundles of each schema. The bundles are built with the generated builders, so no SlimeVR server is needed.
+- `kestrel-solarxr` unit tests: framing (a length under 4, over the limit, split across reads and timeouts), the socket search order, the server detector, decoding bundles that `flatc` built from each schema, and the feeder's protobuf messages. No SlimeVR server is needed.
 - A fake server in the crate's tests serves `SlimeVRRpc`, and `SlimeVRInput` for server 21, from a temporary directory, for reconnecting and late trackers.
 - Server 21 and the rewrite on the PC with real trackers, with an OpenXR app that lists `XR_MNDX_xdev_space` devices and reads `XR_FB_body_tracking`. Which app to use is open: `hello_xr` does neither.
 - VRChat through xrizer with full-body tracking, against each server.

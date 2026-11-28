@@ -1,0 +1,19 @@
+{
+  "rpc_msgs": [
+    {
+      "tx_id": { "id": 9 },
+      "message_type": "SettingsResponse",
+      "message": {
+        "steam_vr_trackers": {
+          "waist": true,
+          "chest": true,
+          "automaticTrackerToggle": true,
+          "left_knee": true,
+          "right_foot": true,
+          "right_hand": true
+        },
+        "filtering": { "type": "SMOOTHING", "amount": 0.5 }
+      }
+    }
+  ]
+}

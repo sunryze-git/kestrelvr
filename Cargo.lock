@@ -2219,6 +2219,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kestrel-solarxr"
+version = "26.11.0"
+dependencies = [
+ "nix 0.32.0",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "kestrel-test-server"
 version = "26.11.0"
 dependencies = [

@@ -1,0 +1,19 @@
+[package]
+name = "kestrel-solarxr"
+version.workspace = true
+description = "SolarXR client for SlimeVR full-body trackers: socket search, framing, schema 21 and the pose feeder"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+nix = { workspace = true, features = ["socket"] }
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
