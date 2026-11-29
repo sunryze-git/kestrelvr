@@ -8,6 +8,9 @@
 //! The device is either the caller's, such as the one Monado's compositor runs on
 //! ([`Device::from_raw`]), or one the crate creates for tests and tools ([`Device::new`]).
 //! Every queue submission takes the caller's [`QueueLock`].
+//!
+//! A [`ViewScaler`] scales a crop of an eye image into host memory as `BGRx` rows for the VR
+//! View.
 
 mod av1;
 mod caps;
@@ -18,6 +21,7 @@ mod error;
 mod h265;
 mod limits;
 mod qp_ramp;
+mod view;
 mod zeroed;
 
 pub use caps::{BitDepth, Codec};
@@ -32,3 +36,4 @@ pub use encoder::{
 pub use error::Error;
 pub use limits::Limits;
 pub use qp_ramp::QpRamp;
+pub use view::{ViewBuffer, ViewCrop, ViewScaler, ViewSource};

@@ -343,19 +343,28 @@ impl PushConstants {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{io::ErrorKind, process::Command};
+pub(crate) mod tests {
+    use std::{io::ErrorKind, path::Path, process::Command};
 
     use super::{NV12_SHADER, P010_SHADER};
 
     #[test]
     fn spirv_matches_source() {
-        check_spirv("rgb_to_nv12", &[], NV12_SHADER);
-        check_spirv("rgb_to_p010", &["-DTEN_BIT"], P010_SHADER);
+        check_spirv("rgb_to_nv12", "rgb_to_nv12.comp", &[], NV12_SHADER);
+        check_spirv(
+            "rgb_to_p010",
+            "rgb_to_nv12.comp",
+            &["-DTEN_BIT"],
+            P010_SHADER,
+        );
     }
 
-    fn check_spirv(name: &str, defines: &[&str], checked_in: &[u8]) {
-        let source = concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders/rgb_to_nv12.comp");
+    /// Compiles `src/shaders/{source}` with `defines` and checks that the result is
+    /// `checked_in`, the contents of `src/shaders/{name}.spv`.
+    pub(crate) fn check_spirv(name: &str, source: &str, defines: &[&str], checked_in: &[u8]) {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/shaders")
+            .join(source);
         let output =
             std::env::temp_dir().join(format!("kestrel-encode-{name}-{}.spv", std::process::id()));
         let status = match Command::new("glslangValidator")
@@ -363,7 +372,7 @@ mod tests {
             .args(defines)
             .arg("-o")
             .arg(&output)
-            .arg(source)
+            .arg(&source)
             .status()
         {
             Ok(status) => status,
@@ -382,7 +391,8 @@ mod tests {
         std::fs::remove_file(&output).expect("the output file can be removed");
         assert!(
             compiled == checked_in,
-            "src/shaders/{name}.spv is stale; regenerate it with the command in src/convert.rs"
+            "src/shaders/{name}.spv is stale; regenerate it with the command on the constant \
+             that includes it"
         );
     }
 }

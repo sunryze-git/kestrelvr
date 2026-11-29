@@ -1,0 +1,61 @@
+// Scales a crop of an eye image into BGRx rows for the VR View: B, G, R and an opaque X byte
+// per pixel, sRGB-encoded, rows packed. Rebuild view_bgrx.spv after editing; the command is in
+// src/view.rs.
+
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D source;
+layout(set = 0, binding = 1, std430) writeonly restrict buffer Pixels {
+    uint pixels[];
+};
+
+layout(push_constant) uniform PushConstants {
+    // The crop's top left corner and size, in fractions of the source.
+    vec2 crop_origin;
+    vec2 crop_size;
+    vec2 source_size;
+    ivec2 output_size;
+    // Nonzero when sampling decodes sRGB to linear, which has to be undone: the view carries
+    // the gamma-encoded values.
+    uint srgb_source;
+} pc;
+
+// The most samples per axis that average one output pixel's footprint.
+const int MAX_TAPS = 4;
+
+vec3 linear_to_srgb(vec3 linear) {
+    return mix(
+        12.92 * linear,
+        1.055 * pow(linear, vec3(1.0 / 2.4)) - 0.055,
+        greaterThanEqual(linear, vec3(0.0031308)));
+}
+
+// One invocation per output pixel, which averages the source over its footprint with bilinear
+// samples spaced evenly across it, one where the footprint is a texel or less.
+void main() {
+    ivec2 position = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(position, pc.output_size))) {
+        return;
+    }
+
+    vec2 pixel = pc.crop_size / vec2(pc.output_size);
+    vec2 footprint = pixel * pc.source_size;
+    ivec2 taps = clamp(ivec2(ceil(footprint - 1e-3)), ivec2(1), ivec2(MAX_TAPS));
+    vec2 step = pixel / vec2(taps);
+    vec2 first = pc.crop_origin + vec2(position) * pixel + 0.5 * step;
+    vec3 sum = vec3(0.0);
+    for (int ty = 0; ty < taps.y; ++ty) {
+        for (int tx = 0; tx < taps.x; ++tx) {
+            sum += texture(source, first + vec2(tx, ty) * step).rgb;
+        }
+    }
+    vec3 rgb = sum / float(taps.x * taps.y);
+    if (pc.srgb_source != 0) {
+        rgb = linear_to_srgb(rgb);
+    }
+    uvec3 code = uvec3(round(clamp(rgb, 0.0, 1.0) * 255.0));
+    pixels[position.y * pc.output_size.x + position.x] =
+        code.b | code.g << 8 | code.r << 16 | 0xFFu << 24;
+}

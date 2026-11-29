@@ -26,7 +26,7 @@ pub enum Error {
     #[error("{0}")]
     InvalidInput(String),
     /// The GPU did not finish a frame in time.
-    #[error("encoding a frame took longer than {0:?}; the GPU may be hung or overloaded")]
+    #[error("the GPU took longer than {0:?} to finish a frame; it may be hung or overloaded")]
     Timeout(std::time::Duration),
     /// The driver reported that encoding a frame failed.
     #[error("the driver reported encode status {0:?} for a frame")]
