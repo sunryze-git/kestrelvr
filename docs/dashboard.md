@@ -15,7 +15,7 @@ nix develop --command cargo run -p kestrel-dashboard
 nix develop --command cargo run -p kestrel-dashboard -- --page pairing
 ```
 
-`--page` opens `status`, `pairing`, `devices` or `settings`. A second start raises the window that is already open, on the page it names. The dashboard needs GTK 4.16, libadwaita 1.6 and GLib 2.80 or later.
+`--page` opens `status`, `pairing`, `devices`, `settings` or `vr-view`. A second start raises the window that is already open, on the page it names. The dashboard needs GTK 4.16, libadwaita 1.6 and GLib 2.80 or later.
 
 To add it to the desktop's application menu with a build from this tree:
 
@@ -36,6 +36,7 @@ The desktop file's "Pair a Headset" action opens the pairing page. The applicati
 | Pairing | Whether pairing is on, and each request that waits for its code | Start Pairing, Stop Pairing, a code entry and Reject for each request | `kestrel pair`, `kestrel pair stop`, `kestrel pair reject ID` |
 | Devices | The paired headsets with their pairing time and key, and which one streams | Copy Key, Unpair, after a confirmation | `kestrel devices`, `kestrel devices revoke DEVICE` |
 | Settings | Every setting the daemon has ([server.md](server.md#settings)), with `bitrate`, `foveation` and `ten-bit` under Stream, `foveation` as a choice of Off, Light, Medium or Strong, `ten-bit` as the 10-bit Color switch, `slimevr` as the SlimeVR Trackers switch under Full-Body Tracking, `microphone` and `advertise` as switches under Privacy, and the default OpenXR runtime with the manifest that selects it | Apply a new value with Enter or the apply button, Reset to Default, the foveation choice, the 10-bit Color switch, the SlimeVR Trackers switch, a switch for each privacy setting, Make Default while KestrelVR is not the default runtime, Restore Previous while an earlier runtime is saved | `kestrel config set KEY VALUE`, `kestrel config reset KEY`, `kestrel runtime make-default`, `kestrel runtime restore` |
+| VR View | The headset's left eye from the session's `kestrelvr.view` PipeWire node ([view.md](view.md)), scaled to fit the page | Pop Out | `kestrel view snapshot PATH` saves one frame |
 
 The statistics come from the `Telemetry` property ([server.md](server.md#telemetry)) and change about once a second. The stream's settings come from the `StreamSettings` property ([server.md](server.md#stream-settings)). The band's size and fixed center are the headset's settings, chosen in its lobby ([lobby.md](lobby.md)), so the dashboard and `kestrel` show them without a control. Medians of different stages do not add up exactly, so each segment of the bar is the difference between two medians, and 0 when the later median is the smaller one.
 
@@ -58,12 +59,30 @@ Other states take the whole window:
 
 With no headset paired, the status page says so and offers Pair a Headset, and so does the devices page.
 
+## VR View
+
+The VR View page reads `kestrelvr.view` only while it is the open page and the window is shown, and the pop-out window reads it while it is open. The session scales a frame for the node only while something reads it ([view.md](view.md#session)). The page and the pop-out share one PipeWire stream, and the frames are copied into GTK textures on the stream's thread. When the GTK main loop falls behind, frames are dropped.
+
+| State | Page and pop-out |
+|---|---|
+| No app runs in the session, from the daemon's `Apps` and `State` | "No VR App Running" |
+| Linked to the node, no frame yet | A spinner |
+| An app runs and the session publishes no `kestrelvr.view` node | The `journalctl` command for the session's log, which says why, and that restarting `kestrel-server` starts a session that tries again |
+| The PipeWire stream failed, or PipeWire is not running | The error, with Try Again, which starts a new stream |
+| Frames arrive | The frame. On the page, a line naming the node for recorders and Pop Out |
+
+Pop Out opens a "VR View" window, 960x540 by default, or raises it when it is open. It is a normal top-level window rather than a dialog of the main window, so a screen recorder's window capture lists it. F11, a double click on the frame or the header bar's fullscreen button makes it fullscreen and hides the header bar, so a window capture shows only the frame on black, and Escape, F11 or a double click leaves fullscreen. Closing the main window closes the pop-out. A second start of the dashboard raises the main window, also while the pop-out has the focus.
+
+The picture's accessible name is "Headset view", and each change of state is sent to screen readers as an announcement.
+
 ## Keyboard
 
 | Keys | Action |
 |---|---|
-| Alt+1 to Alt+4 | Status, Pairing, Devices, Settings |
+| Alt+1 to Alt+5 | Status, Pairing, Devices, Settings, VR View |
 | Alt and the underlined letter | The page or button with that letter, such as Alt+M for Make Default. Where several buttons share it, such as Reject on two requests, it moves the focus between them |
+| F11 | In the VR View pop-out, enter or leave fullscreen |
+| Escape | In the VR View pop-out, leave fullscreen |
 | Ctrl+W | Close the window |
 | Ctrl+Q | Quit |
 
@@ -78,6 +97,9 @@ While the pairing page is open, the first pairing request to arrive takes the fo
 | `bridge.rs` | The D-Bus connection: a worker thread runs zbus on a tokio runtime, waits for the daemon, mirrors its properties and runs the UI's commands. Events reach the GTK main loop over an `async-channel` that `glib::spawn_future_local` reads |
 | `window.rs` | The window, its states, the runtime banner and the toasts |
 | `pages/` | One file per page |
+| `view_feed.rs` | The VR View's frames: a `kestrel_view::Viewer` that runs while the page or the pop-out is mapped, with frames turned into textures on the viewer's thread |
+| `view_display.rs` | The VR View's picture and its states, shared by the page and the pop-out |
+| `view_window.rs` | The VR View's pop-out window |
 | `latency.rs` | The latency bar and its legend |
 | `format.rs` | The text the pages show, with its tests |
 | `data/` | The desktop file and the icon |
@@ -90,3 +112,5 @@ The crate links the system GTK, so it builds only where GTK 4 and libadwaita are
 - No screen reader has been run against it. The accessible names, descriptions, states and announcements were read from the AT-SPI tree with a script, and the keyboard was driven with `wtype`, in a headless sway session against `kestrel-server` on a private bus.
 - The runtime banner and the Settings controls were checked in the same kind of session against a daemon with temporary XDG directories: Alt+M on the banner with KestrelVR's manifest missing showed the error toast with its fix, with the manifest in place it made the link and the banner went away, and Alt+R put the earlier file back. Clicks did not reach the window in that session, so the banner's button was pressed through its keyboard shortcut only.
 - The screenshots come from that session, so they show libadwaita's defaults rather than the desktop's accent colour and fonts settings.
+- The VR View page and the pop-out have not been run against a session that publishes `kestrelvr.view`. The dashboard was started in a headless sway session with no daemon, where the page is not shown, and the frame handling and the state logic have unit tests. Fullscreen, the pop-out's window capture and the announcements are unchecked.
+- The VR View copies each frame out of PipeWire's buffer into the viewer's memory, and GTK then uploads that memory as a texture. A DMA-BUF texture would avoid the copy and the upload.

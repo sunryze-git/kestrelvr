@@ -13,6 +13,7 @@ async-channel.workspace = true
 futures-util.workspace = true
 gtk.workspace = true
 kestrel-dbus.workspace = true
+kestrel-view.workspace = true
 tokio.workspace = true
 zbus.workspace = true
 

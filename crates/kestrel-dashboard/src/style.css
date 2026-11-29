@@ -36,3 +36,7 @@
 .stat-column {
   min-width: 6em;
 }
+
+.vr-view-frame {
+  background-color: black;
+}

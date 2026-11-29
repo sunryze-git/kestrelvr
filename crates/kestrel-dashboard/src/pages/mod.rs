@@ -1,9 +1,10 @@
-//! The four pages of the main window.
+//! The pages of the main window.
 
 mod devices;
 mod pairing;
 mod settings;
 mod status;
+mod vr_view;
 
 use adw::prelude::*;
 
@@ -11,6 +12,7 @@ pub use devices::DevicesPage;
 pub use pairing::PairingPage;
 pub use settings::SettingsPage;
 pub use status::StatusPage;
+pub use vr_view::VrViewPage;
 
 /// A row with a title and a read-only value on its right.
 #[derive(Debug, Clone)]

@@ -1,5 +1,5 @@
 //! The main window: a page for each state the daemon can be in, and the
-//! four pages of a running daemon behind a view switcher.
+//! pages of a running daemon behind a view switcher.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -10,10 +10,11 @@ use gtk::{gio, glib};
 
 use crate::bridge::{self, Bridge, Command, Event};
 use crate::format;
-use crate::pages::{DevicesPage, PairingPage, SettingsPage, StatusPage};
+use crate::pages::{DevicesPage, PairingPage, SettingsPage, StatusPage, VrViewPage};
+use crate::view_feed::ViewFeed;
 
 /// The names of the pages, in switcher order.
-pub const PAGES: [&str; 4] = ["status", "pairing", "devices", "settings"];
+pub const PAGES: [&str; 5] = ["status", "pairing", "devices", "settings", "vr-view"];
 
 const START_COMMAND: &str = "systemctl --user start kestrel-server";
 const RESTART_COMMAND: &str = "systemctl --user restart kestrel-server";
@@ -66,6 +67,7 @@ struct Window {
     pairing: Rc<PairingPage>,
     devices: Rc<DevicesPage>,
     settings: Rc<SettingsPage>,
+    vr_view: Rc<VrViewPage>,
     pairing_tab: adw::ViewStackPage,
     /// Offers to make KestrelVR the default OpenXR runtime while it is not.
     runtime_banner: adw::Banner,
@@ -85,6 +87,7 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
     let pairing = PairingPage::new(&context);
     let devices = DevicesPage::new(&context);
     let settings = SettingsPage::new(&context);
+    let vr_view = VrViewPage::new(&ViewFeed::default());
     let tab = |widget: &gtk::Widget, index: usize, title: &str, icon: &str| {
         let page = context
             .pages
@@ -106,6 +109,7 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
         "video-joined-displays-symbolic",
     );
     tab(settings.widget(), 3, "S_ettings", "emblem-system-symbolic");
+    tab(vr_view.widget(), 4, "VR _View", "video-display-symbolic");
 
     let no_bus = adw::StatusPage::builder()
         .icon_name("dialog-error-symbolic")
@@ -137,6 +141,15 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
         .build();
     window.add_breakpoint(narrow);
     window.add_action_entries([show_page_action(&context)]);
+    // The pop-out belongs to the application, which would keep running
+    // with only the pop-out open.
+    window.connect_close_request({
+        let vr_view = Rc::clone(&vr_view);
+        move |_| {
+            vr_view.close_pop_out();
+            glib::Propagation::Proceed
+        }
+    });
 
     let mut window_state = Window {
         context,
@@ -148,6 +161,7 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
         pairing,
         devices,
         settings,
+        vr_view,
         pairing_tab,
         runtime_banner,
         request_names: HashMap::new(),
@@ -281,6 +295,7 @@ impl Window {
                 self.pairing.update(&snapshot);
                 self.devices.update(&snapshot);
                 self.settings.update(&snapshot);
+                self.vr_view.update(&snapshot);
                 let waiting = u32::try_from(snapshot.requests.len()).unwrap_or(u32::MAX);
                 self.pairing_tab.set_badge_number(waiting);
                 self.pairing_tab.set_needs_attention(waiting > 0);

@@ -7,6 +7,9 @@ mod bridge;
 mod format;
 mod latency;
 mod pages;
+mod view_display;
+mod view_feed;
+mod view_window;
 mod window;
 
 use adw::prelude::*;
@@ -25,7 +28,7 @@ fn main() -> glib::ExitCode {
         glib::Char::from(0),
         glib::OptionFlags::NONE,
         glib::OptionArg::String,
-        "Open a page: status, pairing, devices or settings",
+        "Open a page: status, pairing, devices, settings or vr-view",
         Some("PAGE"),
     );
     app.connect_startup(|app| {
@@ -64,8 +67,12 @@ fn open(app: &adw::Application, command_line: &gio::ApplicationCommandLine) -> g
         ));
         return glib::ExitCode::from(2);
     }
-    let window = app
-        .active_window()
+    // The VR View's pop-out is a plain `AdwWindow`, so this finds the main
+    // window even while the pop-out has the focus.
+    let window: gtk::Window = app
+        .windows()
+        .into_iter()
+        .find(ObjectExt::is::<adw::ApplicationWindow>)
         .unwrap_or_else(|| window::build(app).upcast());
     if let Some(page) = page {
         WidgetExt::activate_action(&window, "win.show-page", Some(&page.to_variant()))

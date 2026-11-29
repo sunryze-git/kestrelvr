@@ -2040,6 +2040,7 @@ dependencies = [
  "futures-util",
  "gtk4",
  "kestrel-dbus",
+ "kestrel-view",
  "libadwaita",
  "tokio",
  "zbus",
