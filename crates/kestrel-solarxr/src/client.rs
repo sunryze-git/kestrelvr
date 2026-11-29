@@ -1,8 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -11,9 +11,14 @@ use std::time::{Duration, Instant};
 use nix::sys::socket::{MsgFlags, send};
 
 use crate::feeder::{self, Status as FeedStatus};
-use crate::frame::{FrameReader, RECEIVE_LIMIT, SERVER21_SEND_LIMIT, write_frame};
+use crate::frame::{
+    FrameReader, RECEIVE_LIMIT, REWRITE_SEND_LIMIT, SERVER21_SEND_LIMIT, write_frame,
+};
+use crate::rewrite::{self, DriverSetting, Handshake, Message, TrackerStatus};
 use crate::socket::{INPUT_SOCKET, RPC_SOCKET, SocketDirs};
-use crate::{Bone, FedDevice, Pose, SteamVrTrackers, Tracker, TrackerRole, v21};
+use crate::{
+    BodyPart, Bone, FedDevice, Pose, Skeleton, SteamVrTrackers, Tracker, TrackerRole, v21,
+};
 
 /// How long a blocking read waits before the thread checks whether to stop.
 const READ_TIMEOUT: Duration = Duration::from_millis(100);
@@ -25,13 +30,22 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 #[derive(Debug, Clone)]
 pub struct Config {
     pub dirs: SocketDirs,
-    /// How long to wait between attempts to find or reconnect to a server.
+    /// How long to wait between attempts to find or reconnect to a server,
+    /// and between handshakes while another driver has the client's name.
     pub retry_interval: Duration,
-    /// The shortest time between two pose updates from the server.
+    /// The shortest time between two pose updates from server 21.
     pub update_interval_ms: u16,
-    /// How often to ask again for tracker names, body parts and the SteamVR
-    /// tracker toggles, which the user can change at any time.
+    /// How often to ask server 21 again for tracker names, body parts and the
+    /// SteamVR tracker toggles, which the user can change at any time.
     pub info_interval: Duration,
+    /// How long a server without `SlimeVRInput` has to offer a handshake
+    /// before the client asks for its driver setting. The rewrite offers one
+    /// within milliseconds of connecting while the setting is on.
+    pub handshake_wait: Duration,
+    /// How long the client then waits for the answer, and after an answer
+    /// that the setting is on for the offer, before it counts the server as
+    /// one it cannot read.
+    pub reply_wait: Duration,
 }
 
 impl Config {
@@ -42,6 +56,8 @@ impl Config {
             retry_interval: Duration::from_secs(2),
             update_interval_ms: 1,
             info_interval: Duration::from_secs(1),
+            handshake_wait: Duration::from_secs(1),
+            reply_wait: Duration::from_secs(2),
         }
     }
 }
@@ -51,22 +67,63 @@ impl Config {
 pub enum Status {
     /// No directory has a `SlimeVRRpc` socket that accepts a connection.
     NoServer,
-    /// A server listens on `SlimeVRRpc` but has no `SlimeVRInput`, which
-    /// means the rewrite, whose schema the client does not speak yet.
-    UnsupportedServer { socket: PathBuf },
-    /// Connected to server 21.
-    Connected { socket: PathBuf },
+    /// A server listens on `SlimeVRRpc` without `SlimeVRInput`, but sends
+    /// nothing the client can read as the rewrite.
+    UnsupportedServer {
+        socket: PathBuf,
+    },
+    /// The rewrite listens, with its driver setting off.
+    DriverOff {
+        socket: PathBuf,
+    },
+    /// The rewrite listens, but another driver named `KestrelVR` is
+    /// connected to it, such as a second session's client.
+    DriverTaken {
+        socket: PathBuf,
+    },
+    Connected {
+        socket: PathBuf,
+        server: Server,
+    },
+}
+
+/// Which SlimeVR server the client is connected to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Server {
+    /// Server 21, which the client reads a data feed from and feeds on
+    /// `SlimeVRInput`.
+    V21,
+    /// The server rewrite, which takes the client as a driver.
+    Rewrite,
+}
+
+/// What the server has sent on the current connection, from which
+/// [`Client::pose`] gives each role's pose.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum Tracking {
+    /// Not connected.
+    #[default]
+    None,
+    Server21 {
+        /// The computed trackers, by id.
+        trackers: BTreeMap<u8, Tracker>,
+        bones: Vec<Bone>,
+        /// `None` until the server has sent its settings.
+        steam_vr_trackers: Option<SteamVrTrackers>,
+    },
+    Rewrite {
+        skeleton: Box<Skeleton>,
+        /// The bones the user's bone routing sends to the driver output,
+        /// `None` until the server has said.
+        routed: Option<BTreeSet<BodyPart>>,
+    },
 }
 
 /// The client's state at one moment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
     pub status: Status,
-    /// The trackers of the current connection, ordered by id.
-    pub trackers: Vec<Tracker>,
-    pub bones: Vec<Bone>,
-    /// `None` until the server has sent its settings.
-    pub steam_vr_trackers: Option<SteamVrTrackers>,
+    pub tracking: Tracking,
     /// When the last pose update arrived.
     pub updated_at: Option<Instant>,
 }
@@ -74,9 +131,7 @@ pub struct Snapshot {
 #[derive(Debug)]
 struct State {
     status: Status,
-    trackers: BTreeMap<u8, Tracker>,
-    bones: Vec<Bone>,
-    steam_vr_trackers: Option<SteamVrTrackers>,
+    tracking: Tracking,
     updated_at: Option<Instant>,
     /// The latest pose of each fed device, `None` while it is not tracked,
     /// with a count that goes up on each [`Client::feed`].
@@ -86,19 +141,25 @@ struct State {
 impl State {
     fn disconnect(&mut self, status: Status) {
         self.status = status;
-        self.trackers.clear();
-        self.bones.clear();
-        self.steam_vr_trackers = None;
+        self.tracking = Tracking::None;
         self.updated_at = None;
     }
 
     fn apply(&mut self, bundle: v21::Bundle, now: Instant) {
+        let Tracking::Server21 {
+            trackers,
+            bones,
+            steam_vr_trackers,
+        } = &mut self.tracking
+        else {
+            return;
+        };
         if let Some(toggles) = bundle.settings {
-            self.steam_vr_trackers = Some(toggles);
+            *steam_vr_trackers = Some(toggles);
         }
         for update in bundle.updates {
             for tracker in update.trackers {
-                let entry = self.trackers.entry(tracker.id).or_insert_with(|| Tracker {
+                let entry = trackers.entry(tracker.id).or_insert_with(|| Tracker {
                     id: tracker.id,
                     body_part: None,
                     name: String::new(),
@@ -118,9 +179,18 @@ impl State {
                 }
             }
             if !update.bones.is_empty() {
-                self.bones = update.bones;
+                *bones = update.bones;
                 self.updated_at = Some(now);
             }
+        }
+    }
+
+    /// The rewrite's skeleton and routing, empty unless the client is
+    /// connected to the rewrite.
+    fn rewrite(&mut self) -> Option<(&mut Box<Skeleton>, &mut Option<BTreeSet<BodyPart>>)> {
+        match &mut self.tracking {
+            Tracking::Rewrite { skeleton, routed } => Some((skeleton, routed)),
+            _ => None,
         }
     }
 }
@@ -142,9 +212,7 @@ impl Client {
     pub fn start(config: Config) -> io::Result<Self> {
         let state = Arc::new(Mutex::new(State {
             status: Status::NoServer,
-            trackers: BTreeMap::new(),
-            bones: Vec::new(),
-            steam_vr_trackers: None,
+            tracking: Tracking::None,
             updated_at: None,
             fed: [(None, 0); 3],
         }));
@@ -165,37 +233,51 @@ impl Client {
         let state = lock(&self.state);
         Snapshot {
             status: state.status.clone(),
-            trackers: state.trackers.values().cloned().collect(),
-            bones: state.bones.clone(),
-            steam_vr_trackers: state.steam_vr_trackers,
+            tracking: state.tracking.clone(),
             updated_at: state.updated_at,
         }
     }
 
-    /// The latest pose of the computed tracker that has `role`, while the
-    /// client is connected and the user has turned on the role's SteamVR
-    /// tracker toggle. Of two trackers with the role, the one with the lower
-    /// id and a pose counts. Cheap enough to call for every frame.
+    /// The latest pose for `role` while the client is connected and the user
+    /// gives apps the role's tracker. Cheap enough to call for every frame.
+    ///
+    /// From server 21 it is the computed tracker with the role's body part,
+    /// while the role's SteamVR tracker toggle is on. Of two such trackers,
+    /// the one with the lower id and a pose counts. From the rewrite it is
+    /// the role's [bone](TrackerRole::bone), while bone routing sends that
+    /// bone to the driver output.
     #[must_use]
     pub fn pose(&self, role: TrackerRole) -> Option<Pose> {
         let state = lock(&self.state);
-        if !matches!(state.status, Status::Connected { .. })
-            || !state
-                .steam_vr_trackers
-                .is_some_and(|toggles| toggles.enabled(role))
-        {
+        if !matches!(state.status, Status::Connected { .. }) {
             return None;
         }
-        state
-            .trackers
-            .values()
-            .filter(|tracker| tracker.body_part.and_then(TrackerRole::of) == Some(role))
-            .find_map(|tracker| {
-                Some(Pose {
-                    orientation: tracker.orientation?,
-                    position: tracker.position?,
-                })
-            })
+        match &state.tracking {
+            Tracking::None => None,
+            Tracking::Server21 {
+                trackers,
+                steam_vr_trackers,
+                ..
+            } => {
+                if !steam_vr_trackers.is_some_and(|toggles| toggles.enabled(role)) {
+                    return None;
+                }
+                trackers
+                    .values()
+                    .filter(|tracker| tracker.body_part.and_then(TrackerRole::of) == Some(role))
+                    .find_map(|tracker| {
+                        Some(Pose {
+                            orientation: tracker.orientation?,
+                            position: tracker.position?,
+                        })
+                    })
+            }
+            Tracking::Rewrite { skeleton, routed } => routed
+                .as_ref()
+                .is_some_and(|routed| routed.contains(&role.bone()))
+                .then(|| skeleton.get(role.bone()))
+                .flatten(),
+        }
     }
 
     /// Gives the client the latest pose of `device`, or `None` while it is
@@ -226,21 +308,57 @@ fn should_stop(stopped: &Receiver<()>) -> bool {
     matches!(stopped.try_recv(), Err(TryRecvError::Disconnected))
 }
 
+fn is_timeout(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
+fn closed() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "SlimeVR closed the connection",
+    )
+}
+
 fn run(config: &Config, state: &Mutex<State>, stopped: &Receiver<()>) {
     loop {
         let status = match find_server(&config.dirs) {
             Found::Server21 { socket, rpc, input } => {
                 tracing::info!(socket = %socket.display(), "connected to SlimeVR server 21");
-                lock(state).status = Status::Connected {
-                    socket: socket.clone(),
-                };
+                {
+                    let mut state = lock(state);
+                    state.status = Status::Connected {
+                        socket: socket.clone(),
+                        server: Server::V21,
+                    };
+                    state.tracking = Tracking::Server21 {
+                        trackers: BTreeMap::new(),
+                        bones: Vec::new(),
+                        steam_vr_trackers: None,
+                    };
+                }
                 match serve21(config, state, stopped, &rpc, input) {
                     Ok(()) => return,
                     Err(error) => tracing::warn!(%error, "lost the SlimeVR server"),
                 }
                 Status::NoServer
             }
-            Found::Unsupported { socket } => Status::UnsupportedServer { socket },
+            Found::Rewrite { socket, rpc } => {
+                lock(state).tracking = Tracking::Rewrite {
+                    skeleton: Box::default(),
+                    routed: None,
+                };
+                match serve_rewrite(config, state, stopped, &socket, &rpc) {
+                    Ok(Ended::Stopped) => return,
+                    Ok(Ended::Unsupported) => Status::UnsupportedServer { socket },
+                    Err(error) => {
+                        tracing::warn!(%error, "lost the SlimeVR server");
+                        Status::NoServer
+                    }
+                }
+            }
             Found::Nothing => Status::NoServer,
         };
         {
@@ -250,7 +368,7 @@ fn run(config: &Config, state: &Mutex<State>, stopped: &Receiver<()>) {
             {
                 tracing::warn!(
                     socket = %socket.display(),
-                    "SlimeVR server has no {INPUT_SOCKET} socket; only server 21 is supported"
+                    "the SlimeVR server speaks a protocol KestrelVR does not support"
                 );
             }
             state.disconnect(status);
@@ -268,8 +386,11 @@ enum Found {
         rpc: UnixStream,
         input: UnixStream,
     },
-    Unsupported {
+    /// A server with `SlimeVRRpc` alone, which the client takes for the
+    /// rewrite.
+    Rewrite {
         socket: PathBuf,
+        rpc: UnixStream,
     },
     Nothing,
 }
@@ -286,7 +407,7 @@ fn find_server(dirs: &SocketDirs) -> Found {
         };
         return match UnixStream::connect(dir.join(INPUT_SOCKET)) {
             Ok(input) => Found::Server21 { socket, rpc, input },
-            Err(_) => Found::Unsupported { socket },
+            Err(_) => Found::Rewrite { socket, rpc },
         };
     }
     Found::Nothing
@@ -333,17 +454,8 @@ fn serve21(
                 Ok(bundle) => lock(state).apply(bundle, Instant::now()),
                 Err(error) => tracing::debug!(%error, "skipped a malformed SolarXR bundle"),
             },
-            Ok(None) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "SlimeVR closed the connection",
-                ));
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) => {}
+            Ok(None) => return Err(closed()),
+            Err(error) if is_timeout(&error) => {}
             Err(error) => return Err(error),
         }
         if polled_at.elapsed() >= config.info_interval {
@@ -417,6 +529,261 @@ impl Drop for Feeder {
         if let Some(drain) = self.drain.take() {
             let _ = drain.join();
         }
+    }
+}
+
+/// How serving a rewrite connection ended without an error.
+enum Ended {
+    /// The client was dropped.
+    Stopped,
+    /// The server said nothing the client can read as the rewrite.
+    Unsupported,
+}
+
+/// Serves one rewrite connection until it fails, until the server turns out
+/// to be one the client cannot read, or until the client is dropped.
+fn serve_rewrite(
+    config: &Config,
+    state: &Mutex<State>,
+    stopped: &Receiver<()>,
+    socket: &Path,
+    rpc: &UnixStream,
+) -> io::Result<Ended> {
+    rpc.set_read_timeout(Some(READ_TIMEOUT))?;
+    rpc.set_write_timeout(Some(WRITE_TIMEOUT))?;
+    let mut driver = Driver {
+        socket: socket.to_owned(),
+        rpc,
+        retry_interval: config.retry_interval,
+        next_tx_id: 1,
+        handshake_retry_at: None,
+        adding: [None; 3],
+        tracker_ids: [None; 3],
+        sent: [(None, None); 3],
+    };
+    let mut frames = FrameReader::new(rpc, RECEIVE_LIMIT);
+    let tx_id = driver.tx_id();
+    let setting = rewrite::await_driver_setting(
+        &mut frames,
+        |message| driver.send(message),
+        tx_id,
+        (config.handshake_wait, config.reply_wait),
+        || should_stop(stopped),
+    )?;
+    match setting {
+        None => return Ok(Ended::Stopped),
+        Some(DriverSetting::Unknown) => return Ok(Ended::Unsupported),
+        Some(DriverSetting::Off) => driver.lose_handshake(
+            state,
+            Status::DriverOff {
+                socket: socket.to_owned(),
+            },
+        ),
+        Some(DriverSetting::On) => driver.offer_handshake()?,
+    }
+    loop {
+        if should_stop(stopped) {
+            return Ok(Ended::Stopped);
+        }
+        match frames.read_frame() {
+            Ok(Some(frame)) => match rewrite::decode(frame) {
+                Ok(messages) => {
+                    for message in messages {
+                        driver.receive(state, message)?;
+                    }
+                }
+                Err(error) => tracing::debug!(%error, "skipped a malformed SolarXR bundle"),
+            },
+            Ok(None) => return Err(closed()),
+            Err(error) if is_timeout(&error) => {}
+            Err(error) => return Err(error),
+        }
+        if driver
+            .handshake_retry_at
+            .is_some_and(|retry_at| Instant::now() >= retry_at)
+        {
+            driver.handshake_retry_at = None;
+            let tx_id = driver.tx_id();
+            driver.send(&rewrite::handshake_request(tx_id))?;
+        }
+        let fed = lock(state).fed;
+        driver.feed(fed)?;
+    }
+}
+
+/// The client's side of the rewrite's driver protocol on one connection.
+struct Driver<'a> {
+    socket: PathBuf,
+    rpc: &'a UnixStream,
+    retry_interval: Duration,
+    next_tx_id: u32,
+    /// When to shake hands again, set while another driver has the client's
+    /// name. The rewrite sends nothing more after rejecting a duplicate.
+    handshake_retry_at: Option<Instant>,
+    /// The `tx_id` of each device's `AddTrackerRequest` until its answer.
+    adding: [Option<u32>; 3],
+    /// Each device's tracker id in the rewrite. The client sends nothing for
+    /// a device until it has one.
+    tracker_ids: [Option<u16>; 3],
+    /// The count of each device's last pose sent, and the status sent last,
+    /// `None` for a tracker whose state the rewrite has yet to hear.
+    sent: [(Option<u64>, Option<TrackerStatus>); 3],
+}
+
+impl Driver<'_> {
+    fn tx_id(&mut self) -> u32 {
+        let tx_id = self.next_tx_id;
+        self.next_tx_id = self.next_tx_id.wrapping_add(1).max(1);
+        tx_id
+    }
+
+    fn send(&self, message: &[u8]) -> io::Result<()> {
+        write_frame(&mut NoSignal(self.rpc), message, REWRITE_SEND_LIMIT)
+    }
+
+    /// Answers `HandshakeAvailable`, and asks for the bone routing, which
+    /// the rewrite sends unasked only when it changes.
+    fn offer_handshake(&mut self) -> io::Result<()> {
+        self.handshake_retry_at = None;
+        let tx_id = self.tx_id();
+        self.send(&rewrite::handshake_request(tx_id))?;
+        let tx_id = self.tx_id();
+        self.send(&rewrite::bone_routing_settings_request(tx_id))
+    }
+
+    /// Forgets the trackers and the skeleton of a handshake the rewrite no
+    /// longer accepts. The rewrite marks the trackers `DISCONNECTED` itself.
+    fn lose_handshake(&mut self, state: &Mutex<State>, status: Status) {
+        self.adding = [None; 3];
+        self.tracker_ids = [None; 3];
+        let mut state = lock(state);
+        if let Some((skeleton, _)) = state.rewrite() {
+            **skeleton = Skeleton::default();
+        }
+        if state.status != status {
+            match &status {
+                Status::DriverOff { .. } => tracing::warn!(
+                    socket = %self.socket.display(),
+                    "the SlimeVR server's driver setting is off"
+                ),
+                Status::DriverTaken { .. } => tracing::warn!(
+                    socket = %self.socket.display(),
+                    "another driver named {} is connected to SlimeVR; trying again every {:?}",
+                    rewrite::DRIVER_NAME,
+                    self.retry_interval
+                ),
+                _ => {}
+            }
+            state.status = status;
+        }
+    }
+
+    fn receive(&mut self, state: &Mutex<State>, message: Message) -> io::Result<()> {
+        match message {
+            Message::HandshakeAvailable => self.offer_handshake()?,
+            Message::HandshakeResponse(Handshake::Accepted) => {
+                tracing::info!(
+                    socket = %self.socket.display(),
+                    "connected to the SlimeVR server rewrite as driver {}",
+                    rewrite::DRIVER_NAME
+                );
+                lock(state).status = Status::Connected {
+                    socket: self.socket.clone(),
+                    server: Server::Rewrite,
+                };
+                self.tracker_ids = [None; 3];
+                for device in FedDevice::ALL {
+                    let tx_id = self.tx_id();
+                    self.adding[device as usize] = Some(tx_id);
+                    self.send(&rewrite::add_tracker_request(tx_id, device))?;
+                }
+            }
+            Message::HandshakeResponse(Handshake::Disabled) => self.lose_handshake(
+                state,
+                Status::DriverOff {
+                    socket: self.socket.clone(),
+                },
+            ),
+            Message::HandshakeResponse(rejection @ (Handshake::Duplicate | Handshake::Unnamed)) => {
+                if rejection == Handshake::Unnamed {
+                    tracing::error!(
+                        "the SlimeVR server refused the driver name {} as empty",
+                        rewrite::DRIVER_NAME
+                    );
+                }
+                self.lose_handshake(
+                    state,
+                    Status::DriverTaken {
+                        socket: self.socket.clone(),
+                    },
+                );
+                self.handshake_retry_at = Some(Instant::now() + self.retry_interval);
+            }
+            Message::AddTrackerResponse {
+                reply_to,
+                tracker_id,
+            } => {
+                let Some(device) = FedDevice::ALL
+                    .into_iter()
+                    .find(|&device| reply_to.is_some() && self.adding[device as usize] == reply_to)
+                else {
+                    return Ok(());
+                };
+                self.adding[device as usize] = None;
+                if let Some(id) = tracker_id {
+                    tracing::debug!(?device, id, "SlimeVR added a tracker");
+                    self.tracker_ids[device as usize] = Some(id);
+                    self.sent[device as usize] = (None, None);
+                } else {
+                    tracing::warn!(
+                        serial = device.serial(),
+                        "SlimeVR refused to add a tracker, so it gets no poses for it"
+                    );
+                }
+            }
+            Message::SkeletonUpdate(update) => {
+                let mut state = lock(state);
+                if matches!(state.status, Status::Connected { .. })
+                    && let Some((skeleton, _)) = state.rewrite()
+                {
+                    *skeleton = update;
+                    state.updated_at = Some(Instant::now());
+                }
+            }
+            Message::BoneRoutingSettingsResponse(update) => {
+                if let Some((_, routed)) = lock(state).rewrite() {
+                    *routed = Some(update);
+                }
+            }
+            Message::DriverSettingsResponse { .. } => {}
+        }
+        Ok(())
+    }
+
+    /// Sends each device the rewrite has a tracker for its new pose, and its
+    /// status when that changes.
+    fn feed(&mut self, fed: [(Option<Pose>, u64); 3]) -> io::Result<()> {
+        for (device, (pose, count)) in FedDevice::ALL.into_iter().zip(fed) {
+            let Some(tracker_id) = self.tracker_ids[device as usize] else {
+                continue;
+            };
+            let (sent_count, sent_status) = self.sent[device as usize];
+            if sent_count == Some(count) {
+                continue;
+            }
+            let status = match pose {
+                Some(pose) => {
+                    self.send(&rewrite::update_tracker_position(tracker_id, pose))?;
+                    TrackerStatus::Ok
+                }
+                None => TrackerStatus::Disconnected,
+            };
+            if sent_status != Some(status) {
+                self.send(&rewrite::update_tracker_status(tracker_id, status))?;
+            }
+            self.sent[device as usize] = (Some(count), Some(status));
+        }
+        Ok(())
     }
 }
 

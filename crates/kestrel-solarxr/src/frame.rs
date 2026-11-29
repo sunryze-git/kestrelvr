@@ -7,8 +7,13 @@ use std::io::{self, Read, Write};
 /// length included (`UnixSocketConnection.read` and `UnixSocketBridge`).
 pub const SERVER21_SEND_LIMIT: usize = 1024;
 
+/// The rewrite drops a connection that sends it a frame whose payload, the
+/// length less its own 4 bytes, is over 256 KiB (`desktop/ipc/ipc.kt`).
+pub const REWRITE_SEND_LIMIT: usize = 256 * 1024 + 4;
+
 /// The longest frame read from a server. Server 21's data feed frames are a
-/// few kilobytes with every tracker and bone.
+/// few kilobytes with every tracker and bone. The rewrite sends no frame
+/// over [`REWRITE_SEND_LIMIT`].
 pub const RECEIVE_LIMIT: usize = 1 << 20;
 
 const HEADER: usize = 4;

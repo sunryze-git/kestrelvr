@@ -4,13 +4,15 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
-use super::{Client, Config, Snapshot, Status};
+use super::{Client, Config, Server, Snapshot, Status, Tracking};
 use crate::feeder::server::Received;
 use crate::frame::{FrameReader, RECEIVE_LIMIT, write_frame};
 use crate::socket::{INPUT_SOCKET, RPC_SOCKET, SocketDirs};
 use crate::v21::server::{Requests, data_feed_update, decode_requests, settings_response};
 use crate::v21::{TrackerInfo, TrackerUpdate};
-use crate::{BodyPart, FedDevice, Pose, Quat, SteamVrTrackers, TrackerRole, Vec3};
+use crate::{BodyPart, FedDevice, Pose, Quat, SteamVrTrackers, Tracker, TrackerRole, Vec3};
+
+mod rewrite;
 
 const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -25,14 +27,6 @@ impl FakeServer21 {
         Self {
             rpc: UnixListener::bind(dir.join(RPC_SOCKET)).expect("bind SlimeVRRpc"),
             input: Some(UnixListener::bind(dir.join(INPUT_SOCKET)).expect("bind SlimeVRInput")),
-        }
-    }
-
-    /// A server with only `SlimeVRRpc`, as the rewrite serves.
-    fn listen_rpc_only(dir: &Path) -> Self {
-        Self {
-            rpc: UnixListener::bind(dir.join(RPC_SOCKET)).expect("bind SlimeVRRpc"),
-            input: None,
         }
     }
 
@@ -151,6 +145,23 @@ fn wait_for(client: &Client, what: &str, done: impl Fn(&Snapshot) -> bool) -> Sn
     }
 }
 
+/// Server 21's computed trackers, ordered by id.
+fn trackers(snapshot: &Snapshot) -> Vec<Tracker> {
+    match &snapshot.tracking {
+        Tracking::Server21 { trackers, .. } => trackers.values().cloned().collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn toggles(snapshot: &Snapshot) -> Option<SteamVrTrackers> {
+    match &snapshot.tracking {
+        Tracking::Server21 {
+            steam_vr_trackers, ..
+        } => *steam_vr_trackers,
+        _ => None,
+    }
+}
+
 fn knee(rotation_w: f32) -> TrackerUpdate {
     TrackerUpdate {
         id: 4,
@@ -202,19 +213,6 @@ fn ignores_socket_file_left_by_crashed_server() {
 }
 
 #[test]
-fn reports_server_without_input_socket_as_unsupported() {
-    let dir = TempDir::new().expect("temp dir");
-    let _server = FakeServer21::listen_rpc_only(dir.path());
-    let client = Client::start(config(override_dir(dir.path()))).expect("start");
-    wait_for(&client, "the unsupported server", |s| {
-        s.status
-            == Status::UnsupportedServer {
-                socket: dir.path().join(RPC_SOCKET),
-            }
-    });
-}
-
-#[test]
 fn finds_server_in_later_directory() {
     let runtime = TempDir::new().expect("temp dir");
     let data_home = TempDir::new().expect("temp dir");
@@ -232,6 +230,7 @@ fn finds_server_in_later_directory() {
         s.status
             == Status::Connected {
                 socket: sockets.join(RPC_SOCKET),
+                server: Server::V21,
             }
     });
 }
@@ -272,12 +271,20 @@ fn reads_trackers_bones_and_toggles() {
     connection.send(&data_feed_update(&[knee(1.0)], &[bone]));
 
     let snapshot = wait_for(&client, "the knee's pose", |s| {
-        s.trackers.first().is_some_and(|t| t.orientation.is_some())
+        trackers(s).first().is_some_and(|t| t.orientation.is_some())
     });
-    assert_eq!(snapshot.steam_vr_trackers, Some(toggles));
-    assert_eq!(snapshot.bones, [bone]);
+    let Tracking::Server21 {
+        bones,
+        steam_vr_trackers,
+        ..
+    } = &snapshot.tracking
+    else {
+        panic!("server 21's tracking: {snapshot:?}");
+    };
+    assert_eq!(*steam_vr_trackers, Some(toggles));
+    assert_eq!(*bones, [bone]);
     assert!(snapshot.updated_at.is_some());
-    let [tracker] = &snapshot.trackers[..] else {
+    let [tracker] = &trackers(&snapshot)[..] else {
         panic!("one tracker: {snapshot:?}");
     };
     assert_eq!(tracker.name, "Computed left knee");
@@ -305,7 +312,8 @@ fn gives_poses_by_role_while_its_toggle_is_on() {
     ));
     connection.send(&data_feed_update(&[hip, knee(1.0)], &[]));
     wait_for(&client, "both poses", |s| {
-        s.trackers.len() == 2 && s.trackers.iter().all(|t| t.orientation.is_some())
+        let trackers = trackers(s);
+        trackers.len() == 2 && trackers.iter().all(|t| t.orientation.is_some())
     });
     assert_eq!(
         client.pose(TrackerRole::LeftKnee),
@@ -318,9 +326,7 @@ fn gives_poses_by_role_while_its_toggle_is_on() {
         ..SteamVrTrackers::default()
     };
     connection.send(&settings_response(knee_only));
-    wait_for(&client, "the toggles", |s| {
-        s.steam_vr_trackers == Some(knee_only)
-    });
+    wait_for(&client, "the toggles", |s| toggles(s) == Some(knee_only));
     let expected = Pose {
         orientation: knee(1.0).rotation.expect("rotation"),
         position: knee(1.0).position.expect("position"),
@@ -331,7 +337,7 @@ fn gives_poses_by_role_while_its_toggle_is_on() {
 
     connection.send(&settings_response(SteamVrTrackers::default()));
     wait_for(&client, "the knee turned off", |s| {
-        s.steam_vr_trackers == Some(SteamVrTrackers::default())
+        toggles(s) == Some(SteamVrTrackers::default())
     });
     assert_eq!(client.pose(TrackerRole::LeftKnee), None);
 }
@@ -345,12 +351,12 @@ fn picks_up_trackers_added_later() {
     connection.handshake();
 
     connection.send(&data_feed_update(&[knee(1.0)], &[]));
-    wait_for(&client, "one tracker", |s| s.trackers.len() == 1);
+    wait_for(&client, "one tracker", |s| trackers(s).len() == 1);
     let mut foot = knee(0.5);
     foot.id = 6;
     connection.send(&data_feed_update(&[knee(0.5), foot], &[]));
-    let snapshot = wait_for(&client, "two trackers", |s| s.trackers.len() == 2);
-    assert_eq!(snapshot.trackers[0].orientation, knee(0.5).rotation);
+    let snapshot = wait_for(&client, "two trackers", |s| trackers(s).len() == 2);
+    assert_eq!(trackers(&snapshot)[0].orientation, knee(0.5).rotation);
 }
 
 #[test]
@@ -419,7 +425,7 @@ fn reconnects_after_server_restart() {
     let mut connection = server.accept();
     connection.handshake();
     connection.send(&data_feed_update(&[knee(1.0)], &[]));
-    wait_for(&client, "the first tracker", |s| s.trackers.len() == 1);
+    wait_for(&client, "the first tracker", |s| trackers(s).len() == 1);
 
     drop(connection);
     drop(server);
@@ -427,7 +433,7 @@ fn reconnects_after_server_restart() {
         std::fs::remove_file(dir.path().join(name)).expect("remove socket");
     }
     wait_for(&client, "the disconnect", |s| {
-        s.status == Status::NoServer && s.trackers.is_empty()
+        s.status == Status::NoServer && s.tracking == Tracking::None
     });
 
     let server = FakeServer21::listen(dir.path());
@@ -435,9 +441,9 @@ fn reconnects_after_server_restart() {
     connection.handshake();
     connection.send(&data_feed_update(&[knee(0.5)], &[]));
     let snapshot = wait_for(&client, "the tracker after reconnecting", |s| {
-        s.trackers.len() == 1
+        trackers(s).len() == 1
     });
-    assert_eq!(snapshot.trackers[0].orientation, knee(0.5).rotation);
+    assert_eq!(trackers(&snapshot)[0].orientation, knee(0.5).rotation);
 }
 
 #[test]

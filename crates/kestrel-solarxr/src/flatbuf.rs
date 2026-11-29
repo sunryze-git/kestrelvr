@@ -6,6 +6,8 @@
 
 use thiserror::Error;
 
+use crate::{Quat, Vec3};
+
 /// A message that does not follow the FlatBuffers format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum DecodeError {
@@ -90,10 +92,15 @@ impl<'a> Table<'a> {
         Ok(self.u8(id)?.is_some_and(|value| value != 0))
     }
 
-    #[cfg(test)]
     pub fn u16(&self, id: u16) -> Result<Option<u16>> {
         self.field(id)?
             .map(|pos| read_u16(self.buf, pos))
+            .transpose()
+    }
+
+    pub fn u32(&self, id: u16) -> Result<Option<u32>> {
+        self.field(id)?
+            .map(|pos| read_u32(self.buf, pos))
             .transpose()
     }
 
@@ -113,6 +120,16 @@ impl<'a> Table<'a> {
             *value = read_f32(self.buf, pos + 4 * i)?;
         }
         Ok(Some(values))
+    }
+
+    /// A SolarXR `Quat { x, y, z, w }`.
+    pub fn quat(&self, id: u16) -> Result<Option<Quat>> {
+        Ok(self.f32_struct(id)?.map(|[x, y, z, w]| Quat { x, y, z, w }))
+    }
+
+    /// A SolarXR `Vec3f { x, y, z }`.
+    pub fn vec3(&self, id: u16) -> Result<Option<Vec3>> {
+        Ok(self.f32_struct(id)?.map(|[x, y, z]| Vec3 { x, y, z }))
     }
 
     pub fn table(&self, id: u16) -> Result<Option<Table<'a>>> {
@@ -140,6 +157,25 @@ impl<'a> Table<'a> {
         std::str::from_utf8(text)
             .map(Some)
             .map_err(|_| DecodeError::InvalidUtf8)
+    }
+
+    /// The vector of bytes or `u8` enums at field `id`, empty if the field is
+    /// left out.
+    pub fn u8s(&self, id: u16) -> Result<&'a [u8]> {
+        let Some(pos) = self.field(id)? else {
+            return Ok(&[]);
+        };
+        let start = follow(self.buf, pos)?;
+        let len =
+            usize::try_from(read_u32(self.buf, start)?).map_err(|_| DecodeError::OutOfBounds)?;
+        self.buf
+            .get(
+                start + 4
+                    ..(start + 4)
+                        .checked_add(len)
+                        .ok_or(DecodeError::OutOfBounds)?,
+            )
+            .ok_or(DecodeError::OutOfBounds)
     }
 
     /// The tables in the vector at field `id`, empty if the field is left out.
@@ -202,28 +238,37 @@ pub enum Value {
     Bool(bool),
     U8(u8),
     U16(u16),
+    U32(u32),
     #[cfg(test)]
     F32(f32),
     /// A struct of `f32`s, such as `Vec3f` or `Quat`.
-    #[cfg(test)]
     F32Struct(Vec<f32>),
     Table(TableValue),
     Tables(Vec<TableValue>),
+    /// A vector of bytes or `u8` enums.
     #[cfg(test)]
+    U8s(Vec<u8>),
     String(String),
 }
 
 impl Value {
+    pub fn quat(q: Quat) -> Self {
+        Self::F32Struct(vec![q.x, q.y, q.z, q.w])
+    }
+
+    pub fn vec3(v: Vec3) -> Self {
+        Self::F32Struct(vec![v.x, v.y, v.z])
+    }
+
     /// The size and alignment of the value inside its table.
     fn inline_layout(&self) -> (usize, usize) {
         match self {
             Self::Bool(_) | Self::U8(_) => (1, 1),
             Self::U16(_) => (2, 2),
-            #[cfg(test)]
             Self::F32Struct(values) => (4 * values.len(), 4),
             #[cfg(test)]
-            Self::F32(_) | Self::String(_) => (4, 4),
-            Self::Table(_) | Self::Tables(_) => (4, 4),
+            Self::F32(_) | Self::U8s(_) => (4, 4),
+            Self::U32(_) | Self::Table(_) | Self::Tables(_) | Self::String(_) => (4, 4),
         }
     }
 }
@@ -325,25 +370,28 @@ impl Writer {
                 Value::Bool(v) => inline[0] = u8::from(*v),
                 Value::U8(v) => inline[0] = *v,
                 Value::U16(v) => inline[..2].copy_from_slice(&v.to_le_bytes()),
+                Value::U32(v) => inline[..4].copy_from_slice(&v.to_le_bytes()),
                 #[cfg(test)]
                 Value::F32(v) => inline[..4].copy_from_slice(&v.to_le_bytes()),
-                #[cfg(test)]
                 Value::F32Struct(values) => {
                     for (i, v) in values.iter().enumerate() {
                         inline[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
                     }
                 }
-                Value::Table(_) | Value::Tables(_) => children.push((at, value)),
+                Value::Table(_) | Value::Tables(_) | Value::String(_) => {
+                    children.push((at, value));
+                }
                 #[cfg(test)]
-                Value::String(_) => children.push((at, value)),
+                Value::U8s(_) => children.push((at, value)),
             }
         }
         for (at, value) in children {
             let target = match value {
                 Value::Table(child) => self.table(child),
                 Value::Tables(children) => self.tables(children),
-                #[cfg(test)]
                 Value::String(text) => self.string(text),
+                #[cfg(test)]
+                Value::U8s(bytes) => self.u8s(bytes),
                 _ => unreachable!("only offsets are written out of line"),
             };
             self.patch(at, target);
@@ -364,13 +412,21 @@ impl Writer {
         start
     }
 
-    #[cfg(test)]
     fn string(&mut self, text: &str) -> usize {
         self.align(4);
         let start = self.buf.len();
         self.u32(text.len());
         self.buf.extend_from_slice(text.as_bytes());
         self.buf.push(0);
+        start
+    }
+
+    #[cfg(test)]
+    fn u8s(&mut self, bytes: &[u8]) -> usize {
+        self.align(4);
+        let start = self.buf.len();
+        self.u32(bytes.len());
+        self.buf.extend_from_slice(bytes);
         start
     }
 }
@@ -392,6 +448,8 @@ mod tests {
                 ]),
             )
             .with_union(5, 3, TableValue::new().with(0, Value::F32(0.5)))
+            .with(7, Value::U32(70_000))
+            .with(8, Value::U8s(vec![0, 2]))
             .finish()
     }
 
@@ -411,8 +469,12 @@ mod tests {
         let (kind, value) = root.union(5)?.ok_or(DecodeError::OutOfBounds)?;
         assert_eq!(kind, 3);
         assert_eq!(value.f32(0)?, Some(0.5));
+        assert_eq!(root.u32(7)?, Some(70_000));
+        assert_eq!(root.u8s(8)?, [0, 2]);
         assert_eq!(root.u8(40)?, None);
+        assert_eq!(root.u32(40)?, None);
         assert_eq!(root.tables(40)?.count(), 0);
+        assert_eq!(root.u8s(40)?, []);
         Ok(())
     }
 
@@ -448,6 +510,8 @@ mod tests {
                 }
             }
             let _ = root.union(5);
+            let _ = root.u32(7);
+            let _ = root.u8s(8);
         }
     }
 

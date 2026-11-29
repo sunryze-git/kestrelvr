@@ -168,16 +168,6 @@ fn data_feed_update(update: Table<'_>) -> Result<DataFeedUpdate, DecodeError> {
     })
 }
 
-fn quat(table: Table<'_>, id: u16) -> Result<Option<Quat>, DecodeError> {
-    Ok(table
-        .f32_struct(id)?
-        .map(|[x, y, z, w]| Quat { x, y, z, w }))
-}
-
-fn vec3(table: Table<'_>, id: u16) -> Result<Option<Vec3>, DecodeError> {
-    Ok(table.f32_struct(id)?.map(|[x, y, z]| Vec3 { x, y, z }))
-}
-
 /// `TrackerData { tracker_id, info, status, rotation, position,
 /// raw_angular_velocity, .. }`.
 fn tracker_update(tracker: Table<'_>) -> Result<Option<TrackerUpdate>, DecodeError> {
@@ -202,9 +192,9 @@ fn tracker_update(tracker: Table<'_>) -> Result<Option<TrackerUpdate>, DecodeErr
     Ok(Some(TrackerUpdate {
         id,
         info,
-        rotation: quat(tracker, 3)?,
-        position: vec3(tracker, 4)?,
-        angular_velocity: vec3(tracker, 5)?,
+        rotation: tracker.quat(3)?,
+        position: tracker.vec3(4)?,
+        angular_velocity: tracker.vec3(5)?,
     }))
 }
 
@@ -214,7 +204,7 @@ fn bone(bone: Table<'_>) -> Result<Option<Bone>, DecodeError> {
     let Some(body_part) = bone.u8(0)?.and_then(BodyPart::from_v21) else {
         return Ok(None);
     };
-    let (Some(rotation), Some(head_position)) = (quat(bone, 1)?, vec3(bone, 3)?) else {
+    let (Some(rotation), Some(head_position)) = (bone.quat(1)?, bone.vec3(3)?) else {
         return Ok(None);
     };
     Ok(Some(Bone {

@@ -81,25 +81,13 @@ fn role(device: FedDevice) -> u32 {
     }
 }
 
-/// Server 21 keeps a fed tracker's settings in `vrconfig.yml` under its serial.
-/// These are the serials Monado's SolarXR driver sends for the session's
-/// devices (`server/monado/hmd.cpp` and `controller.cpp`), so both keep the
-/// same entries.
-fn serial(device: FedDevice) -> &'static str {
-    match device {
-        FedDevice::Head => "KestrelVR HMD",
-        FedDevice::LeftController => "KestrelVR Left Controller",
-        FedDevice::RightController => "KestrelVR Right Controller",
-    }
-}
-
 /// `TrackerAdded { tracker_id, tracker_serial, tracker_name, tracker_role,
 /// manufacturer }`.
 pub fn tracker_added(device: FedDevice) -> Vec<u8> {
     let mut added = Message::default();
     added.uint(1, tracker_id(device));
-    added.bytes(2, serial(device).as_bytes());
-    added.bytes(3, serial(device).as_bytes());
+    added.bytes(2, device.serial().as_bytes());
+    added.bytes(3, device.serial().as_bytes());
     added.uint(4, role(device));
     added.bytes(5, b"KestrelVR");
     added.wrap(message::TRACKER_ADDED)

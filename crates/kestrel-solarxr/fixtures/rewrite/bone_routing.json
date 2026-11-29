@@ -1,0 +1,25 @@
+{
+  "rpc_msgs": [
+    {
+      "reply_to": 2,
+      "message_type": "BoneRoutingSettingsResponse",
+      "message": {
+        "automatic": true,
+        "routes": [
+          { "bone": "UPPER_CHEST", "outputs": ["DRIVER", "VMC"] },
+          { "bone": "LEFT_UPPER_ARM", "outputs": ["VMC"] },
+          { "bone": "RIGHT_UPPER_ARM", "outputs": ["DRIVER"] },
+          { "bone": "LEFT_LOWER_ARM", "outputs": ["VMC"] },
+          { "bone": "HIP", "outputs": ["DRIVER"] },
+          { "bone": "LEFT_HAND", "outputs": [] },
+          { "bone": "LEFT_BIG_TOE", "outputs": ["DRIVER", "VRC_OSC"] },
+          { "bone": "RIGHT_FOOT", "outputs": ["VRC_OSC", "DRIVER"] }
+        ],
+        "outputs": [
+          { "output": "DRIVER", "state": "ACTIVE", "accepts": ["UPPER_CHEST", "HIP", "RIGHT_FOOT", "RIGHT_UPPER_ARM", "LEFT_HAND"] },
+          { "output": "VRC_OSC", "state": "INACTIVE", "accepts": ["HIP", "RIGHT_FOOT", "LEFT_BIG_TOE"] }
+        ]
+      }
+    }
+  ]
+}

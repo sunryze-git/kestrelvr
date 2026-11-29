@@ -225,6 +225,8 @@ fn link_state(status: Option<&Status>) -> SlimeVrState {
         None => SlimeVrState::Off,
         Some(Status::NoServer) => SlimeVrState::NoServer,
         Some(Status::UnsupportedServer { .. }) => SlimeVrState::UnsupportedServer,
+        Some(Status::DriverOff { .. }) => SlimeVrState::DriverOff,
+        Some(Status::DriverTaken { .. }) => SlimeVrState::DriverTaken,
         Some(Status::Connected { .. }) => SlimeVrState::Connected,
     }
 }
@@ -237,6 +239,8 @@ fn client() -> MutexGuard<'static, Option<Feeding>> {
 mod tests {
     use std::collections::HashSet;
     use std::path::PathBuf;
+
+    use kestrel_solarxr::Server;
 
     use super::*;
 
@@ -265,9 +269,26 @@ mod tests {
             SlimeVrState::UnsupportedServer
         );
         assert_eq!(
-            link_state(Some(&Status::Connected { socket })),
-            SlimeVrState::Connected
+            link_state(Some(&Status::DriverOff {
+                socket: socket.clone()
+            })),
+            SlimeVrState::DriverOff
         );
+        assert_eq!(
+            link_state(Some(&Status::DriverTaken {
+                socket: socket.clone()
+            })),
+            SlimeVrState::DriverTaken
+        );
+        for server in [Server::V21, Server::Rewrite] {
+            assert_eq!(
+                link_state(Some(&Status::Connected {
+                    socket: socket.clone(),
+                    server
+                })),
+                SlimeVrState::Connected
+            );
+        }
     }
 
     #[test]
