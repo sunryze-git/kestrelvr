@@ -144,9 +144,8 @@ Branch `spike/solarxr-driver`, which is not for merging, turns on `drv_solarxr` 
 - A fake server in the crate's tests serves `SlimeVRRpc`, and `SlimeVRInput` for server 21, from a temporary directory, for reconnecting, late trackers and the poses each role gives while its toggle is on.
 - `kestrel-session` unit tests: the tracker names, the state report, and a device the headset stops reporting counting as not tracked.
 - `crates/kestrel-server/tests/dbus.rs` checks the `slimevr` setting, that changing it restarts the session with `KESTREL_SLIMEVR`, and that a fake session's `slimevr` message shows in the `SlimeVR` property. `kestrel-doctor` tests its SlimeVR check against listeners in temporary directories.
-- The session with its tracker devices has not run with a headset or an app yet.
-- Server 21 and the rewrite on the PC with real trackers, with an OpenXR app that lists `XR_MNDX_xdev_space` devices and reads `XR_FB_body_tracking`. Which app to use is open: `hello_xr` does neither.
-- VRChat through xrizer with full-body tracking, against each server.
+- VRChat through Proton and xrizer, with SlimeVR Server v21.1.0 and the `slimevr` setting on, used the session's tracker devices for full-body tracking. After SlimeVR was restarted during the session, the client reconnected and the trackers came back.
+- Not yet run: VRChat against the rewrite, and either server with an OpenXR app that lists `XR_MNDX_xdev_space` devices and reads `XR_FB_body_tracking`. Which app to use is open: `hello_xr` does neither.
 
 ## Order of work
 
