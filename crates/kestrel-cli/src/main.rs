@@ -4,8 +4,10 @@
 mod doctor;
 mod output;
 mod pair;
+mod view;
 
 use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -38,6 +40,22 @@ enum Command {
         /// Print JSON instead of text.
         #[arg(long)]
         json: bool,
+    },
+    /// Read the VR View, the session's PipeWire video node of what the
+    /// headset shows.
+    View {
+        #[command(subcommand)]
+        action: ViewCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ViewCommand {
+    /// Save the next frame of the VR View as a PNG. Waits up to 5 seconds
+    /// for a VR app to send one.
+    Snapshot {
+        /// The PNG file to write.
+        path: PathBuf,
     },
 }
 
@@ -190,6 +208,9 @@ async fn main() -> ExitCode {
     let result = match args.command {
         Command::Server(command) => run(command).await,
         Command::Doctor { json } => doctor::run(json).await,
+        Command::View {
+            action: ViewCommand::Snapshot { path },
+        } => view::snapshot(&path).await,
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

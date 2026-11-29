@@ -301,6 +301,7 @@ The daemon keeps the settings that were set in `settings.json` in the key direct
 | `kestrel runtime make-default` | Makes KestrelVR the default OpenXR runtime |
 | `kestrel runtime restore` | Returns to the runtime that `make-default` replaced |
 | `kestrel doctor [--json]` | Checks that this PC can stream ([below](#kestrel-doctor)) |
+| `kestrel view snapshot PATH` | Saves the next frame of the VR View as an 8-bit RGB PNG and prints its size ([view.md](view.md#cli)). It reads the PipeWire node, not the daemon, and fails if no frame comes within 5 seconds |
 
 The exit status is 0 on success, 1 when the command or a doctor check failed, 2 for a usage error and 3 when the session bus or `kestrel-server` cannot be reached. Errors go to standard error as `kestrel: ` and the daemon's message. A pairing session looks like this:
 
