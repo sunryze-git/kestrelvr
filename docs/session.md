@@ -6,7 +6,7 @@
 
 1. Monado's `ipc_server_main` calls `xrt_instance_create`, which calls `start_session`. The Rust core creates the "KestrelVR headset" PipeWire sink and the "KestrelVR headset microphone" source ([Audio](#audio)), opens the key store ([security.md](security.md), "Keys on disk"), listens on the socket `kestrel-server` passed ([server.md](server.md#sessions)), or without the daemon on `--listen` or `KESTREL_LISTEN` (default `0.0.0.0:9770`, `kestrel_proto::DEFAULT_PORT`), creates a Vulkan 1.3 instance and device with `ash` (`vulkan.rs`) on a GPU with a graphics and compute family and an H.265 encode family, with the extensions Monado's compositor helpers load by their KHR names, reads the last headset's display from `display.json` in the key directory, and starts the event thread, which accepts headsets. It returns without waiting for one. The display gives Monado's eye size: the one the headset's `Hello` reported, rounded down to even numbers (1832x1920 if it reported none), at the headset's display rate (90 Hz if it named none). If the encoder cannot take that size at that rate and bitrate, the session uses the largest size it takes with both sides scaled by the same share ([Eye size](#eye-size)). Without the file, apps see 1832x1920 at 90 Hz.
 2. `create_system` builds the HMD with that eye size and refresh rate and the last headset's fields of view and IPD ([Views](#views)), named after the last headset ([What apps see](#what-apps-see)), a left and a right controller (`controller.cpp`), and the system compositor: Monado's `comp_multi` on top of `kestrel::create_system_compositor` (`compositor.cpp`), a `comp_base` target.
-3. The compositor calls `vulkan_device` for the instance and device `start_session` created. C++ passes the handles to `vk_init_from_given` and calls `start_encoders` with the main queue's mutex, which becomes the encoders' `QueueLock`. `start_encoders` starts one thread per eye. Each creates its encoder for the first headset.
+3. The compositor calls `vulkan_device` for the instance and device `start_session` created. C++ passes the handles to `vk_init_from_given` and calls `start_encoders` with the main queue's mutex, which becomes the encoders' `QueueLock`. `start_encoders` starts one thread per eye. Each creates its encoder for the first headset. It also creates the VR View's node ([VR View](#vr-view)).
 4. Monado creates its IPC socket, `$XDG_RUNTIME_DIR/monado_comp_ipc`, and apps can connect, with or without a headset. The socket path must stay under 108 bytes. It has Monado's own name because Steam's pressure-vessel shares only `monado_comp_ipc` and `wivrn/comp_ipc` into a game's container, so a Steam game reaches the session without launch options. A standalone Monado service cannot run beside a session.
 
 The compositor offers apps only the colour formats the encoder reads (8-bit RGBA and BGRA, UNORM or sRGB) and the depth formats.
@@ -42,6 +42,7 @@ A connection ends when the headset sends `Close`, when its link stays lost for t
 | `kestrel-events` | Rust core | Accepts headsets one after another and applies their transport events |
 | `kestrel-audio-sink` and PipeWire's data thread | `kestrel-audio` | The sink's main loop, and handing each quantum to `kestrel-audio` |
 | `kestrel-audio` | Rust core | Encodes the sink's audio and sends it |
+| `kestrel-view` | `kestrel-view` | The VR View node's PipeWire main loop, which also copies each published frame into a PipeWire buffer |
 | Accept, UDP receive, timer, control | `kestrel-transport` | The network session |
 
 ## Frame path
@@ -223,6 +224,16 @@ The microphone is off unless `--microphone` or `KESTREL_MICROPHONE` (`on`, `off`
 
 The event thread pushes each microphone packet into a `Playout` with a 30 ms target, which the source plays from. The headset's capture reports, converted to server time with the clock sync, give the delay from the headset capturing a sample to the source playing it, `microphone_latency` in the 5 s timing summary. The summary also counts `microphone_packets`, and while the microphone is on a second line logs the buffer level, the rate correction against the headset's clock and the received, concealed, late and skipped packets and the underruns.
 
+## VR View
+
+`start_encoders` also creates the VR View's GPU pass and its PipeWire node, `kestrelvr.view` ([view.md](view.md)), which offers sizes up to Monado's eye size. If PipeWire is not running, the session logs `the VR View is off` and runs without the node.
+
+While a consumer streams from the node and a frame is due at the rate it negotiated, `submit_frame` submits the view pass ([encode.md](encode.md#view)) before it hands the eyes to the encoder threads. The pass runs on Monado's main queue under its queue mutex. It reads the left eye's image before the foveation warp, the app's swapchain image in place or the squasher's image when composited, and writes the negotiated size to host-visible memory. After the encodes return, `submit_frame` waits up to 100 ms for the pass and publishes the frame, and the `kestrel-view` thread copies it into a PipeWire buffer. The encode returns early while no headset is connected, so the view also works then. Without a consumer, the view costs one atomic load per frame.
+
+A pass still running after 100 ms skips its frame, and the session logs `the VR View skipped a frame` the first time. No frame is captured until that pass completes. A pass that cannot be submitted logs `the VR View is off` and removes the node. The stream goes on in both cases.
+
+`hello_xr` in place and the [layers test app](#layers-test-app) composited over it each gave a 1920x1080 frame of the 1792x1920 eye, scaled up, through `kestrel view snapshot`, with no headset connected.
+
 ## Stopping
 
 `main.cpp` blocks SIGTERM and SIGINT in every thread before Monado starts, and its signal thread takes them with `sigwait`, so Monado's own handlers never run. A signal before Monado's main loop runs makes the loop stop as it starts, and the process exits with status 0. Once the main loop runs, a signal calls `ipc_server_stop`, and Monado asks the apps to exit, destroys the compositor and removes its IPC socket. Further signals while it stops change nothing.
@@ -360,7 +371,7 @@ Both `layers` runs streamed at 90 fps per eye with no missing frames. The eye th
 ## Not done
 
 - A second encode queue where the hardware has one is used, but on RADV both eyes share one, which costs about 1.5 ms per frame.
-- There is no compute pass of KestrelVR's own. Composited frames are written by Monado's squasher and then warped and converted by the encoder, two passes where section 5 of [architecture.md](architecture.md) plans one.
+- There is no compositing pass of KestrelVR's own. Composited frames are written by Monado's squasher and then warped and converted by the encoder, two passes where section 5 of [architecture.md](architecture.md) plans one.
 - UNORM swapchains look darker in place than composited ([Composited](#composited)).
 - Cylinder and equirect2 layers have not been tested.
 - A headset that asks for H.264 gets H.265.
@@ -368,7 +379,10 @@ Both `layers` runs streamed at 90 fps per eye with no missing frames. The eye th
 - After the display rate changes, `xrEnumerateDisplayRefreshRatesFB` keeps listing the starting rate.
 - An IPD change during the session, such as from the Quest 3's IPD wheel, does not reach the HMD. The eyes stay where the session's first `Hello` put them until the next session.
 - The controllers have no `XR_EXT_palm_pose` or grip surface pose.
-- After `Error::Timeout` the encoder's GPU work may still read the image, but `layer_commit` releases it anyway.
+- After `Error::Timeout` the encoder's GPU work may still read the image, but `layer_commit` releases it anyway. The same holds for a VR View pass still running after 100 ms.
+- The VR View shows the left eye. The right eye or both eyes cannot be chosen.
+- For an `ALPHA_BLEND` frame the VR View shows the frame's colour without the room, black where no layer covers the eye.
+- The VR View pass's GPU time and its effect on the encoders have not been measured, and the view has not been run with a headset connected.
 - The sink and the source are not made the defaults while a headset streams ([audio.md](audio.md#pipewire)).
 - A session serves one headset at a time.
 - While no headset is connected, apps keep rendering at the last display rate and their frames are dropped. Their sessions stay focused, since Monado's IPC server sets the session states.

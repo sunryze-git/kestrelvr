@@ -149,7 +149,7 @@ impl Drop for EyeEncoders {
     }
 }
 
-fn input_image(eye: &ffi::EyeImage) -> InputImage {
+pub(crate) fn input_image(eye: &ffi::EyeImage) -> InputImage {
     InputImage {
         image: vk::Image::from_raw(eye.image),
         format: vk::Format::from_raw(eye.format),

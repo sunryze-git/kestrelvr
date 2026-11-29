@@ -2198,6 +2198,7 @@ dependencies = [
  "kestrel-session-link",
  "kestrel-solarxr",
  "kestrel-transport",
+ "kestrel-view",
  "libc",
  "nix 0.32.0",
  "openxr",

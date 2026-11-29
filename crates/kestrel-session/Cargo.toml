@@ -23,6 +23,7 @@ kestrel-proto.workspace = true
 kestrel-session-link.workspace = true
 kestrel-solarxr.workspace = true
 kestrel-transport.workspace = true
+kestrel-view.workspace = true
 libc.workspace = true
 nix = { workspace = true, features = ["signal"] }
 serde.workspace = true

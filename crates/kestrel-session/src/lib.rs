@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use anyhow::{Context, Result, anyhow};
+use ash::vk;
 use kestrel_proto::input::{Buttons, Haptics};
 use kestrel_proto::{Hand, PoseFlags};
 use kestrel_solarxr::TrackerRole;
@@ -34,6 +35,7 @@ mod recovery;
 mod slimevr;
 mod stream;
 pub mod telemetry;
+mod view;
 pub mod vulkan;
 
 use audio::AudioOutput;
@@ -44,6 +46,7 @@ use microphone::MicrophoneSource;
 use pacing::FramePacer;
 use pose::{Motion, PoseHistory};
 use stream::Stream;
+use view::VrView;
 use vulkan::{MonadoQueueLock, Vulkan};
 
 #[cxx::bridge(namespace = "kestrel")]
@@ -290,8 +293,9 @@ mod ffi {
 
         /// Encodes both eyes of `frame` and returns once the GPU has read
         /// the images; sending happens afterwards. The images must stay
-        /// unmodified until this returns. Does nothing while no headset is
-        /// reachable.
+        /// unmodified until this returns. Encodes nothing while no headset
+        /// is reachable. While a consumer streams from the VR View's node,
+        /// it also scales the left eye into the node.
         fn submit_frame(frame: &Frame) -> Result<()>;
 
         /// The compositor's next frame after `now_ns`, placed so that both
@@ -362,11 +366,13 @@ static APPS: AtomicU32 = AtomicU32::new(0);
 /// session.
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
-/// Everything the session owns. Fields drop in order: the encoders before
-/// the device they run on.
+/// Everything the session owns. Fields drop in order: the encoders and the
+/// VR View before the device they run on.
 #[derive(Debug)]
 struct Session {
     encoders: Option<EyeEncoders>,
+    /// The VR View's node, while PipeWire runs.
+    view: Option<VrView>,
     vulkan: Option<Vulkan>,
     stream: Arc<Stream>,
     /// The PipeWire sink, removed when the session ends. It stays while
@@ -413,6 +419,7 @@ fn start_session() -> Result<ffi::StreamConfig> {
         *STREAM.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&stream);
         *session() = Some(Session {
             encoders: None,
+            view: None,
             vulkan: Some(vulkan),
             stream,
             _audio: audio,
@@ -496,19 +503,49 @@ unsafe fn start_encoders(main_queue_mutex: *mut ffi::pthread_mutex_t) -> Result<
         let lock = unsafe { MonadoQueueLock::new(main_queue_mutex.cast()) }?;
         let device = vulkan.encode_device(Arc::new(lock))?;
         session.encoders = Some(EyeEncoders::start(&device, &session.stream)?);
+        let config = session.stream.config();
+        let eye_extent = vk::Extent2D {
+            width: config.eye_width,
+            height: config.eye_height,
+        };
+        session.view = VrView::start(&device, eye_extent)
+            .inspect_err(|error| warn!("the VR View is off: {error:#}"))
+            .ok();
         Ok(())
     })
 }
 
 fn submit_frame(frame: &ffi::Frame) -> Result<()> {
     guarded(|| {
-        let session = session();
-        let session = session.as_ref().context("the session has ended")?;
+        let mut session = session();
+        let session = session.as_mut().context("the session has ended")?;
         let encoders = session
             .encoders
             .as_ref()
             .context("the encoders have not started")?;
-        encoders.encode(frame)
+        // Captured before the encode and finished after it, so that the view
+        // also gets frames the encode skips while no headset is connected.
+        let mut view_failed = false;
+        let encoded = {
+            let pending = match session.view.as_mut().map(|view| view.capture(frame)) {
+                Some(Ok(pending)) => pending,
+                Some(Err(error)) => {
+                    warn!("the VR View is off: {error:#}");
+                    view_failed = true;
+                    None
+                }
+                None => None,
+            };
+            let encoded = encoders.encode(frame);
+            if let Some(pending) = pending {
+                pending.finish();
+            }
+            encoded
+        };
+        if view_failed {
+            session.view = None;
+        }
+        encoded
     })
 }
 
