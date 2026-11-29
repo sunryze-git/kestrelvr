@@ -43,7 +43,9 @@ pub fn slimevr(snapshot: &Snapshot) -> String {
         (false, _) => "Off when the session starts again".to_owned(),
         (true, Ok(SlimeVrState::Off)) => "Waiting for the session".to_owned(),
         (true, Ok(SlimeVrState::NoServer)) => "No server found".to_owned(),
-        (true, Ok(SlimeVrState::UnsupportedServer)) => "Needs SlimeVR Server v21".to_owned(),
+        (true, Ok(SlimeVrState::UnsupportedServer)) => "Unsupported server".to_owned(),
+        (true, Ok(SlimeVrState::DriverOff)) => "Driver setting off".to_owned(),
+        (true, Ok(SlimeVrState::DriverTaken)) => "Another KestrelVR is connected".to_owned(),
         (true, Ok(SlimeVrState::Connected)) => match snapshot.slimevr.trackers {
             0 => "Connected, no trackers".to_owned(),
             1 => "1 tracker".to_owned(),
@@ -513,9 +515,11 @@ mod tests {
         );
         assert_eq!(row("on", "off", 0), "Waiting for the session");
         assert_eq!(row("on", "no-server", 0), "No server found");
+        assert_eq!(row("on", "unsupported-server", 0), "Unsupported server");
+        assert_eq!(row("on", "driver-off", 0), "Driver setting off");
         assert_eq!(
-            row("on", "unsupported-server", 0),
-            "Needs SlimeVR Server v21"
+            row("on", "driver-taken", 0),
+            "Another KestrelVR is connected"
         );
         assert_eq!(row("on", "connected", 6), "6 trackers");
         assert_eq!(row("on", "connected", 1), "1 tracker");

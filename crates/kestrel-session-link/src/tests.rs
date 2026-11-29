@@ -44,17 +44,23 @@ fn messages_are_tagged_json_lines() {
 
 #[test]
 fn slimevr_state_is_flat() {
-    let message = FromSession::SlimeVr {
-        state: SlimeVrState::UnsupportedServer,
-        trackers: 0,
-    };
-    let line = encode(&message);
-    assert_eq!(
-        line,
-        b"{\"type\":\"slimevr\",\"state\":\"unsupported-server\",\"trackers\":0}\n"
-    );
-    let text = std::str::from_utf8(&line).unwrap();
-    assert_eq!(decode::<FromSession>(text.trim_end()).unwrap(), message);
+    for (state, name) in [
+        (SlimeVrState::Off, "off"),
+        (SlimeVrState::NoServer, "no-server"),
+        (SlimeVrState::UnsupportedServer, "unsupported-server"),
+        (SlimeVrState::DriverOff, "driver-off"),
+        (SlimeVrState::DriverTaken, "driver-taken"),
+        (SlimeVrState::Connected, "connected"),
+    ] {
+        let message = FromSession::SlimeVr { state, trackers: 0 };
+        let line = encode(&message);
+        assert_eq!(
+            std::str::from_utf8(&line).unwrap(),
+            format!("{{\"type\":\"slimevr\",\"state\":\"{name}\",\"trackers\":0}}\n")
+        );
+        let text = std::str::from_utf8(&line).unwrap();
+        assert_eq!(decode::<FromSession>(text.trim_end()).unwrap(), message);
+    }
 }
 
 #[test]

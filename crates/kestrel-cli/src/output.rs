@@ -133,7 +133,13 @@ fn slimevr_client_text(status: &Status) -> Option<String> {
         Ok(SlimeVrState::Off) => return None,
         Ok(SlimeVrState::NoServer) => "no SlimeVR server found".to_owned(),
         Ok(SlimeVrState::UnsupportedServer) => {
-            "the SlimeVR server is not server 21, the only one supported".to_owned()
+            "the SlimeVR server speaks a protocol KestrelVR does not support".to_owned()
+        }
+        Ok(SlimeVrState::DriverOff) => "the SlimeVR server's driver setting is off; \
+            in SlimeVR, turn on Enable under Settings, SteamVR / Monado"
+            .to_owned(),
+        Ok(SlimeVrState::DriverTaken) => {
+            "another driver named KestrelVR is connected to SlimeVR".to_owned()
         }
         Ok(SlimeVrState::Connected) => match status.slimevr.trackers {
             0 => "connected, no trackers".to_owned(),
@@ -579,7 +585,16 @@ mod tests {
         assert_eq!(slimevr(true, "no-server", 0), "no SlimeVR server found");
         assert_eq!(
             slimevr(true, "unsupported-server", 0),
-            "the SlimeVR server is not server 21, the only one supported"
+            "the SlimeVR server speaks a protocol KestrelVR does not support"
+        );
+        assert_eq!(
+            slimevr(true, "driver-off", 0),
+            "the SlimeVR server's driver setting is off; \
+             in SlimeVR, turn on Enable under Settings, SteamVR / Monado"
+        );
+        assert_eq!(
+            slimevr(true, "driver-taken", 0),
+            "another driver named KestrelVR is connected to SlimeVR"
         );
         assert_eq!(slimevr(true, "connected", 6), "connected, 6 trackers");
         assert_eq!(slimevr(true, "connected", 1), "connected, 1 tracker");

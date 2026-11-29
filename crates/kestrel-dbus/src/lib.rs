@@ -91,20 +91,35 @@ pub enum SlimeVrState {
     Off,
     /// No SlimeVR server answers.
     NoServer,
-    /// A SlimeVR server answers, but not server 21, the one the client
-    /// speaks to.
+    /// A SlimeVR server answers, but sends nothing the client can read.
     UnsupportedServer,
-    /// Connected to SlimeVR server 21.
+    /// The SlimeVR server rewrite answers, with its driver setting off.
+    DriverOff,
+    /// The SlimeVR server rewrite answers, but another driver named
+    /// `KestrelVR` is connected to it.
+    DriverTaken,
+    /// Connected to SlimeVR server 21 or the rewrite.
     Connected,
 }
 
 impl SlimeVrState {
+    pub const ALL: [Self; 6] = [
+        Self::Off,
+        Self::NoServer,
+        Self::UnsupportedServer,
+        Self::DriverOff,
+        Self::DriverTaken,
+        Self::Connected,
+    ];
+
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
             Self::NoServer => "no-server",
             Self::UnsupportedServer => "unsupported-server",
+            Self::DriverOff => "driver-off",
+            Self::DriverTaken => "driver-taken",
             Self::Connected => "connected",
         }
     }
@@ -120,15 +135,10 @@ impl FromStr for SlimeVrState {
     type Err = UnknownState;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        [
-            Self::Off,
-            Self::NoServer,
-            Self::UnsupportedServer,
-            Self::Connected,
-        ]
-        .into_iter()
-        .find(|state| state.as_str() == text)
-        .ok_or_else(|| UnknownState(text.to_owned()))
+        Self::ALL
+            .into_iter()
+            .find(|state| state.as_str() == text)
+            .ok_or_else(|| UnknownState(text.to_owned()))
     }
 }
 
@@ -474,7 +484,14 @@ mod tests {
 
     #[test]
     fn slimevr_states_read_back_from_their_names() {
-        for state in ["off", "no-server", "unsupported-server", "connected"] {
+        for state in [
+            "off",
+            "no-server",
+            "unsupported-server",
+            "driver-off",
+            "driver-taken",
+            "connected",
+        ] {
             assert_eq!(state.parse::<SlimeVrState>().unwrap().as_str(), state);
         }
         assert_eq!(

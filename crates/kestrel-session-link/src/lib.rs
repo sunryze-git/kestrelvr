@@ -277,10 +277,14 @@ pub enum SlimeVrState {
     Off,
     /// No SlimeVR server answers.
     NoServer,
-    /// A SlimeVR server answers, but not one the client speaks to: the
-    /// rewrite, which has no `SlimeVRInput` socket.
+    /// A SlimeVR server answers, but sends nothing the client can read.
     UnsupportedServer,
-    /// Connected to SlimeVR server 21.
+    /// The SlimeVR server rewrite answers, with its driver setting off.
+    DriverOff,
+    /// The SlimeVR server rewrite answers, but another driver named
+    /// `KestrelVR` is connected to it.
+    DriverTaken,
+    /// Connected to SlimeVR server 21 or the rewrite.
     Connected,
 }
 

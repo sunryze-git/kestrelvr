@@ -897,7 +897,11 @@ impl State {
                 SlimeVrState::Off => info!("the SlimeVR client is off"),
                 SlimeVrState::NoServer => info!("no SlimeVR server found"),
                 SlimeVrState::UnsupportedServer => {
-                    info!("the SlimeVR server is not server 21, the only one supported");
+                    info!("the SlimeVR server speaks a protocol KestrelVR does not support");
+                }
+                SlimeVrState::DriverOff => info!("the SlimeVR server's driver setting is off"),
+                SlimeVrState::DriverTaken => {
+                    info!("another driver named KestrelVR is connected to SlimeVR");
                 }
                 SlimeVrState::Connected => {
                     info!("connected to SlimeVR, which gives apps {tracker_count}");
@@ -1090,6 +1094,8 @@ fn slimevr_state(state: SlimeVrState) -> kestrel_dbus::SlimeVrState {
         SlimeVrState::Off => kestrel_dbus::SlimeVrState::Off,
         SlimeVrState::NoServer => kestrel_dbus::SlimeVrState::NoServer,
         SlimeVrState::UnsupportedServer => kestrel_dbus::SlimeVrState::UnsupportedServer,
+        SlimeVrState::DriverOff => kestrel_dbus::SlimeVrState::DriverOff,
+        SlimeVrState::DriverTaken => kestrel_dbus::SlimeVrState::DriverTaken,
         SlimeVrState::Connected => kestrel_dbus::SlimeVrState::Connected,
     }
 }
