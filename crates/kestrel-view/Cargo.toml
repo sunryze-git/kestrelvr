@@ -1,0 +1,16 @@
+[package]
+name = "kestrel-view"
+version.workspace = true
+description = "The VR View's PipeWire video node: a publisher for the session and a viewer for the dashboard and the CLI"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+pipewire.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

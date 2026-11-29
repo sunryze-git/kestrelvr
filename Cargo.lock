@@ -2270,6 +2270,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kestrel-view"
+version = "26.11.0"
+dependencies = [
+ "pipewire",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "kurbo"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

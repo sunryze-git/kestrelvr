@@ -347,6 +347,7 @@ crates/
   kestrel-foveation    the foveation warp between an eye image and its smaller encoded picture
   kestrel-decode       Decoder trait; v4l2 and ffmpeg backends behind features, mediacodec later
   kestrel-audio        Opus and PipeWire
+  kestrel-view         the VR View's PipeWire video node: publisher for the session, viewer for the dashboard and CLI; needs libpipewire
   kestrel-session      Rust core of the session process; staticlib with the cxx bridge
   kestrel-server       binary: daemon with the D-Bus API
   kestrel-dbus         the D-Bus API: names, types, errors and the client proxy
@@ -365,7 +366,7 @@ server/monado/         C++ Monado integration layer, session main and CMake top 
 patches/monado/        local Monado patches
 ```
 
-Rule: only `server/monado/`, `kestrel-session`, `kestrel-dashboard` (GTK 4 and libadwaita) and the platform backends need native SDKs. Everything else builds and tests with plain `cargo test` on any Linux machine, so the build and test loop stays fast for both human contributors and AI agents.
+Rule: only `server/monado/`, `kestrel-session`, `kestrel-dashboard` (GTK 4 and libadwaita), `kestrel-view` and the `kestrel` CLI through it (libpipewire), and the platform backends need native SDKs. Everything else builds and tests with plain `cargo test` on any Linux machine, so the build and test loop stays fast for both human contributors and AI agents.
 
 ### Standards
 
