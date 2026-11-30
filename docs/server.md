@@ -50,6 +50,45 @@ journalctl --user -u kestrel-server -f
 
 `systemctl --user enable kestrel-server` starts it with each login.
 
+### NixOS
+
+The flake's `nixosModules.default` installs the package and sets up the user unit:
+
+```nix
+{
+  inputs.kestrelvr.url = "github:sunryze-git/kestrelvr";
+
+  outputs = { nixpkgs, kestrelvr, ... }: {
+    nixosConfigurations.pc = nixpkgs.lib.nixosSystem {
+      modules = [
+        kestrelvr.nixosModules.default
+        {
+          services.kestrelvr = {
+            enable = true;
+            openFirewall = true;
+            defaultRuntime = true;
+          };
+        }
+      ];
+    };
+  };
+}
+```
+
+| Option under `services.kestrelvr` | Default | Effect |
+|---|---|---|
+| `enable` | `false` | Installs the package, links its `share/openxr` into the system profile and adds `kestrel-server.service` as a user unit |
+| `package` | the flake's package | The package to install |
+| `autoStart` | `true` | Starts the unit with each login, except for system users |
+| `openFirewall` | `false` | Opens TCP for `settings.listen`, UDP `settings.udp-port`, and UDP 5353 for mDNS unless `settings.advertise` is `false` |
+| `defaultRuntime` | `false` | Writes `/etc/xdg/openxr/1/active_runtime.json`. A user-level `active_runtime.json` still takes precedence ([Runtime switching](#runtime-switching)). |
+| `steam.importOXRRuntimes` | `false` | Sets `PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1` for the login session, like the WiVRn module's option of the same name |
+| `settings` | `{ udp-port = 9771; }` | [Settings](#settings) applied with `kestrel config set` each time the unit starts. A setting left out or null keeps the value from `kestrel config` or the dashboard. Booleans become `on` and `off`. |
+
+`settings.udp-port` is 9771 by default, since the server's own default of 0 picks a new port for each session, which a firewall cannot allow in. `openFirewall` fails the build when `udp-port` is 0 or null.
+
+The unit sets `KESTREL_RUNTIME_MANIFEST` to `/run/current-system/sw/share/openxr/1/openxr_kestrel.json`. The link that `kestrel runtime make-default` creates points at that path, so it keeps working after the package is upgraded.
+
 ## Sessions
 
 Once the daemon has bound the `listen` setting, it starts the session program, before any headset connects, with two descriptors and the settings in its environment:

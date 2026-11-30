@@ -54,6 +54,8 @@
         openxr-loader-android = openxrLoaderAndroid pkgs;
       });
 
+      nixosModules.default = import ./nix/module.nix self;
+
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
           packages = with pkgs; [
