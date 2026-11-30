@@ -50,7 +50,7 @@ Tested with GStreamer 1.28.8 and the `pipewiresrc` of PipeWire 1.6.11, against a
 
 ### OBS
 
-OBS 32.2.2's "Video Capture Device (PipeWire)" source lists the node as "KestrelVR view". Its Video Format list stays empty until the device is chosen again in the source's properties. The source reads only `BGRA`, `RGBA`, `BGRx`, `YUY2` and `NV12` frames, which is why the node sends `BGRx`, and only formats with a fixed size and frame rate, which is why the node lists some. That OBS then shows frames is not verified. The dashboard's pop-out window can be recorded with a window capture instead ([dashboard.md](dashboard.md)).
+In OBS, add a "Video Capture Device (PipeWire)" source, choose the device "KestrelVR view", then a Video Format of XRGB8888 (OBS's name for `BGRx`) at one of the listed sizes, and a frame rate. The Video Format list stays empty until the device is chosen again in the source's properties. The source reads only `BGRA`, `RGBA`, `BGRx`, `YUY2` and `NV12` frames, which is why the node sends `BGRx`, and only formats with a fixed size and frame rate, which is why the node lists some. Tested with OBS 32.2.2 and a session running an app. The dashboard's pop-out window can also be recorded with a window capture ([dashboard.md](dashboard.md)).
 
 ## Tests
 
