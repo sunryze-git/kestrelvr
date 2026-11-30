@@ -60,7 +60,9 @@ pub enum SwitchError {
 
 /// Points the user-level active runtime at `kestrel`, KestrelVR's
 /// manifest, with a symbolic link, and records the file it replaces in
-/// `record`.
+/// `record`. The link keeps the symbolic links in `kestrel`'s path, so a
+/// stable path such as NixOS's `/run/current-system/sw/share` outlives the
+/// store path it resolves to.
 ///
 /// # Errors
 ///
@@ -74,7 +76,7 @@ pub fn make_default(config: &ConfigDirs, kestrel: &Path, record: &Path) -> Resul
         path: kestrel.to_owned(),
         source,
     };
-    let kestrel = fs::canonicalize(kestrel).map_err(|error| manifest_error(error.into()))?;
+    let kestrel = std::path::absolute(kestrel).map_err(|error| manifest_error(error.into()))?;
     if !Manifest::read(&kestrel)
         .map_err(manifest_error)?
         .is_kestrel()
@@ -265,10 +267,7 @@ mod tests {
 
         make_default(&fixture.config, &fixture.kestrel, &fixture.record).unwrap();
         assert!(fixture.active_is_kestrel());
-        assert_eq!(
-            fs::read_link(fixture.user_file()).unwrap(),
-            fs::canonicalize(&fixture.kestrel).unwrap()
-        );
+        assert_eq!(fs::read_link(fixture.user_file()).unwrap(), fixture.kestrel);
         assert!(can_restore(&fixture.record));
 
         // A second time keeps the runtime from before the first.
@@ -285,6 +284,19 @@ mod tests {
             restore_previous(&fixture.record),
             Err(SwitchError::NothingToRestore)
         ));
+    }
+
+    #[test]
+    fn the_link_keeps_symbolic_links_in_the_manifest_path() {
+        let fixture = Fixture::new();
+        fs::create_dir_all(fixture.record.parent().unwrap()).unwrap();
+        let profile = fixture.dir.path().join("profile");
+        symlink(fixture.kestrel.parent().unwrap(), &profile).unwrap();
+        let through_profile = profile.join("openxr_kestrel-dev.json");
+
+        make_default(&fixture.config, &through_profile, &fixture.record).unwrap();
+        assert_eq!(fs::read_link(fixture.user_file()).unwrap(), through_profile);
+        assert!(fixture.active_is_kestrel());
     }
 
     #[test]
