@@ -295,7 +295,7 @@ mod ffi {
         /// the images; sending happens afterwards. The images must stay
         /// unmodified until this returns. Encodes nothing while no headset
         /// is reachable. While a consumer streams from the VR View's node,
-        /// it also scales the left eye into the node.
+        /// it also scales the eye the `view-eye` setting picks into the node.
         fn submit_frame(frame: &Frame) -> Result<()>;
 
         /// The compositor's next frame after `now_ns`, placed so that both
@@ -527,7 +527,12 @@ fn submit_frame(frame: &ffi::Frame) -> Result<()> {
         // also gets frames the encode skips while no headset is connected.
         let mut view_failed = false;
         let encoded = {
-            let pending = match session.view.as_mut().map(|view| view.capture(frame)) {
+            let stream = &session.stream;
+            let pending = match session
+                .view
+                .as_mut()
+                .map(|view| view.capture(frame, || stream.view_eye()))
+            {
                 Some(Ok(pending)) => pending,
                 Some(Err(error)) => {
                     warn!("the VR View is off: {error:#}");

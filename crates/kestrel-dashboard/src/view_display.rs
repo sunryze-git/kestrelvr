@@ -63,8 +63,8 @@ impl ViewDisplay {
             .icon_name("video-display-symbolic")
             .title(NO_APP_TITLE)
             .description(
-                "The view shows the headset's left eye while an OpenXR or OpenVR app runs in \
-                 KestrelVR's session.",
+                "The view shows the headset eye the Eye setting picks while an OpenXR or OpenVR \
+                 app runs in KestrelVR's session.",
             )
             .build();
         let waiting = adw::StatusPage::builder()

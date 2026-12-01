@@ -87,7 +87,7 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
     let pairing = PairingPage::new(&context);
     let devices = DevicesPage::new(&context);
     let settings = SettingsPage::new(&context);
-    let vr_view = VrViewPage::new(&ViewFeed::default());
+    let vr_view = VrViewPage::new(&context, &ViewFeed::default());
     let tab = |widget: &gtk::Widget, index: usize, title: &str, icon: &str| {
         let page = context
             .pages
@@ -321,6 +321,7 @@ impl Window {
             Event::Done { command, result } => {
                 self.pairing.done(&command, &result);
                 self.settings.done(&command, &result);
+                self.vr_view.done(&command, &result);
                 self.command_done(&command, &result);
             }
         }

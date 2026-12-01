@@ -1,6 +1,6 @@
 # VR View
 
-The VR View shows on the PC what the headset shows: the left eye of each frame, before the foveation warp. The session publishes it as a PipeWire video node. The dashboard's VR View page and `kestrel view snapshot` read the node, and other PipeWire clients can record it. The `kestrel-view` crate holds the node's publisher and the viewer the dashboard and the CLI use.
+The VR View shows on the PC what the headset shows: one eye of each frame, the left unless the `view-eye` setting picks the right, before the foveation warp. The session publishes it as a PipeWire video node. The dashboard's VR View page and `kestrel view snapshot` read the node, and other PipeWire clients can record it. The `kestrel-view` crate holds the node's publisher and the viewer the dashboard and the CLI use.
 
 ## Node
 
@@ -24,7 +24,7 @@ The publisher keeps to the negotiated `maxFramerate` on average. Frames are due 
 
 ## Session
 
-The session starts the publisher with its encoders, with the eye image's size as the largest size the node offers. While a consumer streams, it scales the left eye of a submitted frame to the negotiated size on the GPU ([encode.md](encode.md#view)) and publishes it, also while no headset is connected. The frame is the largest rectangle of the eye image with the negotiated aspect ratio, centred as closely as the image's edges allow on the point the eye looks straight ahead at, from the eye's field of view. A 1920x1080 frame of a 2160x2160 eye holds the eye's full width and 1215 of its rows, and one of a 1792x1920 eye its full width and 1008 rows, scaled up. If PipeWire is not running, the session logs a warning and runs without the node. [session.md](session.md#vr-view) describes when the session scales a frame and what it does when the GPU pass fails.
+The session starts the publisher with its encoders, with the eye image's size as the largest size the node offers. While a consumer streams, it scales the chosen eye of a submitted frame to the negotiated size on the GPU ([encode.md](encode.md#view)) and publishes it, also while no headset is connected. The frame is the largest rectangle of the eye image with the negotiated aspect ratio, centred as closely as the image's edges allow on the point the eye looks straight ahead at, from the eye's field of view. A 1920x1080 frame of a 2160x2160 eye holds the eye's full width and 1215 of its rows, and one of a 1792x1920 eye its full width and 1008 rows, scaled up. If PipeWire is not running, the session logs a warning and runs without the node. [session.md](session.md#vr-view) describes when the session scales a frame and what it does when the GPU pass fails.
 
 ## Viewer
 
@@ -75,4 +75,3 @@ nix develop --command cargo nextest run -p kestrel-cli --run-ignored only
 - Frames reach PipeWire as a CPU copy into shared memory: 8.3 MB per frame at 1920x1080, about 500 MB/s at 60 frames per second. DMA-BUF buffers would avoid the copy.
 - Buffers carry no `SPA_META_Header`, so consumers get no timestamps from the node.
 - All consumers share one negotiated format. Two consumers that ask for different sizes are untested.
-- Only the left eye.

@@ -1,5 +1,5 @@
-//! The VR View ([docs/view.md](../../../docs/view.md)): the left eye of
-//! each frame, before the foveation warp, scaled on the GPU into the
+//! The VR View ([docs/view.md](../../../docs/view.md)): one eye of each
+//! frame, before the foveation warp, scaled on the GPU into the
 //! `kestrelvr.view` PipeWire node while a consumer streams from it.
 
 use std::mem;
@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 use ash::vk;
 use kestrel_encode::{Device, InputImage, ViewBuffer, ViewCrop, ViewScaler, ViewSource};
 use kestrel_proto::Fov;
+use kestrel_session_link::ViewEye;
 use kestrel_view::{NODE_DESCRIPTION, NODE_NAME, Publisher, PublisherConfig, Request, Size};
 use tracing::{info, warn};
 
@@ -28,7 +29,7 @@ const DROP_TIMEOUT: Duration = Duration::from_secs(1);
 /// sends the other.
 const SLOTS: usize = 2;
 
-/// The VR View: the left eye of each frame, scaled into the
+/// The VR View: one eye of each frame, scaled into the
 /// `kestrelvr.view` node while a consumer streams.
 #[derive(Debug)]
 pub struct VrView {
@@ -70,7 +71,8 @@ impl VrView {
         })
     }
 
-    /// Submits the scale of `frame`'s left eye when the node wants a frame.
+    /// Submits the scale of `frame`'s eye, as `eye` gives it, when the node
+    /// wants a frame. `eye` runs only then.
     /// The returned pending view must be finished after the encoders have
     /// returned and before `submit_frame` returns, since the GPU reads the
     /// eye image until then.
@@ -79,7 +81,11 @@ impl VrView {
     ///
     /// Fails if the scale cannot be submitted or a stalled one failed. The
     /// view is then broken and should be dropped.
-    pub fn capture(&mut self, frame: &ffi::Frame) -> Result<Option<PendingView<'_>>> {
+    pub fn capture(
+        &mut self,
+        frame: &ffi::Frame,
+        eye: impl FnOnce() -> ViewEye,
+    ) -> Result<Option<PendingView<'_>>> {
         let Self {
             scaler,
             publisher,
@@ -104,12 +110,13 @@ impl VrView {
             .slot_mut()
             .target(device, size)
             .context("cannot allocate the VR View's frame")?;
-        let source = view_source(&frame.eyes[0]);
+        let eye_image = &frame.eyes[eye().index()];
+        let source = view_source(eye_image);
         let output = vk::Extent2D {
             width: size.width,
             height: size.height,
         };
-        let crop = ViewCrop::around(source.extent, output, forward_center(&frame.eyes[0].fov));
+        let crop = ViewCrop::around(source.extent, output, forward_center(&eye_image.fov));
         // SAFETY: Monado hands over images with SAMPLED usage on the session's
         // device, owned by the main queue's family, which is the compute queue.
         // The app's writes completed before `layer_commit`, and the squasher's

@@ -13,7 +13,7 @@ use std::io::{self, BufRead, BufReader};
 use std::net::{SocketAddr, TcpListener};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -58,12 +58,56 @@ pub enum ToSession {
     /// Turn the headset's microphone on or off for the running session.
     /// The session starts with the setting from its environment.
     Microphone { on: bool },
+    /// Show `eye` in the VR View from the next frame on. The session starts
+    /// with the setting from its environment.
+    ViewEye { eye: ViewEye },
     /// The settings the next headset streams with. The session starts with
     /// those from its environment.
     Stream(StreamDefaults),
     /// End the connection to the headset streaming now. Monado and its apps
     /// keep running.
     Disconnect,
+}
+
+/// The headset eye the VR View shows ([docs/view.md](../../../docs/view.md)).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ViewEye {
+    /// The left eye, the first of a frame's two.
+    #[default]
+    Left,
+    /// The right eye.
+    Right,
+}
+
+impl ViewEye {
+    /// Both eyes, left first.
+    pub const ALL: [Self; 2] = [Self::Left, Self::Right];
+
+    /// `left` or `right`, as the `view-eye` setting and `KESTREL_VIEW_EYE`
+    /// take it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    /// The eye called `name`, as [`name`](Self::name) gives it.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|eye| eye.name() == name)
+    }
+
+    /// The eye's index in a frame's pair of eyes: 0 for the left.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Left => 0,
+            Self::Right => 1,
+        }
+    }
 }
 
 /// The daemon's settings for a stream, which apply from the next headset
@@ -365,6 +409,12 @@ pub enum LinkError {
 
 static TAKEN: AtomicBool = AtomicBool::new(false);
 
+/// [`SessionLink::view_eye`]'s stored values: before the daemon chooses an
+/// eye, and for each eye.
+const NO_VIEW_EYE: u8 = 0;
+const LEFT_VIEW_EYE: u8 = 1;
+const RIGHT_VIEW_EYE: u8 = 2;
+
 /// The session's side of the socket pair.
 #[derive(Debug)]
 pub struct SessionLink {
@@ -373,6 +423,10 @@ pub struct SessionLink {
     writing: Mutex<()>,
     /// The daemon's last word on the microphone.
     microphone: Mutex<Option<bool>>,
+    /// The daemon's last word on the VR View's eye, as [`NO_VIEW_EYE`],
+    /// [`LEFT_VIEW_EYE`] or [`RIGHT_VIEW_EYE`]. An atomic, since the
+    /// session reads it for every frame.
+    view_eye: AtomicU8,
     /// The daemon's last word on the stream's settings.
     stream: Mutex<Option<StreamDefaults>>,
     /// The daemon asked to end the headset's connection.
@@ -422,6 +476,7 @@ impl SessionLink {
             socket,
             writing: Mutex::new(()),
             microphone: Mutex::new(None),
+            view_eye: AtomicU8::new(NO_VIEW_EYE),
             stream: Mutex::new(None),
             disconnect: AtomicBool::new(false),
         })
@@ -433,6 +488,17 @@ impl SessionLink {
     #[must_use]
     pub fn microphone(&self) -> Option<bool> {
         *lock(&self.microphone)
+    }
+
+    /// The eye the daemon last chose for the VR View, or `None` if it has
+    /// not since the session started.
+    #[must_use]
+    pub fn view_eye(&self) -> Option<ViewEye> {
+        match self.view_eye.load(Ordering::Relaxed) {
+            LEFT_VIEW_EYE => Some(ViewEye::Left),
+            RIGHT_VIEW_EYE => Some(ViewEye::Right),
+            _ => None,
+        }
     }
 
     /// The settings the daemon last sent for the next headset, or `None` if
@@ -581,6 +647,13 @@ impl Pairing {
                 lock(&self.pending).remove(&request);
             }
             ToSession::Microphone { on } => *lock(&self.link.microphone) = Some(on),
+            ToSession::ViewEye { eye } => {
+                let stored = match eye {
+                    ViewEye::Left => LEFT_VIEW_EYE,
+                    ViewEye::Right => RIGHT_VIEW_EYE,
+                };
+                self.link.view_eye.store(stored, Ordering::Relaxed);
+            }
             ToSession::Stream(defaults) => *lock(&self.link.stream) = Some(defaults),
             ToSession::Disconnect => self.link.disconnect.store(true, Ordering::Relaxed),
         }

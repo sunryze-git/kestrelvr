@@ -329,8 +329,8 @@ async fn the_slimevr_setting_restarts_the_session_and_its_client_shows() {
     server.stop();
 }
 
-/// A session program that appends its `KESTREL_BITRATE` and
-/// `KESTREL_FOVEATION` to `starts` in `dir` when it starts, reports
+/// A session program that appends its `KESTREL_BITRATE`, `KESTREL_FOVEATION`
+/// and `KESTREL_VIEW_EYE` to `starts` in `dir` when it starts, reports
 /// `reports`, and appends the daemon's messages to `link` in `dir` until it
 /// is stopped.
 fn recording_session(dir: &Path, reports: &[FromSession]) -> std::path::PathBuf {
@@ -340,7 +340,7 @@ fn recording_session(dir: &Path, reports: &[FromSession]) -> std::path::PathBuf 
         &script,
         format!(
             "#!/bin/sh\n\
-             printf '%s %s\\n' \"${{KESTREL_BITRATE-unset}}\" \"$KESTREL_FOVEATION\" >> '{starts}'\n\
+             printf '%s %s %s\\n' \"${{KESTREL_BITRATE-unset}}\" \"$KESTREL_FOVEATION\" \"$KESTREL_VIEW_EYE\" >> '{starts}'\n\
              printf '%s' '{reports}' >&4\n\
              exec cat <&4 >> '{link}'\n",
             starts = dir.join("starts").display(),
@@ -373,7 +373,7 @@ async fn stream_settings_reach_the_running_session_and_others_restart_it() {
         proxy.state().await.expect("state") == "waiting"
     })
     .await;
-    assert_eq!(read(&starts), "unset medium\n");
+    assert_eq!(read(&starts), "unset medium left\n");
 
     assert_eq!(proxy.settings().await.expect("settings")["bitrate"], "auto");
     assert_eq!(
@@ -395,9 +395,26 @@ async fn stream_settings_reach_the_running_session_and_others_restart_it() {
         .set_setting("foveation", "strong")
         .await
         .expect("setting changes");
+    assert_eq!(
+        proxy.settings().await.expect("settings")["view-eye"],
+        "left"
+    );
+    assert_eq!(
+        proxy.set_setting("view-eye", "both").await.unwrap_err(),
+        Error::InvalidSetting("The view-eye setting takes left or right.".into())
+    );
+    proxy
+        .set_setting("view-eye", "right")
+        .await
+        .expect("setting changes");
     let stored = fs::read_to_string(server.config.path().join("settings.json")).expect("file");
     assert!(stored.contains("\"bitrate\": 70"), "{stored}");
     assert!(stored.contains("\"foveation\": \"strong\""), "{stored}");
+    assert!(stored.contains("\"view-eye\": \"right\""), "{stored}");
+    wait_until("the eye on the link", || async {
+        read(&link).contains("{\"type\":\"view-eye\",\"eye\":\"right\"}")
+    })
+    .await;
     wait_until("the settings on the link", || async {
         read(&link).contains(
             "{\"type\":\"stream\",\"bitrate_mbps\":70,\"foveation\":\"strong\",\"ten_bit\":true}",
@@ -409,7 +426,7 @@ async fn stream_settings_reach_the_running_session_and_others_restart_it() {
         read(&link).contains("{\"type\":\"disconnect\"}")
     })
     .await;
-    assert_eq!(read(&starts), "unset medium\n");
+    assert_eq!(read(&starts), "unset medium left\n");
 
     // The name is part of the transport server, which the session creates
     // at start.
@@ -418,7 +435,7 @@ async fn stream_settings_reach_the_running_session_and_others_restart_it() {
         .await
         .expect("setting changes");
     wait_until("the next session", || async {
-        read(&starts) == "unset medium\n70 strong\n"
+        read(&starts) == "unset medium left\n70 strong right\n"
     })
     .await;
     server.stop();

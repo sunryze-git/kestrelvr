@@ -291,6 +291,41 @@ fn the_daemon_turns_the_microphone_on_and_off() {
 }
 
 #[test]
+fn the_daemon_chooses_the_view_eye() {
+    let mut fixture = Fixture::new(false);
+    assert_eq!(fixture.link.view_eye(), None);
+    for eye in [ViewEye::Right, ViewEye::Left] {
+        fixture.send(&ToSession::ViewEye { eye });
+        fixture.send(&ToSession::Code {
+            request: 1,
+            code: "000000".into(),
+        });
+        assert!(matches!(
+            fixture.receive(),
+            FromSession::PairingResult { .. }
+        ));
+        assert_eq!(fixture.link.view_eye(), Some(eye));
+    }
+    assert_eq!(
+        encode(&ToSession::ViewEye {
+            eye: ViewEye::Right
+        }),
+        b"{\"type\":\"view-eye\",\"eye\":\"right\"}\n"
+    );
+}
+
+#[test]
+fn view_eyes_have_names_and_indices() {
+    for eye in ViewEye::ALL {
+        assert_eq!(ViewEye::from_name(eye.name()), Some(eye));
+    }
+    assert_eq!(ViewEye::from_name("both"), None);
+    assert_eq!(ViewEye::default(), ViewEye::Left);
+    assert_eq!(ViewEye::Left.index(), 0);
+    assert_eq!(ViewEye::Right.index(), 1);
+}
+
+#[test]
 fn the_daemon_sets_the_next_stream_and_ends_the_connection() {
     let mut fixture = Fixture::new(false);
     assert_eq!(fixture.link.stream_defaults(), None);

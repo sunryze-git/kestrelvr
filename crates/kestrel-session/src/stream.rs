@@ -25,7 +25,9 @@ use kestrel_proto::feedback::{FeedbackRecord, FrameTimes, frame_rate};
 use kestrel_proto::frame::{AlphaBand, Foveation};
 use kestrel_proto::input::{Haptics, InputRecord};
 use kestrel_proto::{DEFAULT_PORT, Fov, ViewSize};
-use kestrel_session_link::{FromSession, Headset, SessionLink, SharedServer, StreamSettings};
+use kestrel_session_link::{
+    FromSession, Headset, SessionLink, SharedServer, StreamSettings, ViewEye,
+};
 use kestrel_solarxr::FedDevice;
 use kestrel_transport::{
     ClockOffset, Error, Eye, Incoming, Server, ServerConfig, ServerEvent, ServerKeys,
@@ -176,6 +178,10 @@ struct Args {
         value_parser = BoolishValueParser::new()
     )]
     slimevr: bool,
+    /// The headset eye the VR View shows (docs/view.md). kestrel-server
+    /// changes it during the session as its view-eye setting changes.
+    #[arg(long, env = "KESTREL_VIEW_EYE", value_enum, default_value_t = ViewEyeArg::Left)]
+    view_eye: ViewEyeArg,
     /// The encoder's quality level, from 0 to the driver's most less one.
     /// Higher levels may take more GPU time per frame. Without it, level 1
     /// where both eyes' encode fits in half the frame interval, else 0.
@@ -218,6 +224,13 @@ struct Args {
     /// made the largest frames of content below the bitrate larger.
     #[arg(long, env = "KESTREL_AV1_QP_RAMP", default_value_t = 0, value_parser = clap::value_parser!(u8).range(..=20))]
     av1_qp_ramp: u8,
+}
+
+/// `--view-eye`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ViewEyeArg {
+    Left,
+    Right,
 }
 
 /// `--rate-control`.
@@ -298,6 +311,8 @@ pub struct StreamOptions {
     pub microphone: bool,
     /// See `--slimevr`.
     pub slimevr: bool,
+    /// See `--view-eye`.
+    pub view_eye: ViewEye,
     /// See `--rate-control`, `--vbr-peak` and `--rate-buffer`.
     pub rate_control: RateControl,
     /// See `--quality-level`. `None` takes [`default_quality_level`], held
@@ -382,6 +397,7 @@ impl Default for StreamOptions {
             bitrate_mode: BitrateMode::Adaptive,
             microphone: false,
             slimevr: false,
+            view_eye: ViewEye::Left,
             rate_control: RateControl {
                 mode: RateControlMode::Cbr,
                 buffer_frames: RATE_BUFFER_FRAMES,
@@ -431,6 +447,10 @@ pub fn bind(audio: AudioSet, encoder_limits: Limits) -> Result<(Listening, Strea
             },
             microphone: args.microphone,
             slimevr: args.slimevr,
+            view_eye: match args.view_eye {
+                ViewEyeArg::Left => ViewEye::Left,
+                ViewEyeArg::Right => ViewEye::Right,
+            },
             rate_control: args.rate_control(),
             quality_level: args.quality_level,
             encoder_limits: Some(encoder_limits),
@@ -680,6 +700,11 @@ impl Stream {
 
     pub fn identity(&self) -> HeadsetIdentity {
         self.state.identity.clone()
+    }
+
+    /// The eye the VR View shows. One atomic load, for every frame.
+    pub fn view_eye(&self) -> ViewEye {
+        view_eye(self.state.link.as_deref(), self.state.options)
     }
 
     pub fn views(&self) -> HeadsetViews {
@@ -1126,6 +1151,13 @@ impl Connection {
 fn wants_microphone(link: Option<&SessionLink>, options: StreamOptions) -> bool {
     link.and_then(SessionLink::microphone)
         .unwrap_or(options.microphone)
+}
+
+/// The eye the VR View shows: as kestrel-server last said, or as the
+/// command line says.
+fn view_eye(link: Option<&SessionLink>, options: StreamOptions) -> ViewEye {
+    link.and_then(SessionLink::view_eye)
+        .unwrap_or(options.view_eye)
 }
 
 /// Monado's display and system name for a headset with `display`: its eye
@@ -2316,6 +2348,43 @@ mod tests {
         assert_eq!(ask(150_000_000), Some(150_000_000));
         assert_eq!(ask(u64::MAX), default);
         assert_eq!(connection.encoder_config().bitrate, MOST_ASKED_BITRATE_BPS);
+    }
+
+    #[test]
+    fn the_view_eye_is_left_unless_chosen() {
+        let args = Args::try_parse_from(["kestrel-session"]).expect("arguments parse");
+        assert_eq!(args.view_eye, ViewEyeArg::Left);
+        assert_eq!(StreamOptions::default().view_eye, ViewEye::Left);
+        let args = Args::try_parse_from(["kestrel-session", "--view-eye", "right"])
+            .expect("arguments parse");
+        assert_eq!(args.view_eye, ViewEyeArg::Right);
+        assert!(Args::try_parse_from(["kestrel-session", "--view-eye", "both"]).is_err());
+    }
+
+    #[test]
+    fn kestrel_server_chooses_the_view_eye() {
+        let (mut daemon, session_end) = UnixStream::pair().expect("socket pair");
+        let mut send = |message| {
+            daemon
+                .write_all(&kestrel_session_link::encode(&message))
+                .expect("the session reads the link");
+        };
+        send(ToSession::Pairing { on: false });
+        let link = SessionLink::new(session_end);
+        let server = Arc::new(Mutex::new(
+            Server::bind(server_config(loopback(), paired_keys().server)).expect("server binds"),
+        ));
+        link.serve_pairing(server).expect("the link thread starts");
+        let options = StreamOptions {
+            view_eye: ViewEye::Right,
+            ..StreamOptions::default()
+        };
+        assert_eq!(view_eye(Some(&link), options), ViewEye::Right);
+        assert_eq!(view_eye(None, options), ViewEye::Right);
+        send(ToSession::ViewEye { eye: ViewEye::Left });
+        wait_until("the daemon's eye to apply", || {
+            view_eye(Some(&link), options) == ViewEye::Left
+        });
     }
 
     #[test]

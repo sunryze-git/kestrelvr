@@ -28,6 +28,8 @@ const FOVEATION: [(&str, &str); 4] = [
     ("medium", "Medium"),
     ("strong", "Strong"),
 ];
+/// The view-eye setting's values, with their titles.
+pub const VIEW_EYE: [(&str, &str); 2] = [("left", "Left"), ("right", "Right")];
 /// The on and off settings of each group, with their titles and subtitles.
 const BODY_TRACKING: [(&str, &str, &str); 1] = [(
     "slimevr",
@@ -56,7 +58,7 @@ pub struct SettingsPage {
     other: adw::PreferencesGroup,
     rows: RefCell<BTreeMap<String, Rc<SettingRow>>>,
     switches: BTreeMap<String, SwitchSetting>,
-    foveation: ChoiceSetting,
+    choices: BTreeMap<String, ChoiceSetting>,
     runtime: RuntimeRow,
 }
 
@@ -131,6 +133,10 @@ impl SettingsPage {
             .title("Privacy")
             .description("Both are off by default. Changes take effect at once.")
             .build();
+        let view = adw::PreferencesGroup::builder()
+            .title("VR View")
+            .description("Changes take effect at once.")
+            .build();
         let runtime_group = adw::PreferencesGroup::builder()
             .title("OpenXR Runtime")
             .description(
@@ -150,17 +156,10 @@ impl SettingsPage {
         page.add(&stream);
         page.add(&body);
         page.add(&privacy);
+        page.add(&view);
         page.add(&runtime_group);
         page.add(&other);
-        let foveation = ChoiceSetting::new(
-            context,
-            "foveation",
-            "Foveated Encoding",
-            "Encodes the edges of each eye at lower resolution, so the center gets more of the \
-             bitrate",
-            &FOVEATION,
-        );
-        stream.add(&foveation.row);
+        let choices = choice_settings(context, &stream, &view);
         let ten_bit = SwitchSetting::new(
             context,
             "ten-bit",
@@ -186,7 +185,7 @@ impl SettingsPage {
             other,
             rows: RefCell::default(),
             switches,
-            foveation,
+            choices,
             runtime,
         });
         for (group, known) in [
@@ -212,8 +211,8 @@ impl SettingsPage {
                 switch.set_applied(value == "on");
                 continue;
             }
-            if key == "foveation" {
-                self.foveation.set_applied(value);
+            if let Some(choice) = self.choices.get(key) {
+                choice.set_applied(value);
                 continue;
             }
             let row = self.rows.borrow().get(key).cloned();
@@ -234,9 +233,9 @@ impl SettingsPage {
             switch.set_applied(!switch.row.is_active());
             return;
         }
-        if key == "foveation" {
+        if let Some(choice) = self.choices.get(key) {
             if result.is_err() {
-                self.foveation.restore();
+                choice.restore();
             }
             return;
         }
@@ -406,6 +405,37 @@ impl SwitchSetting {
         self.row.set_active(on);
         self.updating.set(false);
     }
+}
+
+/// The settings with a few named values, added to their groups and keyed
+/// by setting.
+fn choice_settings(
+    context: &Context,
+    stream: &adw::PreferencesGroup,
+    view: &adw::PreferencesGroup,
+) -> BTreeMap<String, ChoiceSetting> {
+    let foveation = ChoiceSetting::new(
+        context,
+        "foveation",
+        "Foveated Encoding",
+        "Encodes the edges of each eye at lower resolution, so the center gets more of the \
+         bitrate",
+        &FOVEATION,
+    );
+    stream.add(&foveation.row);
+    let view_eye = ChoiceSetting::new(
+        context,
+        "view-eye",
+        "Eye",
+        "The headset eye the VR View shows",
+        &VIEW_EYE,
+    );
+    view.add(&view_eye.row);
+    [
+        ("foveation".to_owned(), foveation),
+        ("view-eye".to_owned(), view_eye),
+    ]
+    .into()
 }
 
 impl ChoiceSetting {

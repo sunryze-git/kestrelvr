@@ -531,6 +531,9 @@ impl Daemon {
                 settings::MICROPHONE => state.send(ToSession::Microphone {
                     on: settings.microphone(),
                 }),
+                settings::VIEW_EYE => state.send(ToSession::ViewEye {
+                    eye: settings.view_eye(),
+                }),
                 settings::BITRATE | settings::FOVEATION | settings::TEN_BIT => {
                     state.send(ToSession::Stream(settings.stream_defaults()));
                 }
@@ -624,6 +627,9 @@ impl Daemon {
             });
             let _ = to_session.send(ToSession::Microphone {
                 on: state.settings.microphone(),
+            });
+            let _ = to_session.send(ToSession::ViewEye {
+                eye: state.settings.view_eye(),
             });
             state.to_session = Some(to_session);
             state.set_session(SessionState::Starting, None, &mut announcements);
@@ -1143,7 +1149,7 @@ fn result_error(outcome: &PairingOutcome) -> Result<(), Error> {
 mod tests {
     use std::path::Path;
 
-    use kestrel_session_link::{Stage, StageLatency};
+    use kestrel_session_link::{Stage, StageLatency, ViewEye};
 
     use super::*;
 
@@ -1223,7 +1229,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_started_gets_the_microphone_set_after_spawn() {
+    async fn session_started_gets_the_settings_set_after_spawn() {
         let dir = tempfile::tempdir().unwrap();
         let keys = ServerKeys::open(dir.path()).unwrap();
         let (commands, _commands) = mpsc::unbounded_channel();
@@ -1240,10 +1246,20 @@ mod tests {
             .set_setting(settings::MICROPHONE, "on")
             .await
             .unwrap();
+        daemon
+            .set_setting(settings::VIEW_EYE, "right")
+            .await
+            .unwrap();
 
         let (to_session, mut messages) = mpsc::unbounded_channel();
         daemon.session_started(to_session).await;
         assert_eq!(messages.try_recv(), Ok(ToSession::Pairing { on: false }));
         assert_eq!(messages.try_recv(), Ok(ToSession::Microphone { on: true }));
+        assert_eq!(
+            messages.try_recv(),
+            Ok(ToSession::ViewEye {
+                eye: ViewEye::Right
+            })
+        );
     }
 }

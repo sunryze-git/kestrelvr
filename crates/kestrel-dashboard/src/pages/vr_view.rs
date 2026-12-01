@@ -1,5 +1,6 @@
 //! The VR View page: what the headset shows, from the session's
-//! `kestrelvr.view` PipeWire node, with a window to pop it out into.
+//! `kestrelvr.view` PipeWire node, with the eye it shows and a window to
+//! pop it out into.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -8,23 +9,42 @@ use adw::prelude::*;
 use gtk::glib;
 use kestrel_dbus::SessionState;
 
-use crate::bridge::Snapshot;
+use super::settings::VIEW_EYE;
+use crate::bridge::{Command, Snapshot};
 use crate::view_display::ViewDisplay;
 use crate::view_feed::ViewFeed;
 use crate::view_window::ViewWindow;
+use crate::window::Context;
+
+/// The setting [`EyePicker`] changes.
+const VIEW_EYE_KEY: &str = "view-eye";
 
 #[derive(Debug)]
 pub struct VrViewPage {
     page: gtk::Box,
     display: Rc<ViewDisplay>,
     feed: ViewFeed,
+    eye: EyePicker,
     app_running: Cell<bool>,
     pop_out: RefCell<Option<ViewWindow>>,
 }
 
+/// Linked buttons for the `view-eye` setting, one per eye.
+#[derive(Debug)]
+struct EyePicker {
+    widget: gtk::Box,
+    buttons: Vec<gtk::ToggleButton>,
+    /// The index in [`VIEW_EYE`] of the daemon's value.
+    applied: Cell<usize>,
+    /// Set while the buttons show the daemon's value, so that the change
+    /// is not sent back.
+    updating: Rc<Cell<bool>>,
+}
+
 impl VrViewPage {
-    pub fn new(feed: &ViewFeed) -> Rc<Self> {
+    pub fn new(context: &Context, feed: &ViewFeed) -> Rc<Self> {
         let display = ViewDisplay::new(feed);
+        let eye = EyePicker::new(context);
         let node = gtk::Label::builder()
             .label(format!(
                 "Recorders can capture the PipeWire node {} or the pop-out window.",
@@ -49,6 +69,7 @@ impl VrViewPage {
             .margin_end(12)
             .build();
         bar.append(&node);
+        bar.append(&eye.widget);
         bar.append(&pop_out);
         bar.set_visible(false);
         display.connect_showing_changed({
@@ -63,6 +84,7 @@ impl VrViewPage {
             page,
             display,
             feed: feed.clone(),
+            eye,
             app_running: Cell::new(false),
             pop_out: RefCell::default(),
         });
@@ -82,11 +104,24 @@ impl VrViewPage {
     }
 
     pub fn update(&self, snapshot: &Snapshot) {
+        if let Some(value) = snapshot.settings.get(VIEW_EYE_KEY) {
+            self.eye.set_applied(value);
+        }
         let running = app_running(snapshot);
         self.app_running.set(running);
         self.display.set_app_running(running);
         if let Some(pop_out) = self.pop_out.borrow().as_ref() {
             pop_out.set_app_running(running);
+        }
+    }
+
+    /// Shows the daemon's eye again when it refused a change from the
+    /// picker. The window's toast says why.
+    pub fn done(&self, command: &Command, result: &Result<(), String>) {
+        if let (Command::SetSetting { key, .. }, Err(_)) = (command, result)
+            && key == VIEW_EYE_KEY
+        {
+            self.eye.restore();
         }
     }
 
@@ -122,6 +157,68 @@ impl VrViewPage {
         });
         pop_out.window().present();
         *self.pop_out.borrow_mut() = Some(pop_out);
+    }
+}
+
+impl EyePicker {
+    fn new(context: &Context) -> Self {
+        let widget = gtk::Box::builder()
+            .css_classes(["linked"])
+            .accessible_role(gtk::AccessibleRole::Group)
+            .valign(gtk::Align::Center)
+            .tooltip_text("The headset eye the view shows")
+            .build();
+        widget.update_property(&[gtk::accessible::Property::Label("Eye")]);
+        let updating = Rc::new(Cell::new(false));
+        let mut buttons: Vec<gtk::ToggleButton> = Vec::new();
+        for (value, title) in VIEW_EYE {
+            let button = gtk::ToggleButton::builder()
+                .label(format!("_{title}"))
+                .use_underline(true)
+                .build();
+            if let Some(first) = buttons.first() {
+                button.set_group(Some(first));
+            }
+            button.connect_toggled({
+                let context = context.clone();
+                let updating = Rc::clone(&updating);
+                move |button| {
+                    if button.is_active() && !updating.get() {
+                        context.bridge.send(Command::SetSetting {
+                            key: VIEW_EYE_KEY.to_owned(),
+                            value: value.to_owned(),
+                        });
+                    }
+                }
+            });
+            widget.append(&button);
+            buttons.push(button);
+        }
+        let picker = Self {
+            widget,
+            buttons,
+            applied: Cell::new(0),
+            updating,
+        };
+        picker.restore();
+        picker
+    }
+
+    /// Shows the daemon's `value`.
+    fn set_applied(&self, value: &str) {
+        if let Some(index) = VIEW_EYE.iter().position(|(name, _)| *name == value) {
+            self.applied.set(index);
+            self.restore();
+        }
+    }
+
+    /// Shows the daemon's value again.
+    fn restore(&self) {
+        self.updating.set(true);
+        if let Some(button) = self.buttons.get(self.applied.get()) {
+            button.set_active(true);
+        }
+        self.updating.set(false);
     }
 }
 

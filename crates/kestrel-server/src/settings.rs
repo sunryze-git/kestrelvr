@@ -10,7 +10,7 @@ use std::path::Path;
 
 use anyhow::Context;
 use kestrel_proto::DEFAULT_PORT;
-use kestrel_session_link::StreamDefaults;
+use kestrel_session_link::{StreamDefaults, ViewEye};
 use serde::{Deserialize, Serialize};
 
 pub const LISTEN: &str = "listen";
@@ -23,9 +23,10 @@ pub const BITRATE: &str = "bitrate";
 pub const FOVEATION: &str = "foveation";
 pub const TEN_BIT: &str = "ten-bit";
 pub const SLIMEVR: &str = "slimevr";
+pub const VIEW_EYE: &str = "view-eye";
 
 /// Every setting, in the order `kestrel config get` lists them.
-pub const KEYS: [&str; 10] = [
+pub const KEYS: [&str; 11] = [
     LISTEN,
     UDP_PORT,
     ADVERTISED_UDP_PORT,
@@ -36,6 +37,7 @@ pub const KEYS: [&str; 10] = [
     FOVEATION,
     TEN_BIT,
     SLIMEVR,
+    VIEW_EYE,
 ];
 
 /// Longest server name, in bytes.
@@ -72,6 +74,8 @@ pub struct Settings {
     ten_bit: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     slimevr: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    view_eye: Option<ViewEye>,
 }
 
 /// The foveation setting's values: off, or a strength the session and the
@@ -170,6 +174,11 @@ impl Settings {
         self.slimevr.unwrap_or(false)
     }
 
+    /// The headset eye the VR View shows (docs/view.md). Left unless set.
+    pub fn view_eye(&self) -> ViewEye {
+        self.view_eye.unwrap_or_default()
+    }
+
     /// The settings a running session applies to the next headset.
     pub fn stream_defaults(&self) -> StreamDefaults {
         StreamDefaults {
@@ -202,6 +211,7 @@ impl Settings {
             FOVEATION => self.foveation().name().to_owned(),
             TEN_BIT => on_off(self.ten_bit()).into(),
             SLIMEVR => on_off(self.slimevr()).into(),
+            VIEW_EYE => self.view_eye().name().to_owned(),
             _ => return None,
         })
     }
@@ -288,6 +298,12 @@ impl Settings {
                         })?,
                 );
             }
+            VIEW_EYE => {
+                self.view_eye = Some(
+                    ViewEye::from_name(value)
+                        .ok_or_else(|| format!("The {VIEW_EYE} setting takes left or right."))?,
+                );
+            }
             _ => return Err(unknown(key)),
         }
         Ok(())
@@ -306,6 +322,7 @@ impl Settings {
             FOVEATION => self.foveation = None,
             TEN_BIT => self.ten_bit = None,
             SLIMEVR => self.slimevr = None,
+            VIEW_EYE => self.view_eye = None,
             _ => return Err(unknown(key)),
         }
         Ok(())
@@ -390,6 +407,7 @@ mod tests {
         assert_eq!(values[FOVEATION], "medium");
         assert_eq!(values[TEN_BIT], "on");
         assert_eq!(values[SLIMEVR], "off");
+        assert_eq!(values[VIEW_EYE], "left");
         assert_eq!(values.len(), KEYS.len());
         assert_eq!(settings.fixed_udp_port(), None);
     }
@@ -474,6 +492,22 @@ mod tests {
         );
         assert!(settings.slimevr());
         settings.reset(SLIMEVR).unwrap();
+        assert_eq!(settings, Settings::default());
+    }
+
+    #[test]
+    fn the_view_eye_is_left_unless_set() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.view_eye(), ViewEye::Left);
+        settings.set(VIEW_EYE, " right ").unwrap();
+        assert_eq!(settings.view_eye(), ViewEye::Right);
+        assert_eq!(settings.values()[VIEW_EYE], "right");
+        assert_eq!(
+            settings.set(VIEW_EYE, "both").unwrap_err(),
+            "The view-eye setting takes left or right."
+        );
+        assert_eq!(settings.view_eye(), ViewEye::Right);
+        settings.reset(VIEW_EYE).unwrap();
         assert_eq!(settings, Settings::default());
     }
 

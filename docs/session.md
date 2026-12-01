@@ -228,7 +228,9 @@ The event thread pushes each microphone packet into a `Playout` with a 30 ms tar
 
 `start_encoders` also creates the VR View's GPU pass and its PipeWire node, `kestrelvr.view` ([view.md](view.md)), which offers sizes up to Monado's eye size. If PipeWire is not running, the session logs `the VR View is off` and runs without the node.
 
-While a consumer streams from the node and a frame is due at the rate it negotiated, `submit_frame` submits the view pass ([encode.md](encode.md#view)) before it hands the eyes to the encoder threads. The pass runs on Monado's main queue under its queue mutex. It reads the left eye's image before the foveation warp, the app's swapchain image in place or the squasher's image when composited, and writes the negotiated size to host-visible memory. After the encodes return, `submit_frame` waits up to 100 ms for the pass and publishes the frame, and the `kestrel-view` thread copies it into a PipeWire buffer. The encode returns early while no headset is connected, so the view also works then. Without a consumer, the view costs one atomic load per frame.
+While a consumer streams from the node and a frame is due at the rate it negotiated, `submit_frame` submits the view pass ([encode.md](encode.md#view)) before it hands the eyes to the encoder threads. The pass runs on Monado's main queue under its queue mutex. It reads the image of the eye the `view-eye` setting picks, before the foveation warp, the app's swapchain image in place or the squasher's image when composited, and writes the negotiated size to host-visible memory. After the encodes return, `submit_frame` waits up to 100 ms for the pass and publishes the frame, and the `kestrel-view` thread copies it into a PipeWire buffer. The encode returns early while no headset is connected, so the view also works then. Without a consumer, the view costs one atomic load per frame.
+
+The eye is the left unless `--view-eye` or `KESTREL_VIEW_EYE` says `right`. While a session runs, kestrel-server's `view-eye` link message overrides the start value, and `submit_frame` reads it with one atomic load for each frame it captures. The crop centers on the chosen eye's straight-ahead point, from that eye's field of view.
 
 A pass still running after 100 ms skips its frame, and the session logs `the VR View skipped a frame` the first time. No frame is captured until that pass completes. A pass that cannot be submitted logs `the VR View is off` and removes the node. The stream goes on in both cases.
 
@@ -257,6 +259,7 @@ libpipewire finds the PipeWire socket in `$XDG_RUNTIME_DIR`. A session started w
 | `--advertise-udp-port PORT` | `KESTREL_ADVERTISE_UDP_PORT` | Name this UDP port to headsets instead of the bound one, for port forwarding or relays. |
 | `--name NAME` | `KESTREL_NAME` | Server name shown on the headset (default `kestrel-session`). |
 | `--microphone` | `KESTREL_MICROPHONE` | Stream the headset's microphone to the `kestrelvr.microphone` source ([Microphone](#microphone)). Off by default. |
+| `--view-eye left\|right` | `KESTREL_VIEW_EYE` | The headset eye the VR View shows ([VR View](#vr-view)). Left by default. |
 | `--slimevr` | `KESTREL_SLIMEVR` | Run the SlimeVR client and give apps a tracker device for each SteamVR tracker toggle ([slimevr.md](slimevr.md)). Monado's device list is fixed when the session starts. Off by default. |
 | `--bitrate MBIT` | `KESTREL_BITRATE` | Each eye's bitrate in Mbit/s in fixed mode, or the most the congestion controller allows in adaptive mode. The default is two thirds of a megabit per frame at the display rate the stream starts at: 48, 60, 80 and 96 Mbit/s at 72, 90, 120 and 144 Hz. A frame then takes as long to send at every rate. With quality level 1 and a 2-frame buffer, text scored a VMAF 4K mean of 98.0 at 80 Mbit/s and 120 Hz ([results/encoder-quality.md](results/encoder-quality.md)). The bitrate stays when the display rate changes during the stream. A stream that starts at 72 Hz and switches to 120 Hz keeps 48 Mbit/s. With `--bitrate`, a headset can ask for no more than it. |
 | `--bitrate-mode MODE` | `KESTREL_BITRATE_MODE` | `adaptive` (the default) sets each eye's encoder to the bitrate the congestion controller allows, between `--min-bitrate` and `--bitrate` ([architecture.md](architecture.md) section 6). `fixed` keeps it at `--bitrate`; the controller still runs and logs its rate. |
@@ -380,7 +383,6 @@ Both `layers` runs streamed at 90 fps per eye with no missing frames. The eye th
 - An IPD change during the session, such as from the Quest 3's IPD wheel, does not reach the HMD. The eyes stay where the session's first `Hello` put them until the next session.
 - The controllers have no `XR_EXT_palm_pose` or grip surface pose.
 - After `Error::Timeout` the encoder's GPU work may still read the image, but `layer_commit` releases it anyway. The same holds for a VR View pass still running after 100 ms.
-- The VR View shows the left eye. The right eye or both eyes cannot be chosen.
 - For an `ALPHA_BLEND` frame the VR View shows the frame's colour without the room, black where no layer covers the eye.
 - The VR View pass's GPU time and its effect on the encoders have not been measured, and the view has not been run with a headset connected.
 - The sink and the source are not made the defaults while a headset streams ([audio.md](audio.md#pipewire)).

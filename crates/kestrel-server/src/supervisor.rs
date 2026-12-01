@@ -278,6 +278,7 @@ fn spawn(
         "KESTREL_SLIMEVR",
         crate::settings::on_off(settings.slimevr()),
     );
+    process.env("KESTREL_VIEW_EYE", settings.view_eye().name());
     process
         .fd_mappings(vec![
             FdMapping {
