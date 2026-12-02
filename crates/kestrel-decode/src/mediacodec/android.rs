@@ -170,9 +170,9 @@ fn fail(operation: &'static str) -> impl FnOnce(MediaError) -> DeviceError {
 /// stream.
 fn decoder_names(codec: Codec) -> (&'static str, &'static str) {
     match codec {
-        Codec::H264 => ("video/avc", "c2.qti.avc.decoder.low_latency"),
-        Codec::H265 | Codec::H265Main10 => ("video/hevc", "c2.qti.hevc.decoder.low_latency"),
-        Codec::Av1 | Codec::Av1TenBit => ("video/av01", "c2.qti.av1.decoder.low_latency"),
+        Codec::H264 => ("video/avc", "c2.qti.avc.decoder"),
+        Codec::H265 | Codec::H265Main10 => ("video/hevc", "c2.qti.hevc.decoder"),
+        Codec::Av1 | Codec::Av1TenBit => ("video/av01", "c2.qti.av1.decoder"),
     }
 }
 
