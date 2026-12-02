@@ -6,6 +6,7 @@
 #include "util/u_device.h"
 #include "util/u_distortion_mesh.h"
 #include "util/u_time.h"
+#include "util/u_visibility_mask.h"
 #include "xrt/xrt_device.h"
 
 #include <cstdio>
@@ -53,6 +54,14 @@ xrt_result_t get_view_poses(xrt_device *xdev, const xrt_vec3 * /*default_eye_rel
                                    view_count, out_head_relation, out_fovs, out_poses);
 }
 
+// Monado's default mask cuts a triangle off each corner of each eye. Quest lenses show those
+// corners, and the headset's reprojection brings more of the frame's edge into view.
+xrt_result_t get_visibility_mask(xrt_device * /*xdev*/, xrt_visibility_mask_type type,
+                                 uint32_t /*view_index*/, xrt_visibility_mask **out_mask) {
+    u_visibility_mask_get_noop(type, out_mask);
+    return *out_mask == nullptr ? XRT_ERROR_ALLOCATION : XRT_SUCCESS;
+}
+
 void destroy(xrt_device *xdev) { u_device_free(xdev); }
 
 } // namespace
@@ -64,7 +73,7 @@ xrt_device *create_hmd(xrt_tracking_origin *origin, const StreamConfig &config,
     xrt_device *hmd = &device->base;
     u_device_populate_function_pointers(hmd, get_tracked_pose, destroy);
     hmd->get_view_poses = get_view_poses;
-    hmd->get_visibility_mask = u_device_get_visibility_mask;
+    hmd->get_visibility_mask = get_visibility_mask;
 
     hmd->name = XRT_DEVICE_GENERIC_HMD;
     hmd->device_type = XRT_DEVICE_TYPE_HMD;

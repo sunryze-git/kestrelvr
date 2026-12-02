@@ -20,6 +20,7 @@ User-visible changes to KestrelVR. The format follows [Keep a Changelog](https:/
 
 ### Fixed
 
+- Apps draw the corners of each eye. Black wedges showed at the bottom corners on a Quest, most of all while turning the head.
 - AV1 with Passthrough on now streams on GPUs whose AV1 encoder needs picture heights in multiples of more than 2. The eye's encoder failed to start there, and that eye showed nothing.
 - The session's `foveation encodes each eye as` log line names the size the encoder gets.
 
