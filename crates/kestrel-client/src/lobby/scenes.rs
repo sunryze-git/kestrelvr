@@ -56,6 +56,7 @@ pub fn headset() -> HeadsetInfo {
         runtime_name: "Monado".to_owned(),
         codecs: CodecSet::H264 | CodecSet::H265,
         passthrough: true,
+        performance_levels: true,
         eye_tracking: true,
         ten_bit_failed: false,
     }

@@ -17,7 +17,7 @@ use kestrel_transport::keys::PairedServer;
 use kestrel_transport::{ClientKeys, CloseCause, PublicKey, SessionInfo};
 
 use super::address::{AddressForm, Field, Key};
-use super::prefs::{AUDIO_BUFFER_MS, Prefs};
+use super::prefs::{AUDIO_BUFFER_MS, Performance, Prefs};
 use crate::State;
 use crate::discovery::{DiscoveredServer, MAX_SERVERS};
 use crate::display::EyeBase;
@@ -130,6 +130,10 @@ pub enum Command {
 
 /// What the headset offers, for the settings pages.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is a separate capability of the headset"
+)]
 pub struct HeadsetInfo {
     /// The eye size that is 100%: the panel's native size, or the
     /// runtime's recommended size.
@@ -143,6 +147,9 @@ pub struct HeadsetInfo {
     pub codecs: CodecSet,
     /// Whether the runtime can show the room behind the panel.
     pub passthrough: bool,
+    /// Whether the runtime takes a performance level
+    /// (`XR_EXT_performance_settings`).
+    pub performance_levels: bool,
     /// Whether the runtime tracks the eyes (`XR_EXT_eye_gaze_interaction`).
     pub eye_tracking: bool,
     /// Whether 10-bit video failed on this headset during this run, after
@@ -1339,10 +1346,16 @@ impl Lobby {
         self.changed = true;
     }
 
+    pub fn set_performance(&mut self, performance: Performance) {
+        self.prefs.performance = performance;
+        self.commands.push(Command::SavePrefs(self.prefs));
+        self.changed = true;
+    }
+
     /// Reset Advanced Settings: the codec, eye size, foveation and its
-    /// region, bitrate mode, minimum bitrate, pacing, error correction and
-    /// audio buffer go back to their defaults. During a stream the PC is
-    /// asked for the defaults at once.
+    /// region, bitrate mode, minimum bitrate, pacing, error correction,
+    /// audio buffer and performance level go back to their defaults. During
+    /// a stream the PC is asked for the defaults at once.
     pub fn reset_advanced(&mut self) {
         self.choices = Settings {
             codec: None,
@@ -1359,6 +1372,7 @@ impl Lobby {
         };
         self.commands.push(Command::SaveChoices(self.choices));
         self.prefs.audio_buffer_ms = Prefs::default().audio_buffer_ms;
+        self.prefs.performance = Prefs::default().performance;
         self.commands.push(Command::SavePrefs(self.prefs));
         if self.is_streaming() {
             self.commands.push(Command::RequestSettings(Settings {
@@ -1499,6 +1513,7 @@ mod tests {
             runtime_name: "SteamVR/OpenXR".to_owned(),
             codecs: CodecSet::H264 | CodecSet::H265,
             passthrough: true,
+            performance_levels: true,
             eye_tracking: true,
             ten_bit_failed: false,
         }
@@ -2093,6 +2108,24 @@ mod tests {
         assert_eq!(lobby.choices().max_parity, Some(Thousandths(50)));
         lobby.step(Setting::Pacing, -10);
         assert_eq!(lobby.choices().pacing, Some(Thousandths(0)));
+    }
+
+    #[test]
+    fn the_performance_level_is_saved_and_reset_with_the_advanced_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut lobby, _) = lobby(dir.path());
+        lobby.take_commands();
+        lobby.set_performance(Performance::Boost);
+        assert_eq!(lobby.prefs().performance, Performance::Boost);
+        assert!(matches!(
+            lobby.take_commands().as_slice(),
+            [Command::SavePrefs(Prefs {
+                performance: Performance::Boost,
+                ..
+            })]
+        ));
+        lobby.reset_advanced();
+        assert_eq!(lobby.prefs().performance, Performance::SustainedHigh);
     }
 
     #[test]

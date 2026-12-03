@@ -26,6 +26,7 @@ use kestrel_proto::input::{Buttons, ControllerInput, Haptics, InputRecord};
 use kestrel_proto::{Hand, ViewSize};
 use kestrel_transport::{ClientConfig, ClientKeys, XrClock};
 
+use super::prefs::Performance;
 use super::{
     Command, ControllerState, Fonts, HeadsetInfo, Lobby, LobbyUi, Pc, Prefs, Screen, StreamStats,
 };
@@ -331,8 +332,19 @@ fn headset_info(headset: &Headset, codecs: CodecSet) -> HeadsetInfo {
         runtime_name: headset.runtime_name().to_owned(),
         codecs,
         passthrough: headset.sink.has_passthrough(),
+        performance_levels: headset.sink.has_performance_levels(),
         eye_tracking: headset.has_eye_tracking(),
         ten_bit_failed: false,
+    }
+}
+
+/// The `XR_EXT_performance_settings` level of `performance`.
+fn performance_level(performance: Performance) -> openxr::PerfSettingsLevelEXT {
+    match performance {
+        Performance::PowerSavings => openxr::PerfSettingsLevelEXT::POWER_SAVINGS,
+        Performance::SustainedLow => openxr::PerfSettingsLevelEXT::SUSTAINED_LOW,
+        Performance::SustainedHigh => openxr::PerfSettingsLevelEXT::SUSTAINED_HIGH,
+        Performance::Boost => openxr::PerfSettingsLevelEXT::BOOST,
     }
 }
 
@@ -583,6 +595,8 @@ impl LobbyFrames<'_, '_> {
         // A stream's frames stay opaque, also those without a picture yet.
         self.sink
             .set_passthrough(self.lobby.prefs().passthrough && !self.lobby.is_streaming());
+        self.sink
+            .set_performance_level(performance_level(self.lobby.prefs().performance));
         let Some(panel) = self.sink.panel_mut() else {
             return Ok(());
         };
@@ -857,6 +871,7 @@ mod tests {
             runtime_name: String::new(),
             codecs: CodecSet::H265,
             passthrough: false,
+            performance_levels: false,
             eye_tracking: false,
             ten_bit_failed: false,
         };
@@ -968,6 +983,7 @@ mod tests {
             runtime_name: String::new(),
             codecs: CodecSet::H265,
             passthrough: false,
+            performance_levels: false,
             eye_tracking: false,
             ten_bit_failed: false,
         };

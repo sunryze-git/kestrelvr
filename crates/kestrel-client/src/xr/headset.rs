@@ -352,6 +352,7 @@ fn create_instance(platform: &impl xr::PlatformInfo) -> Result<xr::Instance, Err
     }
     enabled.fb_display_refresh_rate = available.fb_display_refresh_rate;
     enabled.ext_eye_gaze_interaction = available.ext_eye_gaze_interaction;
+    enabled.ext_performance_settings = available.ext_performance_settings;
     let app_info = xr::ApplicationInfo {
         application_name: "KestrelVR",
         engine_name: "kestrel-client",

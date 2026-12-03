@@ -31,6 +31,8 @@ pub struct Prefs {
     pub microphone: bool,
     /// How far audio plays behind the newest packet.
     pub audio_buffer_ms: u16,
+    /// The CPU and GPU performance level the headset is asked for.
+    pub performance: Performance,
     /// The address last entered in Add Manually.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub manual_address: Option<SocketAddrV4>,
@@ -42,9 +44,25 @@ impl Default for Prefs {
             passthrough: true,
             microphone: false,
             audio_buffer_ms: DEFAULT_AUDIO_BUFFER_MS,
+            performance: Performance::default(),
             manual_address: None,
         }
     }
+}
+
+/// The levels of `XR_EXT_performance_settings`, asked for in both its CPU and
+/// GPU domains.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Performance {
+    PowerSavings,
+    SustainedLow,
+    /// The level a runtime assumes for an app that asks for none.
+    #[default]
+    SustainedHigh,
+    /// May run beyond the thermally sustainable range. Meta's runtime treats
+    /// it as `SustainedHigh`.
+    Boost,
 }
 
 impl Prefs {
@@ -93,6 +111,7 @@ mod tests {
             passthrough: false,
             microphone: true,
             audio_buffer_ms: 120,
+            performance: Performance::SustainedLow,
             manual_address: Some("192.168.1.42:9770".parse().unwrap()),
         };
         prefs.save(dir.path()).unwrap();
@@ -105,6 +124,7 @@ mod tests {
                 "passthrough": false,
                 "microphone": true,
                 "audio-buffer-ms": 120,
+                "performance": "sustained-low",
                 "manual-address": "192.168.1.42:9770",
             })
         );

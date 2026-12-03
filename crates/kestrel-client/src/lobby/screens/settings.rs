@@ -16,7 +16,7 @@ use super::super::model::{
     AUDIO_BUFFER_STEP_MS, BITRATES_BPS, EYE_PERCENTS, EyeTracking, GazeAxis, Lobby,
     MIN_BITRATES_BPS, Page, TenBit,
 };
-use super::super::prefs::AUDIO_BUFFER_MS;
+use super::super::prefs::{AUDIO_BUFFER_MS, Performance};
 use super::{
     HEADER, RIGHT, SIDE, ScreenState, TWO_LINES, advanced_button, back_header, group_title, list,
     row_text, tab_header,
@@ -76,6 +76,7 @@ enum Choice {
     TenBit,
     Foveation,
     Mode,
+    Performance,
 }
 
 #[derive(Clone, Copy)]
@@ -90,6 +91,14 @@ enum Toggle {
     Microphone,
     Passthrough,
 }
+
+/// The performance row's options.
+const PERFORMANCE: [(&str, Performance); 4] = [
+    ("Saver", Performance::PowerSavings),
+    ("Low", Performance::SustainedLow),
+    ("High", Performance::SustainedHigh),
+    ("Boost", Performance::Boost),
+];
 
 /// The 10-bit color row's options.
 const TEN_BIT: [(&str, TenBit); 2] = [("On", TenBit::On), ("Off", TenBit::Off)];
@@ -115,6 +124,7 @@ fn apply(lobby: &mut Lobby, action: Action) {
         }
         Action::Choose(Choice::TenBit, index) => lobby.choose_ten_bit(TEN_BIT[index].1),
         Action::Choose(Choice::Foveation, index) => lobby.choose_foveation(FOVEATION[index].1),
+        Action::Choose(Choice::Performance, index) => lobby.set_performance(PERFORMANCE[index].1),
         Action::Choose(Choice::Mode, index) => lobby.change(Settings {
             bitrate_mode: Some(if index == 0 {
                 BitrateMode::Adaptive
@@ -536,6 +546,7 @@ fn advanced_rows(lobby: &Lobby) -> Vec<(&'static str, Vec<Row>)> {
         ("Bitrate", bitrate_rows(lobby)),
         ("Network", network_rows(lobby)),
         ("Audio", vec![audio_row(lobby)]),
+        ("Headset", vec![performance_row(lobby)]),
     ]
 }
 
@@ -1003,6 +1014,34 @@ fn audio_row(lobby: &Lobby) -> Row {
     }
 }
 
+/// The CPU and GPU level the headset runs at, where its runtime takes one.
+fn performance_row(lobby: &Lobby) -> Row {
+    let available = lobby.headset().performance_levels;
+    let chosen = lobby.prefs().performance;
+    Row {
+        name: "Performance",
+        next_stream: false,
+        sub: if available {
+            "Higher levels run warmer and use more battery"
+        } else {
+            "This headset\u{2019}s runtime sets its own performance level"
+        }
+        .to_owned(),
+        off: !available,
+        control: Control::Segments {
+            options: PERFORMANCE
+                .iter()
+                .map(|(label, _)| ((*label).to_owned(), available))
+                .collect(),
+            selected: PERFORMANCE
+                .iter()
+                .position(|(_, performance)| *performance == chosen),
+            small: true,
+            choice: Choice::Performance,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use kestrel_proto::ViewSize;
@@ -1035,6 +1074,7 @@ mod tests {
             runtime_name: runtime.to_owned(),
             codecs,
             passthrough: false,
+            performance_levels: false,
             eye_tracking: false,
             ten_bit_failed: false,
         };

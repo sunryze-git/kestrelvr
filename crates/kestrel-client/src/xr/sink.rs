@@ -83,6 +83,9 @@ pub struct XrSink {
     /// The display refresh rate the client asked for last, in Hz as the
     /// runtime lists it.
     requested_refresh_hz: Option<f32>,
+    /// The performance level asked for last, through
+    /// `XR_EXT_performance_settings`.
+    performance_level: Option<xr::PerfSettingsLevelEXT>,
     capture: Capture,
     counts: FrameCounts,
 }
@@ -169,6 +172,7 @@ impl XrSink {
             session_state: xr::SessionState::UNKNOWN,
             should_render: false,
             requested_refresh_hz: None,
+            performance_level: None,
             capture: if parts
                 .eye_images
                 .usage
@@ -200,6 +204,47 @@ impl XrSink {
     /// show it where the app on the PC alpha-blended the frame.
     pub fn set_passthrough(&mut self, on: bool) {
         self.passthrough = on;
+    }
+
+    /// Whether the runtime takes a performance level
+    /// (`XR_EXT_performance_settings`).
+    #[must_use]
+    pub fn has_performance_levels(&self) -> bool {
+        self.instance.exts().ext_performance_settings.is_some()
+    }
+
+    /// Asks the runtime to run the CPU and GPU at `level`, unless it was
+    /// asked for that level last. Does nothing without
+    /// `XR_EXT_performance_settings`.
+    pub fn set_performance_level(&mut self, level: xr::PerfSettingsLevelEXT) {
+        if self.performance_level == Some(level) {
+            return;
+        }
+        self.performance_level = Some(level);
+        let Some(performance) = self.instance.exts().ext_performance_settings else {
+            return;
+        };
+        for domain in [
+            xr::PerfSettingsDomainEXT::CPU,
+            xr::PerfSettingsDomainEXT::GPU,
+        ] {
+            // SAFETY: the function pointer was loaded for this session's instance, and the
+            // domain and level are values the extension defines.
+            let result = unsafe {
+                (performance.perf_settings_set_performance_level)(
+                    self.session.as_raw(),
+                    domain,
+                    level,
+                )
+            };
+            if result.into_raw() < 0 {
+                tracing::warn!(
+                    "cannot set the {domain:?} performance level to {level:?}: XR_{result:?}"
+                );
+            } else {
+                tracing::info!("{domain:?} performance level set to {level:?}");
+            }
+        }
     }
 
     /// Whether the session is visible without input focus: the runtime
