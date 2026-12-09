@@ -200,12 +200,26 @@ impl XrPoses {
         {
             records.push(InputRecord::EyeGaze(gaze));
         }
+        let focused = self.focused.load(Ordering::Relaxed);
         for hand in &controllers.hands {
-            if !controllers
+            let grip_active = controllers
                 .grip
                 .is_active(&self.session, hand.path)
-                .call("xrGetActionStatePose")?
-            {
+                .call("xrGetActionStatePose")?;
+            if let Some(hands) = &mut self.hands {
+                records.extend(
+                    hands
+                        .record(
+                            self.session.instance(),
+                            hand.hand,
+                            &hand.grip,
+                            time,
+                            focused && grip_active,
+                        )
+                        .map(InputRecord::FingerCurls),
+                );
+            }
+            if !grip_active {
                 continue;
             }
             let (grip, flags, velocity) = locate_moving(&hand.grip, &self.space, at)?;
@@ -223,20 +237,6 @@ impl XrPoses {
                 hand,
                 time,
             )?));
-            if let Some(hands) = &mut self.hands {
-                let focused = self.focused.load(Ordering::Relaxed);
-                records.extend(
-                    hands
-                        .record(
-                            self.session.instance(),
-                            hand.hand,
-                            &hand.grip,
-                            time,
-                            focused,
-                        )
-                        .map(InputRecord::FingerCurls),
-                );
-            }
         }
         Ok(())
     }

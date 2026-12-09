@@ -69,17 +69,19 @@ impl HandTrackers {
     }
 
     /// The finger curls record of `hand` at `time`, if it has one: active
-    /// while `focused` holds and the runtime tracks the hand from its
+    /// while `trackable` holds and the runtime tracks the hand from its
     /// controller, and once more with ACTIVE clear after that ends.
+    /// `trackable` holds while the session is focused and the controller's
+    /// grip action is active.
     pub(super) fn record(
         &mut self,
         instance: &xr::Instance,
         hand: Hand,
         grip: &xr::Space,
         time: i64,
-        focused: bool,
+        trackable: bool,
     ) -> Option<FingerCurls> {
-        let curls = if focused {
+        let curls = if trackable {
             self.curls(instance, hand, grip, xr::Time::from_nanos(time))
         } else {
             None
