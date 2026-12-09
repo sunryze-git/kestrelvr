@@ -90,6 +90,29 @@ impl EyeGaze {
     }
 }
 
+bitflags! {
+    /// State of a [`FingerCurls`] record.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct FingerCurlFlags: u8 {
+        /// The curls hold the hand's current fingers.
+        const ACTIVE = 1 << 0;
+    }
+}
+
+/// How far each finger of one hand is curled, sampled on the headset, from
+/// protocol minor version 10.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FingerCurls {
+    /// Sample time as headset `XrTime`, the time of the controller pose
+    /// sampled with it.
+    pub time: i64,
+    pub hand: Hand,
+    pub flags: FingerCurlFlags,
+    /// Thumb, index, middle, ring and little finger, each in thousandths
+    /// from 0, straight, to 1000, fully curled.
+    pub curls: [u16; 5],
+}
+
 /// Server to client: start a vibration, after `XrHapticVibration`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Haptics {
@@ -109,6 +132,7 @@ pub enum InputRecord {
     ControllerInput(ControllerInput),
     Haptics(Haptics),
     EyeGaze(EyeGaze),
+    FingerCurls(FingerCurls),
 }
 
 impl InputRecord {
@@ -117,6 +141,7 @@ impl InputRecord {
     const CONTROLLER_INPUT: u16 = 3;
     const HAPTICS: u16 = 4;
     const EYE_GAZE: u16 = 5;
+    const FINGER_CURLS: u16 = 6;
 
     /// Appends the record.
     ///
@@ -155,6 +180,14 @@ impl InputRecord {
                 out.put_i64(gaze.time);
                 out.put_u8(gaze.flags.bits());
                 out.put_f32s(&gaze.direction);
+            }),
+            Self::FingerCurls(fingers) => put_record(out, Self::FINGER_CURLS, |out| {
+                out.put_i64(fingers.time);
+                out.put_u8(fingers.hand as u8);
+                out.put_u8(fingers.flags.bits());
+                for curl in fingers.curls {
+                    out.put_u16(curl);
+                }
             }),
         }
     }
@@ -197,6 +230,18 @@ impl InputRecord {
                 time: reader.i64()?,
                 flags: PoseFlags::from_bits_retain(reader.u8()?),
                 direction: reader.f32s()?,
+            }),
+            Self::FINGER_CURLS => Self::FingerCurls(FingerCurls {
+                time: reader.i64()?,
+                hand: Hand::read(reader)?,
+                flags: FingerCurlFlags::from_bits_retain(reader.u8()?),
+                curls: [
+                    reader.u16()?,
+                    reader.u16()?,
+                    reader.u16()?,
+                    reader.u16()?,
+                    reader.u16()?,
+                ],
             }),
             _ => return Ok(None),
         }))
@@ -295,6 +340,20 @@ mod tests {
                         direction,
                     })
                 }),
+            (
+                time(),
+                strategy::hand(),
+                any::<u8>(),
+                proptest::array::uniform5(any::<u16>()),
+            )
+                .prop_map(|(time, hand, flags, curls)| {
+                    InputRecord::FingerCurls(FingerCurls {
+                        time,
+                        hand,
+                        flags: FingerCurlFlags::from_bits_retain(flags),
+                        curls,
+                    })
+                }),
         ]
     }
 
@@ -342,11 +401,17 @@ mod tests {
                 flags: PoseFlags::empty(),
                 direction: [0.0, 0.0, -1.0],
             }),
+            InputRecord::FingerCurls(FingerCurls {
+                time: 0,
+                hand: Hand::Left,
+                flags: FingerCurlFlags::empty(),
+                curls: [0; 5],
+            }),
         ]
         .iter()
         .map(|record| encode_all(&[*record]).len() - 4)
         .collect();
-        assert_eq!(lengths, [61, 90, 29, 17, 21]);
+        assert_eq!(lengths, [61, 90, 29, 17, 21, 20]);
     }
 
     #[test]
@@ -361,6 +426,25 @@ mod tests {
         assert!(!gaze(PoseFlags::ORIENTATION_VALID, [0.0, 0.0, -1.0]).is_tracked());
         assert!(!gaze(tracked, [0.0, f32::NAN, -1.0]).is_tracked());
         assert!(!gaze(tracked, [0.0; 3]).is_tracked());
+    }
+
+    #[test]
+    fn finger_curls_are_little_endian_from_thumb_to_little() {
+        let out = encode_all(&[InputRecord::FingerCurls(FingerCurls {
+            time: 1,
+            hand: Hand::Right,
+            flags: FingerCurlFlags::ACTIVE,
+            curls: [0, 250, 500, 750, 1000],
+        })]);
+        #[rustfmt::skip]
+        let expected = [
+            6, 0, 20, 0,
+            1, 0, 0, 0, 0, 0, 0, 0,
+            1,
+            1,
+            0x00, 0x00, 0xfa, 0x00, 0xf4, 0x01, 0xee, 0x02, 0xe8, 0x03,
+        ];
+        assert_eq!(out, expected);
     }
 
     #[test]
@@ -391,7 +475,7 @@ mod tests {
         #[test]
         fn unknown_tags_are_skipped(
             records in proptest::collection::vec(record(), 1..4),
-            tag in 6u16..,
+            tag in 7u16..,
             value in proptest::collection::vec(any::<u8>(), 0..32),
         ) {
             let mut out = Vec::new();

@@ -2,7 +2,7 @@
 
 This is the wire format between `kestrel-session` on the PC (server) and the headset client (client). The design behind it is in [architecture.md](architecture.md) section 6, and the threat model in [security.md](security.md).
 
-This document is version 1.9, which `kestrel-proto` and `kestrel-transport` implement. The TCP-only wired mode is not part of it.
+This document is version 1.10, which `kestrel-proto` and `kestrel-transport` implement. The TCP-only wired mode is not part of it.
 
 ## 1. Conventions
 
@@ -33,6 +33,7 @@ The protocol version is a major and a minor number, both `u16`.
 | 7 | eye gaze: its bit in the tracking set (section 4.5), the eye gaze record (section 6), and the band and fixed gaze fields of `Settings` (section 4.9) |
 | 8 | passthrough: the blend set in `Hello` (section 4.5), the alpha field of `Settings` (section 4.9), and the alpha-blend flag and alpha band in frames (section 5.3) |
 | 9 | the headset's eyes: each eye's field of view and the IPD in `Hello` (section 4.5) |
+| 10 | finger curls: their bit in the tracking set (section 4.5) and the finger curls record (section 6) |
 
 These parts are frozen across all major versions, so any two builds can recognize a mismatch: the control framing (section 4.1), message types `0x0001` to `0x0003`, field 1 of `Hello` and `Welcome`, and fields 1 to 3 of `Close`.
 
@@ -207,8 +208,9 @@ Tracking set:
 | 1 | controller buttons and axes |
 | 2 | haptics |
 | 3 | eye gaze, from version 1.7 |
+| 4 | finger curls, from version 1.10 |
 
-Head pose is always supported and has no bit. Controller pose, controller buttons and axes, haptics and eye gaze records (section 6) are sent only when their bit is in `Welcome`'s tracking set. A client sets bit 3 when it can report where the eyes look; it may report that they are not tracked for a while, such as while the runtime does not give the session input focus.
+Head pose is always supported and has no bit. Controller pose, controller buttons and axes, haptics, eye gaze and finger curls records (section 6) are sent only when their bit is in `Welcome`'s tracking set. A client sets bit 3 when it can report where the eyes look; it may report that they are not tracked for a while, such as while the runtime does not give the session input focus. A client sets bit 4 when it can report how far the fingers on the controllers are curled.
 
 Audio set:
 
@@ -505,6 +507,7 @@ The input stream body is a record list. The client sends head and controller rec
 | 3 | controller buttons and axes | client to server | 29 |
 | 4 | haptics | server to client | 17 |
 | 5 | eye gaze, from version 1.7 | client to server | 21 |
+| 6 | finger curls, from version 1.10 | client to server | 20 |
 
 Velocity, 24 bytes, after `XrSpaceVelocity`: linear `x, y, z` in m/s, then angular `x, y, z` in rad/s, `f32` each. Both are at the sample time and in the tracking space; the angular velocity is the rotation axis scaled by the rate. A part whose valid flag is clear holds no information.
 
@@ -586,6 +589,17 @@ Eye gaze, one direction for both eyes:
 | 9 | 12 | direction `x, y, z`, `f32` each: a unit vector in the view space of the head, -Z straight ahead, +X right, +Y up |
 
 The direction is a tracked gaze when the orientation valid and orientation tracked flags are both set. An OpenXR client takes it from `XR_EXT_eye_gaze_interaction`'s gaze pose located in the `VIEW` reference space, with that pose's flags. The server moves the warp's band toward where a tracked gaze meets each eye's image and back to the fixed gaze of `Settings` field 13 when the gaze is not tracked or has not come for a while. The client sends the record with each head pose while the gaze action is active.
+
+Finger curls, one hand:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 8 | sample time, `XrTime`: the time of the controller pose record sampled with it |
+| 8 | 1 | hand |
+| 9 | 1 | flags |
+| 10 | 10 | curls of the thumb, index, middle, ring and little finger, `u16` each, in thousandths from 0, straight, to 1000, fully curled |
+
+Flags bit 0 means active: the curls hold the hand's current fingers. Other bits are reserved. A client sends the record with the controller pose of the same hand while it tracks that hand's fingers. It may send one with bit 0 clear when it stops. The server treats a hand as inactive when bit 0 is clear or when no record has come for that hand for a while.
 
 ## 7. Feedback
 

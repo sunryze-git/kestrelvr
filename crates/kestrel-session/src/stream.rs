@@ -536,7 +536,7 @@ fn server_config(listen: SocketAddr, keys: ServerKeys) -> ServerConfig {
         Capabilities {
             codecs: CodecSet::H265,
             fec: FecSet::REED_SOLOMON_GF16,
-            tracking: TrackingSet::all(),
+            tracking: TrackingSet::all().difference(TrackingSet::FINGER_CURLS),
             audio: AudioSet::empty(),
         },
         keys,
@@ -1637,7 +1637,7 @@ fn handle_input(
                 );
             }
         }
-        InputRecord::Haptics(_) => {}
+        InputRecord::Haptics(_) | InputRecord::FingerCurls(_) => {}
     }
 }
 
@@ -2634,7 +2634,7 @@ mod tests {
         let server =
             Server::bind(server_config(loopback(), keys.server.clone())).expect("server binds");
         let mut config = client_config(server.local_addr(), &keys);
-        config.capabilities.tracking = TrackingSet::all();
+        config.capabilities.tracking = TrackingSet::all().difference(TrackingSet::FINGER_CURLS);
         let (client, receivers) = Client::connect(config).expect("client starts");
         let stream = start(unlinked(server), StreamOptions::default());
         wait_for_connected(&receivers);

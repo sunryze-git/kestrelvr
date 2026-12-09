@@ -75,6 +75,9 @@ bitflags! {
         /// The client sends where the eyes look, from protocol minor
         /// version 7.
         const EYE_GAZE = 1 << 3;
+        /// The client sends how far each finger is curled, from protocol
+        /// minor version 10.
+        const FINGER_CURLS = 1 << 4;
     }
 
     /// Audio streams, from protocol minor version 1.
