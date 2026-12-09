@@ -96,6 +96,18 @@ impl Controllers {
         self.finger_tracking = on;
     }
 
+    /// Whether finger tracking is on, as last set.
+    #[must_use]
+    pub const fn finger_tracking(&self) -> bool {
+        self.finger_tracking
+    }
+
+    /// Forgets both controllers' poses, input and curls, as when the
+    /// headset disconnects. Finger tracking stays as set.
+    pub fn forget_hands(&mut self) {
+        self.hands = [HandState::new(), HandState::new()];
+    }
+
     /// Adds poses sampled at `time_ns` on the server's clock. Samples older
     /// than the newest one are dropped. Returns whether the poses were
     /// added.
@@ -416,5 +428,15 @@ mod tests {
         assert!(controllers.curls(Hand::Left, 10 * MS).is_some());
         controllers.set_finger_tracking(false);
         assert_eq!(controllers.curls(Hand::Left, 10 * MS), None);
+    }
+
+    #[test]
+    fn forgetting_the_hands_keeps_finger_tracking() {
+        let mut controllers = tracking_fingers();
+        controllers.push_curls(10 * MS, &fingers(Hand::Left, FingerCurlFlags::ACTIVE, 100));
+        controllers.forget_hands();
+        assert!(controllers.finger_tracking());
+        assert_eq!(controllers.curls(Hand::Left, 10 * MS), None);
+        assert!(controllers.push_curls(5 * MS, &fingers(Hand::Left, FingerCurlFlags::ACTIVE, 100)));
     }
 }

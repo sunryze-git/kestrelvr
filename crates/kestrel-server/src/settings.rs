@@ -24,9 +24,10 @@ pub const FOVEATION: &str = "foveation";
 pub const TEN_BIT: &str = "ten-bit";
 pub const SLIMEVR: &str = "slimevr";
 pub const VIEW_EYE: &str = "view-eye";
+pub const FINGER_TRACKING: &str = "finger-tracking";
 
 /// Every setting, in the order `kestrel config get` lists them.
-pub const KEYS: [&str; 11] = [
+pub const KEYS: [&str; 12] = [
     LISTEN,
     UDP_PORT,
     ADVERTISED_UDP_PORT,
@@ -38,6 +39,7 @@ pub const KEYS: [&str; 11] = [
     TEN_BIT,
     SLIMEVR,
     VIEW_EYE,
+    FINGER_TRACKING,
 ];
 
 /// Longest server name, in bytes.
@@ -76,6 +78,8 @@ pub struct Settings {
     slimevr: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     view_eye: Option<ViewEye>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    finger_tracking: Option<bool>,
 }
 
 /// The foveation setting's values: off, or a strength the session and the
@@ -179,6 +183,12 @@ impl Settings {
         self.view_eye.unwrap_or_default()
     }
 
+    /// Whether apps get hand tracking from the finger curls the headset's
+    /// controllers send (docs/session.md). Off unless set.
+    pub fn finger_tracking(&self) -> bool {
+        self.finger_tracking.unwrap_or(false)
+    }
+
     /// The settings a running session applies to the next headset.
     pub fn stream_defaults(&self) -> StreamDefaults {
         StreamDefaults {
@@ -212,6 +222,7 @@ impl Settings {
             TEN_BIT => on_off(self.ten_bit()).into(),
             SLIMEVR => on_off(self.slimevr()).into(),
             VIEW_EYE => self.view_eye().name().to_owned(),
+            FINGER_TRACKING => on_off(self.finger_tracking()).into(),
             _ => return None,
         })
     }
@@ -266,6 +277,13 @@ impl Settings {
                     "on" => true,
                     "off" => false,
                     _ => return Err(format!("The {SLIMEVR} setting takes on or off.")),
+                });
+            }
+            FINGER_TRACKING => {
+                self.finger_tracking = Some(match value {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(format!("The {FINGER_TRACKING} setting takes on or off.")),
                 });
             }
             BITRATE => {
@@ -323,6 +341,7 @@ impl Settings {
             TEN_BIT => self.ten_bit = None,
             SLIMEVR => self.slimevr = None,
             VIEW_EYE => self.view_eye = None,
+            FINGER_TRACKING => self.finger_tracking = None,
             _ => return Err(unknown(key)),
         }
         Ok(())
@@ -408,6 +427,7 @@ mod tests {
         assert_eq!(values[TEN_BIT], "on");
         assert_eq!(values[SLIMEVR], "off");
         assert_eq!(values[VIEW_EYE], "left");
+        assert_eq!(values[FINGER_TRACKING], "off");
         assert_eq!(values.len(), KEYS.len());
         assert_eq!(settings.fixed_udp_port(), None);
     }
@@ -464,6 +484,22 @@ mod tests {
         settings.reset(LISTEN).unwrap();
         assert_eq!(settings.listen().port(), 9770);
         assert!(settings.reset("volume").is_err());
+    }
+
+    #[test]
+    fn finger_tracking_is_off_unless_turned_on() {
+        let mut settings = Settings::default();
+        assert!(!settings.finger_tracking());
+        settings.set(FINGER_TRACKING, " on ").unwrap();
+        assert!(settings.finger_tracking());
+        assert_eq!(settings.values()[FINGER_TRACKING], "on");
+        assert_eq!(
+            settings.set(FINGER_TRACKING, "yes").unwrap_err(),
+            "The finger-tracking setting takes on or off."
+        );
+        assert!(settings.finger_tracking());
+        settings.reset(FINGER_TRACKING).unwrap();
+        assert_eq!(settings, Settings::default());
     }
 
     #[test]

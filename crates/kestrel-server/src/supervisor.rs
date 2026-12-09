@@ -279,6 +279,10 @@ fn spawn(
         crate::settings::on_off(settings.slimevr()),
     );
     process.env("KESTREL_VIEW_EYE", settings.view_eye().name());
+    process.env(
+        "KESTREL_FINGER_TRACKING",
+        crate::settings::on_off(settings.finger_tracking()),
+    );
     process
         .fd_mappings(vec![
             FdMapping {
