@@ -287,7 +287,7 @@ The daemon keeps the settings that were set in `settings.json` in the key direct
 | `ten-bit` | `on` | `on` streams H.265 10-bit to a headset that leaves the bit depth to the PC, where the GPU encodes Main 10 and the headset decodes and shows it ([session.md](session.md#bit-depth)). A headset can ask for 8-bit or 10-bit itself, and the headset lobby always does. On by default, since 10-bit cost no encode time and cut banding in gradients ([results/ten-bit.md](results/ten-bit.md)). Applies from the next headset on. |
 | `slimevr` | `off` | `on` gives apps the trackers of SlimeVR Server v21 or the server rewrite on this PC, and sends SlimeVR the headset and controller poses ([slimevr.md](slimevr.md)). Apps get the trackers SlimeVR sends to SteamVR ([slimevr.md](slimevr.md#devices)). Off by default, since it adds ten tracker devices that apps list. Applies when the session starts again ([Sessions](#sessions)). |
 | `view-eye` | `left` | `right` shows the headset's right eye in the VR View ([view.md](view.md)). Takes effect at once, also in a running session. |
-| `finger-tracking` | `off` | `on` gives apps hand tracking through `XR_EXT_hand_tracking`, posed from the finger curls a headset's controllers send. Steam Frame controllers send them ([session.md](session.md#controllers)). Takes effect at once, also in a running session. |
+| `finger-tracking` | `off` | `on` gives apps hand tracking through `XR_EXT_hand_tracking`, posed from the finger curls a headset's controllers send. Steam Frame controllers send them ([session.md](session.md#hands)). Takes effect at once, also in a running session. |
 
 ## kestrel
 
