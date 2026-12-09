@@ -16,6 +16,7 @@ use ash::vk;
 use kestrel_proto::input::{Buttons, Haptics};
 use kestrel_proto::{Hand, PoseFlags};
 use kestrel_solarxr::TrackerRole;
+use kestrel_transport::monotonic_ns;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use tracing::level_filters::LevelFilter;
@@ -129,6 +130,20 @@ mod ffi {
         trigger: f32,
         squeeze: f32,
         thumbstick: [f32; 2],
+    }
+
+    /// How far each finger of a controller's hand is curled, from 0,
+    /// straight, to 1, fully curled. `active` is false while finger tracking
+    /// is off and while the headset sends no current curls; the curls are 0
+    /// then.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct FingerCurls {
+        active: bool,
+        thumb: f32,
+        index: f32,
+        middle: f32,
+        ring: f32,
+        little: f32,
     }
 
     /// A SlimeVR tracker apps get as a Monado device, one per SteamVR
@@ -318,6 +333,10 @@ mod ffi {
         /// The newest buttons and axes of `hand`'s controller. Safe to call
         /// from any thread.
         fn controller_input(hand: ControllerHand) -> ControllerInput;
+
+        /// The current finger curls of `hand`'s controller. Safe to call
+        /// from any thread.
+        fn finger_curls(hand: ControllerHand) -> FingerCurls;
 
         /// Sends a vibration an app started on `hand`'s controller to the
         /// headset, after `XrHapticVibration`. Monado stops one with every
@@ -634,6 +653,35 @@ fn controller_input(hand: ffi::ControllerHand) -> ffi::ControllerInput {
     }
 }
 
+fn finger_curls(hand: ffi::ControllerHand) -> ffi::FingerCurls {
+    let curls = guarded(|| {
+        let hand = controller_hand(hand)?;
+        Ok(controllers().curls(hand, monotonic_ns().cast_signed()))
+    });
+    let curls = curls.unwrap_or_else(|error| {
+        error!("{error:#}");
+        None
+    });
+    match curls {
+        Some(curls) => ffi::FingerCurls {
+            active: true,
+            thumb: curls.thumb,
+            index: curls.index,
+            middle: curls.middle,
+            ring: curls.ring,
+            little: curls.little,
+        },
+        None => ffi::FingerCurls {
+            active: false,
+            thumb: 0.0,
+            index: 0.0,
+            middle: 0.0,
+            ring: 0.0,
+            little: 0.0,
+        },
+    }
+}
+
 fn send_haptics(hand: ffi::ControllerHand, duration_ns: i64, frequency_hz: f32, amplitude: f32) {
     let sent = guarded(|| {
         if let Some(stream) = stream() {
@@ -882,6 +930,14 @@ mod tests {
     fn without_slimevr_there_are_no_trackers() {
         assert_eq!(tracker_roles(), []);
         assert!(!tracker_pose(ffi::TrackerRole::Waist).valid);
+    }
+
+    #[test]
+    fn fingers_are_inactive_before_the_headset_sends_curls() {
+        let curls = finger_curls(ffi::ControllerHand::Left);
+        assert!(!curls.active);
+        assert_eq!(curls.index, 0.0);
+        assert!(!finger_curls(ffi::ControllerHand { repr: 2 }).active);
     }
 
     #[test]

@@ -536,7 +536,7 @@ fn server_config(listen: SocketAddr, keys: ServerKeys) -> ServerConfig {
         Capabilities {
             codecs: CodecSet::H265,
             fec: FecSet::REED_SOLOMON_GF16,
-            tracking: TrackingSet::all().difference(TrackingSet::FINGER_CURLS),
+            tracking: TrackingSet::all(),
             audio: AudioSet::empty(),
         },
         keys,
@@ -1637,7 +1637,12 @@ fn handle_input(
                 );
             }
         }
-        InputRecord::Haptics(_) | InputRecord::FingerCurls(_) => {}
+        InputRecord::FingerCurls(fingers) => {
+            if let Some(at_ns) = server_ns(fingers.time) {
+                controllers().push_curls(at_ns, fingers);
+            }
+        }
+        InputRecord::Haptics(_) => {}
     }
 }
 
@@ -1772,7 +1777,9 @@ mod tests {
     use kestrel_proto::control::{ProtocolVersion, Thousandths};
     use kestrel_proto::feedback::DisplayTiming;
     use kestrel_proto::frame::{FrameFlags, FrameMetadata};
-    use kestrel_proto::input::{Buttons, ControllerInput, ControllerPose};
+    use kestrel_proto::input::{
+        Buttons, ControllerInput, ControllerPose, FingerCurlFlags, FingerCurls,
+    };
     use kestrel_proto::{Fov, Hand, Pose, PoseFlags, Velocity};
     use kestrel_session_link::{SlimeVrState, StreamDefaults, ToSession};
     use kestrel_transport::{
@@ -2634,7 +2641,7 @@ mod tests {
         let server =
             Server::bind(server_config(loopback(), keys.server.clone())).expect("server binds");
         let mut config = client_config(server.local_addr(), &keys);
-        config.capabilities.tracking = TrackingSet::all().difference(TrackingSet::FINGER_CURLS);
+        config.capabilities.tracking = TrackingSet::all();
         let (client, receivers) = Client::connect(config).expect("client starts");
         let stream = start(unlinked(server), StreamOptions::default());
         wait_for_connected(&receivers);
@@ -2656,6 +2663,7 @@ mod tests {
             thumbstick: [0.0, -1.0],
         };
         let flags = PoseFlags::POSITION_VALID | PoseFlags::LINEAR_VELOCITY_VALID;
+        controllers().set_finger_tracking(true);
         wait_until("the controller in Monado's state", || {
             let time = XrClock::monotonic().now();
             let records = [
@@ -2671,11 +2679,21 @@ mod tests {
                     },
                 }),
                 InputRecord::ControllerInput(ControllerInput { time, ..input }),
+                InputRecord::FingerCurls(FingerCurls {
+                    time,
+                    hand: Hand::Right,
+                    flags: FingerCurlFlags::ACTIVE,
+                    curls: [0, 250, 500, 750, 1000],
+                }),
             ];
             client.send_input(&records).expect("input sent");
             let controllers = controllers();
             controllers.input(Hand::Right).is_some()
                 && controllers.predict(Hand::Right, 0).flags == flags
+                && controllers
+                    .curls(Hand::Right, monotonic_ns().cast_signed())
+                    .map(|curls| curls.index)
+                    == Some(0.25)
         });
         let grip = crate::predicted_controller_poses(crate::ffi::ControllerHand::Right, 0).grip;
         assert!(grip.linear_velocity_valid && !grip.angular_velocity_valid);

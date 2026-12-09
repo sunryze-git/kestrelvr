@@ -1,8 +1,10 @@
-//! Controller poses and buttons the headset reported, for Monado's
-//! controller devices.
+//! Controller poses, buttons and finger curls the headset reported, for
+//! Monado's controller devices.
 
 use glam::Vec3;
-use kestrel_proto::input::{Buttons, ControllerInput, ControllerPose};
+use kestrel_proto::input::{
+    Buttons, ControllerInput, ControllerPose, FingerCurlFlags, FingerCurls,
+};
 use kestrel_proto::{Hand, PoseFlags};
 
 use crate::pose::{Motion, PoseHistory};
@@ -27,10 +29,26 @@ pub struct InputState {
     pub thumbstick: [f32; 2],
 }
 
+/// How long a hand's newest finger curls stay current. The headset sends
+/// them with every controller pose, so a gap this long means they stopped.
+pub const FINGER_CURLS_TIMEOUT_NS: i64 = 100_000_000;
+
+/// How far each finger of one hand is curled, from 0, straight, to 1, fully
+/// curled.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Curls {
+    pub thumb: f32,
+    pub index: f32,
+    pub middle: f32,
+    pub ring: f32,
+    pub little: f32,
+}
+
 /// Both controllers, left first.
 #[derive(Debug)]
 pub struct Controllers {
     hands: [HandState; 2],
+    finger_tracking: bool,
 }
 
 #[derive(Debug)]
@@ -39,6 +57,15 @@ struct HandState {
     aim: PoseHistory,
     flags: PoseFlags,
     input: Option<InputState>,
+    curls: Option<CurlSample>,
+}
+
+/// Finger curls sampled at `time_ns` on the server's clock.
+#[derive(Debug, Clone, Copy)]
+struct CurlSample {
+    time_ns: i64,
+    active: bool,
+    thousandths: [u16; 5],
 }
 
 impl HandState {
@@ -48,16 +75,25 @@ impl HandState {
             aim: PoseHistory::new(),
             flags: PoseFlags::empty(),
             input: None,
+            curls: None,
         }
     }
 }
 
 impl Controllers {
+    /// Finger tracking starts off.
     #[must_use]
     pub const fn new() -> Self {
         Self {
             hands: [HandState::new(), HandState::new()],
+            finger_tracking: false,
         }
+    }
+
+    /// Whether apps get the finger curls the headset sends, after the
+    /// `finger-tracking` setting.
+    pub fn set_finger_tracking(&mut self, on: bool) {
+        self.finger_tracking = on;
     }
 
     /// Adds poses sampled at `time_ns` on the server's clock. Samples older
@@ -92,6 +128,46 @@ impl Controllers {
         let changed = current.is_none_or(|current| !current.same_controls(&state));
         *current = Some(state);
         changed
+    }
+
+    /// Takes finger curls sampled at `time_ns` on the server's clock, unless
+    /// newer ones have arrived. Returns whether they were taken.
+    pub fn push_curls(&mut self, time_ns: i64, fingers: &FingerCurls) -> bool {
+        let current = &mut self.hands[fingers.hand as usize].curls;
+        if current.is_some_and(|current| current.time_ns >= time_ns) {
+            return false;
+        }
+        *current = Some(CurlSample {
+            time_ns,
+            active: fingers.flags.contains(FingerCurlFlags::ACTIVE),
+            thousandths: fingers.curls,
+        });
+        true
+    }
+
+    /// The finger curls of `hand` at `now_ns` on the server's clock. There
+    /// are none while finger tracking is off, before the first sample, after
+    /// the headset cleared ACTIVE and once the newest sample is older than
+    /// [`FINGER_CURLS_TIMEOUT_NS`].
+    #[must_use]
+    pub fn curls(&self, hand: Hand, now_ns: i64) -> Option<Curls> {
+        let sample = self.hands[hand as usize].curls?;
+        if !self.finger_tracking
+            || !sample.active
+            || now_ns.saturating_sub(sample.time_ns) > FINGER_CURLS_TIMEOUT_NS
+        {
+            return None;
+        }
+        let [thumb, index, middle, ring, little] = sample
+            .thousandths
+            .map(|curl| f32::from(curl.min(1000)) / 1000.0);
+        Some(Curls {
+            thumb,
+            index,
+            middle,
+            ring,
+            little,
+        })
     }
 
     /// Grip and aim of `hand` at `at_ns`, extrapolated like the head pose.
@@ -186,6 +262,21 @@ mod tests {
         }
     }
 
+    fn fingers(hand: Hand, flags: FingerCurlFlags, index: u16) -> FingerCurls {
+        FingerCurls {
+            time: 0,
+            hand,
+            flags,
+            curls: [0, index, 500, 1000, 2000],
+        }
+    }
+
+    fn tracking_fingers() -> Controllers {
+        let mut controllers = Controllers::new();
+        controllers.set_finger_tracking(true);
+        controllers
+    }
+
     #[test]
     fn nothing_is_tracked_before_the_first_sample() {
         let controllers = Controllers::new();
@@ -266,5 +357,64 @@ mod tests {
         );
         assert!(controllers.push_input(30 * MS, &input(Hand::Left, 0.0)));
         assert_eq!(controllers.input(Hand::Right), None);
+    }
+
+    #[test]
+    fn curls_scale_to_one_per_hand() {
+        let mut controllers = tracking_fingers();
+        let right = fingers(Hand::Right, FingerCurlFlags::ACTIVE, 250);
+        assert!(controllers.push_curls(10 * MS, &right));
+        assert_eq!(
+            controllers.curls(Hand::Right, 10 * MS),
+            Some(Curls {
+                thumb: 0.0,
+                index: 0.25,
+                middle: 0.5,
+                ring: 1.0,
+                little: 1.0,
+            })
+        );
+        assert_eq!(controllers.curls(Hand::Left, 10 * MS), None);
+    }
+
+    #[test]
+    fn late_curls_are_ignored() {
+        let mut controllers = tracking_fingers();
+        let open = fingers(Hand::Left, FingerCurlFlags::ACTIVE, 100);
+        let closed = fingers(Hand::Left, FingerCurlFlags::ACTIVE, 900);
+        assert!(controllers.push_curls(20 * MS, &open));
+        assert!(!controllers.push_curls(15 * MS, &closed));
+        assert!(!controllers.push_curls(20 * MS, &closed));
+        let index = controllers
+            .curls(Hand::Left, 20 * MS)
+            .map(|curls| curls.index);
+        assert_eq!(index, Some(0.1));
+    }
+
+    #[test]
+    fn stale_curls_are_inactive() {
+        let mut controllers = tracking_fingers();
+        controllers.push_curls(10 * MS, &fingers(Hand::Left, FingerCurlFlags::ACTIVE, 100));
+        assert!(controllers.curls(Hand::Left, 110 * MS).is_some());
+        assert_eq!(controllers.curls(Hand::Left, 111 * MS), None);
+    }
+
+    #[test]
+    fn curls_are_inactive_once_the_headset_clears_active() {
+        let mut controllers = tracking_fingers();
+        controllers.push_curls(10 * MS, &fingers(Hand::Left, FingerCurlFlags::ACTIVE, 100));
+        controllers.push_curls(20 * MS, &fingers(Hand::Left, FingerCurlFlags::empty(), 100));
+        assert_eq!(controllers.curls(Hand::Left, 20 * MS), None);
+    }
+
+    #[test]
+    fn curls_are_inactive_while_finger_tracking_is_off() {
+        let mut controllers = Controllers::new();
+        controllers.push_curls(10 * MS, &fingers(Hand::Left, FingerCurlFlags::ACTIVE, 100));
+        assert_eq!(controllers.curls(Hand::Left, 10 * MS), None);
+        controllers.set_finger_tracking(true);
+        assert!(controllers.curls(Hand::Left, 10 * MS).is_some());
+        controllers.set_finger_tracking(false);
+        assert_eq!(controllers.curls(Hand::Left, 10 * MS), None);
     }
 }
