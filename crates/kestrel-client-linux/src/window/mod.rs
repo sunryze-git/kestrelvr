@@ -22,7 +22,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::controls::{Control, Held};
-use crate::poses::{DesktopPoses, Look};
+use crate::poses::{DesktopPoses, Look, Scripts};
 use crate::telemetry::{Counts, Telemetry};
 use sink::{Connection, WindowSink};
 
@@ -31,14 +31,6 @@ const LOOK_PER_PIXEL: f32 = 0.004;
 
 /// How far mouse look tilts the head up or down, in radians.
 const MAX_PITCH: f32 = 1.4;
-
-/// What the head, the controllers and the eyes do on their own.
-#[derive(Debug, Clone, Copy)]
-pub struct Scripts {
-    pub motion: bool,
-    pub press_buttons: bool,
-    pub gaze: bool,
-}
 
 /// What the render thread needs, handed over when the window exists.
 struct Renderer {
@@ -119,11 +111,9 @@ impl ApplicationHandler for App {
         let thread = thread::Builder::new().name("kestrel-render".into()).spawn({
             let window = Arc::clone(&window);
             let poses = DesktopPoses::new(
-                renderer.scripts.motion,
                 Arc::clone(&self.look),
                 Arc::clone(&self.keys),
-                renderer.scripts.press_buttons,
-                renderer.scripts.gaze,
+                renderer.scripts,
             );
             let closing = Arc::clone(&self.closing);
             move || render(&window, renderer, poses, &closing)
