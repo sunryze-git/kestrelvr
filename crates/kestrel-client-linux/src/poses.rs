@@ -36,7 +36,7 @@ const GAZE_PERIOD: f32 = 4.0;
 const FINGER_PERIOD: f32 = 2.0;
 
 /// How far each scripted finger runs behind the one before it, in radians
-/// of [`FINGER_PERIOD`].
+/// of the phase, where one [`FINGER_PERIOD`] is a full turn.
 const FINGER_LAG: f32 = 0.4;
 
 /// Grip of the left controller relative to the head, in meters: in front of

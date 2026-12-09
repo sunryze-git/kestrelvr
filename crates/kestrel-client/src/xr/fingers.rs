@@ -14,7 +14,8 @@ const CHAINS: [&[usize]; 5] = [
 
 /// Flexion of each finger, in degrees, that counts as straight and as fully
 /// curled: the extremes SteamVR 2.19.5 gave for the Steam Frame's
-/// controllers (results/frame-hand-tracking.md).
+/// controllers (results/frame-hand-tracking.md), with the thumb's -1° rounded
+/// up to 0.
 const FLEXION_RANGES: [(f32, f32); 5] = [
     (0.0, 118.0),
     (7.0, 277.0),
