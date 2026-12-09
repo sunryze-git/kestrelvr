@@ -22,7 +22,9 @@ use std::time::{Duration, Instant};
 use kestrel_proto::control::{
     AudioSet, BlendSet, Capabilities, CodecSet, FecSet, Settings, TrackingSet,
 };
-use kestrel_proto::input::{Buttons, ControllerInput, Haptics, InputRecord};
+use kestrel_proto::input::{
+    Buttons, ControllerInput, FingerCurlFlags, FingerCurls, Haptics, InputRecord,
+};
 use kestrel_proto::{Hand, ViewSize};
 use kestrel_transport::{ClientConfig, ClientKeys, XrClock};
 
@@ -652,9 +654,10 @@ impl FrameSink for LobbyFrames<'_, '_> {
 
 /// The pose source in the lobby: the records [`LobbyFrames`] sampled for
 /// this frame. The left menu button belongs to the lobby, and while the
-/// menu is open the PC sees the controllers at rest. The PC gets the gaze
-/// only during a foveated stream, and not while the calibration shows the
-/// band, so the band holds the fixed gaze the user sets there.
+/// menu is open the PC sees the controllers at rest and the fingers
+/// untracked. The PC gets the gaze only during a foveated stream, and not
+/// while the calibration shows the band, so the band holds the fixed gaze
+/// the user sets there.
 struct LobbyPoses<'a, 'p> {
     poses: &'a RefCell<&'p mut XrPoses>,
     records: &'a RefCell<Vec<InputRecord>>,
@@ -689,6 +692,13 @@ fn record_for_the_pc(
             Some(InputRecord::ControllerInput(for_the_pc(input, menu_open)))
         }
         InputRecord::EyeGaze(_) if !sends_gaze => None,
+        InputRecord::FingerCurls(curls) if menu_open => {
+            Some(InputRecord::FingerCurls(FingerCurls {
+                flags: FingerCurlFlags::empty(),
+                curls: [0; 5],
+                ..curls
+            }))
+        }
         other => Some(other),
     }
 }
@@ -1039,6 +1049,26 @@ mod tests {
                 input(Hand::Right),
                 true
             )))
+        );
+    }
+
+    #[test]
+    fn an_open_menu_shows_the_pc_untracked_fingers() {
+        let curls = InputRecord::FingerCurls(FingerCurls {
+            time: 1,
+            hand: Hand::Left,
+            flags: FingerCurlFlags::ACTIVE,
+            curls: [100, 200, 300, 400, 500],
+        });
+        assert_eq!(record_for_the_pc(curls, false, false), Some(curls));
+        assert_eq!(
+            record_for_the_pc(curls, true, false),
+            Some(InputRecord::FingerCurls(FingerCurls {
+                time: 1,
+                hand: Hand::Left,
+                flags: FingerCurlFlags::empty(),
+                curls: [0; 5],
+            }))
         );
     }
 
