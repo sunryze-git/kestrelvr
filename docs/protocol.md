@@ -611,7 +611,7 @@ A sender rounds each value and saturates it at the field's range. A receiver div
 
 Flags bit 0 means active: the joints hold the hand's current pose. Other bits are reserved. While bit 0 is clear the joints hold no information and are sent as zeros. A client sends the record with the controller pose of the same hand while it tracks that hand from the controller and knows every joint's position and orientation. It may send one with bit 0 clear when it stops. The server treats a hand as inactive when bit 0 is clear or when no record has come for that hand for a while.
 
-An input datagram with a head pose, an eye gaze and, for each hand, a controller pose, controller buttons and axes and hand joints is 1179 bytes: the 11-byte header, 1152 bytes of records and the 16-byte tag. It fits a 1500-byte MTU, as does a media datagram with the largest shard payload `kestrel-transport` allows, 1400 bytes.
+An input datagram with a head pose, an eye gaze and, for each hand, a controller pose, controller buttons and axes and hand joints is 1179 bytes: the 11-byte header, 1152 bytes of records and the 16-byte tag. It fits a 1500-byte MTU, as does a media datagram with the largest shard payload `kestrel-transport` allows (1400 bytes of payload, 1442 in all).
 
 ## 7. Feedback
 
