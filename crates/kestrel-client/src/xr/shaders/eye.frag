@@ -9,29 +9,28 @@
 // The immutable sampler converts BT.709 full range Y'CbCr to gamma-encoded R'G'B'.
 layout(set = 0, binding = 0) uniform sampler2D picture;
 
+// Specialized per pipeline variant to eliminate dynamic branches and keep inactive paths out of
+// the compiled shader.
+layout(constant_id = 0) const bool USE_WARP = false;
+layout(constant_id = 1) const bool USE_SHOW_BAND = false;
+layout(constant_id = 2) const bool USE_ALPHA = false;
+layout(constant_id = 3) const bool USE_CUBIC = false;
+
 layout(push_constant) uniform PushConstants {
-    // kestrel-foveation's ShaderWarp: for x and y, the band and falloff before the center and
-    // after it, then the centers and scales.
+    // kestrel-foveation's ShaderWarp with 1.0 / scale in place of scale: for x and y, the band
+    // and falloff before the center and after it, then the centers and inverse scales.
     vec4 sides[2];
     vec2 center;
-    vec2 scale;
-    // Bit 0: the picture is warped. Bit 1: show the band. Bit 2: the frame is alpha-blended.
-    // Bit 3: the sampler filters linearly.
-    uint flags;
-    // The alpha band's top row, rows per strip, strip width and scale, in texels.
+    vec2 inv_scale;
+    // The alpha band's top row, rows per strip, strip width and 1.0 / scale, in texels.
     vec4 alpha_band;
     // The picture's width, the colour's height, the decoded height and the alpha image's
     // height, in texels.
     vec4 sizes;
-    // The size of the image the picture is sampled from, in texels. A decoder's buffer can be
-    // larger than its picture.
-    vec2 image_size;
+    // 1.0 / image_size: inverse size of the image the picture is sampled from, in texels. A
+    // decoder's buffer can be larger than its picture.
+    vec2 inv_image_size;
 } pc;
-
-const uint WARPED = 1u;
-const uint SHOW_BAND = 2u;
-const uint ALPHA = 4u;
-const uint CUBIC = 8u;
 
 // The picture is enlarged where a swapchain pixel covers less than this much of a texel.
 const float ENLARGED = 0.999;
@@ -53,21 +52,20 @@ layout(location = 0) out vec4 color;
 // linear values, which an sRGB swapchain encodes again on write.
 vec3 srgb_to_linear(vec3 srgb) {
     return mix(
-        srgb / 12.92,
-        pow((srgb + 0.055) / 1.055, vec3(2.4)),
+        srgb * (1.0 / 12.92),
+        pow(srgb * (1.0 / 1.055) + (0.055 / 1.055), vec3(2.4)),
         greaterThan(srgb, vec3(0.04045)));
 }
 
 // kestrel-foveation's Axis::encoded_of on one axis: where eye position `source` lies in the
 // picture.
-float warp(float source, float center, float scale, vec4 sides) {
-    bool after = source >= center;
+float warp(float source, float center, float inv_scale, vec4 sides) {
+    float delta = source - center;
+    bool after = delta >= 0.0;
     vec2 side = after ? sides.zw : sides.xy;
-    float distance = abs(source - center);
+    float distance = abs(delta);
     float beyond = max(distance - side.x, 0.0);
-    float encoded = distance <= side.x
-        ? distance / scale
-        : side.x / scale + beyond / (scale * (1.0 + side.y * beyond));
+    float encoded = (min(distance, side.x) + beyond / (1.0 + side.y * beyond)) * inv_scale;
     return center + (after ? encoded : -encoded);
 }
 
@@ -76,31 +74,41 @@ float warp(float source, float center, float scale, vec4 sides) {
 // `at` keeps edges sharper than the sampler's bilinear filter. Each of its 9 samples is a bilinear
 // one placed between two texels, which weighs them as the filter does.
 vec3 colour_at(vec2 at) {
-    vec2 size = pc.image_size;
+    vec2 inv_size = pc.inv_image_size;
     vec2 position = at * pc.sizes.xy;
+    if (!USE_CUBIC) {
+        return textureLod(picture, position * inv_size, 0.0).rgb;
+    }
     vec2 covered = max(abs(dFdx(position)), abs(dFdy(position)));
-    if ((pc.flags & CUBIC) == 0u || all(greaterThanEqual(covered, vec2(ENLARGED)))) {
-        return textureLod(picture, position / size, 0.0).rgb;
+    if (all(greaterThanEqual(covered, vec2(ENLARGED)))) {
+        return textureLod(picture, position * inv_size, 0.0).rgb;
     }
     vec2 first = floor(position - 0.5) + 0.5;
     vec2 t = position - first;
-    vec2 before = t * (-0.5 + t * (1.0 - 0.5 * t));
-    vec2 middle = 1.0 + t * t * (-2.5 + 1.5 * t) + t * (0.5 + t * (2.0 - 1.5 * t));
-    vec2 after = t * t * (-0.5 + 0.5 * t);
-    vec2 middle_at = first + t * (0.5 + t * (2.0 - 1.5 * t)) / middle;
-    // The rows below the colour hold the alpha band.
+    vec2 t2 = t * t;
+    vec2 w2 = t * (0.5 + t * (2.0 - 1.5 * t));
+    vec2 middle = 1.0 + 0.5 * t * (1.0 - t);
+    vec2 after = 0.5 * t2 * (t - 1.0);
+    vec2 before = (1.0 - middle) - after;
+    vec2 middle_at = first + w2 / middle;
+    // The rows below the colour hold the alpha band. Pre-clamp and scale the 1D coordinates once
+    // before the 9 taps.
     vec2 last = pc.sizes.xy - 0.5;
-    vec2 xs[3] = vec2[](
-        vec2(first.x - 1.0, before.x), vec2(middle_at.x, middle.x), vec2(first.x + 2.0, after.x));
-    vec2 ys[3] = vec2[](
-        vec2(first.y - 1.0, before.y), vec2(middle_at.y, middle.y), vec2(first.y + 2.0, after.y));
-    vec3 sum = vec3(0.0);
-    for (int row = 0; row < 3; ++row) {
-        for (int column = 0; column < 3; ++column) {
-            vec2 texel = clamp(vec2(xs[column].x, ys[row].x), vec2(0.5), last);
-            sum += xs[column].y * ys[row].y * textureLod(picture, texel / size, 0.0).rgb;
-        }
-    }
+    vec2 uv0 = clamp(first - 1.0, vec2(0.5), last) * inv_size;
+    vec2 uv1 = clamp(middle_at, vec2(0.5), last) * inv_size;
+    vec2 uv2 = clamp(first + 2.0, vec2(0.5), last) * inv_size;
+    vec3 sum = before.y * (
+        before.x * textureLod(picture, vec2(uv0.x, uv0.y), 0.0).rgb
+        + middle.x * textureLod(picture, vec2(uv1.x, uv0.y), 0.0).rgb
+        + after.x * textureLod(picture, vec2(uv2.x, uv0.y), 0.0).rgb);
+    sum += middle.y * (
+        before.x * textureLod(picture, vec2(uv0.x, uv1.y), 0.0).rgb
+        + middle.x * textureLod(picture, vec2(uv1.x, uv1.y), 0.0).rgb
+        + after.x * textureLod(picture, vec2(uv2.x, uv1.y), 0.0).rgb);
+    sum += after.y * (
+        before.x * textureLod(picture, vec2(uv0.x, uv2.y), 0.0).rgb
+        + middle.x * textureLod(picture, vec2(uv1.x, uv2.y), 0.0).rgb
+        + after.x * textureLod(picture, vec2(uv2.x, uv2.y), 0.0).rgb);
     return clamp(sum, 0.0, 1.0);
 }
 
@@ -121,38 +129,48 @@ vec3 show_band(vec3 shown) {
     return shown;
 }
 
-// The alpha band's luma at alpha texel `texel`, clamped to the alpha image.
-float alpha_texel(ivec2 texel) {
-    int rows = int(pc.alpha_band.y);
-    int strip_width = int(pc.alpha_band.z);
-    texel = clamp(texel, ivec2(0), ivec2(strip_width - 1, int(pc.sizes.w) - 1));
-    int strip = texel.y / rows;
-    vec2 at = vec2(strip * strip_width + texel.x, pc.alpha_band.x + float(texel.y - strip * rows));
-    return dot(texture(picture, (at + 0.5) / pc.image_size).rgb, BT709_LUMA);
-}
-
 // The alpha at picture position `at`, a fraction of the colour's width and height, filtered
 // bilinearly between alpha texels. The strips are not adjacent in the band, so the filter is
 // done here.
 float alpha_at(vec2 at) {
-    vec2 texel = at * pc.sizes.xy / pc.alpha_band.w - 0.5;
+    vec2 inv_size = pc.inv_image_size;
+    vec2 texel = at * pc.sizes.xy * pc.alpha_band.w - 0.5;
     ivec2 low = ivec2(floor(texel));
     vec2 weight = texel - vec2(low);
-    float top = mix(alpha_texel(low), alpha_texel(low + ivec2(1, 0)), weight.x);
-    float bottom = mix(alpha_texel(low + ivec2(0, 1)), alpha_texel(low + ivec2(1, 1)), weight.x);
+    int rows = int(pc.alpha_band.y);
+    int strip_width = int(pc.alpha_band.z);
+    int max_x = strip_width - 1;
+    int max_y = int(pc.sizes.w) - 1;
+    int x0 = clamp(low.x, 0, max_x);
+    int x1 = clamp(low.x + 1, 0, max_x);
+    int y0 = clamp(low.y, 0, max_y);
+    int y1 = clamp(low.y + 1, 0, max_y);
+    int strip0 = y0 / rows;
+    int strip1 = y1 / rows;
+    float base_x0 = float(strip0 * strip_width) + 0.5;
+    float base_x1 = float(strip1 * strip_width) + 0.5;
+    float band_y0 = (pc.alpha_band.x + float(y0 - strip0 * rows) + 0.5) * inv_size.y;
+    float band_y1 = (pc.alpha_band.x + float(y1 - strip1 * rows) + 0.5) * inv_size.y;
+    float fx0 = float(x0);
+    float fx1 = float(x1);
+    float tl = dot(textureLod(picture, vec2((base_x0 + fx0) * inv_size.x, band_y0), 0.0).rgb, BT709_LUMA);
+    float tr = dot(textureLod(picture, vec2((base_x0 + fx1) * inv_size.x, band_y0), 0.0).rgb, BT709_LUMA);
+    float bl = dot(textureLod(picture, vec2((base_x1 + fx0) * inv_size.x, band_y1), 0.0).rgb, BT709_LUMA);
+    float br = dot(textureLod(picture, vec2((base_x1 + fx1) * inv_size.x, band_y1), 0.0).rgb, BT709_LUMA);
+    float top = mix(tl, tr, weight.x);
+    float bottom = mix(bl, br, weight.x);
     return clamp(mix(top, bottom, weight.y), 0.0, 1.0);
 }
 
 void main() {
-    vec2 at = uv;
-    if ((pc.flags & WARPED) != 0u) {
-        at = vec2(
-            warp(uv.x, pc.center.x, pc.scale.x, pc.sides[0]),
-            warp(uv.y, pc.center.y, pc.scale.y, pc.sides[1]));
-    }
+    vec2 at = USE_WARP
+        ? vec2(
+            warp(uv.x, pc.center.x, pc.inv_scale.x, pc.sides[0]),
+            warp(uv.y, pc.center.y, pc.inv_scale.y, pc.sides[1]))
+        : uv;
     vec3 shown = srgb_to_linear(colour_at(at));
-    if ((pc.flags & SHOW_BAND) != 0u) {
+    if (USE_SHOW_BAND) {
         shown = show_band(shown);
     }
-    color = vec4(shown, (pc.flags & ALPHA) != 0u ? alpha_at(at) : 1.0);
+    color = vec4(shown, USE_ALPHA ? alpha_at(at) : 1.0);
 }

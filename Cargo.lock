@@ -1859,6 +1859,7 @@ name = "kestrel-client"
 version = "26.11.0"
 dependencies = [
  "ash",
+ "criterion",
  "egui",
  "kestrel-decode",
  "kestrel-foveation",
@@ -1945,6 +1946,7 @@ dependencies = [
 name = "kestrel-decode"
 version = "26.11.0"
 dependencies = [
+ "criterion",
  "ffmpeg-next",
  "ndk",
  "nix 0.32.0",

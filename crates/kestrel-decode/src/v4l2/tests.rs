@@ -653,3 +653,26 @@ fn poll_reports_a_delayed_failure_as_need_keyframe() {
     assert!(output.is_empty());
     assert!(machine.pending.is_empty());
 }
+
+#[test]
+fn out_of_order_frame_drops_requeue_every_capture_buffer() {
+    let mut machine = machine(FakeDevice::default());
+    let mut held = Vec::new();
+    for frame_id in 1..=6 {
+        let data = if frame_id == 1 { &IDR } else { &TRAIL };
+        machine.decode(&unit(frame_id, data), &mut held).unwrap();
+    }
+    let total = machine.device.capture_count.unwrap();
+    assert_eq!(machine.device.queued_capture(), total - 6);
+
+    // Drop even-indexed frames out of order, requeue, then drop the rest.
+    let _ = held.remove(4);
+    let _ = held.remove(2);
+    let _ = held.remove(0);
+    machine.requeue_released();
+    assert_eq!(machine.device.queued_capture(), total - 3);
+
+    held.clear();
+    machine.requeue_released();
+    assert_eq!(machine.device.queued_capture(), total);
+}
