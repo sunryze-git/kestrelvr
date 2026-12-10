@@ -1,5 +1,7 @@
+use std::hint::black_box;
+
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
-use kestrel_fec::{Config, Decoder, Encoder, LENGTH_PREFIX};
+use kestrel_fec::{Config, Decoder, Encoder, LENGTH_PREFIX, ReusableEncoder};
 
 const FRAME_SIZES: [usize; 3] = [100_000, 250_000, 500_000];
 const PARITY_RATIO: f32 = 0.1;
@@ -16,12 +18,23 @@ fn frame(size: usize) -> Vec<u8> {
 fn throughput(c: &mut Criterion) {
     let config = Config::new(1200, 256).expect("valid config");
     let encoder = Encoder::new(config);
+    let mut reusable_encoder = ReusableEncoder::new(config);
     let mut group = c.benchmark_group("fec");
     for size in FRAME_SIZES {
         let frame = frame(size);
         group.throughput(Throughput::Bytes(size as u64));
         group.bench_function(format!("encode_{}k", size / 1000), |b| {
             b.iter(|| encoder.encode(&frame, PARITY_RATIO).expect("encodes"));
+        });
+        group.bench_function(format!("reusable_encode_{}k", size / 1000), |b| {
+            b.iter(|| {
+                let batch = reusable_encoder
+                    .encode(&frame, PARITY_RATIO)
+                    .expect("encodes");
+                for shard in &batch {
+                    black_box(shard);
+                }
+            });
         });
 
         let all_shards = encoder.encode(&frame, PARITY_RATIO).expect("encodes");

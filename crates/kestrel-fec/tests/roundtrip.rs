@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use kestrel_fec::{
     Config, ConfigError, DecodeError, Decoder, EncodeError, Encoder, LENGTH_PREFIX, MAX_BLOCKS,
-    Shard, Unrecoverable,
+    ReusableEncoder, Shard, Unrecoverable,
 };
 use proptest::prelude::*;
 
@@ -67,6 +67,14 @@ proptest! {
         (config, ratio, frame, dice) in scenario(),
     ) {
         let shards = Encoder::new(config).encode(&frame, ratio).expect("encodes");
+        let mut reusable = ReusableEncoder::new(config);
+        let reusable_shards: Vec<_> = reusable
+            .encode(&frame, ratio)
+            .expect("encodes")
+            .iter()
+            .map(|s| s.to_shard())
+            .collect();
+        prop_assert_eq!(&reusable_shards, &shards);
         let tagged: Vec<_> = shards.iter().zip(&dice).collect();
 
         // Keep k random shards of each block.
@@ -510,4 +518,51 @@ fn parity_count_per_block_comes_from_the_function_capped_at_k() {
     assert_eq!(shapes, [(4, 4, 8), (3, 3, 6)]);
     let parity_only = shards.into_iter().filter(|s| s.index >= s.data_count);
     assert_eq!(decode_all(config, parity_only), Some(original));
+}
+
+#[test]
+fn reusable_encoder_matches_encoder_across_varying_frame_sizes() {
+    let config = config(16, 4);
+    let stateless = Encoder::new(config);
+    let mut reusable = ReusableEncoder::new(config);
+    assert_eq!(reusable.config(), config);
+
+    // Exercise shortest frame, exact multiples, partial tails, single-block,
+    // multi-block, zero parity, high parity, and shrinking/growing reuse.
+    for (len, ratio) in [
+        (LENGTH_PREFIX, 0.0),
+        (LENGTH_PREFIX, 0.5),
+        (16, 0.25),
+        (17, 0.25),
+        (64, 0.5),
+        (65, 1.0),
+        (250, 0.3),
+        (20, 0.1),
+        (300, 0.0),
+        (300, 0.5),
+    ] {
+        let original = frame(len);
+        let expected = stateless.encode(&original, ratio).expect("encodes");
+        let encoded = reusable.encode(&original, ratio).expect("encodes");
+        assert_eq!(encoded.len(), expected.len());
+        assert!(!encoded.is_empty());
+        let actual: Vec<Shard> = encoded.iter().map(|s| s.to_shard()).collect();
+        assert_eq!(actual, expected, "mismatch for len={len} ratio={ratio}");
+    }
+}
+
+#[test]
+fn reusable_encoder_rejects_invalid_input() {
+    let mut encoder = ReusableEncoder::new(config(1200, 256));
+    assert!(matches!(
+        encoder.encode(&frame(8), -0.1),
+        Err(EncodeError::ParityRatio(_))
+    ));
+    assert_eq!(
+        encoder.encode(&[1, 0], 0.1).expect_err("short frame"),
+        EncodeError::LengthPrefix {
+            declared: None,
+            actual: 2
+        }
+    );
 }
