@@ -213,7 +213,8 @@ impl Congestion {
     /// Moves the send rate on from what the feedback so far shows, within
     /// `bounds` in bit/s, and returns it.
     pub(crate) fn update(&mut self, now_ns: u64, bounds: (f64, f64)) -> f64 {
-        let throughput = self.received.throughput(1.0 - self.loss(now_ns));
+        let current_loss = self.loss(now_ns);
+        let throughput = self.received.throughput(1.0 - current_loss);
         let overuse = std::mem::take(&mut self.trendline.overuse);
         let delay = self.delay_rate.update(
             self.trendline.verdict.take(),
@@ -222,7 +223,7 @@ impl Congestion {
             now_ns,
             bounds,
         );
-        let loss = self.loss_rate.update(self.loss(now_ns), now_ns, bounds);
+        let loss = self.loss_rate.update(current_loss, now_ns, bounds);
         delay.min(loss)
     }
 
@@ -235,13 +236,14 @@ impl Congestion {
     pub(crate) fn state(&self, now_ns: u64) -> Option<CongestionState> {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let bps = |rate: f64| rate as u64;
+        let loss = self.loss(now_ns);
         Some(CongestionState {
             target_bps: bps(self.target_bps()?),
             received_bps: self
                 .received
-                .throughput(1.0 - self.loss(now_ns))
+                .throughput(1.0 - loss)
                 .map(|throughput| bps(throughput.received)),
-            loss: self.loss(now_ns),
+            loss,
             decreases: self.delay_rate.decreases,
             causes: CutCauses {
                 loss: self.loss_rate.decreases,
@@ -275,7 +277,10 @@ impl SendHistory {
     }
 
     fn slot(counter: u64) -> usize {
-        usize::try_from(counter % HISTORY as u64).expect("below HISTORY")
+        const { assert!(HISTORY.is_power_of_two()) };
+        #[allow(clippy::cast_possible_truncation)]
+        let index = (counter as usize) & (HISTORY - 1);
+        index
     }
 
     fn record(&mut self, counter: u64, send_us: u32, bytes: usize, burst: bool) {
@@ -527,27 +532,42 @@ impl Trendline {
 struct BaseDelay {
     /// Start and least delay of each bucket, oldest first.
     buckets: VecDeque<(i64, i64)>,
+    least: i64,
 }
 
 impl BaseDelay {
     fn push(&mut self, arrival: i64, delay: i64) {
         match self.buckets.back_mut() {
             Some((start, least)) if arrival - *start < BASE_BUCKET_US => {
-                *least = (*least).min(delay);
+                if delay < *least {
+                    *least = delay;
+                    if delay < self.least {
+                        self.least = delay;
+                    }
+                }
             }
-            _ => self.buckets.push_back((arrival, delay)),
-        }
-        if self.buckets.len() > BASE_BUCKETS {
-            self.buckets.pop_front();
+            _ => {
+                if self.buckets.is_empty() || delay < self.least {
+                    self.least = delay;
+                }
+                self.buckets.push_back((arrival, delay));
+                if self.buckets.len() > BASE_BUCKETS
+                    && let Some((_, removed)) = self.buckets.pop_front()
+                    && removed == self.least
+                {
+                    self.least = self
+                        .buckets
+                        .iter()
+                        .map(|(_, least)| *least)
+                        .min()
+                        .unwrap_or(0);
+                }
+            }
         }
     }
 
     fn least(&self) -> i64 {
-        self.buckets
-            .iter()
-            .map(|(_, least)| *least)
-            .min()
-            .unwrap_or(0)
+        self.least
     }
 }
 
@@ -646,12 +666,28 @@ impl ReceivedRate {
 }
 
 /// Datagrams covered and lost by recent loss reports.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct LossWindow {
     /// When each report arrived, the counters it covered and those lost.
     reports: VecDeque<(u64, u64, u64)>,
     /// The highest counter of the previous report.
     highest: Option<u64>,
+    covered_sum: u64,
+    lost_sum: u64,
+    /// True while report timestamps are non-decreasing, enabling O(1) rate reads.
+    monotonic: bool,
+}
+
+impl Default for LossWindow {
+    fn default() -> Self {
+        Self {
+            reports: VecDeque::new(),
+            highest: None,
+            covered_sum: 0,
+            lost_sum: 0,
+            monotonic: true,
+        }
+    }
 }
 
 impl LossWindow {
@@ -673,21 +709,54 @@ impl LossWindow {
             }
         };
         self.highest = Some(report.highest_counter);
-        let lost = (0..covered)
-            .filter(|offset| report.is_received(report.highest_counter - 1 - offset) == Some(false))
-            .count() as u64;
+        let lost = count_lost_bits(&report.bitmap, covered);
+        if self.reports.back().is_some_and(|&(at, ..)| now_ns < at) {
+            self.monotonic = false;
+        }
         self.reports.push_back((now_ns, new, lost));
+        self.covered_sum += new;
+        self.lost_sum += lost;
         while self
             .reports
             .front()
             .is_some_and(|(at, ..)| now_ns.saturating_sub(*at) > LOSS_WINDOW_NS)
         {
-            self.reports.pop_front();
+            if let Some((_, c, l)) = self.reports.pop_front() {
+                self.covered_sum -= c;
+                self.lost_sum -= l;
+            }
         }
     }
 
     #[allow(clippy::cast_precision_loss)]
     fn rate(&self, now_ns: u64) -> f64 {
+        let (mut covered, mut lost) = if self.monotonic {
+            (self.covered_sum, self.lost_sum)
+        } else {
+            return self.rate_scan(now_ns);
+        };
+        if self
+            .reports
+            .front()
+            .is_some_and(|(at, ..)| now_ns.saturating_sub(*at) > LOSS_WINDOW_NS)
+        {
+            for &(at, c, l) in &self.reports {
+                if now_ns.saturating_sub(at) <= LOSS_WINDOW_NS {
+                    break;
+                }
+                covered -= c;
+                lost -= l;
+            }
+        }
+        if covered == 0 {
+            0.0
+        } else {
+            lost as f64 / covered as f64
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn rate_scan(&self, now_ns: u64) -> f64 {
         let (covered, lost) = self
             .reports
             .iter()
@@ -699,6 +768,23 @@ impl LossWindow {
             lost as f64 / covered as f64
         }
     }
+}
+
+/// Counts zero bits among the first `covered` LSB-first bits of `bitmap`.
+fn count_lost_bits(bitmap: &[u8], covered: u64) -> u64 {
+    let full_bytes = usize::try_from(covered / 8).expect("covered <= bitmap bits");
+    let mut lost: u64 = bitmap[..full_bytes]
+        .iter()
+        .map(|byte| u64::from(byte.count_zeros()))
+        .sum();
+    #[allow(clippy::cast_possible_truncation)]
+    let rem = (covered & 7) as u32;
+    if rem > 0 {
+        let mask = (1u8 << rem) - 1;
+        let received = (bitmap[full_bytes] & mask).count_ones();
+        lost += u64::from(rem - received);
+    }
+    lost
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1142,5 +1228,26 @@ mod tests {
         window.push(&tracker.report().expect("datagrams arrived"), 1);
         assert!((window.rate(2) - 10.0 / 150.0).abs() < 1e-9);
         assert_eq!(window.rate(2_000_000_000), 0.0);
+    }
+
+    #[test]
+    fn count_lost_bits_matches_per_bit_check() {
+        let bitmap = [0b1010_0101u8, 0b1111_0000, 0b0000_1111, 0b0110_1001];
+        let report = LossReport {
+            highest_counter: 100,
+            bitmap: bitmap.to_vec(),
+        };
+        for covered in 0..=32u64 {
+            let expected = (0..covered)
+                .filter(|offset| {
+                    report.is_received(report.highest_counter - 1 - offset) == Some(false)
+                })
+                .count() as u64;
+            assert_eq!(
+                count_lost_bits(&bitmap, covered),
+                expected,
+                "covered={covered}"
+            );
+        }
     }
 }

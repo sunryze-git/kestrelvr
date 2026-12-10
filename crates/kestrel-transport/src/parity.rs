@@ -25,9 +25,28 @@ impl ParityBounds {
         let least = ratio_of(data, self.least);
         let most = ratio_of(data, self.most).max(least);
         let loss = loss.clamp(0.0, MAX_LOSS);
-        (least..most)
-            .find(|&parity| more_lost_than(data + parity, parity, loss) <= TARGET_BLOCK_LOSS)
-            .unwrap_or(most)
+        if least >= most || loss <= 0.0 {
+            return least;
+        }
+        // P(block succeeds with m parity) = sum_{j=0..=m} C(k - 1 + j, j) * p^j * (1 - p)^k.
+        // Advancing j by 1 adds the single negative-binomial term for failing at j - 1
+        // and succeeding at j, so checking least..most takes O(most) operations instead of O(k * most).
+        let threshold = 1.0 - TARGET_BLOCK_LOSS;
+        let mut term = (1.0 - loss).powi(i32::from(data));
+        let mut success = term;
+        if least == 0 && success >= threshold {
+            return 0;
+        }
+        let k_minus_one = f64::from(data - 1);
+        for parity in 1..most {
+            let j = f64::from(parity);
+            term *= (k_minus_one + j) / j * loss;
+            success += term;
+            if parity >= least && success >= threshold {
+                return parity;
+            }
+        }
+        most
     }
 }
 
@@ -41,6 +60,7 @@ fn ratio_of(data: u16, ratio: f32) -> u16 {
 /// The chance that more than `allowed` of `shards` are lost when each is
 /// lost with probability `loss`: the upper tail of the binomial
 /// distribution.
+#[cfg(test)]
 fn more_lost_than(shards: u16, allowed: u16, loss: f64) -> f64 {
     if loss <= 0.0 {
         return 0.0;
@@ -104,5 +124,29 @@ mod tests {
         assert_eq!(fixed.parity_count(58, 0.0), 6);
         assert_eq!(fixed.parity_count(58, 0.2), 6);
         assert_eq!(fixed.parity_count(5, 0.01), 1);
+    }
+
+    #[test]
+    fn incremental_parity_matches_direct_binomial_tail() {
+        let bounds = ParityBounds {
+            least: 0.0,
+            most: 1.0,
+        };
+        for data in 1..=255u16 {
+            for loss in [
+                0.0, 0.001, 0.005, 0.01, 0.02, 0.05, 0.1, 0.15, 0.2, 0.3, 0.5,
+            ] {
+                let reference = (0..data)
+                    .find(|&p| more_lost_than(data + p, p, loss) <= TARGET_BLOCK_LOSS)
+                    .unwrap_or(data);
+                assert_eq!(
+                    bounds.parity_count(data, loss),
+                    reference,
+                    "mismatch for data={data}, loss={loss}"
+                );
+            }
+        }
+        assert_eq!(BOUNDS.parity_count(58, f64::NAN), 29);
+        assert_eq!(BOUNDS.parity_count(0, 0.1), 0);
     }
 }
