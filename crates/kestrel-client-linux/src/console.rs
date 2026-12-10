@@ -27,14 +27,35 @@ pub fn run(
     sink: &mut (impl FrameSink + Snapshot),
     poses: &mut impl PoseSource,
     mut telemetry: Telemetry,
-    mut snapshot: Option<PathBuf>,
+    snapshot: Option<PathBuf>,
 ) -> anyhow::Result<()> {
+    let result = run_loop(&mut client, sink, poses, &mut telemetry, snapshot);
+    let flush = telemetry.flush(Counts::of(&client));
+    // Wait for any asynchronous GPU draw before dropping `client` and its shown frames.
+    sink.wait_idle();
+    drop(client);
+    flush?;
+    let [left, right] = result?;
+    println!("missing frames: {left} left, {right} right");
+    if left + right > 0 {
+        bail!("{} frames were not decoded", left + right);
+    }
+    Ok(())
+}
+
+fn run_loop(
+    client: &mut Client,
+    sink: &mut (impl FrameSink + Snapshot),
+    poses: &mut impl PoseSource,
+    telemetry: &mut Telemetry,
+    mut snapshot: Option<PathBuf>,
+) -> anyhow::Result<[u32; 2]> {
     let started = Instant::now();
     let mut last_record = Instant::now();
     let mut code_announced = false;
-    let result = loop {
+    loop {
         if let Err(error) = client.run_frame(sink, poses) {
-            break Err(error.into());
+            return Err(error.into());
         }
         crate::announce_pairing(client.state(), &mut code_announced);
         if matches!(client.state(), State::Pairing(_)) {
@@ -45,7 +66,7 @@ pub fn run(
             last_record = Instant::now();
         }
         telemetry.add(&records)?;
-        if let Some(interval) = telemetry.summary_due(Counts::of(&client))? {
+        if let Some(interval) = telemetry.summary_due(Counts::of(client))? {
             println!(
                 "{}",
                 summary_line(started.elapsed(), client.state(), &interval)
@@ -59,22 +80,15 @@ pub fn run(
             if let Some(dir) = snapshot.take() {
                 sink.snapshot_next(dir);
                 if let Err(error) = client.run_frame(sink, poses) {
-                    break Err(error.into());
+                    return Err(error.into());
                 }
             }
-            break Ok(missing);
+            return Ok(missing);
         }
         if last_record.elapsed() > STALL_TIMEOUT {
-            break Err(anyhow!("no frames for {} s", STALL_TIMEOUT.as_secs()));
+            return Err(anyhow!("no frames for {} s", STALL_TIMEOUT.as_secs()));
         }
-    };
-    telemetry.flush(Counts::of(&client))?;
-    let [left, right] = result?;
-    println!("missing frames: {left} left, {right} right");
-    if left + right > 0 {
-        bail!("{} frames were not decoded", left + right);
     }
-    Ok(())
 }
 
 fn summary_line(elapsed: Duration, state: &State, interval: &Interval) -> String {

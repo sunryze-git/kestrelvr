@@ -8,13 +8,14 @@
 //! into an image of the renderer's through a staging buffer. Frames in
 //! dmabufs, from the `v4l2` decoder, are sampled where the decoder wrote them
 //! (the `import` module), and so are frames in Android hardware buffers, from
-//! the `mediacodec` decoder (the `hardware_buffer` module). A frame is drawn
-//! with one submission that the CPU waits for, so every buffer and image can
-//! be reused, and every decoder buffer handed back to its decoder, right
-//! after.
+//! the `mediacodec` decoder (the `hardware_buffer` module). Normal draws
+//! submit asynchronously so the GPU overlaps with compositor submission and
+//! `xrWaitFrame`, and the CPU waits for the previous submission in
+//! [`Renderer::finish_pending`] before starting the next draw or dropping
+//! shown frames. Read-back draws wait synchronously before returning pixels.
 
 use std::io::Cursor;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ash::vk::{self, TaggedStructure as _};
 #[cfg(target_os = "linux")]
@@ -93,6 +94,11 @@ pub(crate) struct Renderer {
     command_pool: vk::CommandPool,
     command_buffer: vk::CommandBuffer,
     fence: vk::Fence,
+    /// Two GPU timestamp queries (`TOP_OF_PIPE` and `BOTTOM_OF_PIPE`), when
+    /// the graphics queue family reports timestamp support.
+    timestamps: Option<TimestampQueries>,
+    /// The asynchronous submission currently running on the GPU, if any.
+    in_flight: Option<InFlight>,
     /// By [`PictureFormat::index`]. NV12's is always there, and P010's where
     /// the GPU samples P010.
     pipelines: [Option<PicturePipeline>; 2],
@@ -111,6 +117,22 @@ pub(crate) struct Renderer {
     /// The display's refresh interval, once the frame loop knows it.
     frame_period: Option<Duration>,
     filter_budget: FilterBudget,
+}
+
+/// GPU timestamp query pool and conversion parameters for measuring draw time.
+struct TimestampQueries {
+    pool: vk::QueryPool,
+    /// Nanoseconds per timestamp tick (`VkPhysicalDeviceLimits::timestampPeriod`).
+    period_ns: f32,
+    /// Number of valid low bits in each counter reading (`timestampValidBits`).
+    valid_bits: u32,
+}
+
+/// An asynchronous draw submitted to the GPU whose fence has not been waited
+/// on yet.
+struct InFlight {
+    sources: [Option<Source>; 2],
+    frame_period: Option<Duration>,
 }
 
 /// Whether draws can afford the Catmull-Rom filter. A draw that takes most of the
@@ -284,6 +306,8 @@ impl Renderer {
             command_pool: vk::CommandPool::null(),
             command_buffer: vk::CommandBuffer::null(),
             fence: vk::Fence::null(),
+            timestamps: None,
+            in_flight: None,
             pipelines: [None, None],
             textures: [None, None],
             texture_bound: [false; 2],
@@ -318,6 +342,34 @@ impl Renderer {
         // SAFETY: the create info is valid.
         self.fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
             .call("vkCreateFence")?;
+
+        // SAFETY: `physical_device` belongs to `instance`.
+        let properties = unsafe {
+            gpu.instance
+                .get_physical_device_properties(gpu.physical_device)
+        };
+        // SAFETY: `physical_device` belongs to `instance`.
+        let families = unsafe {
+            gpu.instance
+                .get_physical_device_queue_family_properties(gpu.physical_device)
+        };
+        let valid_bits = families
+            .get(gpu.queue_family as usize)
+            .map_or(0, |family| family.timestamp_valid_bits);
+        let period_ns = properties.limits.timestamp_period;
+        if valid_bits > 0 && period_ns.is_finite() && period_ns > 0.0 {
+            let query_info = vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP)
+                .query_count(2);
+            // SAFETY: `query_info` is valid.
+            let pool =
+                unsafe { device.create_query_pool(&query_info, None) }.call("vkCreateQueryPool")?;
+            self.timestamps = Some(TimestampQueries {
+                pool,
+                period_ns,
+                valid_bits,
+            });
+        }
 
         self.pipelines[PictureFormat::Nv12.index()] = Some(PicturePipeline::new(
             gpu,
@@ -392,19 +444,39 @@ impl Renderer {
     }
 
     /// Draws each eye's picture into its target, or clears the target to
-    /// black where an eye has none, and waits for the GPU to finish. With
-    /// `read_back`, also returns what the targets hold afterwards.
+    /// black where an eye has none. Without `read_back`, submits
+    /// asynchronously so GPU work overlaps with `xrEndFrame` and
+    /// `xrWaitFrame`; call [`finish_pending`](Self::finish_pending) or
+    /// [`wait_idle`](Self::wait_idle) before dropping sampled frames. With
+    /// `read_back`, waits for the GPU and returns what the targets hold.
     pub fn draw(
         &mut self,
         pictures: [Option<Picture<'_>>; 2],
         targets: [Target; 2],
         read_back: bool,
     ) -> Result<Option<[EyeImage; 2]>, Error> {
-        let started = Instant::now();
-        let drawn = self.draw_pictures(pictures, targets, read_back)?;
-        if let Some(period) = self.frame_period
-            && let Some(sharp) = self.filter_budget.record(started.elapsed(), period)
+        self.draw_pictures(pictures, targets, read_back)
+    }
+
+    /// Waits for any asynchronous draw in flight to finish on the GPU,
+    /// finalises its imported buffers and updates the filter budget from its
+    /// GPU timestamp duration.
+    pub fn finish_pending(&mut self) -> Result<(), Error> {
+        let Some(in_flight) = self.in_flight.take() else {
+            return Ok(());
+        };
+        self.wait_fence()?;
+        self.finish_imports(in_flight.sources);
+        if let Some(period) = in_flight.frame_period
+            && let Some(gpu_time) = self.read_gpu_time()
         {
+            self.record_draw_time(gpu_time, period);
+        }
+        Ok(())
+    }
+
+    fn record_draw_time(&mut self, draw: Duration, period: Duration) {
+        if let Some(sharp) = self.filter_budget.record(draw, period) {
             let period_ms = period.as_secs_f32() * 1000.0;
             if sharp {
                 tracing::info!(
@@ -418,7 +490,32 @@ impl Renderer {
                 );
             }
         }
-        Ok(drawn)
+    }
+
+    fn read_gpu_time(&self) -> Option<Duration> {
+        let timestamps = self.timestamps.as_ref()?;
+        let mut values = [0u64; 2];
+        // SAFETY: the fence for the submission that wrote queries 0 and 1 has signalled.
+        let result = unsafe {
+            self.device.get_query_pool_results(
+                timestamps.pool,
+                0,
+                &mut values,
+                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+            )
+        };
+        match result {
+            Ok(()) => timestamp_duration(
+                values[0],
+                values[1],
+                timestamps.valid_bits,
+                timestamps.period_ns,
+            ),
+            Err(error) => {
+                tracing::debug!("vkGetQueryPoolResults failed: {error}");
+                None
+            }
+        }
     }
 
     fn draw_pictures(
@@ -427,6 +524,10 @@ impl Renderer {
         targets: [Target; 2],
         read_back: bool,
     ) -> Result<Option<[EyeImage; 2]>, Error> {
+        // Ensure the previous submission finished before reusing the command
+        // buffer, descriptor sets, textures, imports or query pool.
+        self.finish_pending()?;
+
         // Everything that can fail on the host happens before recording, so a
         // failure never leaves the command buffer recording.
         let mut prepared = [None; 2];
@@ -445,27 +546,33 @@ impl Renderer {
         };
 
         let layouts = pictures.map(|picture| picture.map(PictureLayout::of));
-        let drawn = self
+        let sources = prepared.map(|prepared| prepared.map(|prepared| prepared.source));
+        let submitted = self
             .record(prepared, layouts, targets, read_backs.as_ref())
-            .and_then(|()| self.submit_and_wait());
-        if drawn.is_ok() {
-            self.finish_imports(prepared.map(|prepared| prepared.map(|prepared| prepared.source)));
-        }
-        let images = read_backs.map(|buffers| {
-            let images = drawn.as_ref().ok().map(|()| {
-                buffers.each_ref().map(|buffer| {
-                    // SAFETY: the draw and its copies finished.
-                    let rgba = unsafe { buffer.srgb_rgba(self.target_format) };
-                    eye_image(buffer.extent(), &rgba)
-                })
+            .and_then(|()| self.submit());
+        if submitted.is_ok() {
+            self.in_flight = Some(InFlight {
+                sources,
+                frame_period: self.frame_period,
             });
-            for buffer in buffers {
-                buffer.destroy(&self.device);
-            }
-            images
+        }
+        let Some(buffers) = read_backs else {
+            submitted?;
+            return Ok(None);
+        };
+        let drawn = submitted.and_then(|()| self.finish_pending());
+        let images = drawn.as_ref().ok().map(|()| {
+            buffers.each_ref().map(|buffer| {
+                // SAFETY: the draw and its copies finished.
+                let rgba = unsafe { buffer.srgb_rgba(self.target_format) };
+                eye_image(buffer.extent(), &rgba)
+            })
         });
+        for buffer in buffers {
+            buffer.destroy(&self.device);
+        }
         drawn?;
-        Ok(images.flatten())
+        Ok(images)
     }
 
     /// Tells the imports that the GPU has finished a draw that sampled
@@ -503,6 +610,19 @@ impl Renderer {
         // SAFETY: the previous submission finished, so the buffer is not in use.
         unsafe { device.begin_command_buffer(command_buffer, &begin_info) }
             .call("vkBeginCommandBuffer")?;
+        if let Some(timestamps) = &self.timestamps {
+            // SAFETY: the command buffer is recording, the previous submission finished, and the
+            // pool holds two timestamp queries.
+            unsafe {
+                device.cmd_reset_query_pool(command_buffer, timestamps.pool, 0, 2);
+                device.cmd_write_timestamp2(
+                    command_buffer,
+                    vk::PipelineStageFlags2::TOP_OF_PIPE,
+                    timestamps.pool,
+                    0,
+                );
+            }
+        }
         let sources = prepared.map(|prepared| prepared.map(|prepared| prepared.source));
         for (eye, source) in sources.into_iter().enumerate() {
             if let (Some(Source::Texture { copy: true }), Some(texture)) =
@@ -521,6 +641,18 @@ impl Renderer {
         for source in sources {
             // SAFETY: the command buffer is recording, after the acquire and the draws.
             unsafe { self.record_release(source) };
+        }
+        if let Some(timestamps) = &self.timestamps {
+            // SAFETY: the command buffer is recording, outside rendering, after the draws and
+            // releases.
+            unsafe {
+                device.cmd_write_timestamp2(
+                    command_buffer,
+                    vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
+                    timestamps.pool,
+                    1,
+                );
+            }
         }
         for (buffer, target) in read_backs.into_iter().flatten().zip(targets) {
             // SAFETY: the command buffer is recording, after the draws.
@@ -581,7 +713,7 @@ impl Renderer {
         }
     }
 
-    fn submit_and_wait(&self) -> Result<(), Error> {
+    fn submit(&self) -> Result<(), Error> {
         let device = &self.device;
         let command_buffers =
             [vk::CommandBufferSubmitInfo::default().command_buffer(self.command_buffer)];
@@ -592,11 +724,14 @@ impl Renderer {
             device.reset_fences(&[self.fence]).call("vkResetFences")?;
             device
                 .queue_submit2(self.queue, &[submit], self.fence)
-                .call("vkQueueSubmit2")?;
+                .call("vkQueueSubmit2")
         }
+    }
+
+    fn wait_fence(&self) -> Result<(), Error> {
         let timeout = u64::try_from(GPU_TIMEOUT.as_nanos()).unwrap_or(u64::MAX);
-        // SAFETY: the fence was submitted above.
-        match unsafe { device.wait_for_fences(&[self.fence], true, timeout) } {
+        // SAFETY: the fence was submitted by `submit`.
+        match unsafe { self.device.wait_for_fences(&[self.fence], true, timeout) } {
             Err(vk::Result::TIMEOUT) => Err(Error::Unsupported(format!(
                 "drawing a frame took longer than {GPU_TIMEOUT:?}; the GPU may be hung"
             ))),
@@ -817,8 +952,11 @@ impl Renderer {
     }
 
     /// Waits until the queue has finished all submitted work, including work
-    /// the OpenXR runtime submitted to it.
-    pub fn wait_idle(&self) {
+    /// the OpenXR runtime submitted to it, and finishes any in-flight draw.
+    pub fn wait_idle(&mut self) {
+        if let Err(error) = self.finish_pending() {
+            tracing::warn!("pending draw failed while waiting for idle: {error}");
+        }
         // SAFETY: the queue is only used from the thread that drives the session.
         if let Err(error) = unsafe { self.device.queue_wait_idle(self.queue) } {
             tracing::warn!("vkQueueWaitIdle failed: {error}");
@@ -828,6 +966,9 @@ impl Renderer {
 
 impl Drop for Renderer {
     fn drop(&mut self) {
+        if self.in_flight.is_some() {
+            self.wait_idle();
+        }
         let device = &self.device;
         for texture in self.textures.iter_mut().filter_map(Option::take) {
             texture.destroy(device);
@@ -844,9 +985,12 @@ impl Drop for Renderer {
         for pipeline in self.pipelines.iter().flatten() {
             pipeline.destroy(device);
         }
-        // SAFETY: every draw waits for its submission, so the GPU uses none of these objects.
+        // SAFETY: any in-flight draw was waited on above, so the GPU uses none of these objects.
         // Null handles are ignored.
         unsafe {
+            if let Some(timestamps) = self.timestamps.take() {
+                device.destroy_query_pool(timestamps.pool, None);
+            }
             device.destroy_fence(self.fence, None);
             device.destroy_command_pool(self.command_pool, None);
         }
@@ -1603,6 +1747,36 @@ pub(crate) fn color_range() -> vk::ImageSubresourceRange {
     }
 }
 
+/// Elapsed GPU time between two `VkQueryType::TIMESTAMP` values, handling
+/// counter wraparound at `valid_bits` bits.
+fn timestamp_duration(start: u64, end: u64, valid_bits: u32, period_ns: f32) -> Option<Duration> {
+    if valid_bits == 0 || valid_bits > 64 || !period_ns.is_finite() || period_ns <= 0.0 {
+        return None;
+    }
+    let mask = if valid_bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << valid_bits) - 1
+    };
+    let ticks = end.wrapping_sub(start) & mask;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "one frame of GPU timestamp ticks fits within f64 precision"
+    )]
+    let nanos = ticks as f64 * f64::from(period_ns);
+    if !nanos.is_finite() || nanos < 0.0 {
+        return None;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        reason = "nanos is finite, non-negative and clamped before converting to u64"
+    )]
+    let nanos = nanos.min(u64::MAX as f64) as u64;
+    Some(Duration::from_nanos(nanos))
+}
+
 pub(crate) fn shader_module(device: &ash::Device, spirv: &[u8]) -> Result<vk::ShaderModule, Error> {
     let code = ash::util::read_spv(&mut Cursor::new(spirv))
         .expect("the checked-in SPIR-V is a whole number of words");
@@ -1698,6 +1872,61 @@ pub(crate) mod tests {
             ..p010
         };
         assert!(check_planes(&odd_stride, extent(30, 32)).is_err());
+    }
+
+    #[test]
+    fn timestamp_duration_converts_ticks_and_handles_wraparound() {
+        // Exact integer tick period.
+        assert_eq!(
+            timestamp_duration(1_000, 1_500, 64, 10.0),
+            Some(Duration::from_nanos(5_000))
+        );
+        // Fractional tick period (19.2 MHz clock, as on Adreno).
+        let period = 1_000_000_000.0 / 19_200_000.0;
+        let duration = timestamp_duration(0, 19_200, 48, period).expect("valid duration");
+        assert!(
+            (duration.as_nanos().abs_diff(1_000_000)) <= 1,
+            "{duration:?}"
+        );
+
+        // 36-bit counter wraparound.
+        let top_36 = (1u64 << 36) - 10;
+        assert_eq!(
+            timestamp_duration(top_36, 20, 36, 10.0),
+            Some(Duration::from_nanos(300))
+        );
+        // 64-bit counter wraparound.
+        assert_eq!(
+            timestamp_duration(u64::MAX - 5, 10, 64, 2.0),
+            Some(Duration::from_nanos(32))
+        );
+
+        // Invalid parameters produce None.
+        assert_eq!(timestamp_duration(0, 10, 0, 10.0), None);
+        assert_eq!(timestamp_duration(0, 10, 65, 10.0), None);
+        assert_eq!(timestamp_duration(0, 10, 64, 0.0), None);
+        assert_eq!(timestamp_duration(0, 10, 64, -1.0), None);
+        assert_eq!(timestamp_duration(0, 10, 64, f32::NAN), None);
+        assert_eq!(timestamp_duration(0, 10, 64, f32::INFINITY), None);
+    }
+
+    #[test]
+    fn gpu_timestamp_durations_drive_filter_budget() {
+        let mut budget = FilterBudget::new();
+        let period = Duration::from_micros(8_333);
+        let slow_gpu = timestamp_duration(1_000, 1_000 + 800_000, 64, 10.0).expect("8 ms");
+        assert!(
+            (0..500).any(|_| budget.record(slow_gpu, period) == Some(false)),
+            "slow GPU timestamps should turn off the Catmull-Rom filter"
+        );
+        assert!(!budget.sharp);
+
+        let fast_gpu = timestamp_duration(2_000, 2_000 + 300_000, 64, 10.0).expect("3 ms");
+        assert!(
+            (0..500).any(|_| budget.record(fast_gpu, period) == Some(true)),
+            "fast GPU timestamps should turn the Catmull-Rom filter back on"
+        );
+        assert!(budget.sharp);
     }
 
     /// Four flat quadrants of BT.709 full range `Y'CbCr`: the eye picture.
@@ -2418,10 +2647,59 @@ pub(crate) mod tests {
                 )
                 .expect("draw");
         }
+        renderer.finish_pending().expect("finish pending");
         assert_eq!(renderer.imports.as_ref().map(Imports::len), Some(0));
 
         drop(renderer);
         exported.destroy(&gpu.device);
+        for target in test_targets {
+            target.destroy(&gpu.device);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU with Vulkan 1.3"]
+    fn async_draw_leaves_submission_in_flight_until_finished() {
+        let gpu = Gpu::standalone().expect("a Vulkan 1.3 GPU");
+        let format = vk::Format::R8G8B8A8_SRGB;
+        let mut renderer = Renderer::new(&gpu, format).expect("renderer");
+        renderer.set_frame_period(Duration::from_millis(11));
+        let test_targets = [0, 1].map(|_| TestTarget::new(&renderer, format, TEST_EXTENT));
+        let frame = quadrant_frame(128, 96);
+        let picture = Picture {
+            frame: &frame,
+            is_new: true,
+            foveation: None,
+            alpha_blended: false,
+            alpha: None,
+        };
+        let targets = test_targets.each_ref().map(TestTarget::target);
+
+        assert!(renderer.in_flight.is_none());
+        let async_out = renderer
+            .draw([Some(picture), None], targets, false)
+            .expect("async draw");
+        assert!(async_out.is_none());
+        assert!(renderer.in_flight.is_some());
+
+        renderer.finish_pending().expect("finish pending");
+        assert!(renderer.in_flight.is_none());
+        if renderer.timestamps.is_some() {
+            assert!(
+                renderer.filter_budget.draw_share > 0.0,
+                "GPU timestamps did not update the filter budget"
+            );
+        }
+
+        let [left, right] = renderer
+            .draw([Some(picture), None], targets, true)
+            .expect("read-back draw")
+            .expect("read back");
+        assert!(renderer.in_flight.is_none());
+        assert_quadrants(&left, format);
+        assert!(right.rgb.iter().all(|&value| value == 0));
+
+        drop(renderer);
         for target in test_targets {
             target.destroy(&gpu.device);
         }

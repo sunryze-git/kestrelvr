@@ -15,6 +15,7 @@ User-visible changes to KestrelVR. The format follows [Keep a Changelog](https:/
 
 ### Changed
 
+- The OpenXR renderer submits eye draws asynchronously across `xrReleaseSwapchainImage` and `xrEndFrame`, overlapping GPU work with compositor submission and `xrWaitFrame`, and measures draw time with GPU timestamp queries.
 - The headset draws each eye at the stream's eye resolution. An eye resolution above 100% was scaled down to the panel's size before the headset's lens correction.
 - The headset enlarges the outer part of a foveated picture with a Catmull-Rom filter, which keeps edges sharper than the bilinear filter it used. It goes back to the bilinear filter while drawing does not fit the display's refresh interval.
 - With the PC's `bitrate` setting on `auto`, a headset can choose up to 200 Mbit/s per eye. Streams still start at the default for their refresh rate.

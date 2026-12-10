@@ -54,6 +54,10 @@ impl FrameSink for CapturingSink<'_> {
         }
         Ok(composited)
     }
+
+    fn wait_idle(&mut self) {
+        self.sink.wait_idle();
+    }
 }
 
 impl Snapshot for CapturingSink<'_> {

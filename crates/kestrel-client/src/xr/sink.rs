@@ -307,6 +307,9 @@ impl XrSink {
             idle(IDLE_POLL_INTERVAL)?;
         }
         let state = self.waiter.wait().call("xrWaitFrame")?;
+        // Finish the previous frame's asynchronous GPU draw once xrWaitFrame
+        // returns, when the GPU has usually completed it already.
+        self.renderer.finish_pending()?;
         self.stream.begin().call("xrBeginFrame")?;
         self.counts.waited += 1;
         self.should_render = state.should_render;
@@ -339,6 +342,7 @@ impl XrSink {
                         }
                         xr::SessionState::FOCUSED => check_refresh_rate = true,
                         xr::SessionState::STOPPING => {
+                            self.renderer.wait_idle();
                             self.session.end().call("xrEndSession")?;
                             self.running = false;
                         }
@@ -757,6 +761,10 @@ impl FrameSink for XrSink {
             Error::Picture(_) => Box::new(PictureError(error.to_string())) as SinkError,
             other => Box::new(other),
         })
+    }
+
+    fn wait_idle(&mut self) {
+        self.renderer.wait_idle();
     }
 }
 

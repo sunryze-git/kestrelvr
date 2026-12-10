@@ -94,6 +94,7 @@ struct RecordingSink {
     refresh_millihertz: Option<u32>,
     eye_size: Option<ViewSize>,
     fails_pictures: bool,
+    wait_idle_calls: usize,
 }
 
 impl FrameSink for RecordingSink {
@@ -103,6 +104,10 @@ impl FrameSink for RecordingSink {
 
     fn set_eye_size(&mut self, size: ViewSize) {
         self.eye_size = Some(size);
+    }
+
+    fn wait_idle(&mut self) {
+        self.wait_idle_calls += 1;
     }
 
     fn wait_frame(&mut self) -> Result<FrameTiming, SinkError> {
@@ -1108,4 +1113,69 @@ fn eyes_wait_for_matching_display_time_before_presenting() {
     assert_eq!(left_record.outcome, FrameOutcome::Presented);
     assert_eq!(right_record.outcome, FrameOutcome::Presented);
     assert_eq!(left_record.times.displayed, right_record.times.displayed);
+}
+
+#[test]
+fn wait_idle_runs_before_dropping_shown_frames() {
+    let mut harness = Harness::new();
+    let display_time = XrClock::monotonic().now();
+    let left = harness.send_for(Eye::Left, b'K', display_time);
+    let right = harness.send_for(Eye::Right, b'K', display_time);
+    harness.run_until("initial frames", |harness| {
+        harness.outcome(Eye::Left, left).is_some() && harness.outcome(Eye::Right, right).is_some()
+    });
+    assert_eq!(harness.sink.wait_idle_calls, 0);
+
+    // A codec change clears shown frames and must wait for the sink first.
+    harness
+        .session
+        .send_settings(Settings {
+            codec: Some(Codec::H264),
+            ..Settings::default()
+        })
+        .expect("settings sent");
+    harness.run_until("codec change", |harness| {
+        matches!(
+            harness.client.state(),
+            State::Streaming(info) if info.settings.codec == Some(Codec::H264)
+        )
+    });
+    assert_eq!(
+        harness.sink.wait_idle_calls, 1,
+        "codec change did not call sink.wait_idle()"
+    );
+
+    // Dropping the server session closes the client, which must wait for the sink.
+    drop(harness.session);
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        assert!(Instant::now() < deadline, "timed out waiting for close");
+        if harness
+            .client
+            .run_frame(&mut harness.sink, &mut harness.poses)
+            .is_err()
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        harness.sink.wait_idle_calls, 2,
+        "session close did not call sink.wait_idle()"
+    );
+
+    // A 10-bit fallback clears shown frames and must wait for the sink first.
+    let sink = RecordingSink {
+        fails_pictures: true,
+        ..RecordingSink::default()
+    };
+    let mut ten_bit = Harness::ten_bit(sink, fake_decoders());
+    ten_bit.wait_for_datagrams();
+    let t = XrClock::monotonic().now();
+    ten_bit.send_for(Eye::Left, b'K', t);
+    ten_bit.send_for(Eye::Right, b'K', t);
+    reconnects_for_eight_bit(&mut ten_bit);
+    assert!(
+        ten_bit.sink.wait_idle_calls >= 1,
+        "10-bit fallback did not call sink.wait_idle()"
+    );
 }

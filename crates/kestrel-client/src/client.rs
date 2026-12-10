@@ -307,7 +307,7 @@ impl Client {
         poses: &mut dyn PoseSource,
     ) -> Result<(), Error> {
         self.handle_events(sink, poses)?;
-        self.handle_reports()?;
+        self.handle_reports(sink)?;
 
         let timing = sink.wait_frame().map_err(Error::Sink)?;
         let latch_time = self.shared.clock.now();
@@ -333,7 +333,7 @@ impl Client {
             Ok(composited) => composited,
             Err(error) => match error.downcast::<PictureError>() {
                 Ok(failure) if self.decodes_ten_bit() => {
-                    return self.give_up_ten_bit(failure.to_string());
+                    return self.give_up_ten_bit(failure.to_string(), sink);
                 }
                 Ok(failure) => return Err(Error::Sink(failure)),
                 Err(error) => return Err(Error::Sink(error)),
@@ -518,6 +518,10 @@ impl Client {
                     self.state = State::Reconnecting;
                 }
                 ClientEvent::Closed(cause) => {
+                    sink.wait_idle();
+                    for eye in &mut self.eyes {
+                        eye.shown = None;
+                    }
                     self.stop_decoders();
                     self.state = State::Closed(cause.clone());
                     return Err(Error::Closed(cause));
@@ -549,6 +553,7 @@ impl Client {
         let codec_changed = settings.codec.is_some() && settings.codec != current.codec;
         *current = current.merged(settings);
         if codec_changed {
+            sink.wait_idle();
             for eye in &mut self.eyes {
                 eye.shown = None;
             }
@@ -606,7 +611,7 @@ impl Client {
         }
     }
 
-    fn handle_reports(&mut self) -> Result<(), Error> {
+    fn handle_reports(&mut self, sink: &mut dyn FrameSink) -> Result<(), Error> {
         if let Some((eye, source)) = &self.decoder_failure {
             return Err(Error::Decoder {
                 eye: *eye,
@@ -628,7 +633,8 @@ impl Client {
                         Eye::Left => "left",
                         Eye::Right => "right",
                     };
-                    return self.give_up_ten_bit(format!("the {eye} eye's decoder: {reason}"));
+                    return self
+                        .give_up_ten_bit(format!("the {eye} eye's decoder: {reason}"), sink);
                 }
                 Report::Failed { eye, source, .. } => {
                     self.decoder_failure = Some((eye, source.clone()));
@@ -649,7 +655,7 @@ impl Client {
     /// Stops using 10-bit video for `reason`: drops its pictures and starts
     /// a new session that offers 8-bit only and asks for 8-bit AV1 after
     /// AV1 10-bit where this headset decodes it, or else 8-bit H.265.
-    fn give_up_ten_bit(&mut self, reason: String) -> Result<(), Error> {
+    fn give_up_ten_bit(&mut self, reason: String, sink: &mut dyn FrameSink) -> Result<(), Error> {
         let eight_bit = if self.decoder_codec == Some(Codec::Av1TenBit)
             && self.codecs.contains(CodecSet::AV1)
         {
@@ -658,6 +664,7 @@ impl Client {
             Codec::H265
         };
         tracing::warn!("10-bit video failed on this headset ({reason}); reconnecting for 8-bit");
+        sink.wait_idle();
         self.stop_decoders();
         for eye in &mut self.eyes {
             eye.shown = None;
