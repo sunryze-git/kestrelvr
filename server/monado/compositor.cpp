@@ -22,11 +22,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <type_traits>
-#include <utility>
 #include <vector>
 
 namespace kestrel {
@@ -114,17 +114,33 @@ class ImageUses {
     }
     explicit ImageUses(const comp_layer &layer) { add_layer(layer); }
     ~ImageUses() {
-        for (const auto &[xsc, index] : uses_) {
-            xrt_swapchain_dec_image_use(xsc, index);
+        for (size_t i = 0; i < inline_count_; ++i) {
+            xrt_swapchain_dec_image_use(inline_uses_[i].swapchain, inline_uses_[i].index);
+        }
+        for (const ImageUse &use : overflow_) {
+            xrt_swapchain_dec_image_use(use.swapchain, use.index);
         }
     }
     ImageUses(const ImageUses &) = delete;
     ImageUses &operator=(const ImageUses &) = delete;
 
   private:
+    struct ImageUse {
+        xrt_swapchain *swapchain;
+        uint32_t index;
+    };
+
+    // Covers the 2-eye projection fast path, depth projection, and typical
+    // overlay stacks without heap allocation.
+    static constexpr size_t inline_capacity = 16;
+
     void add(xrt_swapchain *xsc, uint32_t index) {
         xrt_swapchain_inc_image_use(xsc, index);
-        uses_.emplace_back(xsc, index);
+        if (inline_count_ < inline_capacity) {
+            inline_uses_[inline_count_++] = {.swapchain = xsc, .index = index};
+        } else {
+            overflow_.push_back({.swapchain = xsc, .index = index});
+        }
     }
 
     void add_layer(const comp_layer &layer) {
@@ -157,7 +173,9 @@ class ImageUses {
         }
     }
 
-    std::vector<std::pair<xrt_swapchain *, uint32_t>> uses_;
+    std::array<ImageUse, inline_capacity> inline_uses_;
+    size_t inline_count_ = 0;
+    std::vector<ImageUse> overflow_;
 };
 
 const comp_layer *first_projection_layer(const comp_layer_accum &layers) {
@@ -314,13 +332,14 @@ void stream_composited(Compositor &c, const comp_layer_accum &layers) {
         return;
     }
     const ImageUses uses(layers);
-    const int64_t squash_start_ns = os_monotonic_get_ns();
+    const bool log_times = debug_get_log_option_compositor_log() <= U_LOGGING_DEBUG;
+    const int64_t squash_start_ns = log_times ? os_monotonic_get_ns() : 0;
     if (!c.squasher->squash(layers.layers, layers.layer_count, *views)) {
         warn_once(c.warned_squash, "Cannot composite the frame's layers; frames that need "
                                    "compositing are not streamed.");
         return;
     }
-    const int64_t squash_cpu_ns = os_monotonic_get_ns() - squash_start_ns;
+    const int64_t squash_cpu_ns = log_times ? os_monotonic_get_ns() - squash_start_ns : 0;
     Frame frame{.eyes = {},
                 .display_time_ns = layers.data.display_time_ns,
                 .alpha_blend = layers.data.env_blend_mode == XRT_BLEND_MODE_ALPHA_BLEND};
@@ -341,8 +360,8 @@ void stream_composited(Compositor &c, const comp_layer_accum &layers) {
     submit(c, frame);
     // Returns at once when the encoders have read the images: their reads
     // wait for all earlier work on the queue.
-    const std::optional<uint64_t> gpu_ns = c.squasher->wait();
-    if (gpu_ns) {
+    const std::optional<uint64_t> gpu_ns = c.squasher->wait(log_times);
+    if (log_times && gpu_ns) {
         record_squash_time(c.squash_times, squash_cpu_ns, *gpu_ns);
     }
 }
@@ -388,8 +407,9 @@ xrt_result_t compositor_predict_frame(xrt_compositor *xc, int64_t *out_frame_id,
                                       int64_t *out_predicted_display_period_ns) {
     Compositor &c = compositor(xc);
     const FramePrediction prediction = predict_frame(os_monotonic_get_ns());
-    const uint32_t previous = c.refresh_millihertz.exchange(prediction.refresh_millihertz);
+    const uint32_t previous = c.refresh_millihertz.load(std::memory_order_relaxed);
     if (previous != prediction.refresh_millihertz) {
+        c.refresh_millihertz.store(prediction.refresh_millihertz, std::memory_order_relaxed);
         notify_refresh_rate_change(c, previous, prediction.refresh_millihertz);
     }
     *out_frame_id = prediction.frame_id;
@@ -445,7 +465,8 @@ void compositor_destroy(xrt_compositor *xc) {
 
 xrt_result_t compositor_get_display_refresh_rate(xrt_compositor *xc,
                                                  float *out_display_refresh_rate_hz) {
-    *out_display_refresh_rate_hz = to_hz(compositor(xc).refresh_millihertz.load());
+    *out_display_refresh_rate_hz =
+        to_hz(compositor(xc).refresh_millihertz.load(std::memory_order_relaxed));
     return XRT_SUCCESS;
 }
 

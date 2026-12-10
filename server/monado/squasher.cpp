@@ -93,7 +93,7 @@ bool LayerSquasher::squash(const comp_layer *layers, uint32_t layer_count,
     return true;
 }
 
-std::optional<uint64_t> LayerSquasher::wait() {
+std::optional<uint64_t> LayerSquasher::wait(bool measure_gpu) {
     if (!pending_) {
         return std::nullopt;
     }
@@ -101,6 +101,9 @@ std::optional<uint64_t> LayerSquasher::wait() {
     VkResult ret = vk_.vkWaitForFences(vk_.device, 1, &fence_, VK_TRUE, UINT64_MAX);
     if (ret != VK_SUCCESS) {
         U_LOG_E("vkWaitForFences: %s", vk_result_string(ret));
+        return std::nullopt;
+    }
+    if (!measure_gpu) {
         return std::nullopt;
     }
     uint64_t duration_ns = 0;
