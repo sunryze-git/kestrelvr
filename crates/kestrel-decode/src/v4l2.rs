@@ -178,6 +178,10 @@ impl Decoder for V4l2Decoder {
         self.machine.flush(output)
     }
 
+    fn poll(&mut self, output: &mut Vec<DecodedFrame>) -> Result<(), DecodeError> {
+        self.machine.poll(output)
+    }
+
     fn recycle(&mut self, frame: DecodedFrame) {
         drop(frame);
         self.machine.requeue_released();
@@ -505,6 +509,19 @@ impl<D: Device> Machine<D> {
         self.pending.clear();
         self.awaiting_keyframe = true;
         Ok(())
+    }
+
+    fn poll(&mut self, output: &mut Vec<DecodedFrame>) -> Result<(), DecodeError> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let first_new = output.len();
+        let result = self.service(output).and_then(|()| self.report_failure());
+        if matches!(result, Err(DecodeError::NeedKeyframe { .. })) {
+            output.truncate(first_new);
+            self.requeue_released();
+        }
+        result
     }
 
     /// Requeues the CAPTURE buffers of frames dropped since the last call.

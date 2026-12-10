@@ -117,6 +117,10 @@ impl Decoder for MediaCodecDecoder {
     fn flush(&mut self, output: &mut Vec<DecodedFrame>) -> Result<(), DecodeError> {
         self.machine.flush(output)
     }
+
+    fn poll(&mut self, output: &mut Vec<DecodedFrame>) -> Result<(), DecodeError> {
+        self.machine.poll(output)
+    }
 }
 
 impl fmt::Debug for MediaCodecDecoder {

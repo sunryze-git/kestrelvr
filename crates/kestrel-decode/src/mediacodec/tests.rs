@@ -251,3 +251,45 @@ fn flush_with_nothing_pending_only_flushes_the_codec() {
     assert!(machine.device.input.is_empty());
     assert_eq!(decode(&mut machine, 1, &IDR), [1]);
 }
+
+#[test]
+fn poll_returns_pictures_that_finished_after_decode_returned() {
+    let mut machine = machine(FakeDevice {
+        hold: 1,
+        ..FakeDevice::default()
+    });
+    assert_eq!(decode(&mut machine, 1, &IDR), NOTHING);
+    assert_eq!(decode(&mut machine, 2, &TRAIL), [1]);
+    assert_eq!(machine.flight.pending.len(), 1);
+
+    // Frame 2 finishes asynchronously with no further input.
+    machine.device.hold = 0;
+    let mut output = Vec::new();
+    machine.poll(&mut output).unwrap();
+    assert_eq!(ids(&output), [2]);
+    assert!(machine.flight.pending.is_empty());
+
+    output.clear();
+    machine.poll(&mut output).unwrap();
+    assert!(output.is_empty());
+}
+
+#[test]
+fn poll_reports_a_delayed_failure_as_need_keyframe() {
+    let mut machine = machine(FakeDevice {
+        hold: 1,
+        ..FakeDevice::default()
+    });
+    assert_eq!(decode(&mut machine, 1, &IDR), NOTHING);
+    assert_eq!(decode(&mut machine, 2, &with_marker(EMPTY_PICTURE)), [1]);
+
+    machine.device.hold = 0;
+    let mut output = Vec::new();
+    let error = machine.poll(&mut output).unwrap_err();
+    assert!(matches!(
+        error,
+        DecodeError::NeedKeyframe { frame_id: 2, .. }
+    ));
+    assert!(output.is_empty());
+    assert!(machine.flight.pending.is_empty());
+}

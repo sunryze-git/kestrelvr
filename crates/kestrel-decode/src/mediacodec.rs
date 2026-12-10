@@ -172,6 +172,18 @@ impl<D: Device> Machine<D> {
         Ok(())
     }
 
+    fn poll(&mut self, output: &mut Vec<DecodedFrame>) -> Result<(), DecodeError> {
+        if self.flight.pending.is_empty() {
+            return Ok(());
+        }
+        let first_new = output.len();
+        let result = self.service(output).and_then(|()| self.report_failure());
+        if matches!(result, Err(DecodeError::NeedKeyframe { .. })) {
+            output.truncate(first_new);
+        }
+        result
+    }
+
     /// Queues the end of the stream and returns every picture before it.
     fn drain(&mut self, output: &mut Vec<DecodedFrame>) -> Result<(), DecodeError> {
         let deadline = Instant::now() + DRAIN_WAIT;

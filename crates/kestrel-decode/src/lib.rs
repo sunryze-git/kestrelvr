@@ -123,6 +123,18 @@ pub trait Decoder {
     /// Returns [`DecodeError::Backend`] if the backend fails while draining.
     fn flush(&mut self, output: &mut Vec<DecodedFrame>) -> Result<(), DecodeError>;
 
+    /// Takes frames that finished decoding since the last call without
+    /// blocking and appends them to `output`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError::NeedKeyframe`] once, when a picture in flight
+    /// failed and decoding must resume at the next IDR frame. Returns
+    /// [`DecodeError::Backend`] for failures a new IDR does not fix.
+    fn poll(&mut self, _output: &mut Vec<DecodedFrame>) -> Result<(), DecodeError> {
+        Ok(())
+    }
+
     /// Takes back a frame the renderer has finished with, so the backend can
     /// reuse its buffers. Dropping the frame instead is always correct.
     fn recycle(&mut self, _frame: DecodedFrame) {}

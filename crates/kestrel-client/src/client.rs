@@ -25,6 +25,10 @@ use crate::worker::{Report, Shared, Slot, Worker};
 /// right, as before the server's first clock sync.
 const MAX_WAIT_NS: i64 = 100_000_000;
 
+/// How long a due frame waits for a matching frame in the other eye before
+/// being shown alone.
+const PAIR_WAIT_NS: i64 = 30_000_000;
+
 /// How long after its first frame a 10-bit decoder must return a picture
 /// before the client falls back to 8-bit.
 const TEN_BIT_FIRST_PICTURE_WITHIN: Duration = Duration::from_secs(3);
@@ -307,7 +311,7 @@ impl Client {
 
         let timing = sink.wait_frame().map_err(Error::Sink)?;
         let latch_time = self.shared.clock.now();
-        let new = [0, 1].map(|index| self.take_due(index, &timing));
+        let new = self.choose_frames(&timing);
         self.count_refresh(&timing, &new);
         let alpha = match &self.state {
             State::Streaming(info) => info.settings.alpha,
@@ -369,40 +373,59 @@ impl Client {
         Ok(())
     }
 
-    /// Takes the frames of eye `index` that are due at `timing` from its
-    /// slot and returns the newest. The older ones count as superseded.
-    /// Frames for later display times stay.
-    fn take_due(&mut self, index: usize, timing: &FrameTiming) -> Option<EyeFrame> {
-        let due_by = timing.predicted_display_time + timing.predicted_display_period_ns / 2;
-        let untrusted_after = timing.predicted_display_time + MAX_WAIT_NS;
-        let mut newest = None;
-        let mut superseded = Vec::new();
+    /// Takes due frames for both eyes from their slots, pairing them by
+    /// display time so both eyes present the same render frame together.
+    /// Older frames before the chosen ones count as superseded, and newer
+    /// unpaired frames stay in their slots.
+    fn choose_frames(&mut self, timing: &FrameTiming) -> [Option<EyeFrame>; 2] {
+        let shown = self
+            .eyes
+            .each_ref()
+            .map(|eye| eye.shown.as_ref().map(|frame| frame.metadata.display_time));
+        let mut chosen = [None, None];
+        let mut superseded = [Vec::new(), Vec::new()];
         {
-            let mut slot = self.eyes[index]
+            let mut left = self.eyes[0]
                 .slot
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            while let Some(frame) = slot.pop_front_if(|frame| {
-                let display_time = frame.metadata.display_time;
-                display_time <= due_by || display_time > untrusted_after
-            }) {
-                superseded.extend(newest.replace(frame));
+            let mut right = self.eyes[1]
+                .slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let left_times: Vec<i64> = left
+                .iter()
+                .map(|frame| frame.metadata.display_time)
+                .collect();
+            let right_times: Vec<i64> = right
+                .iter()
+                .map(|frame| frame.metadata.display_time)
+                .collect();
+            let picked = select_frames([&left_times, &right_times], shown, timing);
+            let slots = [&mut *left, &mut *right];
+            for index in [0, 1] {
+                if let Some(pick) = picked[index] {
+                    superseded[index].extend(slots[index].drain(..pick));
+                    chosen[index] = slots[index].pop_front();
+                }
             }
         }
-        for frame in superseded {
-            self.shared.send_frame_times(frame.times);
-            self.records.push(FrameRecord::new(
-                frame.eye,
-                frame.frame_index,
-                FrameOutcome::Superseded,
-                &frame.metadata,
-                frame.times,
-            ));
-            if let Some(worker) = &self.eyes[index].worker {
-                worker.recycle(frame);
+        for (index, frames) in superseded.into_iter().enumerate() {
+            for frame in frames {
+                self.shared.send_frame_times(frame.times);
+                self.records.push(FrameRecord::new(
+                    frame.eye,
+                    frame.frame_index,
+                    FrameOutcome::Superseded,
+                    &frame.metadata,
+                    frame.times,
+                ));
+                if let Some(worker) = &self.eyes[index].worker {
+                    worker.recycle(frame);
+                }
             }
         }
-        newest
+        chosen
     }
 
     /// Adds the present at `timing` of the `new` frames, and the refreshes
@@ -661,5 +684,192 @@ impl Client {
 impl Drop for Client {
     fn drop(&mut self) {
         self.stop_decoders();
+    }
+}
+
+/// Picks which queued frame (by index in each eye's slot) to present at
+/// `timing`. Prefers the newest due pair whose display times are within a
+/// quarter refresh period. Without a pair, shows a due frame alone only when
+/// its partner cannot arrive.
+fn select_frames(
+    slots: [&[i64]; 2],
+    shown: [Option<i64>; 2],
+    timing: &FrameTiming,
+) -> [Option<usize>; 2] {
+    let period = timing.predicted_display_period_ns.max(0);
+    let due_by = timing.predicted_display_time.saturating_add(period / 2);
+    let untrusted_after = timing.predicted_display_time.saturating_add(MAX_WAIT_NS);
+    let pair_tolerance = period / 4;
+    let is_due = |display_time: i64| display_time <= due_by || display_time > untrusted_after;
+    let due_len = [
+        slots[0].iter().take_while(|&&t| is_due(t)).count(),
+        slots[1].iter().take_while(|&&t| is_due(t)).count(),
+    ];
+
+    let mut best_pair: Option<(usize, usize, i64)> = None;
+    for (li, &lt) in slots[0][..due_len[0]].iter().enumerate() {
+        for (ri, &rt) in slots[1][..due_len[1]].iter().enumerate() {
+            if frames_pair(lt, rt, pair_tolerance) {
+                let pair_time = lt.max(rt);
+                if best_pair.is_none_or(|(best_li, best_ri, best_time)| {
+                    (pair_time, li + ri) >= (best_time, best_li + best_ri)
+                }) {
+                    best_pair = Some((li, ri, pair_time));
+                }
+            }
+        }
+    }
+    if let Some((li, ri, _)) = best_pair {
+        return [Some(li), Some(ri)];
+    }
+
+    let newest_trusted = [0, 1].map(|eye| {
+        shown[eye]
+            .into_iter()
+            .chain(slots[eye].iter().copied())
+            .filter(|&t| t <= untrusted_after)
+            .max()
+    });
+    [0, 1].map(|eye| {
+        let other_newest = newest_trusted[1 - eye];
+        (0..due_len[eye]).rev().find(|&index| {
+            let display_time = slots[eye][index];
+            display_time > untrusted_after
+                || timing.predicted_display_time.saturating_sub(display_time) >= PAIR_WAIT_NS
+                || other_newest
+                    .is_some_and(|other| other > display_time.saturating_add(pair_tolerance))
+        })
+    })
+}
+
+fn frames_pair(left_time: i64, right_time: i64, tolerance: i64) -> bool {
+    left_time.abs_diff(right_time) <= u64::try_from(tolerance).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PERIOD_NS: i64 = 11_111_111;
+
+    fn timing(display_time: i64) -> FrameTiming {
+        FrameTiming {
+            predicted_display_time: display_time,
+            predicted_display_period_ns: PERIOD_NS,
+        }
+    }
+
+    #[test]
+    fn pairs_due_frames_within_a_quarter_period() {
+        let t0 = 1_000_000_000;
+        let t1 = t0 + PERIOD_NS;
+        let t2 = t1 + PERIOD_NS;
+
+        // Single pair within quarter period.
+        assert_eq!(
+            select_frames([&[t0], &[t0 + PERIOD_NS / 4]], [None, None], &timing(t0)),
+            [Some(0), Some(0)]
+        );
+
+        // Two due pairs pick the newest and leave nothing behind.
+        assert_eq!(
+            select_frames([&[t0, t1], &[t0, t1]], [None, None], &timing(t1)),
+            [Some(1), Some(1)]
+        );
+
+        // A newer unpaired frame in one slot stays for the next refresh.
+        assert_eq!(
+            select_frames([&[t0, t1], &[t0]], [None, None], &timing(t1)),
+            [Some(0), Some(0)]
+        );
+
+        // A future frame past due_by is not paired yet.
+        assert_eq!(
+            select_frames([&[t0, t2], &[t0, t2]], [None, None], &timing(t0)),
+            [Some(0), Some(0)]
+        );
+    }
+
+    #[test]
+    fn waits_for_a_delayed_partner() {
+        let t0 = 1_000_000_000;
+        let t1 = t0 + PERIOD_NS;
+        assert_eq!(
+            select_frames([&[t1], &[]], [Some(t0), Some(t0)], &timing(t1)),
+            [None, None]
+        );
+        // Outside quarter period does not pair: the other eye already has a
+        // newer trusted frame past `t1 + period / 4`, so `t1` shows alone while
+        // the newer right frame waits for its partner.
+        assert_eq!(
+            select_frames(
+                [&[t1], &[t1 + PERIOD_NS / 4 + 1]],
+                [Some(t0), Some(t0)],
+                &timing(t1),
+            ),
+            [Some(0), None]
+        );
+    }
+
+    #[test]
+    fn shows_alone_when_the_other_eye_moved_past_the_pair() {
+        let t0 = 1_000_000_000;
+        let t1 = t0 + PERIOD_NS;
+        let t2 = t1 + PERIOD_NS;
+
+        // Other eye already has a newer trusted frame in its slot (even if not due yet).
+        assert_eq!(
+            select_frames([&[t1], &[t2]], [Some(t0), Some(t0)], &timing(t1)),
+            [Some(0), None]
+        );
+
+        // Other eye already presented a newer trusted frame.
+        assert_eq!(
+            select_frames([&[t1], &[]], [Some(t0), Some(t2)], &timing(t1)),
+            [Some(0), None]
+        );
+    }
+
+    #[test]
+    fn shows_alone_after_the_pair_wait_elapses() {
+        let t0 = 1_000_000_000;
+        let t1 = t0 + PERIOD_NS;
+        let at_timeout = t0 + PAIR_WAIT_NS;
+
+        // Just under 30 ms still waits.
+        assert_eq!(
+            select_frames([&[t0], &[]], [None, None], &timing(at_timeout - 1)),
+            [None, None]
+        );
+
+        // At 30 ms shows the timed-out frame alone, leaving a newer waiting frame in the slot.
+        assert_eq!(
+            select_frames([&[t0, t1], &[]], [None, None], &timing(at_timeout)),
+            [Some(0), None]
+        );
+    }
+
+    #[test]
+    fn shows_untrusted_timestamps_at_once() {
+        let now = 1_000_000_000;
+        let far = now + MAX_WAIT_NS + 1_000_000;
+
+        // Single eye with an untrusted display time shows immediately.
+        assert_eq!(
+            select_frames([&[far], &[]], [None, None], &timing(now)),
+            [Some(0), None]
+        );
+
+        // Matching untrusted display times still pair.
+        assert_eq!(
+            select_frames([&[far], &[far]], [None, None], &timing(now)),
+            [Some(0), Some(0)]
+        );
+
+        // An untrusted frame in the other eye does not count as a newer trusted frame.
+        assert_eq!(
+            select_frames([&[now], &[far]], [None, None], &timing(now)),
+            [None, Some(0)]
+        );
     }
 }

@@ -152,6 +152,13 @@ impl FakeDevice {
         self.capture_queued.len()
     }
 
+    /// Releases any held pictures into the CAPTURE queue, as a decoder
+    /// finishing asynchronously would.
+    pub fn release_held(&mut self) {
+        self.hold = 0;
+        self.pump();
+    }
+
     fn is_keyframe(&self, data: &[u8]) -> bool {
         let codec = if self.output_format == Some(PIX_FMT_AV1) {
             Codec::Av1
