@@ -80,7 +80,7 @@ pub struct Headset {
     eye_base: EyeBase,
     refresh_rates_millihertz: Vec<u32>,
     eye_gaze: bool,
-    finger_curls: bool,
+    hand_joints: bool,
     /// Where the renderer reads 10-bit pictures from.
     ten_bit_memory: Vec<PictureMemory>,
     /// Declared last: the session and everything drawn with the device must
@@ -173,7 +173,7 @@ impl Headset {
             Arc::clone(&focused),
         )?;
         let eye_gaze = poses.has_eye_gaze();
-        let finger_curls = poses.has_finger_curls();
+        let hand_joints = poses.has_hand_joints();
         let sink_space = space()?;
         let ten_bit_memory = ten_bit_memory(&renderer);
         let sink = XrSink::new(SinkParts {
@@ -198,7 +198,7 @@ impl Headset {
             eye_base,
             refresh_rates_millihertz,
             eye_gaze,
-            finger_curls,
+            hand_joints,
             ten_bit_memory,
             _gpu: gpu,
         })
@@ -264,7 +264,7 @@ impl Headset {
         let mut tracking =
             TrackingSet::CONTROLLER_POSE | TrackingSet::CONTROLLER_INPUT | TrackingSet::HAPTICS;
         tracking.set(TrackingSet::EYE_GAZE, self.eye_gaze);
-        tracking.set(TrackingSet::FINGER_CURLS, self.finger_curls);
+        tracking.set(TrackingSet::HAND_JOINTS, self.hand_joints);
         tracking
     }
 }

@@ -6,11 +6,11 @@
 //! projection layer with the pose and field of view the server rendered the
 //! frame for, so the runtime reprojects it to the latest head pose. Its
 //! [`XrPoses`] locates the head and controllers for the server, with the
-//! controllers' finger curls where the runtime tracks hands from them.
+//! joints of the hands holding the controllers where the runtime tracks
+//! hands from them.
 
 #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
 mod external_format;
-mod fingers;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod foreign;
 mod gpu;

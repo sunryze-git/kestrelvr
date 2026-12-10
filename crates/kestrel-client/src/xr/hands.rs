@@ -3,12 +3,10 @@
 
 use std::ptr;
 
-use kestrel_proto::Hand;
-use kestrel_proto::input::{FingerCurlFlags, FingerCurls};
+use kestrel_proto::input::{HAND_JOINT_COUNT, HandJoint, HandJointFlags, HandJoints};
+use kestrel_proto::{Hand, Pose};
 use openxr as xr;
 use xr::sys::Handle as _;
-
-use super::fingers;
 
 /// `XR_HAND_JOINT_COUNT_EXT`.
 const JOINT_COUNT: u32 = 26;
@@ -68,7 +66,7 @@ impl HandTrackers {
         })
     }
 
-    /// The finger curls record of `hand` at `time`, if it has one: active
+    /// The hand joints record of `hand` at `time`, if it has one: active
     /// while `trackable` holds and the runtime tracks the hand from its
     /// controller, and once more with ACTIVE clear after that ends.
     /// `trackable` holds while the session is focused and the controller's
@@ -80,39 +78,39 @@ impl HandTrackers {
         grip: &xr::Space,
         time: i64,
         trackable: bool,
-    ) -> Option<FingerCurls> {
-        let curls = if trackable {
-            self.curls(instance, hand, grip, xr::Time::from_nanos(time))
+    ) -> Option<HandJoints> {
+        let joints = if trackable {
+            self.joints(instance, hand, grip, xr::Time::from_nanos(time))
         } else {
             None
         };
         let sent_active = &mut self.sent_active[hand as usize];
-        if curls.is_none() && !*sent_active {
+        if joints.is_none() && !*sent_active {
             return None;
         }
-        *sent_active = curls.is_some();
-        Some(FingerCurls {
+        *sent_active = joints.is_some();
+        Some(HandJoints {
             time,
             hand,
-            flags: if curls.is_some() {
-                FingerCurlFlags::ACTIVE
+            flags: if joints.is_some() {
+                HandJointFlags::ACTIVE
             } else {
-                FingerCurlFlags::empty()
+                HandJointFlags::empty()
             },
-            curls: curls.unwrap_or_default(),
+            joints: joints.unwrap_or_default(),
         })
     }
 
-    /// The finger curls of `hand` at `at`, from its joints located in its
-    /// controller's `grip` space, or `None` unless the runtime tracks the
-    /// hand from the controller.
-    fn curls(
+    /// The joints of `hand` at `at`, located in its controller's `grip`
+    /// space, or `None` unless the runtime tracks the hand from the
+    /// controller and knows every joint's position and orientation.
+    fn joints(
         &self,
         instance: &xr::Instance,
         hand: Hand,
         grip: &xr::Space,
         at: xr::Time,
-    ) -> Option<[u16; 5]> {
+    ) -> Option<[HandJoint; HAND_JOINT_COUNT]> {
         let fp = instance.exts().ext_hand_tracking.as_ref()?;
         let locate_info = xr::sys::HandJointsLocateInfoEXT {
             ty: xr::sys::HandJointsLocateInfoEXT::TYPE,
@@ -152,11 +150,74 @@ impl HandTrackers {
         let from_controller = bool::from(locations.is_active)
             && bool::from(source.is_active)
             && source.data_source == xr::sys::HandTrackingDataSourceEXT::CONTROLLER
-            && joints.iter().all(|joint| {
-                joint
-                    .location_flags
-                    .contains(xr::SpaceLocationFlags::ORIENTATION_VALID)
-            });
-        from_controller.then(|| fingers::curls(&joints))
+            && joints.iter().all(is_placed);
+        from_controller.then(|| joints.map(quantize))
+    }
+}
+
+/// Whether the runtime knows the joint's position and orientation.
+fn is_placed(joint: &xr::sys::HandJointLocationEXT) -> bool {
+    joint.location_flags.contains(
+        xr::SpaceLocationFlags::ORIENTATION_VALID | xr::SpaceLocationFlags::POSITION_VALID,
+    )
+}
+
+fn quantize(joint: xr::sys::HandJointLocationEXT) -> HandJoint {
+    let xr::Posef {
+        orientation: q,
+        position: p,
+    } = joint.pose;
+    let pose = Pose {
+        orientation: [q.x, q.y, q.z, q.w],
+        position: [p.x, p.y, p.z],
+    };
+    HandJoint::new(&pose, joint.radius)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn joint(location_flags: xr::SpaceLocationFlags) -> xr::sys::HandJointLocationEXT {
+        xr::sys::HandJointLocationEXT {
+            location_flags,
+            pose: xr::Posef {
+                orientation: xr::Quaternionf {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                    w: 1.0,
+                },
+                position: xr::Vector3f {
+                    x: 0.0123,
+                    y: -0.05,
+                    z: 0.1,
+                },
+            },
+            radius: 0.008,
+        }
+    }
+
+    #[test]
+    fn a_joint_needs_position_and_orientation() {
+        let valid =
+            xr::SpaceLocationFlags::ORIENTATION_VALID | xr::SpaceLocationFlags::POSITION_VALID;
+        assert!(is_placed(&joint(valid)));
+        assert!(!is_placed(&joint(
+            xr::SpaceLocationFlags::ORIENTATION_VALID
+        )));
+        assert!(!is_placed(&joint(xr::SpaceLocationFlags::POSITION_VALID)));
+    }
+
+    #[test]
+    fn joints_are_sent_in_tenths_of_a_millimeter() {
+        assert_eq!(
+            quantize(joint(xr::SpaceLocationFlags::EMPTY)),
+            HandJoint {
+                position: [123, -500, 1000],
+                orientation: [0, 0, 0, 32_767],
+                radius: 80,
+            }
+        );
     }
 }

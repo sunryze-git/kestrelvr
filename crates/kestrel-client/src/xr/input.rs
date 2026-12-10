@@ -1,4 +1,4 @@
-//! Head, controller, finger and eye tracking from OpenXR.
+//! Head, controller, hand and eye tracking from OpenXR.
 
 use std::ptr;
 use std::sync::Arc;
@@ -77,7 +77,7 @@ const BUTTONS: [(&str, &str, Buttons, [Option<&str>; 2]); 9] = [
 const HAND_PATHS: [&str; 2] = ["/user/hand/left", "/user/hand/right"];
 
 /// Locates the head and controllers in the session's reference space, the
-/// gaze in the head's view space and the fingers in each controller's grip
+/// gaze in the head's view space and the hand joints in each controller's grip
 /// space.
 pub struct XrPoses {
     session: xr::Session<xr::Vulkan>,
@@ -176,8 +176,8 @@ impl XrPoses {
         self.eyes.is_some()
     }
 
-    /// Whether the fingers are asked of the runtime.
-    pub(crate) fn has_finger_curls(&self) -> bool {
+    /// Whether the hand joints are asked of the runtime.
+    pub(crate) fn has_hand_joints(&self) -> bool {
         self.hands.is_some()
     }
 
@@ -216,7 +216,7 @@ impl XrPoses {
                             time,
                             focused && grip_active,
                         )
-                        .map(InputRecord::FingerCurls),
+                        .map(InputRecord::HandJoints),
                 );
             }
             if !grip_active {
