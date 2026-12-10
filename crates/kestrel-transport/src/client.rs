@@ -32,11 +32,11 @@ use crate::noise::{self, ConnectionKeys, Initiator, Transcript};
 use crate::pairing::{ClientRun, PairingCode, RunFailure};
 use crate::reassembly::{Outcome, Reassembler, ReassemblyStats, ReceivedFrame};
 use crate::seal::{DatagramOpener, DatagramSealer, Direction, Dropped, Key};
-use crate::time::{XrClock, monotonic_ns, monotonic_us};
-use crate::udp;
+use crate::time::{XrClock, monotonic_ns};
+use crate::udp::{self, RecvBatch};
 use crate::{
-    CloseCause, Error, Eye, HANDSHAKE_TIMEOUT, LINK_TIMEOUT, MAX_DATAGRAM, PAIRING_TIMEOUT,
-    is_complete, lock, spawn,
+    CloseCause, Error, Eye, HANDSHAKE_TIMEOUT, LINK_TIMEOUT, PAIRING_TIMEOUT, is_complete, lock,
+    spawn,
 };
 
 /// Pause between connection attempts.
@@ -280,10 +280,11 @@ impl Client {
             local_udp_port: local_udp.port(),
             server_key: Mutex::new(server_key),
             link: Mutex::new(None),
+            link_version: AtomicU64::new(0),
             last_datagram_ns: AtomicU64::new(0),
             epochs: AtomicU64::new(0),
             server_clock: Mutex::new(MinWindow::new()),
-            reassembly: Mutex::default(),
+            reassembly: [AtomicReassemblyStats::new(), AtomicReassemblyStats::new()],
             events,
             stopping: AtomicBool::new(false),
             closed: AtomicBool::new(false),
@@ -498,7 +499,10 @@ impl Client {
     /// What became of each eye's frames in reassembly so far, left first.
     #[must_use]
     pub fn reassembly_stats(&self) -> [ReassemblyStats; 2] {
-        *lock(&self.core.reassembly)
+        [
+            self.core.reassembly[0].load(),
+            self.core.reassembly[1].load(),
+        ]
     }
 
     /// Ends the session and tells the server.
@@ -523,6 +527,37 @@ impl Drop for Client {
 }
 
 #[derive(Debug)]
+struct AtomicReassemblyStats {
+    complete: AtomicU64,
+    recovered: AtomicU64,
+    lost: AtomicU64,
+}
+
+impl AtomicReassemblyStats {
+    fn new() -> Self {
+        Self {
+            complete: AtomicU64::new(0),
+            recovered: AtomicU64::new(0),
+            lost: AtomicU64::new(0),
+        }
+    }
+
+    fn load(&self) -> ReassemblyStats {
+        ReassemblyStats {
+            complete: self.complete.load(Ordering::Relaxed),
+            recovered: self.recovered.load(Ordering::Relaxed),
+            lost: self.lost.load(Ordering::Relaxed),
+        }
+    }
+
+    fn store(&self, stats: ReassemblyStats) {
+        self.complete.store(stats.complete, Ordering::Relaxed);
+        self.recovered.store(stats.recovered, Ordering::Relaxed);
+        self.lost.store(stats.lost, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug)]
 struct ClientCore {
     config: ClientConfig,
     udp: UdpSocket,
@@ -530,6 +565,9 @@ struct ClientCore {
     /// The paired server's key, or `None` until pairing has run.
     server_key: Mutex<Option<PublicKey>>,
     link: Mutex<Option<ActiveLink>>,
+    /// Incremented under `link` whenever `link` changes, so the UDP receive
+    /// thread only locks `link` on connect, resume, or disconnect.
+    link_version: AtomicU64,
     /// When the current connection last authenticated a datagram.
     last_datagram_ns: AtomicU64,
     /// Counts `SessionAccept`s, so the datagram receiver knows when to start
@@ -538,7 +576,7 @@ struct ClientCore {
     /// Smallest `XrTime` minus server time seen in clock queries.
     server_clock: Mutex<MinWindow<i64, i64>>,
     /// The datagram receiver's counts, kept current by its thread.
-    reassembly: Mutex<[ReassemblyStats; 2]>,
+    reassembly: [AtomicReassemblyStats; 2],
     events: SyncSender<ClientEvent>,
     stopping: AtomicBool,
     closed: AtomicBool,
@@ -595,6 +633,13 @@ enum SessionEnd {
 impl ClientCore {
     fn link(&self) -> MutexGuard<'_, Option<ActiveLink>> {
         lock(&self.link)
+    }
+
+    fn replace_link(&self, next: Option<ActiveLink>) -> Option<ActiveLink> {
+        let mut guard = self.link();
+        let prev = mem::replace(&mut *guard, next);
+        self.link_version.fetch_add(1, Ordering::Release);
+        prev
     }
 
     fn stopping(&self) -> bool {
@@ -953,7 +998,7 @@ impl ClientCore {
         self.last_datagram_ns
             .store(monotonic_ns(), Ordering::Relaxed);
         let epoch = self.epochs.fetch_add(1, Ordering::Relaxed) + 1;
-        *self.link() = Some(ActiveLink {
+        self.replace_link(Some(ActiveLink {
             control: link,
             server_udp,
             epoch,
@@ -963,11 +1008,11 @@ impl ClientCore {
             )),
             datagram_s2c: keys.datagram_s2c.clone(),
             minor: welcome.version.minor.min(self.minor()),
-        });
+        }));
         let settings = match self.next_message(&link_events, deadline) {
             Ok(ControlMessage::Settings(settings)) if is_complete(&settings) => settings,
             other => {
-                let active = self.link().take().expect("only serve clears the link");
+                let active = self.replace_link(None).expect("only serve clears the link");
                 return Err(refused(&active.control, other));
             }
         };
@@ -1038,7 +1083,7 @@ impl ClientCore {
             }
         };
         self.microphone.store(false, Ordering::Relaxed);
-        *self.link() = None;
+        self.replace_link(None);
         Ok(end)
     }
 
@@ -1054,20 +1099,28 @@ impl ClientCore {
             audio,
             reassembler: Reassembler::new(self.config.frame_deadline),
             loss: LossTracker::new(),
-            samples: Vec::new(),
+            samples: Vec::with_capacity(MAX_SAMPLES),
             media_received: 0,
             epoch: 0,
+            link_version: 0,
+            cached_link: None,
             opener: None,
-            outcomes: Vec::new(),
+            outcomes: Vec::with_capacity(8),
+            pending_outcomes: Vec::with_capacity(8),
         };
-        let mut buf = vec![0; MAX_DATAGRAM];
+        let mut batch = RecvBatch::new(32);
         let mut read_timeout = None;
+        let mut published_stats = [ReassemblyStats::default(); 2];
         while !self.stopping() {
-            let now = Instant::now();
-            let until_deadline = receiver
-                .reassembler
-                .next_deadline()
-                .map_or(POLL, |deadline| deadline.saturating_duration_since(now));
+            let until_deadline = if receiver.reassembler.has_pending() {
+                let now = Instant::now();
+                receiver
+                    .reassembler
+                    .next_deadline()
+                    .map_or(POLL, |deadline| deadline.saturating_duration_since(now))
+            } else {
+                POLL
+            };
             // Whole milliseconds, so the timeout rarely changes during a
             // burst of shards and costs no extra system call per datagram.
             let timeout = Some(Duration::from_millis(
@@ -1078,23 +1131,59 @@ impl ClientCore {
             if timeout != read_timeout && self.udp.set_read_timeout(timeout).is_ok() {
                 read_timeout = timeout;
             }
-            match self.udp.recv_from(&mut buf) {
-                Ok((len, from)) => {
-                    let received_us = monotonic_us();
-                    let at = (Instant::now(), self.config.clock.now());
-                    receiver.receive(&mut buf[..len], from, at, received_us);
+            match batch.recv(&self.udp) {
+                Ok(count) if count > 0 => {
+                    let now_ns = monotonic_ns();
+                    let now = Instant::now();
+                    #[allow(clippy::cast_possible_truncation)]
+                    let received_us = (now_ns / 1000) as u32;
+                    receiver.sync_link();
+                    let mut authenticated = false;
+                    batch.for_each(|datagram, from| {
+                        if receiver.receive(datagram, from, now, now_ns, received_us) {
+                            authenticated = true;
+                        }
+                        if !receiver.outcomes.is_empty() {
+                            receiver.handle_outcomes(frames, now);
+                        }
+                    });
+                    if authenticated {
+                        self.last_datagram_ns.store(now_ns, Ordering::Relaxed);
+                    }
+                    if receiver.reassembler.has_pending() {
+                        receiver.reassembler.expire(now, &mut receiver.outcomes);
+                        if !receiver.outcomes.is_empty() {
+                            receiver.handle_outcomes(frames, now);
+                        }
+                    }
                 }
+                Ok(_) => {}
                 Err(error)
-                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                {
+                    if receiver.reassembler.has_pending() {
+                        let now = Instant::now();
+                        receiver.reassembler.expire(now, &mut receiver.outcomes);
+                        if !receiver.outcomes.is_empty() {
+                            receiver.handle_outcomes(frames, now);
+                        }
+                    }
+                }
                 Err(error) => tracing::debug!("datagram receive failed: {error}"),
             }
-            receiver
-                .reassembler
-                .expire(Instant::now(), &mut receiver.outcomes);
-            receiver.handle_outcomes(frames);
-            *lock(&self.reassembly) = receiver.reassembler.stats();
+            let stats = receiver.reassembler.stats();
+            if stats != published_stats {
+                published_stats = stats;
+                self.reassembly[0].store(stats[0]);
+                self.reassembly[1].store(stats[1]);
+            }
         }
     }
+}
+
+struct CachedLink {
+    server_udp: SocketAddr,
+    sealer: Arc<DatagramSealer>,
 }
 
 /// State of the datagram receiver thread.
@@ -1106,26 +1195,39 @@ struct DatagramReceiver<'a> {
     samples: Vec<ReceiveSample>,
     media_received: u64,
     epoch: u64,
+    link_version: u64,
+    cached_link: Option<CachedLink>,
     /// Opens the current connection's datagrams.
     opener: Option<DatagramOpener>,
     outcomes: Vec<Outcome>,
+    pending_outcomes: Vec<Outcome>,
 }
 
 impl DatagramReceiver<'_> {
-    fn receive(
-        &mut self,
-        datagram: &mut [u8],
-        from: SocketAddr,
-        at: (Instant, i64),
-        received_us: u32,
-    ) {
-        let Some((server_udp, epoch, new_link)) = self.core.link().as_ref().map(|active| {
-            let new_link =
-                (active.epoch != self.epoch).then(|| (active.datagram_s2c.clone(), active.minor));
-            (active.server_udp, active.epoch, new_link)
-        }) else {
+    fn sync_link(&mut self) {
+        let version = self.core.link_version.load(Ordering::Acquire);
+        if version != self.link_version {
+            self.refresh_link();
+        }
+    }
+
+    #[cold]
+    fn refresh_link(&mut self) {
+        let guard = self.core.link();
+        let version = self.core.link_version.load(Ordering::Acquire);
+        self.link_version = version;
+        let Some(active) = guard.as_ref() else {
+            self.cached_link = None;
             return;
         };
+        let new_link =
+            (active.epoch != self.epoch).then(|| (active.datagram_s2c.clone(), active.minor));
+        let epoch = active.epoch;
+        self.cached_link = Some(CachedLink {
+            server_udp: active.server_udp,
+            sealer: Arc::clone(&active.sealer),
+        });
+        drop(guard);
         if let Some((key, minor)) = new_link {
             self.epoch = epoch;
             self.opener = Some(DatagramOpener::new(Direction::ServerToClient, &key));
@@ -1133,11 +1235,25 @@ impl DatagramReceiver<'_> {
             self.loss = LossTracker::new();
             self.samples.clear();
         }
+    }
+
+    fn receive(
+        &mut self,
+        datagram: &mut [u8],
+        from: SocketAddr,
+        now: Instant,
+        now_ns: u64,
+        received_us: u32,
+    ) -> bool {
+        let Some(link) = self.cached_link.as_ref() else {
+            return false;
+        };
+        let server_udp = link.server_udp;
         if from.ip() != server_udp.ip() {
-            return;
+            return false;
         }
         let Some(datagrams) = self.opener.as_mut() else {
-            return;
+            return false;
         };
         let (header, payload) = match datagrams.open(datagram) {
             Ok(authenticated) => authenticated,
@@ -1149,22 +1265,19 @@ impl DatagramReceiver<'_> {
                         Some("too many datagrams failed to decrypt"),
                     );
                 }
-                return;
+                return false;
             }
             Err(dropped) => {
                 tracing::trace!("dropped a datagram from the server: {dropped:?}");
-                return;
+                return false;
             }
         };
-        self.core
-            .last_datagram_ns
-            .store(monotonic_ns(), Ordering::Relaxed);
         match header {
             Header::Media(header) => {
                 if let Some(eye) = Eye::from_stream(header.stream)
                     && self.core.keyframe_requested[eye.index()].swap(false, Ordering::Relaxed)
                 {
-                    self.reassembler.keyframe_requested(eye, at.0);
+                    self.reassembler.keyframe_requested(eye, now);
                 }
                 self.loss.record(header.counter);
                 self.media_received += 1;
@@ -1176,8 +1289,9 @@ impl DatagramReceiver<'_> {
                         time_us: received_us,
                     });
                 }
+                let clock = &self.core.config.clock;
                 self.reassembler
-                    .push(&header, payload, at, &mut self.outcomes);
+                    .push(&header, payload, now, || clock.now(), &mut self.outcomes);
             }
             Header::Audio(header) => {
                 self.loss.record(header.counter);
@@ -1195,7 +1309,10 @@ impl DatagramReceiver<'_> {
             Header::Message(header) => {
                 self.loss.record(header.counter);
                 match header.stream {
-                    StreamId::CLOCK_SYNC => self.answer_clock_query(payload, at.1, server_udp),
+                    StreamId::CLOCK_SYNC => {
+                        let received = self.core.config.clock.now();
+                        self.answer_clock_query(payload, received, now_ns);
+                    }
                     StreamId::INPUT => {
                         for record in input::decode(payload).map_while(Result::ok) {
                             if let InputRecord::Haptics(haptics) = record {
@@ -1207,9 +1324,10 @@ impl DatagramReceiver<'_> {
                 }
             }
         }
+        true
     }
 
-    fn answer_clock_query(&self, payload: &[u8], received: i64, to: SocketAddr) {
+    fn answer_clock_query(&self, payload: &[u8], received: i64, now_ns: u64) {
         let Ok(ClockSync::Query { server_send_ns }) = ClockSync::decode(payload) else {
             return;
         };
@@ -1218,29 +1336,32 @@ impl DatagramReceiver<'_> {
             client_receive: received,
             client_send: self.core.config.clock.now(),
         };
-        let Some(sealer) = self
-            .core
-            .link()
-            .as_ref()
-            .map(|active| Arc::clone(&active.sealer))
-        else {
+        let Some(link) = self.cached_link.as_ref() else {
             return;
         };
-        let sent = udp::send_message(&self.core.udp, to, &sealer, StreamId::CLOCK_SYNC, |body| {
-            response.encode(body);
-            Ok(())
-        });
+        let sent = udp::send_message(
+            &self.core.udp,
+            link.server_udp,
+            &link.sealer,
+            StreamId::CLOCK_SYNC,
+            |body| {
+                response.encode(body);
+                Ok(())
+            },
+        );
         if let Err(error) = sent {
             tracing::debug!("clock sync answer not sent: {error}");
         }
         if let Ok(ahead) = i64::try_from(i128::from(received) - i128::from(server_send_ns)) {
-            lock(&self.core.server_clock).push(monotonic_ns(), ahead, ahead);
+            lock(&self.core.server_clock).push(now_ns, ahead, ahead);
         }
     }
 
-    fn handle_outcomes(&mut self, frames: &[SyncSender<ReceivedFrame>; 2]) {
+    fn handle_outcomes(&mut self, frames: &[SyncSender<ReceivedFrame>; 2], now: Instant) {
         while !self.outcomes.is_empty() {
-            for outcome in mem::take(&mut self.outcomes) {
+            let mut batch = mem::take(&mut self.pending_outcomes);
+            mem::swap(&mut self.outcomes, &mut batch);
+            for outcome in batch.drain(..) {
                 match outcome {
                     Outcome::Delivered(frame) => {
                         let (eye, times) = (frame.eye, frame.frame_times());
@@ -1251,7 +1372,7 @@ impl DatagramReceiver<'_> {
                                 eye,
                                 frame.frame_index,
                                 frame.metadata.reference_of(frame.frame_index),
-                                Instant::now(),
+                                now,
                                 &mut self.outcomes,
                             );
                         }
@@ -1286,19 +1407,36 @@ impl DatagramReceiver<'_> {
                     }
                 }
             }
+            self.pending_outcomes = batch;
         }
     }
 
     /// Sends the per-frame feedback datagram of protocol.md section 7.
     fn send_feedback(&mut self, times: FrameTimes) {
-        let mut records = Vec::with_capacity(3);
-        records.extend(self.loss.report().map(FeedbackRecord::Loss));
-        if !self.samples.is_empty() {
-            records.push(FeedbackRecord::ReceiveTimes(mem::take(&mut self.samples)));
+        if self.core.closed.load(Ordering::Relaxed) {
+            return;
         }
-        records.push(FeedbackRecord::FrameTimes(times));
-        let sent = self.core.send_datagram(StreamId::FEEDBACK, |body| {
-            records.iter().try_for_each(|record| record.encode(body))
+        let Some(link) = self.cached_link.as_ref() else {
+            return;
+        };
+        let to = link.server_udp;
+        let sealer = Arc::clone(&link.sealer);
+        let loss = self.loss.report();
+        let samples = &mut self.samples;
+        let sent = udp::send_message(&self.core.udp, to, &sealer, StreamId::FEEDBACK, |body| {
+            if let Some(loss) = loss {
+                FeedbackRecord::Loss(loss).encode(body)?;
+            }
+            if !samples.is_empty() {
+                let record = FeedbackRecord::ReceiveTimes(mem::take(samples));
+                let encoded = record.encode(body);
+                if let FeedbackRecord::ReceiveTimes(mut taken) = record {
+                    taken.clear();
+                    *samples = taken;
+                }
+                encoded?;
+            }
+            FeedbackRecord::FrameTimes(times).encode(body)
         });
         if let Err(error) = sent {
             tracing::debug!("feedback not sent: {error}");

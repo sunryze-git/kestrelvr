@@ -265,7 +265,7 @@ pub mod bench_support {
         ) -> (usize, usize, usize) {
             self.outcomes.clear();
             self.inner
-                .push(header, payload, (now, xr_now), &mut self.outcomes);
+                .push(header, payload, now, || xr_now, &mut self.outcomes);
             let (mut delivered, mut dropped, mut recovery) = (0, 0, 0);
             for outcome in self.outcomes.drain(..) {
                 match outcome {

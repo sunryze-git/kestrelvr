@@ -154,7 +154,8 @@ impl Reassembler {
         &mut self,
         header: &ShardHeader,
         payload: &[u8],
-        at: (Instant, i64),
+        now: Instant,
+        mut xr_now: impl FnMut() -> i64,
         out: &mut Vec<Outcome>,
     ) {
         let Some(eye) = Eye::from_stream(header.stream) else {
@@ -168,13 +169,14 @@ impl Reassembler {
         let requests = self.requests();
         let frame_index = header.frame_index;
         let stream = &mut self.streams[eye.index()];
-        stream.observe_order(header.counter, at.0);
+        stream.observe_order(header.counter, now);
         if stream
             .last_finished
             .is_some_and(|last| !is_newer(frame_index, last))
         {
             return;
         }
+        let mut first_xr = None;
         let existing = stream.position(frame_index);
         let position = if let Some(position) = existing {
             position
@@ -186,15 +188,17 @@ impl Reassembler {
             if stream.pending.len() >= MAX_PENDING
                 && let Some(oldest) = stream.oldest(|_| true)
             {
-                stream.fail(eye, oldest, at.0, requests, out);
+                stream.fail(eye, oldest, now, requests, out);
             }
             let counters = stream.counter_pool.pop().unwrap_or_default();
+            let xr = xr_now();
+            first_xr = Some(xr);
             stream.pending.push(PendingFrame::new(
                 frame_index,
                 payload.len(),
                 Decoder::new(config),
-                at.1,
-                at.0,
+                xr,
+                now,
                 counters,
             ));
             stream.pending.len() - 1
@@ -210,7 +214,7 @@ impl Reassembler {
             if self.server_minor >= 1
                 && let Some(lost) = stream.oldest(|frame| frame.cannot_complete(settled))
             {
-                stream.fail(eye, lost, at.0, requests, out);
+                stream.fail(eye, lost, now, requests, out);
             }
             return;
         }
@@ -229,7 +233,8 @@ impl Reassembler {
                 } else {
                     stream.stats.complete += 1;
                 }
-                stream.complete(eye, frame_index, bytes, at, requests, out);
+                let done_xr = first_xr.unwrap_or_else(xr_now);
+                stream.complete(eye, frame_index, bytes, (now, done_xr), requests, out);
             }
             Ok(None) => {
                 frame.note_arrival(header);
@@ -240,14 +245,19 @@ impl Reassembler {
                 if self.server_minor >= 1
                     && let Some(lost) = stream.oldest(|frame| frame.cannot_complete(settled))
                 {
-                    stream.fail(eye, lost, at.0, requests, out);
+                    stream.fail(eye, lost, now, requests, out);
                 }
             }
             Err(DecodeError::Inconsistent(_)) => {
-                stream.fail(eye, frame_index, at.0, requests, out);
+                stream.fail(eye, frame_index, now, requests, out);
             }
             Err(error) => tracing::debug!("dropping a malformed shard: {error}"),
         }
+    }
+
+    /// Whether either eye has an incomplete frame awaiting more shards.
+    pub(crate) fn has_pending(&self) -> bool {
+        self.streams.iter().any(|stream| !stream.pending.is_empty())
     }
 
     /// Gives up on frames that passed their deadline.
@@ -921,7 +931,7 @@ mod tests {
             let xr = i64::try_from(at_ms).expect("small") + 1;
             for (header, payload) in shards {
                 self.reassembler
-                    .push(&header, &payload, (now, xr), &mut self.out);
+                    .push(&header, &payload, now, || xr, &mut self.out);
             }
             std::mem::take(&mut self.out)
         }
