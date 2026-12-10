@@ -6,7 +6,6 @@
 use std::fmt;
 
 use crate::PROTOCOL_MAJOR;
-use crate::codec::{Put, Reader};
 use crate::error::DecodeError;
 
 /// Demultiplexes datagrams on the shared UDP socket.
@@ -40,17 +39,6 @@ impl StreamId {
     pub fn is_audio(self) -> bool {
         self.0 & 0xf0 == 0x20
     }
-
-    /// Shortest header a datagram on this stream may have.
-    fn min_header_len(self) -> u8 {
-        if self.is_media() {
-            ShardHeader::LEN
-        } else if self.is_audio() {
-            AudioHeader::LEN
-        } else {
-            PacketHeader::LEN
-        }
-    }
 }
 
 impl fmt::Display for StreamId {
@@ -78,9 +66,20 @@ pub struct PacketHeader {
 impl PacketHeader {
     pub const LEN: u8 = 11;
 
+    /// Encodes the header into a fixed byte array.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; 11] {
+        let mut buf = [0u8; 11];
+        buf[0] = VERSION_BYTE;
+        buf[1] = Self::LEN;
+        buf[2] = self.stream.0;
+        buf[3..11].copy_from_slice(&self.counter.to_le_bytes());
+        buf
+    }
+
     /// Appends the header. The body follows directly.
     pub fn encode(&self, out: &mut Vec<u8>) {
-        write_common(out, Self::LEN, self.stream, self.counter);
+        out.extend_from_slice(&self.to_bytes());
     }
 }
 
@@ -108,15 +107,26 @@ pub struct ShardHeader {
 impl ShardHeader {
     pub const LEN: u8 = 26;
 
+    /// Encodes the header into a fixed byte array.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; 26] {
+        let mut buf = [0u8; 26];
+        buf[0] = VERSION_BYTE;
+        buf[1] = Self::LEN;
+        buf[2] = self.stream.0;
+        buf[3..11].copy_from_slice(&self.counter.to_le_bytes());
+        buf[11..15].copy_from_slice(&self.frame_index.to_le_bytes());
+        buf[15] = self.block_index;
+        buf[16..18].copy_from_slice(&self.shard_index.to_le_bytes());
+        buf[18..20].copy_from_slice(&self.data_shards.to_le_bytes());
+        buf[20..22].copy_from_slice(&self.parity_shards.to_le_bytes());
+        buf[22..26].copy_from_slice(&self.send_time_us.to_le_bytes());
+        buf
+    }
+
     /// Appends the header. The shard payload follows directly.
     pub fn encode(&self, out: &mut Vec<u8>) {
-        write_common(out, Self::LEN, self.stream, self.counter);
-        out.put_u32(self.frame_index);
-        out.put_u8(self.block_index);
-        out.put_u16(self.shard_index);
-        out.put_u16(self.data_shards);
-        out.put_u16(self.parity_shards);
-        out.put_u32(self.send_time_us);
+        out.extend_from_slice(&self.to_bytes());
     }
 }
 
@@ -136,19 +146,23 @@ pub struct AudioHeader {
 impl AudioHeader {
     pub const LEN: u8 = 19;
 
+    /// Encodes the header into a fixed byte array.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; 19] {
+        let mut buf = [0u8; 19];
+        buf[0] = VERSION_BYTE;
+        buf[1] = Self::LEN;
+        buf[2] = self.stream.0;
+        buf[3..11].copy_from_slice(&self.counter.to_le_bytes());
+        buf[11..15].copy_from_slice(&self.sequence.to_le_bytes());
+        buf[15..19].copy_from_slice(&self.timestamp.to_le_bytes());
+        buf
+    }
+
     /// Appends the header. The Opus packet follows directly.
     pub fn encode(&self, out: &mut Vec<u8>) {
-        write_common(out, Self::LEN, self.stream, self.counter);
-        out.put_u32(self.sequence);
-        out.put_u32(self.timestamp);
+        out.extend_from_slice(&self.to_bytes());
     }
-}
-
-fn write_common(out: &mut Vec<u8>, header_len: u8, stream: StreamId, counter: u64) {
-    out.put_u8(VERSION_BYTE);
-    out.put_u8(header_len);
-    out.put_u8(stream.0);
-    out.put_u64(counter);
 }
 
 /// The header of a received datagram.
@@ -190,57 +204,93 @@ impl Header {
     /// its stream requires, a datagram shorter than its header and tag, or
     /// shard fields that describe an impossible block.
     pub fn decode(datagram: &[u8]) -> Result<(Self, usize), DecodeError> {
-        let mut reader = Reader::new(datagram);
-        let version = reader.u8()?;
+        let Some(&[version, header_len_byte, stream_byte]) = datagram.first_chunk::<3>() else {
+            return match datagram.first() {
+                Some(&version) if version != VERSION_BYTE => {
+                    Err(DecodeError::UnsupportedVersion(version))
+                }
+                _ => Err(DecodeError::Truncated),
+            };
+        };
         if version != VERSION_BYTE {
             return Err(DecodeError::UnsupportedVersion(version));
         }
-        let header_len = reader.u8()?;
-        let stream = StreamId(reader.u8()?);
-        let min = stream.min_header_len();
-        if header_len < min {
-            return Err(DecodeError::HeaderTooShort {
-                stream: stream.0,
-                len: header_len,
-                min,
-            });
+        let stream = StreamId(stream_byte);
+        let header_len = usize::from(header_len_byte);
+        if stream.is_media() {
+            if header_len_byte < ShardHeader::LEN {
+                return Err(DecodeError::HeaderTooShort {
+                    stream: stream.0,
+                    len: header_len_byte,
+                    min: ShardHeader::LEN,
+                });
+            }
+            if datagram.len() < header_len + TAG_LEN {
+                return Err(DecodeError::Truncated);
+            }
+            let hdr = datagram.first_chunk::<26>().ok_or(DecodeError::Truncated)?;
+            let shard_index = u16::from_le_bytes([hdr[16], hdr[17]]);
+            let data_shards = u16::from_le_bytes([hdr[18], hdr[19]]);
+            let parity_shards = u16::from_le_bytes([hdr[20], hdr[21]]);
+            let block_len = u32::from(data_shards) + u32::from(parity_shards);
+            if data_shards == 0 || u32::from(shard_index) >= block_len {
+                return Err(DecodeError::InvalidShard {
+                    shard_index,
+                    data_shards,
+                    parity_shards,
+                });
+            }
+            let header = ShardHeader {
+                stream,
+                counter: u64::from_le_bytes([
+                    hdr[3], hdr[4], hdr[5], hdr[6], hdr[7], hdr[8], hdr[9], hdr[10],
+                ]),
+                frame_index: u32::from_le_bytes([hdr[11], hdr[12], hdr[13], hdr[14]]),
+                block_index: hdr[15],
+                shard_index,
+                data_shards,
+                parity_shards,
+                send_time_us: u32::from_le_bytes([hdr[22], hdr[23], hdr[24], hdr[25]]),
+            };
+            return Ok((Self::Media(header), header_len));
         }
-        let header_len = usize::from(header_len);
-        if datagram.len() < header_len + TAG_LEN {
-            return Err(DecodeError::Truncated);
-        }
-        let counter = reader.u64()?;
         if stream.is_audio() {
+            if header_len_byte < AudioHeader::LEN {
+                return Err(DecodeError::HeaderTooShort {
+                    stream: stream.0,
+                    len: header_len_byte,
+                    min: AudioHeader::LEN,
+                });
+            }
+            if datagram.len() < header_len + TAG_LEN {
+                return Err(DecodeError::Truncated);
+            }
+            let hdr = datagram.first_chunk::<19>().ok_or(DecodeError::Truncated)?;
             let header = AudioHeader {
                 stream,
-                counter,
-                sequence: reader.u32()?,
-                timestamp: reader.u32()?,
+                counter: u64::from_le_bytes([
+                    hdr[3], hdr[4], hdr[5], hdr[6], hdr[7], hdr[8], hdr[9], hdr[10],
+                ]),
+                sequence: u32::from_le_bytes([hdr[11], hdr[12], hdr[13], hdr[14]]),
+                timestamp: u32::from_le_bytes([hdr[15], hdr[16], hdr[17], hdr[18]]),
             };
             return Ok((Self::Audio(header), header_len));
         }
-        if !stream.is_media() {
-            return Ok((Self::Message(PacketHeader { stream, counter }), header_len));
-        }
-        let header = ShardHeader {
-            stream,
-            counter,
-            frame_index: reader.u32()?,
-            block_index: reader.u8()?,
-            shard_index: reader.u16()?,
-            data_shards: reader.u16()?,
-            parity_shards: reader.u16()?,
-            send_time_us: reader.u32()?,
-        };
-        let block_len = u32::from(header.data_shards) + u32::from(header.parity_shards);
-        if header.data_shards == 0 || u32::from(header.shard_index) >= block_len {
-            return Err(DecodeError::InvalidShard {
-                shard_index: header.shard_index,
-                data_shards: header.data_shards,
-                parity_shards: header.parity_shards,
+        if header_len_byte < PacketHeader::LEN {
+            return Err(DecodeError::HeaderTooShort {
+                stream: stream.0,
+                len: header_len_byte,
+                min: PacketHeader::LEN,
             });
         }
-        Ok((Self::Media(header), header_len))
+        if datagram.len() < header_len + TAG_LEN {
+            return Err(DecodeError::Truncated);
+        }
+        let hdr = datagram.first_chunk::<11>().ok_or(DecodeError::Truncated)?;
+        let counter = u64::from_le_bytes([
+            hdr[3], hdr[4], hdr[5], hdr[6], hdr[7], hdr[8], hdr[9], hdr[10],
+        ]);
+        Ok((Self::Message(PacketHeader { stream, counter }), header_len))
     }
 }
 
@@ -403,6 +453,57 @@ mod tests {
                 stream: 0x10,
                 len: 11,
                 min: 26
+            })
+        );
+    }
+
+    #[test]
+    fn to_bytes_matches_encode_and_short_inputs_keep_error_precedence() {
+        let shard = ShardHeader {
+            stream: StreamId::VIDEO_LEFT,
+            counter: 99,
+            frame_index: 5,
+            block_index: 1,
+            shard_index: 2,
+            data_shards: 4,
+            parity_shards: 1,
+            send_time_us: 1000,
+        };
+        let mut out = Vec::new();
+        shard.encode(&mut out);
+        assert_eq!(out, shard.to_bytes());
+
+        let audio = AudioHeader {
+            stream: StreamId::AUDIO_OUTPUT,
+            counter: 7,
+            sequence: 3,
+            timestamp: 960,
+        };
+        out.clear();
+        audio.encode(&mut out);
+        assert_eq!(out, audio.to_bytes());
+
+        let packet = PacketHeader {
+            stream: StreamId::INPUT,
+            counter: 11,
+        };
+        out.clear();
+        packet.encode(&mut out);
+        assert_eq!(out, packet.to_bytes());
+
+        assert_eq!(Header::decode(&[]), Err(DecodeError::Truncated));
+        assert_eq!(
+            Header::decode(&[2]),
+            Err(DecodeError::UnsupportedVersion(2))
+        );
+        assert_eq!(Header::decode(&[1]), Err(DecodeError::Truncated));
+        assert_eq!(Header::decode(&[1, 26]), Err(DecodeError::Truncated));
+        assert_eq!(
+            Header::decode(&[1, 10, 0x01]),
+            Err(DecodeError::HeaderTooShort {
+                stream: 0x01,
+                len: 10,
+                min: 11
             })
         );
     }

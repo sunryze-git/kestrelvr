@@ -16,7 +16,7 @@ mod decoder;
 mod encoder;
 
 pub use decoder::{Decoder, Unrecoverable};
-pub use encoder::Encoder;
+pub use encoder::{EncodedFrame, EncodedShards, Encoder, ReusableEncoder};
 
 use reed_solomon_simd::ReedSolomonEncoder;
 
@@ -25,6 +25,43 @@ pub const LENGTH_PREFIX: usize = size_of::<u32>();
 
 /// Most FEC blocks in one frame: block indexes are a `u8`.
 pub const MAX_BLOCKS: usize = 256;
+
+/// Metadata placing one shard in its FEC block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShardMeta {
+    /// FEC block this shard belongs to.
+    pub block: u8,
+    /// Position in the block: `0..data_count` are data shards,
+    /// `data_count..data_count + parity_count` are parity.
+    pub index: u16,
+    /// Data shards in the block.
+    pub data_count: u16,
+    /// Parity shards in the block.
+    pub parity_count: u16,
+}
+
+/// Borrowed view of one shard: metadata plus its payload bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShardRef<'a> {
+    /// Block and index metadata.
+    pub meta: ShardMeta,
+    /// Shard bytes, always [`Config::shard_payload`] long.
+    pub payload: &'a [u8],
+}
+
+impl ShardRef<'_> {
+    /// Copies this borrowed shard into an owned [`Shard`].
+    #[must_use]
+    pub fn to_shard(&self) -> Shard {
+        Shard {
+            block: self.meta.block,
+            index: self.meta.index,
+            data_count: self.meta.data_count,
+            parity_count: self.meta.parity_count,
+            payload: self.payload.to_vec(),
+        }
+    }
+}
 
 /// One packet-sized piece of a frame, with the metadata the receiver needs to
 /// place it in its FEC block.
@@ -40,6 +77,28 @@ pub struct Shard {
     pub parity_count: u16,
     /// Shard bytes, always [`Config::shard_payload`] long.
     pub payload: Vec<u8>,
+}
+
+impl Shard {
+    /// Metadata of this shard without its payload bytes.
+    #[must_use]
+    pub fn meta(&self) -> ShardMeta {
+        ShardMeta {
+            block: self.block,
+            index: self.index,
+            data_count: self.data_count,
+            parity_count: self.parity_count,
+        }
+    }
+
+    /// Borrows this shard as a [`ShardRef`].
+    #[must_use]
+    pub fn as_shard_ref(&self) -> ShardRef<'_> {
+        ShardRef {
+            meta: self.meta(),
+            payload: &self.payload,
+        }
+    }
 }
 
 /// Parameters both sides must agree on.

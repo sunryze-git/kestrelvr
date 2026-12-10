@@ -7,7 +7,7 @@
 
 use bitflags::bitflags;
 
-use crate::codec::{Put, Reader, decode_known, put_record};
+use crate::codec::{decode_known, f32s_le, put_record_header, write_f32s};
 use crate::error::{DecodeError, EncodeError};
 use crate::types::{Hand, Pose, PoseFlags, Velocity};
 
@@ -125,79 +125,123 @@ impl InputRecord {
     /// Fails if the record value exceeds 65 535 bytes.
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         match self {
-            Self::HeadPose(head) => put_record(out, Self::HEAD_POSE, |out| {
-                out.put_i64(head.time);
-                out.put_u8(head.flags.bits());
-                head.pose.write(out);
-                head.velocity.write(out);
-            }),
-            Self::ControllerPose(controller) => put_record(out, Self::CONTROLLER_POSE, |out| {
-                out.put_i64(controller.time);
-                out.put_u8(controller.hand as u8);
-                out.put_u8(controller.flags.bits());
-                controller.grip.write(out);
-                controller.aim.write(out);
-                controller.velocity.write(out);
-            }),
-            Self::ControllerInput(input) => put_record(out, Self::CONTROLLER_INPUT, |out| {
-                out.put_i64(input.time);
-                out.put_u8(input.hand as u8);
-                out.put_u32(input.buttons.bits());
-                out.put_f32s(&[input.trigger, input.squeeze]);
-                out.put_f32s(&input.thumbstick);
-            }),
-            Self::Haptics(haptics) => put_record(out, Self::HAPTICS, |out| {
-                out.put_u8(haptics.hand as u8);
-                out.put_i64(haptics.duration_ns);
-                out.put_f32s(&[haptics.frequency_hz, haptics.amplitude]);
-            }),
-            Self::EyeGaze(gaze) => put_record(out, Self::EYE_GAZE, |out| {
-                out.put_i64(gaze.time);
-                out.put_u8(gaze.flags.bits());
-                out.put_f32s(&gaze.direction);
-            }),
+            Self::HeadPose(head) => {
+                let mut buf = [0u8; 4 + 61];
+                put_record_header(&mut buf, 0, Self::HEAD_POSE, 61);
+                buf[4..12].copy_from_slice(&head.time.to_le_bytes());
+                buf[12] = head.flags.bits();
+                head.pose.write_bytes(&mut buf[13..41]);
+                head.velocity.write_bytes(&mut buf[41..65]);
+                out.extend_from_slice(&buf);
+            }
+            Self::ControllerPose(controller) => {
+                let mut buf = [0u8; 4 + 90];
+                put_record_header(&mut buf, 0, Self::CONTROLLER_POSE, 90);
+                buf[4..12].copy_from_slice(&controller.time.to_le_bytes());
+                buf[12] = controller.hand as u8;
+                buf[13] = controller.flags.bits();
+                controller.grip.write_bytes(&mut buf[14..42]);
+                controller.aim.write_bytes(&mut buf[42..70]);
+                controller.velocity.write_bytes(&mut buf[70..94]);
+                out.extend_from_slice(&buf);
+            }
+            Self::ControllerInput(input) => {
+                let mut buf = [0u8; 4 + 29];
+                put_record_header(&mut buf, 0, Self::CONTROLLER_INPUT, 29);
+                buf[4..12].copy_from_slice(&input.time.to_le_bytes());
+                buf[12] = input.hand as u8;
+                buf[13..17].copy_from_slice(&input.buttons.bits().to_le_bytes());
+                write_f32s(
+                    &mut buf[17..33],
+                    [
+                        input.trigger,
+                        input.squeeze,
+                        input.thumbstick[0],
+                        input.thumbstick[1],
+                    ],
+                );
+                out.extend_from_slice(&buf);
+            }
+            Self::Haptics(haptics) => {
+                let mut buf = [0u8; 4 + 17];
+                put_record_header(&mut buf, 0, Self::HAPTICS, 17);
+                buf[4] = haptics.hand as u8;
+                buf[5..13].copy_from_slice(&haptics.duration_ns.to_le_bytes());
+                write_f32s(&mut buf[13..21], [haptics.frequency_hz, haptics.amplitude]);
+                out.extend_from_slice(&buf);
+            }
+            Self::EyeGaze(gaze) => {
+                let mut buf = [0u8; 4 + 21];
+                put_record_header(&mut buf, 0, Self::EYE_GAZE, 21);
+                buf[4..12].copy_from_slice(&gaze.time.to_le_bytes());
+                buf[12] = gaze.flags.bits();
+                write_f32s(&mut buf[13..25], gaze.direction);
+                out.extend_from_slice(&buf);
+            }
         }
+        Ok(())
     }
 
     fn decode(tag: u16, value: &[u8]) -> Option<Result<Self, DecodeError>> {
-        Self::read(tag, &mut Reader::new(value)).transpose()
+        Self::read(tag, value).transpose()
     }
 
-    fn read(tag: u16, reader: &mut Reader<'_>) -> Result<Option<Self>, DecodeError> {
+    fn read(tag: u16, value: &[u8]) -> Result<Option<Self>, DecodeError> {
         Ok(Some(match tag {
-            Self::HEAD_POSE => Self::HeadPose(HeadPose {
-                time: reader.i64()?,
-                flags: PoseFlags::from_bits_retain(reader.u8()?),
-                pose: Pose::read(reader)?,
-                velocity: Velocity::read(reader)?,
-            }),
-            Self::CONTROLLER_POSE => Self::ControllerPose(ControllerPose {
-                time: reader.i64()?,
-                hand: Hand::read(reader)?,
-                flags: PoseFlags::from_bits_retain(reader.u8()?),
-                grip: Pose::read(reader)?,
-                aim: Pose::read(reader)?,
-                velocity: Velocity::read(reader)?,
-            }),
-            Self::CONTROLLER_INPUT => Self::ControllerInput(ControllerInput {
-                time: reader.i64()?,
-                hand: Hand::read(reader)?,
-                buttons: Buttons::from_bits_retain(reader.u32()?),
-                trigger: reader.f32()?,
-                squeeze: reader.f32()?,
-                thumbstick: reader.f32s()?,
-            }),
-            Self::HAPTICS => Self::Haptics(Haptics {
-                hand: Hand::read(reader)?,
-                duration_ns: reader.i64()?,
-                frequency_hz: reader.f32()?,
-                amplitude: reader.f32()?,
-            }),
-            Self::EYE_GAZE => Self::EyeGaze(EyeGaze {
-                time: reader.i64()?,
-                flags: PoseFlags::from_bits_retain(reader.u8()?),
-                direction: reader.f32s()?,
-            }),
+            Self::HEAD_POSE => {
+                let b = value.first_chunk::<61>().ok_or(DecodeError::Truncated)?;
+                Self::HeadPose(HeadPose {
+                    time: i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+                    flags: PoseFlags::from_bits_retain(b[8]),
+                    pose: Pose::from_slice(&b[9..37]),
+                    velocity: Velocity::from_slice(&b[37..61]),
+                })
+            }
+            Self::CONTROLLER_POSE => {
+                let b = value.first_chunk::<90>().ok_or(DecodeError::Truncated)?;
+                Self::ControllerPose(ControllerPose {
+                    time: i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+                    hand: Hand::from_byte(b[8])?,
+                    flags: PoseFlags::from_bits_retain(b[9]),
+                    grip: Pose::from_slice(&b[10..38]),
+                    aim: Pose::from_slice(&b[38..66]),
+                    velocity: Velocity::from_slice(&b[66..90]),
+                })
+            }
+            Self::CONTROLLER_INPUT => {
+                let b = value.first_chunk::<29>().ok_or(DecodeError::Truncated)?;
+                let [trigger, squeeze, stick_x, stick_y] = f32s_le(&b[13..29]);
+                Self::ControllerInput(ControllerInput {
+                    time: i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+                    hand: Hand::from_byte(b[8])?,
+                    buttons: Buttons::from_bits_retain(u32::from_le_bytes([
+                        b[9], b[10], b[11], b[12],
+                    ])),
+                    trigger,
+                    squeeze,
+                    thumbstick: [stick_x, stick_y],
+                })
+            }
+            Self::HAPTICS => {
+                let b = value.first_chunk::<17>().ok_or(DecodeError::Truncated)?;
+                let [frequency_hz, amplitude] = f32s_le(&b[9..17]);
+                Self::Haptics(Haptics {
+                    hand: Hand::from_byte(b[0])?,
+                    duration_ns: i64::from_le_bytes([
+                        b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8],
+                    ]),
+                    frequency_hz,
+                    amplitude,
+                })
+            }
+            Self::EYE_GAZE => {
+                let b = value.first_chunk::<21>().ok_or(DecodeError::Truncated)?;
+                Self::EyeGaze(EyeGaze {
+                    time: i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+                    flags: PoseFlags::from_bits_retain(b[8]),
+                    direction: f32s_le(&b[9..21]),
+                })
+            }
             _ => return Ok(None),
         }))
     }
@@ -214,6 +258,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::codec::put_record;
     use crate::types::strategy;
 
     fn record() -> impl Strategy<Value = InputRecord> {
