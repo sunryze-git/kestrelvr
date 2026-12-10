@@ -1,6 +1,9 @@
 //! Steady-state datagram sealing, opening, UDP message/audio sending,
 //! loss/congestion tracking, parity calculation, and redundant reassembly
-//! shards must not allocate on the heap.
+//! shards must not allocate on the heap, and neither must sending a frame once
+//! the FEC workspace is warm.
+
+mod common;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -344,6 +347,41 @@ fn reassembler_redundant_and_late_shards_do_not_allocate() {
         allocations(),
         before,
         "late shards of completed frame allocated {} times",
+        allocations() - before
+    );
+}
+
+#[test]
+fn sending_a_frame_does_not_allocate_in_steady_state() {
+    let (_server, session, _keys) = common::direct_session();
+    let frames: Vec<Vec<u8>> = [500_000, 250_000, 100_000]
+        .into_iter()
+        .map(|len| common::bitstream(len, 1))
+        .collect();
+    let metadata = common::metadata(1, true);
+
+    for _ in 0..3 {
+        for bitstream in &frames {
+            session
+                .server
+                .send_frame(kestrel_transport::Eye::Left, &metadata, bitstream)
+                .expect("frame sent");
+        }
+    }
+
+    let before = allocations();
+    for _ in 0..5 {
+        for bitstream in &frames {
+            session
+                .server
+                .send_frame(kestrel_transport::Eye::Left, &metadata, bitstream)
+                .expect("frame sent");
+        }
+    }
+    assert_eq!(
+        allocations(),
+        before,
+        "send_frame allocated {} times for 15 frames",
         allocations() - before
     );
 }
