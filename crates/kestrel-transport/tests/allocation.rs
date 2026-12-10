@@ -1,7 +1,7 @@
 //! Steady-state datagram sealing, opening, UDP message/audio sending,
 //! loss/congestion tracking, parity calculation, and redundant reassembly
-//! shards must not allocate on the heap, and neither must sending a frame once
-//! the FEC workspace is warm.
+//! shards must not allocate on the heap, and neither must sending or
+//! reassembling a frame once the FEC workspaces are warm.
 
 mod common;
 
@@ -349,6 +349,53 @@ fn reassembler_redundant_and_late_shards_do_not_allocate() {
         "late shards of completed frame allocated {} times",
         allocations() - before
     );
+}
+
+/// Reassembles frames, with and without lost shards, and counts the heap
+/// allocations of each after a warm-up.
+#[test]
+fn reassembling_a_frame_does_not_allocate_in_steady_state() {
+    let shards = encode_500k_shards();
+    let mut reassembler = BenchReassembler::new(Duration::from_millis(100), 2);
+    let now = Instant::now();
+    let mut counter = 0u64;
+    let mut frame_index = 0u32;
+    let mut reassemble = |reassembler: &mut BenchReassembler, lost: &[(u8, u16)]| {
+        frame_index += 1;
+        let mut delivered = 0;
+        for (h, data) in &shards {
+            if lost.contains(&(h.block_index, h.shard_index)) {
+                continue;
+            }
+            let mut header = *h;
+            header.frame_index = frame_index;
+            header.counter = counter;
+            counter += 1;
+            delivered += reassembler.push(&header, data, now, 1).0;
+        }
+        delivered
+    };
+
+    // One data shard of each block lost, so each block is rebuilt from parity.
+    let lossy = [(0, 3), (1, 7)];
+    for _ in 0..3 {
+        assert_eq!(reassemble(&mut reassembler, &[]), 1);
+        assert_eq!(reassemble(&mut reassembler, &lossy), 1);
+    }
+
+    for lost in [&[][..], &lossy[..]] {
+        let before = allocations();
+        for _ in 0..5 {
+            assert_eq!(reassemble(&mut reassembler, lost), 1);
+        }
+        assert_eq!(
+            allocations(),
+            before,
+            "reassembling frames with {} lost shards allocated {} times",
+            lost.len(),
+            allocations() - before
+        );
+    }
 }
 
 #[test]
