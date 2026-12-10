@@ -1,15 +1,14 @@
 #include "controller.h"
 #include "pose.h"
 
-#include "math/m_space.h"
 #include "os/os_time.h"
 #include "util/u_device.h"
-#include "util/u_hand_simulation.h"
 #include "xrt/xrt_device.h"
 
 #include <array>
 #include <cstdio>
 #include <span>
+#include <tuple>
 
 namespace kestrel {
 namespace {
@@ -88,63 +87,42 @@ xrt_result_t get_tracked_pose(xrt_device *xdev, xrt_input_name name, int64_t at_
     return XRT_SUCCESS;
 }
 
-// Where SteamVR puts the OpenXR wrist joint of a hand holding a Steam Frame
-// controller, in the grip's space (docs/results/frame-hand-tracking.md). The
-// right hand mirrors the left across the grip's X axis.
-xrt_pose wrist_in_grip(ControllerHand hand) {
-    constexpr xrt_pose left = {
-        .orientation = {-0.1918F, 0.0898F, 0.6448F, 0.7344F},
-        .position = {-0.0309F, 0.0439F, 0.0631F},
-    };
-    if (hand == ControllerHand::Left) {
-        return left;
-    }
-    const xrt_quat &q = left.orientation;
-    const xrt_vec3 &p = left.position;
-    return {.orientation = {q.x, -q.y, -q.z, q.w}, .position = {-p.x, p.y, p.z}};
-}
-
-// Monado's simulated hand puts its wrist joint at the root pose, so the root
-// is the wrist placed in the predicted grip.
+// Monado's hand tracker places each joint relative to hand_pose, and hand_pose in the device's
+// tracking space. The joints arrive in the grip's space, so hand_pose is the grip predicted for
+// the requested time.
 xrt_result_t get_hand_tracking(xrt_device *xdev, xrt_input_name name,
                                int64_t requested_timestamp_ns, xrt_hand_joint_set *out_value,
                                int64_t *out_timestamp_ns) {
     const ControllerHand hand = controller(xdev).hand;
-    const bool left = hand == ControllerHand::Left;
-    if (name != (left ? XRT_INPUT_HT_CONFORMING_LEFT : XRT_INPUT_HT_CONFORMING_RIGHT)) {
+    if (name != (hand == ControllerHand::Left ? XRT_INPUT_HT_CONFORMING_LEFT
+                                              : XRT_INPUT_HT_CONFORMING_RIGHT)) {
         return XRT_ERROR_INPUT_UNSUPPORTED;
     }
 
     xrt_space_relation grip{};
     get_tracked_pose(xdev, XRT_INPUT_TOUCH_GRIP_POSE, requested_timestamp_ns, &grip);
-    const xrt_pose wrist = wrist_in_grip(hand);
-    xrt_relation_chain chain{};
-    m_relation_chain_push_pose(&chain, &wrist);
-    m_relation_chain_push_relation(&chain, &grip);
-    xrt_space_relation root{};
-    m_relation_chain_resolve(&chain, &root);
-
-    const FingerCurls curls = finger_curls(hand);
-    const u_hand_tracking_curl_values values = {
-        .little = curls.little,
-        .ring = curls.ring,
-        .middle = curls.middle,
-        .index = curls.index,
-        .thumb = curls.thumb,
-    };
-    u_hand_sim_simulate_for_valve_index_knuckles(&values, left ? XRT_HAND_LEFT : XRT_HAND_RIGHT,
-                                                 &root, out_value);
-    // The simulation marks the hand as tracked. It is only as known as the grip.
-    out_value->hand_pose.relation_flags = root.relation_flags;
+    const HandJoints joints = hand_joints(hand);
+    static_assert(std::tuple_size_v<decltype(joints.joints)> == XRT_HAND_JOINT_COUNT);
     constexpr unsigned placed =
         XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_POSITION_VALID_BIT;
-    out_value->is_active = curls.active && (root.relation_flags & placed) == placed;
+    constexpr unsigned known = placed | XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT |
+                               XRT_SPACE_RELATION_POSITION_TRACKED_BIT;
+    *out_value = {};
+    for (size_t i = 0; i < joints.joints.size(); ++i) {
+        xrt_hand_joint_value &value = out_value->values.hand_joint_set_default[i];
+        value.relation.relation_flags =
+            static_cast<xrt_space_relation_flags>(joints.active ? known : 0);
+        value.relation.pose = to_xrt_pose(joints.joints[i].pose);
+        value.radius = joints.joints[i].radius_m;
+    }
+    out_value->hand_pose = grip;
+    out_value->is_active = joints.active && (grip.relation_flags & placed) == placed;
     *out_timestamp_ns = requested_timestamp_ns;
     return XRT_SUCCESS;
 }
 
 // Monado begins and ends hand tracking on the device in each hand's role as apps start and
-// stop using it. The curls arrive either way, so there is nothing to start.
+// stop using it. The joints arrive either way, so there is nothing to start.
 xrt_result_t begin_feature(xrt_device * /*xdev*/, xrt_device_feature_type /*type*/) {
     return XRT_SUCCESS;
 }

@@ -181,8 +181,8 @@ struct Args {
     /// changes it during the session as its view-eye setting changes.
     #[arg(long, env = "KESTREL_VIEW_EYE", value_enum, default_value_t = ViewEyeArg::Left)]
     view_eye: ViewEyeArg,
-    /// Give apps hand tracking from the finger curls the headset's
-    /// controllers send. kestrel-server turns it on and off during the
+    /// Give apps hand tracking from the hand joints the headset sends with
+    /// its controllers. kestrel-server turns it on and off during the
     /// session as its finger-tracking setting changes.
     #[arg(
         long,
@@ -908,7 +908,7 @@ impl StreamState {
         }
     }
 
-    /// Gives apps finger curls or stops, when kestrel-server has changed
+    /// Gives apps the hand joints or stops, when kestrel-server has changed
     /// the setting.
     fn follow_finger_tracking(&self) {
         let wanted = wants_finger_tracking(self.link.as_deref(), self.options);
@@ -1178,7 +1178,7 @@ fn wants_microphone(link: Option<&SessionLink>, options: StreamOptions) -> bool 
         .unwrap_or(options.microphone)
 }
 
-/// Whether apps get finger curls: as kestrel-server last said, or as the
+/// Whether apps get the hand joints: as kestrel-server last said, or as the
 /// command line says.
 fn wants_finger_tracking(link: Option<&SessionLink>, options: StreamOptions) -> bool {
     link.and_then(SessionLink::finger_tracking)
@@ -1671,9 +1671,9 @@ fn handle_input(
                 );
             }
         }
-        InputRecord::FingerCurls(fingers) => {
-            if let Some(at_ns) = server_ns(fingers.time) {
-                controllers().push_curls(at_ns, fingers);
+        InputRecord::HandJoints(hand) => {
+            if let Some(at_ns) = server_ns(hand.time) {
+                controllers().push_joints(at_ns, hand);
             }
         }
         InputRecord::Haptics(_) => {}
@@ -1812,7 +1812,8 @@ mod tests {
     use kestrel_proto::feedback::DisplayTiming;
     use kestrel_proto::frame::{FrameFlags, FrameMetadata};
     use kestrel_proto::input::{
-        Buttons, ControllerInput, ControllerPose, FingerCurlFlags, FingerCurls,
+        Buttons, ControllerInput, ControllerPose, HAND_JOINT_COUNT, HandJoint, HandJointFlags,
+        HandJoints,
     };
     use kestrel_proto::{Fov, Hand, Pose, PoseFlags, Velocity};
     use kestrel_session_link::{SlimeVrState, StreamDefaults, ToSession};
@@ -2732,6 +2733,12 @@ mod tests {
             squeeze: 1.0,
             thumbstick: [0.0, -1.0],
         };
+        let mut joints = [HandJoint::default(); HAND_JOINT_COUNT];
+        joints[25] = HandJoint {
+            position: [120, -45, -800],
+            orientation: [0, 0, 0, 32_767],
+            radius: 50,
+        };
         let flags = PoseFlags::POSITION_VALID | PoseFlags::LINEAR_VELOCITY_VALID;
         wait_until("the controller in Monado's state", || {
             let time = XrClock::monotonic().now();
@@ -2748,21 +2755,18 @@ mod tests {
                     },
                 }),
                 InputRecord::ControllerInput(ControllerInput { time, ..input }),
-                InputRecord::FingerCurls(FingerCurls {
+                InputRecord::HandJoints(HandJoints {
                     time,
                     hand: Hand::Right,
-                    flags: FingerCurlFlags::ACTIVE,
-                    curls: [0, 250, 500, 750, 1000],
+                    flags: HandJointFlags::ACTIVE,
+                    joints,
                 }),
             ];
             client.send_input(&records).expect("input sent");
             let controllers = controllers();
             controllers.input(Hand::Right).is_some()
                 && controllers.predict(Hand::Right, 0).flags == flags
-                && controllers
-                    .curls(Hand::Right, monotonic_ns().cast_signed())
-                    .map(|curls| curls.index)
-                    == Some(0.25)
+                && controllers.joints(Hand::Right, monotonic_ns().cast_signed()) == Some(joints)
         });
         let grip = crate::predicted_controller_poses(crate::ffi::ControllerHand::Right, 0).grip;
         assert!(grip.linear_velocity_valid && !grip.angular_velocity_valid);

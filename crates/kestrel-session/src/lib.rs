@@ -132,18 +132,21 @@ mod ffi {
         thumbstick: [f32; 2],
     }
 
-    /// How far each finger of a controller's hand is curled, from 0,
-    /// straight, to 1, fully curled. `active` is false while finger tracking
-    /// is off and while the headset sends no current curls; the curls are 0
-    /// then.
+    /// One joint of a hand, in its controller's grip space.
     #[derive(Debug, Clone, Copy, PartialEq)]
-    struct FingerCurls {
+    struct HandJoint {
+        pose: Pose,
+        radius_m: f32,
+    }
+
+    /// The joints of the hand holding a controller, in `XrHandJointEXT`
+    /// order. `active` is false while finger tracking is off and while the
+    /// headset sends no current joints; every joint is then the identity
+    /// pose with radius 0.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct HandJoints {
         active: bool,
-        thumb: f32,
-        index: f32,
-        middle: f32,
-        ring: f32,
-        little: f32,
+        joints: [HandJoint; 26],
     }
 
     /// A SlimeVR tracker apps get as a Monado device, one per SteamVR
@@ -334,9 +337,9 @@ mod ffi {
         /// from any thread.
         fn controller_input(hand: ControllerHand) -> ControllerInput;
 
-        /// The current finger curls of `hand`'s controller. Safe to call
-        /// from any thread.
-        fn finger_curls(hand: ControllerHand) -> FingerCurls;
+        /// The current joints of the hand holding `hand`'s controller. Safe
+        /// to call from any thread.
+        fn hand_joints(hand: ControllerHand) -> HandJoints;
 
         /// Sends a vibration an app started on `hand`'s controller to the
         /// headset, after `XrHapticVibration`. Monado stops one with every
@@ -653,31 +656,38 @@ fn controller_input(hand: ffi::ControllerHand) -> ffi::ControllerInput {
     }
 }
 
-fn finger_curls(hand: ffi::ControllerHand) -> ffi::FingerCurls {
-    let curls = guarded(|| {
+fn hand_joints(hand: ffi::ControllerHand) -> ffi::HandJoints {
+    let joints = guarded(|| {
         let hand = controller_hand(hand)?;
-        Ok(controllers().curls(hand, monotonic_ns().cast_signed()))
+        Ok(controllers().joints(hand, monotonic_ns().cast_signed()))
     });
-    let curls = curls.unwrap_or_else(|error| {
+    let joints = joints.unwrap_or_else(|error| {
         error!("{error:#}");
         None
     });
-    match curls {
-        Some(curls) => ffi::FingerCurls {
+    match joints {
+        Some(joints) => ffi::HandJoints {
             active: true,
-            thumb: curls.thumb,
-            index: curls.index,
-            middle: curls.middle,
-            ring: curls.ring,
-            little: curls.little,
+            joints: joints.map(|joint| {
+                let pose = joint.pose();
+                ffi::HandJoint {
+                    pose: ffi::Pose {
+                        orientation: pose.orientation,
+                        position: pose.position,
+                    },
+                    radius_m: joint.radius_m(),
+                }
+            }),
         },
-        None => ffi::FingerCurls {
+        None => ffi::HandJoints {
             active: false,
-            thumb: 0.0,
-            index: 0.0,
-            middle: 0.0,
-            ring: 0.0,
-            little: 0.0,
+            joints: [ffi::HandJoint {
+                pose: ffi::Pose {
+                    orientation: [0.0, 0.0, 0.0, 1.0],
+                    position: [0.0; 3],
+                },
+                radius_m: 0.0,
+            }; kestrel_proto::input::HAND_JOINT_COUNT],
         },
     }
 }
@@ -933,11 +943,11 @@ mod tests {
     }
 
     #[test]
-    fn fingers_are_inactive_before_the_headset_sends_curls() {
-        let curls = finger_curls(ffi::ControllerHand::Left);
-        assert!(!curls.active);
-        assert_eq!(curls.index, 0.0);
-        assert!(!finger_curls(ffi::ControllerHand { repr: 2 }).active);
+    fn hands_are_inactive_before_the_headset_sends_joints() {
+        let hand = hand_joints(ffi::ControllerHand::Left);
+        assert!(!hand.active);
+        assert_eq!(hand.joints[0].pose.orientation, [0.0, 0.0, 0.0, 1.0]);
+        assert!(!hand_joints(ffi::ControllerHand { repr: 2 }).active);
     }
 
     #[test]

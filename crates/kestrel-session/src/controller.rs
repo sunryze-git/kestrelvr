@@ -1,9 +1,10 @@
-//! Controller poses, buttons and finger curls the headset reported, for
-//! Monado's controller devices.
+//! Controller poses and buttons, and the joints of the hands holding the
+//! controllers, that the headset reported, for Monado's controller devices.
 
 use glam::Vec3;
 use kestrel_proto::input::{
-    Buttons, ControllerInput, ControllerPose, FingerCurlFlags, FingerCurls,
+    Buttons, ControllerInput, ControllerPose, HAND_JOINT_COUNT, HandJoint, HandJointFlags,
+    HandJoints,
 };
 use kestrel_proto::{Hand, PoseFlags};
 
@@ -29,20 +30,9 @@ pub struct InputState {
     pub thumbstick: [f32; 2],
 }
 
-/// How long a hand's newest finger curls stay current. The headset sends
-/// them with every controller pose, so a gap this long means they stopped.
-pub const FINGER_CURLS_TIMEOUT_NS: i64 = 100_000_000;
-
-/// How far each finger of one hand is curled, from 0, straight, to 1, fully
-/// curled.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Curls {
-    pub thumb: f32,
-    pub index: f32,
-    pub middle: f32,
-    pub ring: f32,
-    pub little: f32,
-}
+/// How long a hand's newest joints stay current. The headset sends them
+/// with every controller pose, so a gap this long means they stopped.
+pub const HAND_JOINTS_TIMEOUT_NS: i64 = 100_000_000;
 
 /// Both controllers, left first.
 #[derive(Debug)]
@@ -57,15 +47,16 @@ struct HandState {
     aim: PoseHistory,
     flags: PoseFlags,
     input: Option<InputState>,
-    curls: Option<CurlSample>,
+    joints: Option<JointSample>,
 }
 
-/// Finger curls sampled at `time_ns` on the server's clock.
+/// A hand's joints in its controller's grip space, sampled at `time_ns` on
+/// the server's clock.
 #[derive(Debug, Clone, Copy)]
-struct CurlSample {
+struct JointSample {
     time_ns: i64,
     active: bool,
-    thousandths: [u16; 5],
+    joints: [HandJoint; HAND_JOINT_COUNT],
 }
 
 impl HandState {
@@ -75,7 +66,7 @@ impl HandState {
             aim: PoseHistory::new(),
             flags: PoseFlags::empty(),
             input: None,
-            curls: None,
+            joints: None,
         }
     }
 }
@@ -90,7 +81,7 @@ impl Controllers {
         }
     }
 
-    /// Whether apps get the finger curls the headset sends, after the
+    /// Whether apps get the hand joints the headset sends, after the
     /// `finger-tracking` setting.
     pub fn set_finger_tracking(&mut self, on: bool) {
         self.finger_tracking = on;
@@ -102,8 +93,8 @@ impl Controllers {
         self.finger_tracking
     }
 
-    /// Forgets both controllers' poses, input and curls, as when the
-    /// headset disconnects. Finger tracking stays as set.
+    /// Forgets both controllers' poses and input and both hands' joints, as
+    /// when the headset disconnects. Finger tracking stays as set.
     pub fn forget_hands(&mut self) {
         self.hands = [HandState::new(), HandState::new()];
     }
@@ -142,44 +133,35 @@ impl Controllers {
         changed
     }
 
-    /// Takes finger curls sampled at `time_ns` on the server's clock, unless
+    /// Takes hand joints sampled at `time_ns` on the server's clock, unless
     /// newer ones have arrived. Returns whether they were taken.
-    pub fn push_curls(&mut self, time_ns: i64, fingers: &FingerCurls) -> bool {
-        let current = &mut self.hands[fingers.hand as usize].curls;
+    pub fn push_joints(&mut self, time_ns: i64, hand: &HandJoints) -> bool {
+        let current = &mut self.hands[hand.hand as usize].joints;
         if current.is_some_and(|current| current.time_ns >= time_ns) {
             return false;
         }
-        *current = Some(CurlSample {
+        *current = Some(JointSample {
             time_ns,
-            active: fingers.flags.contains(FingerCurlFlags::ACTIVE),
-            thousandths: fingers.curls,
+            active: hand.flags.contains(HandJointFlags::ACTIVE),
+            joints: hand.joints,
         });
         true
     }
 
-    /// The finger curls of `hand` at `now_ns` on the server's clock. There
-    /// are none while finger tracking is off, before the first sample, after
-    /// the headset cleared ACTIVE and once the newest sample is older than
-    /// [`FINGER_CURLS_TIMEOUT_NS`].
+    /// The joints of `hand` at `now_ns` on the server's clock, in its
+    /// controller's grip space. There are none while finger tracking is
+    /// off, before the first sample, after the headset cleared ACTIVE and
+    /// once the newest sample is older than [`HAND_JOINTS_TIMEOUT_NS`].
     #[must_use]
-    pub fn curls(&self, hand: Hand, now_ns: i64) -> Option<Curls> {
-        let sample = self.hands[hand as usize].curls?;
+    pub fn joints(&self, hand: Hand, now_ns: i64) -> Option<[HandJoint; HAND_JOINT_COUNT]> {
+        let sample = self.hands[hand as usize].joints?;
         if !self.finger_tracking
             || !sample.active
-            || now_ns.saturating_sub(sample.time_ns) > FINGER_CURLS_TIMEOUT_NS
+            || now_ns.saturating_sub(sample.time_ns) > HAND_JOINTS_TIMEOUT_NS
         {
             return None;
         }
-        let [thumb, index, middle, ring, little] = sample
-            .thousandths
-            .map(|curl| f32::from(curl.min(1000)) / 1000.0);
-        Some(Curls {
-            thumb,
-            index,
-            middle,
-            ring,
-            little,
-        })
+        Some(sample.joints)
     }
 
     /// Grip and aim of `hand` at `at_ns`, extrapolated like the head pose.
@@ -274,13 +256,22 @@ mod tests {
         }
     }
 
-    fn fingers(hand: Hand, flags: FingerCurlFlags, index: u16) -> FingerCurls {
-        FingerCurls {
+    /// A hand with joint 1, the wrist, at `wrist_x` tenths of a millimeter.
+    fn hand_joints(hand: Hand, flags: HandJointFlags, wrist_x: i16) -> HandJoints {
+        let mut joints = [HandJoint::default(); HAND_JOINT_COUNT];
+        joints[1].position[0] = wrist_x;
+        HandJoints {
             time: 0,
             hand,
             flags,
-            curls: [0, index, 500, 1000, 2000],
+            joints,
         }
+    }
+
+    fn wrist_x(controllers: &Controllers, hand: Hand, now_ns: i64) -> Option<i16> {
+        controllers
+            .joints(hand, now_ns)
+            .map(|joints| joints[1].position[0])
     }
 
     fn tracking_fingers() -> Controllers {
@@ -372,71 +363,72 @@ mod tests {
     }
 
     #[test]
-    fn curls_scale_to_one_per_hand() {
+    fn joints_are_kept_per_hand() {
         let mut controllers = tracking_fingers();
-        let right = fingers(Hand::Right, FingerCurlFlags::ACTIVE, 250);
-        assert!(controllers.push_curls(10 * MS, &right));
-        assert_eq!(
-            controllers.curls(Hand::Right, 10 * MS),
-            Some(Curls {
-                thumb: 0.0,
-                index: 0.25,
-                middle: 0.5,
-                ring: 1.0,
-                little: 1.0,
-            })
+        let right = hand_joints(Hand::Right, HandJointFlags::ACTIVE, 250);
+        assert!(controllers.push_joints(10 * MS, &right));
+        assert_eq!(controllers.joints(Hand::Right, 10 * MS), Some(right.joints));
+        assert_eq!(controllers.joints(Hand::Left, 10 * MS), None);
+    }
+
+    #[test]
+    fn late_joints_are_ignored() {
+        let mut controllers = tracking_fingers();
+        let open = hand_joints(Hand::Left, HandJointFlags::ACTIVE, 100);
+        let closed = hand_joints(Hand::Left, HandJointFlags::ACTIVE, 900);
+        assert!(controllers.push_joints(20 * MS, &open));
+        assert!(!controllers.push_joints(15 * MS, &closed));
+        assert!(!controllers.push_joints(20 * MS, &closed));
+        assert_eq!(wrist_x(&controllers, Hand::Left, 20 * MS), Some(100));
+    }
+
+    #[test]
+    fn stale_joints_are_inactive() {
+        let mut controllers = tracking_fingers();
+        controllers.push_joints(
+            10 * MS,
+            &hand_joints(Hand::Left, HandJointFlags::ACTIVE, 100),
         );
-        assert_eq!(controllers.curls(Hand::Left, 10 * MS), None);
+        assert!(controllers.joints(Hand::Left, 110 * MS).is_some());
+        assert_eq!(controllers.joints(Hand::Left, 111 * MS), None);
     }
 
     #[test]
-    fn late_curls_are_ignored() {
+    fn joints_are_inactive_once_the_headset_clears_active() {
         let mut controllers = tracking_fingers();
-        let open = fingers(Hand::Left, FingerCurlFlags::ACTIVE, 100);
-        let closed = fingers(Hand::Left, FingerCurlFlags::ACTIVE, 900);
-        assert!(controllers.push_curls(20 * MS, &open));
-        assert!(!controllers.push_curls(15 * MS, &closed));
-        assert!(!controllers.push_curls(20 * MS, &closed));
-        let index = controllers
-            .curls(Hand::Left, 20 * MS)
-            .map(|curls| curls.index);
-        assert_eq!(index, Some(0.1));
+        controllers.push_joints(
+            10 * MS,
+            &hand_joints(Hand::Left, HandJointFlags::ACTIVE, 100),
+        );
+        controllers.push_joints(
+            20 * MS,
+            &hand_joints(Hand::Left, HandJointFlags::empty(), 0),
+        );
+        assert_eq!(controllers.joints(Hand::Left, 20 * MS), None);
     }
 
     #[test]
-    fn stale_curls_are_inactive() {
-        let mut controllers = tracking_fingers();
-        controllers.push_curls(10 * MS, &fingers(Hand::Left, FingerCurlFlags::ACTIVE, 100));
-        assert!(controllers.curls(Hand::Left, 110 * MS).is_some());
-        assert_eq!(controllers.curls(Hand::Left, 111 * MS), None);
-    }
-
-    #[test]
-    fn curls_are_inactive_once_the_headset_clears_active() {
-        let mut controllers = tracking_fingers();
-        controllers.push_curls(10 * MS, &fingers(Hand::Left, FingerCurlFlags::ACTIVE, 100));
-        controllers.push_curls(20 * MS, &fingers(Hand::Left, FingerCurlFlags::empty(), 100));
-        assert_eq!(controllers.curls(Hand::Left, 20 * MS), None);
-    }
-
-    #[test]
-    fn curls_are_inactive_while_finger_tracking_is_off() {
+    fn joints_are_inactive_while_finger_tracking_is_off() {
         let mut controllers = Controllers::new();
-        controllers.push_curls(10 * MS, &fingers(Hand::Left, FingerCurlFlags::ACTIVE, 100));
-        assert_eq!(controllers.curls(Hand::Left, 10 * MS), None);
+        controllers.push_joints(
+            10 * MS,
+            &hand_joints(Hand::Left, HandJointFlags::ACTIVE, 100),
+        );
+        assert_eq!(controllers.joints(Hand::Left, 10 * MS), None);
         controllers.set_finger_tracking(true);
-        assert!(controllers.curls(Hand::Left, 10 * MS).is_some());
+        assert!(controllers.joints(Hand::Left, 10 * MS).is_some());
         controllers.set_finger_tracking(false);
-        assert_eq!(controllers.curls(Hand::Left, 10 * MS), None);
+        assert_eq!(controllers.joints(Hand::Left, 10 * MS), None);
     }
 
     #[test]
     fn forgetting_the_hands_keeps_finger_tracking() {
         let mut controllers = tracking_fingers();
-        controllers.push_curls(10 * MS, &fingers(Hand::Left, FingerCurlFlags::ACTIVE, 100));
+        let left = hand_joints(Hand::Left, HandJointFlags::ACTIVE, 100);
+        controllers.push_joints(10 * MS, &left);
         controllers.forget_hands();
         assert!(controllers.finger_tracking());
-        assert_eq!(controllers.curls(Hand::Left, 10 * MS), None);
-        assert!(controllers.push_curls(5 * MS, &fingers(Hand::Left, FingerCurlFlags::ACTIVE, 100)));
+        assert_eq!(controllers.joints(Hand::Left, 10 * MS), None);
+        assert!(controllers.push_joints(5 * MS, &left));
     }
 }

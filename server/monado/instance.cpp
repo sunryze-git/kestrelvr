@@ -80,8 +80,8 @@ xrt_result_t create_system(xrt_instance *xinst, xrt_system **out_xsys,
     xrt_device *right = kestrel::create_controller(&origin, kestrel::ControllerHand::Right);
     xsysd->static_xdevs[xsysd->static_xdev_count++] = left;
     xsysd->static_xdevs[xsysd->static_xdev_count++] = right;
-    // Whether the headset sends finger curls is known only once it connects, so the controllers
-    // always offer hand tracking and report a hand inactive while its curls are not current.
+    // Whether the headset sends hand joints is known only once it connects, so the controllers
+    // always offer hand tracking and report a hand inactive while its joints are not current.
     xsysd->static_roles.hand_tracking.conforming.left = left;
     xsysd->static_roles.hand_tracking.conforming.right = right;
     // Monado lists its devices to apps once, so every tracker SlimeVR may give a pose for has a
