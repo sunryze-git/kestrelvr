@@ -2,6 +2,8 @@ use std::ffi::c_void;
 use std::fmt;
 use std::os::fd::OwnedFd;
 use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// A decoded picture and the metadata of the access unit it came from.
@@ -94,6 +96,28 @@ pub const DRM_FORMAT_P010: u32 = u32::from_le_bytes(*b"P010");
 /// `DRM_FORMAT_MOD_LINEAR`: rows of pixels, no tiling or compression.
 pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 
+/// Marks a V4L2 CAPTURE buffer index as released in a shared bitmask when
+/// the [`Dmabuf`] holding it is dropped.
+pub(crate) struct DmabufRelease {
+    released: Arc<[AtomicU64]>,
+    index: usize,
+}
+
+impl DmabufRelease {
+    #[cfg(feature = "v4l2")]
+    pub(crate) fn new(released: Arc<[AtomicU64]>, index: usize) -> Self {
+        Self { released, index }
+    }
+}
+
+impl Drop for DmabufRelease {
+    fn drop(&mut self) {
+        let word = self.index / 64;
+        let bit = 1u64 << (self.index % 64);
+        self.released[word].fetch_or(bit, Ordering::Release);
+    }
+}
+
 /// Decoded picture in a dmabuf, importable as Vulkan external memory.
 ///
 /// A decoder may write into the buffer again once the `Dmabuf` is dropped.
@@ -107,7 +131,7 @@ pub struct Dmabuf {
     /// Plane layout.
     pub planes: Vec<DmabufPlane>,
     /// Hands the buffer back to the decoder when dropped.
-    pub(crate) _release: Option<Box<dyn Send>>,
+    pub(crate) _release: Option<DmabufRelease>,
 }
 
 impl Dmabuf {

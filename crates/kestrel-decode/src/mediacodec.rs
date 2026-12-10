@@ -42,10 +42,12 @@ const FRAME_WAIT: Duration = Duration::from_millis(40);
 )]
 const DRAIN_WAIT: Duration = Duration::from_millis(500);
 
-/// Longest single wait for an output buffer. A picture reaching the reader
-/// does not wake a blocked dequeue, so the reader is checked at least this
-/// often.
+/// Longest wait for an output buffer while waiting for a free input buffer.
 const POLL_INTERVAL: Duration = Duration::from_micros(500);
+
+/// Longest wait between image reader polls once a picture has been released to
+/// the surface and is crossing `BufferQueue`.
+const READER_POLL_INTERVAL: Duration = Duration::from_micros(100);
 
 impl From<DeviceError> for DecodeError {
     fn from(error: DeviceError) -> Self {
@@ -68,8 +70,12 @@ pub(crate) struct Machine<D: Device> {
 /// Access units between the decoder's input and the reader's output.
 #[derive(Debug, Default)]
 struct InFlight {
-    /// Queued and not yet returned, oldest first.
+    /// Queued and not yet returned, oldest first. Entries in `0..rendered_count`
+    /// have been rendered into the reader; entries in `rendered_count..` are
+    /// still inside the codec.
     pending: VecDeque<Pending>,
+    /// Number of leading entries in `pending` with `rendered == true`.
+    rendered_count: usize,
     /// Newer access units queued when the last picture came out. A decoder
     /// that holds pictures back is not waited for.
     output_delay: usize,
@@ -124,8 +130,10 @@ impl<D: Device> Machine<D> {
     ) -> Result<(), DecodeError> {
         let started = Instant::now();
         let deadline = started + FRAME_WAIT;
-        self.service(output)?;
-        self.report_failure()?;
+        if !self.flight.pending.is_empty() || self.awaiting_keyframe {
+            self.service(output)?;
+            self.report_failure()?;
+        }
         if self.awaiting_keyframe {
             if !contains_keyframe(self.codec, unit.data) {
                 return Ok(());
@@ -157,7 +165,9 @@ impl<D: Device> Machine<D> {
         });
 
         loop {
-            self.take_pictures(output)?;
+            if self.flight.rendered_count > 0 {
+                self.take_pictures(output)?;
+            }
             let flight = &self.flight;
             if flight.failure.is_some() || flight.pending.len() <= flight.output_delay {
                 break;
@@ -165,7 +175,15 @@ impl<D: Device> Machine<D> {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
-            self.take_outputs(remaining.min(POLL_INTERVAL))?;
+            // While no picture is crossing BufferQueue into AImageReader, let
+            // dequeueOutputBuffer block for the full budget instead of waking
+            // periodically to poll an empty reader.
+            let wait = if flight.rendered_count > 0 {
+                remaining.min(READER_POLL_INTERVAL)
+            } else {
+                remaining
+            };
+            self.take_outputs(wait, false)?;
         }
         self.report_failure()
     }
@@ -206,8 +224,10 @@ impl<D: Device> Machine<D> {
         self.flight.drained = false;
         self.queue(Input::EndOfStream, deadline, DRAIN_WAIT, output)?;
         loop {
-            self.take_pictures(output)?;
-            let awaiting_pictures = self.flight.pending.iter().any(|pending| pending.rendered);
+            if self.flight.rendered_count > 0 {
+                self.take_pictures(output)?;
+            }
+            let awaiting_pictures = self.flight.rendered_count > 0;
             if self.flight.drained && !awaiting_pictures {
                 return Ok(());
             }
@@ -225,7 +245,12 @@ impl<D: Device> Machine<D> {
                     DRAIN_WAIT.as_millis()
                 )));
             };
-            self.take_outputs(remaining.min(POLL_INTERVAL))?;
+            let wait = if awaiting_pictures {
+                remaining.min(READER_POLL_INTERVAL)
+            } else {
+                remaining
+            };
+            self.take_outputs(wait, true)?;
         }
     }
 
@@ -252,20 +277,26 @@ impl<D: Device> Machine<D> {
                     wait.as_millis()
                 )));
             };
-            self.take_outputs(remaining.min(POLL_INTERVAL))?;
-            self.take_pictures(output)?;
+            self.take_outputs(remaining.min(POLL_INTERVAL), false)?;
+            if self.flight.rendered_count > 0 {
+                self.take_pictures(output)?;
+            }
         }
     }
 
     /// Takes everything the decoder and reader have ready without blocking.
     fn service(&mut self, output: &mut Vec<DecodedFrame>) -> Result<(), DecodeError> {
-        self.take_outputs(Duration::ZERO)?;
-        self.take_pictures(output)
+        self.take_outputs(Duration::ZERO, true)?;
+        if self.awaiting_keyframe || self.flight.rendered_count > 0 {
+            self.take_pictures(output)?;
+        }
+        Ok(())
     }
 
-    /// Releases every ready output buffer, waiting up to `timeout` for the
-    /// first.
-    fn take_outputs(&mut self, timeout: Duration) -> Result<(), DecodeError> {
+    /// Releases ready output buffers, waiting up to `timeout` for the first.
+    /// When `drain_all` is false, stops once every pending access unit has been
+    /// rendered or a failure has been recorded, skipping a trailing empty poll.
+    fn take_outputs(&mut self, timeout: Duration, drain_all: bool) -> Result<(), DecodeError> {
         let mut timeout = timeout;
         loop {
             let flight = &mut self.flight;
@@ -273,7 +304,14 @@ impl<D: Device> Machine<D> {
                 .device
                 .take_output(timeout, &mut |buffer| flight.render(buffer))?
             {
-                Output::Released => {}
+                Output::Released => {
+                    if !drain_all
+                        && (self.flight.failure.is_some()
+                            || self.flight.rendered_count == self.flight.pending.len())
+                    {
+                        return Ok(());
+                    }
+                }
                 Output::FormatChanged(format) => {
                     #[cfg(any(feature = "mediacodec", feature = "v4l2", test))]
                     tracing::info!("MediaCodec output format: {format}");
@@ -308,6 +346,7 @@ impl<D: Device> Machine<D> {
     /// of that input still coming out of the decoder go back unseen.
     fn recover(&mut self, frame_id: u64, reason: String) -> DecodeError {
         self.flight.pending.clear();
+        self.flight.rendered_count = 0;
         self.awaiting_keyframe = true;
         DecodeError::NeedKeyframe { frame_id, reason }
     }
@@ -320,32 +359,29 @@ impl InFlight {
         if buffer.end_of_stream {
             self.drained = true;
         }
-        let Some(pending) = self
+        let Some(offset) = self
             .pending
-            .iter_mut()
-            .find(|pending| !pending.rendered && pending.pts_us == buffer.pts_us)
+            .iter()
+            .skip(self.rendered_count)
+            .position(|pending| pending.pts_us == buffer.pts_us)
         else {
             return false;
         };
+        let pos = self.rendered_count + offset;
         if buffer.size == 0 {
-            let frame_id = pending.frame_id;
-            self.pending
-                .retain(|pending| pending.pts_us != buffer.pts_us);
-            self.fail(frame_id, "the decoder returned an empty picture");
+            if let Some(removed) = self.pending.remove(pos) {
+                self.fail(removed.frame_id, "the decoder returned an empty picture");
+            }
             return false;
         }
-        pending.rendered = true;
+        self.pending[pos].rendered = true;
         // Entries before it got no picture, which breaks the reference chain.
-        let missing = self
-            .pending
-            .iter()
-            .find(|pending| !pending.rendered && pending.pts_us < buffer.pts_us)
-            .map(|pending| pending.frame_id);
-        if let Some(frame_id) = missing {
-            self.pending
-                .retain(|pending| pending.rendered || pending.pts_us > buffer.pts_us);
+        if offset > 0 {
+            let frame_id = self.pending[self.rendered_count].frame_id;
+            self.pending.drain(self.rendered_count..pos);
             self.fail(frame_id, "the decoder returned no picture for it");
         }
+        self.rendered_count += 1;
         true
     }
 
@@ -359,18 +395,28 @@ impl InFlight {
         let Some(position) = self
             .pending
             .iter()
-            .position(|pending| pending.rendered && Some(pending.pts_us) == pts_us)
+            .take(self.rendered_count)
+            .position(|pending| Some(pending.pts_us) == pts_us)
         else {
             return;
         };
         // The reader hands out pictures in the order they were rendered, so
         // one rendered earlier and not acquired was lost.
-        if position > 0 {
+        let pending = if position == 0 {
+            let Some(front) = self.pending.pop_front() else {
+                return;
+            };
+            self.rendered_count -= 1;
+            front
+        } else {
             let frame_id = self.pending[0].frame_id;
             self.fail(frame_id, "the picture did not reach the image reader");
-        }
-        let Some(pending) = self.pending.drain(..=position).next_back() else {
-            return;
+            self.pending.drain(..position);
+            let Some(matched) = self.pending.pop_front() else {
+                return;
+            };
+            self.rendered_count -= position + 1;
+            matched
         };
         self.output_delay = self.pending.len();
         output.push(DecodedFrame {
