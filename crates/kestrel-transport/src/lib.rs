@@ -129,3 +129,251 @@ fn is_complete(settings: &Settings) -> bool {
 fn spawn(name: &str, run: impl FnOnce() + Send + 'static) -> io::Result<JoinHandle<()>> {
     thread::Builder::new().name(name.into()).spawn(run)
 }
+
+#[doc(hidden)]
+pub mod bench_support {
+    use std::net::{SocketAddr, UdpSocket};
+    use std::time::{Duration, Instant};
+
+    use kestrel_proto::datagram::{Header, PacketHeader, ShardHeader, StreamId};
+    use kestrel_proto::feedback::{LossReport, ReceiveSample};
+    use zeroize::Zeroizing;
+
+    use crate::congestion::Congestion;
+    use crate::loss::LossTracker;
+    use crate::parity::ParityBounds;
+    use crate::reassembly::{Outcome, Reassembler};
+    use crate::seal::{DatagramOpener, DatagramSealer, Direction};
+    use crate::udp;
+
+    #[derive(Debug)]
+    pub struct BenchSealer(DatagramSealer);
+
+    impl BenchSealer {
+        #[must_use]
+        pub fn new(key: [u8; 32]) -> Self {
+            Self(DatagramSealer::new(
+                Direction::ServerToClient,
+                &Zeroizing::new(key),
+            ))
+        }
+
+        #[must_use]
+        pub fn with_start_counter(key: [u8; 32], start: u64) -> Self {
+            Self(DatagramSealer::with_start_counter(
+                Direction::ServerToClient,
+                &Zeroizing::new(key),
+                start,
+            ))
+        }
+
+        /// # Panics
+        ///
+        /// Panics if counters are exhausted.
+        pub fn seal_packet(&self, stream: StreamId, body: &[u8], buf: &mut Vec<u8>) -> u64 {
+            let reserved = self.0.reserve().expect("counters available");
+            let counter = reserved.counter;
+            buf.clear();
+            PacketHeader { stream, counter }.encode(buf);
+            buf.extend_from_slice(body);
+            reserved.seal(buf, usize::from(PacketHeader::LEN));
+            counter
+        }
+
+        /// # Panics
+        ///
+        /// Panics if counters are exhausted.
+        pub fn seal_media_batch(
+            &self,
+            stream: StreamId,
+            frame_index: u32,
+            shards: &[(u8, u16, u16, u16, &[u8])],
+            buf: &mut Vec<u8>,
+            mut on_datagram: impl FnMut(u64, &[u8]),
+        ) {
+            let mut batch = self
+                .0
+                .reserve_batch(shards.len())
+                .expect("counters available");
+            for &(block_index, shard_index, data_shards, parity_shards, payload) in shards {
+                let slot = batch.next_slot().expect("reserved exact shard count");
+                let counter = slot.counter;
+                buf.clear();
+                ShardHeader {
+                    stream,
+                    counter,
+                    frame_index,
+                    block_index,
+                    shard_index,
+                    data_shards,
+                    parity_shards,
+                    send_time_us: 0,
+                }
+                .encode(buf);
+                buf.extend_from_slice(payload);
+                slot.seal(buf, usize::from(ShardHeader::LEN));
+                on_datagram(counter, buf);
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    pub struct BenchOpener(DatagramOpener);
+
+    impl BenchOpener {
+        #[must_use]
+        pub fn new(key: [u8; 32]) -> Self {
+            Self(DatagramOpener::new(
+                Direction::ServerToClient,
+                &Zeroizing::new(key),
+            ))
+        }
+
+        pub fn open<'a>(&mut self, datagram: &'a mut [u8]) -> Option<(Header, &'a [u8])> {
+            self.0.open(datagram).ok()
+        }
+    }
+
+    #[derive(Debug)]
+    pub struct BenchReassembler {
+        inner: Reassembler,
+        outcomes: Vec<Outcome>,
+    }
+
+    impl BenchReassembler {
+        #[must_use]
+        pub fn new(deadline: Duration, server_minor: u16) -> Self {
+            let mut inner = Reassembler::new(deadline);
+            inner.reset(server_minor);
+            Self {
+                inner,
+                outcomes: Vec::with_capacity(8),
+            }
+        }
+
+        pub fn reset(&mut self, server_minor: u16) {
+            self.inner.reset(server_minor);
+            self.outcomes.clear();
+        }
+
+        pub fn push(
+            &mut self,
+            header: &ShardHeader,
+            payload: &[u8],
+            now: Instant,
+            xr_now: i64,
+        ) -> (usize, usize, usize) {
+            self.outcomes.clear();
+            self.inner
+                .push(header, payload, now, || xr_now, &mut self.outcomes);
+            let (mut delivered, mut dropped, mut recovery) = (0, 0, 0);
+            for outcome in self.outcomes.drain(..) {
+                match outcome {
+                    Outcome::Delivered(_) => delivered += 1,
+                    Outcome::Dropped { .. } => dropped += 1,
+                    Outcome::RequestRecovery { .. } => recovery += 1,
+                }
+            }
+            (delivered, dropped, recovery)
+        }
+    }
+
+    #[derive(Debug)]
+    pub struct BenchLossTracker(LossTracker);
+
+    impl BenchLossTracker {
+        #[must_use]
+        pub fn new() -> Self {
+            Self(LossTracker::new())
+        }
+
+        pub fn record(&mut self, counter: u64) {
+            self.0.record(counter);
+        }
+
+        pub fn report(&mut self) -> Option<LossReport> {
+            self.0.report()
+        }
+    }
+
+    impl Default for BenchLossTracker {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    #[derive(Debug)]
+    pub struct BenchCongestion(Congestion);
+
+    impl BenchCongestion {
+        #[must_use]
+        pub fn new() -> Self {
+            Self(Congestion::new())
+        }
+
+        pub fn sent(&mut self, counter: u64, send_us: u32, bytes: usize, burst: bool) {
+            self.0.sent(counter, send_us, bytes, burst);
+        }
+
+        pub fn received(&mut self, samples: &[ReceiveSample]) {
+            self.0.received(samples);
+        }
+
+        pub fn lost(&mut self, report: &LossReport, now_ns: u64) {
+            self.0.lost(report, now_ns);
+        }
+
+        #[must_use]
+        pub fn loss(&self, now_ns: u64) -> f64 {
+            self.0.loss(now_ns)
+        }
+
+        pub fn update(&mut self, now_ns: u64, bounds: (f64, f64)) -> f64 {
+            self.0.update(now_ns, bounds)
+        }
+    }
+
+    impl Default for BenchCongestion {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    #[must_use]
+    pub fn parity_count(least: f32, most: f32, data: u16, loss: f64) -> u16 {
+        ParityBounds { least, most }.parity_count(data, loss)
+    }
+
+    /// # Panics
+    ///
+    /// Panics if sending fails.
+    pub fn send_message_once(
+        socket: &UdpSocket,
+        to: SocketAddr,
+        sealer: &BenchSealer,
+        stream: StreamId,
+        body: &[u8],
+    ) {
+        udp::send_message(socket, to, &sealer.0, stream, |out| {
+            out.extend_from_slice(body);
+            Ok(())
+        })
+        .expect("message sent");
+    }
+
+    /// # Panics
+    ///
+    /// Panics if sending fails.
+    pub fn send_audio_once(
+        socket: &UdpSocket,
+        to: SocketAddr,
+        sealer: &BenchSealer,
+        stream: StreamId,
+        sequence: u32,
+        timestamp: u32,
+        opus: &[u8],
+    ) {
+        udp::send_audio(socket, to, &sealer.0, stream, sequence, timestamp, opus)
+            .expect("audio sent");
+    }
+}

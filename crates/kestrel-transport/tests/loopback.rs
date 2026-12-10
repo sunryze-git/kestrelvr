@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::{Link, bitstream, metadata, settings, wait_for, wait_for_frame};
-use kestrel_netsim::{Impairment, Stall};
+use kestrel_netsim::{Impairment, Profile, Stall};
 use kestrel_proto::control::{
     AudioSet, Capabilities, CloseReason, Codec, CodecSet, FecSet, TrackingSet,
 };
@@ -996,5 +996,103 @@ fn clock_sync_converges_through_a_delayed_link() {
     assert!(
         (Duration::from_millis(14)..Duration::from_millis(19)).contains(&behind),
         "client estimate is behind by {behind:?}"
+    );
+}
+
+#[test]
+fn paced_stream_crosses_shallow_queue_without_burst_drops() {
+    let run = |pacing: Option<Thousandths>, frames: u32| {
+        let link = Link::new(21, |_| {});
+        let session = link.session();
+        session
+            .server
+            .send_settings(Settings {
+                bitrate_bps: Some(50_000_000),
+                pacing,
+                ..Default::default()
+            })
+            .expect("settings sent");
+        wait_for(&session.receivers.events, "50 Mbit/s settings", |event| {
+            matches!(event, ClientEvent::Settings(_)).then_some(())
+        });
+        link.udp.set_downstream(Profile::SHALLOW_QUEUE.downstream);
+        link.udp.set_upstream(Profile::SHALLOW_QUEUE.upstream);
+        let mut delivered = 0u32;
+        let mut keyframe = true;
+        let mut next_frame = Instant::now();
+        for n in 0..frames {
+            let seed = u8::try_from(n).expect("below 256");
+            let sent = bitstream(65_000, seed);
+            session
+                .server
+                .send_frame(Eye::Left, &metadata(i64::from(n), keyframe), &sent)
+                .expect("frame sent");
+            keyframe = false;
+            if let Some(frame) = wait_for_frame(&session.receivers.left, Duration::from_millis(80))
+            {
+                assert!(frame.bitstream() == sent.as_slice());
+                delivered += 1;
+            }
+            for event in session.events.try_iter() {
+                if matches!(event, ServerEvent::RecoveryRequested { .. }) {
+                    keyframe = true;
+                }
+            }
+            next_frame += Duration::from_micros(11_111);
+            thread::sleep(next_frame.saturating_duration_since(Instant::now()));
+        }
+        (delivered, link.udp.downstream_stats())
+    };
+
+    // Unpaced 65 KB frames (~76 KB on wire) overflow the 200 Mbit/s, 2 ms
+    // (50 KB) shallow queue on every frame.
+    let (unpaced_delivered, unpaced_stats) = run(Some(Thousandths(0)), 15);
+    eprintln!(
+        "shallow-queue unpaced: {unpaced_delivered}/15 delivered, {} queue_full",
+        unpaced_stats.queue_full
+    );
+    assert!(
+        unpaced_stats.queue_full >= 150,
+        "expected shallow-queue overflow without pacing: {unpaced_stats:?}"
+    );
+
+    // Pacing over 25% of the 90 Hz interval keeps the queue below 50 KB.
+    let (paced_delivered, paced_stats) = run(None, 40);
+    eprintln!(
+        "shallow-queue paced: {paced_delivered}/40 delivered, {} forwarded, {} queue_full",
+        paced_stats.forwarded, paced_stats.queue_full
+    );
+    assert!(
+        paced_delivered >= 38,
+        "{paced_delivered}/40 frames delivered, {paced_stats:?}"
+    );
+    assert!(
+        paced_stats.queue_full <= 20,
+        "expected minimal shallow-queue drops under pacing: {paced_stats:?}"
+    );
+}
+
+#[test]
+fn reordered_and_burst_lossy_stream_recovers_cleanly() {
+    let link = Link::new(22, |config| {
+        config.min_parity_ratio = 0.1;
+        config.max_parity_ratio = 0.5;
+    });
+    let session = link.session();
+    link.udp.set_downstream(Impairment {
+        jitter: Duration::from_millis(3),
+        ..Profile::LOSS_AND_BURSTS.downstream
+    });
+    link.udp.set_upstream(Profile::LOSS_AND_BURSTS.upstream);
+    let (delivered, _idr) = stream_frames(&session, 100, 80_000);
+    let [left, _] = session.client.reassembly_stats();
+    eprintln!("loss-bursts-jitter: {delivered}/100 delivered, stats={left:?}");
+    assert!(
+        delivered >= 80,
+        "{delivered}/100 frames delivered, {left:?}"
+    );
+    assert!(
+        left.recovered > 0,
+        "expected FEC recovery under loss: {left:?}"
     );
 }
