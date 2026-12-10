@@ -16,8 +16,9 @@ use crate::error::{Error, VkResultExt as _};
 /// the `spirv_matches_source` test fails until it is.
 const VIEW_SHADER: &[u8] = include_bytes!("shaders/view_bgrx.spv");
 
-/// Workgroup size in each dimension, `local_size_x` and `local_size_y` in the shader.
-const WORKGROUP_SIZE: u32 = 8;
+/// Workgroup dimensions, `local_size_x` and `local_size_y` in the shader.
+const WORKGROUP_X: u32 = 16;
+const WORKGROUP_Y: u32 = 8;
 
 /// How long dropping a [`ViewScaler`] waits for a pass still on the GPU.
 const DROP_TIMEOUT: Duration = Duration::from_secs(1);
@@ -177,15 +178,7 @@ impl ViewBuffer {
                     "the device has no host-visible memory for the view's buffer".into(),
                 )
             })?;
-        // SAFETY: the physical device belongs to the instance.
-        let properties = unsafe {
-            device
-                .instance()
-                .get_physical_device_memory_properties(device.physical_device())
-        };
-        self.coherent = properties.memory_types[memory_type as usize]
-            .property_flags
-            .contains(coherent);
+        self.coherent = device.memory_type_flags(memory_type).contains(coherent);
         let allocate_info = vk::MemoryAllocateInfo::default()
             .allocation_size(requirements.size)
             .memory_type_index(memory_type);
@@ -553,14 +546,14 @@ impl ViewScaler {
             // Covers writes to the source submitted earlier to this queue, such as Monado's
             // layer squasher. The target's previous contents were read on the host before this
             // submission, which orders them.
-            let before = vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ);
+            let before = self.device.compute_input_read_barrier(
+                source.image,
+                source.layout,
+                source.array_layer,
+            );
             vk_device.cmd_pipeline_barrier2(
                 cmd,
-                &vk::DependencyInfo::default().memory_barriers(slice::from_ref(&before)),
+                &vk::DependencyInfo::default().image_memory_barriers(slice::from_ref(&before)),
             );
             vk_device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
             vk_device.cmd_bind_descriptor_sets(
@@ -580,8 +573,8 @@ impl ViewScaler {
             );
             vk_device.cmd_dispatch(
                 cmd,
-                output.width.div_ceil(WORKGROUP_SIZE),
-                output.height.div_ceil(WORKGROUP_SIZE),
+                output.width.div_ceil(WORKGROUP_X),
+                output.height.div_ceil(WORKGROUP_Y),
                 1,
             );
             let after = vk::MemoryBarrier2::default()

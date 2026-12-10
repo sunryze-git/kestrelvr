@@ -19,6 +19,7 @@ User-visible changes to KestrelVR. The format follows [Keep a Changelog](https:/
 - The headset draws each eye at the stream's eye resolution. An eye resolution above 100% was scaled down to the panel's size before the headset's lens correction.
 - The headset enlarges the outer part of a foveated picture with a Catmull-Rom filter, which keeps edges sharper than the bilinear filter it used. It goes back to the bilinear filter while drawing does not fit the display's refresh interval.
 - With the PC's `bitrate` setting on `auto`, a headset can choose up to 200 Mbit/s per eye. Streams still start at the default for their refresh rate.
+- The server converts frames to the encoder's format up to 2.1x faster on the GPU and reads encoded bitstreams from cached memory, which lowers encode latency.
 - On Linux and Android the transport sends and receives datagrams in batches and paces them with a 200 us timer. On loopback at 90 Hz, 500 KB frames are delivered in a median of 2.7 ms instead of 3.4 ms. A datagram that fails to send no longer drops the rest of its batch.
 - Forward error correction and packet headers use less CPU and make no per-frame allocations on the encode and decode paths.
 

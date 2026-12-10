@@ -37,3 +37,27 @@ pub use error::Error;
 pub use limits::Limits;
 pub use qp_ramp::QpRamp;
 pub use view::{ViewBuffer, ViewCrop, ViewScaler, ViewSource};
+
+#[doc(hidden)]
+pub mod bench_support {
+    use crate::{QpRamp, av1, h265};
+
+    pub fn append_h265_without_filler(stream: &[u8], out: &mut Vec<u8>) {
+        h265::append_without_filler(stream, out);
+    }
+
+    pub fn append_av1_without_padding(stream: &[u8], out: &mut Vec<u8>) {
+        av1::append_without_padding(stream, out);
+    }
+
+    pub fn write_qp_ramp_row(
+        ramp: &QpRamp,
+        row: &mut [i16],
+        block_row: u32,
+        block: (u32, u32),
+        picture: (u32, u32),
+        most: i16,
+    ) {
+        ramp.write_row(row, block_row, block, picture, most);
+    }
+}

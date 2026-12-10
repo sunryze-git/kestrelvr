@@ -39,18 +39,21 @@ impl Foveation {
     }
 
     /// The encoded position of eye image position `source`.
+    #[inline]
     #[must_use]
     pub fn encoded_of(&self, source: [f32; 2]) -> [f32; 2] {
         [self.x.encoded_of(source[0]), self.y.encoded_of(source[1])]
     }
 
     /// The eye image position of encoded position `encoded`.
+    #[inline]
     #[must_use]
     pub fn source_of(&self, encoded: [f32; 2]) -> [f32; 2] {
         [self.x.source_of(encoded[0]), self.y.source_of(encoded[1])]
     }
 
     /// The warp as the shaders take it.
+    #[inline]
     #[must_use]
     pub fn shader_warp(&self) -> ShaderWarp {
         let sides = |axis: &Axis| {
@@ -136,6 +139,7 @@ impl Axis {
     }
 
     /// The side before the center (left or top) and the side after it.
+    #[inline]
     #[must_use]
     pub fn sides(&self) -> [Side; 2] {
         [
@@ -145,25 +149,58 @@ impl Axis {
     }
 
     /// The encoded position of eye image position `source`, 0 to 1.
+    #[inline]
     #[must_use]
     pub fn encoded_of(&self, source: f32) -> f32 {
-        let (side, sign) = self.side_of(source);
-        self.center + sign * side.encoded_distance(self.scale, (source - self.center).abs())
+        let (length, sign, distance) = self.side_geometry(source);
+        if self.scale >= 1.0 || length <= 0.0 {
+            return self.center + sign * (distance / self.scale);
+        }
+        let fovea = self.fovea.min(0.5 * self.scale * length);
+        if distance <= fovea {
+            return self.center + sign * (distance / self.scale);
+        }
+        let falloff = Side::falloff(self.scale, fovea, length);
+        let beyond = distance - fovea;
+        self.center + sign * (fovea / self.scale + beyond / (self.scale * (1.0 + falloff * beyond)))
     }
 
     /// The eye image position of encoded position `encoded`, 0 to 1.
+    #[inline]
     #[must_use]
     pub fn source_of(&self, encoded: f32) -> f32 {
-        let (side, sign) = self.side_of(encoded);
-        self.center + sign * side.source_distance(self.scale, (encoded - self.center).abs())
+        let (length, sign, distance) = self.side_geometry(encoded);
+        if self.scale >= 1.0 || length <= 0.0 {
+            return self.center + sign * (distance * self.scale);
+        }
+        let fovea = self.fovea.min(0.5 * self.scale * length);
+        let band = fovea / self.scale;
+        if distance <= band {
+            return self.center + sign * (distance * self.scale);
+        }
+        let falloff = Side::falloff(self.scale, fovea, length);
+        let beyond = distance - band;
+        self.center + sign * (fovea + self.scale * beyond / (1.0 - self.scale * falloff * beyond))
     }
 
     /// The eye image length one encoded length covers at encoded position `encoded`: `scale`
     /// in the band, less toward the edges.
+    #[inline]
     #[must_use]
     pub fn source_span(&self, encoded: f32) -> f32 {
-        let (side, _) = self.side_of(encoded);
-        side.source_span(self.scale, (encoded - self.center).abs())
+        let (length, _, distance) = self.side_geometry(encoded);
+        if self.scale >= 1.0 || length <= 0.0 {
+            return self.scale;
+        }
+        let fovea = self.fovea.min(0.5 * self.scale * length);
+        let band = fovea / self.scale;
+        if distance <= band || distance.is_nan() {
+            return self.scale;
+        }
+        let falloff = Side::falloff(self.scale, fovea, length);
+        let beyond = distance - band;
+        let denominator = 1.0 - self.scale * falloff * beyond;
+        self.scale / (denominator * denominator)
     }
 
     /// For each pixel of an eye image `source_len` pixels long, where its center falls in an
@@ -171,23 +208,76 @@ impl Axis {
     /// pixel `i` covers `i` to `i + 1`.
     #[must_use]
     pub fn encoded_positions(&self, source_len: usize, encoded_len: usize) -> Vec<f32> {
+        if source_len == 0 {
+            return Vec::new();
+        }
         #[expect(clippy::cast_precision_loss, reason = "image sizes are far below 2^24")]
         let (source_len_f, encoded_len_f) = (source_len as f32, encoded_len as f32);
-        (0..source_len)
-            .map(|pixel| {
-                #[expect(clippy::cast_precision_loss, reason = "image sizes are far below 2^24")]
-                let source = (pixel as f32 + 0.5) / source_len_f;
-                self.encoded_of(source) * encoded_len_f
-            })
-            .collect()
+        let [before, after] = self.sides();
+        if !self.is_valid() {
+            return (0..source_len)
+                .map(|pixel| {
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "image sizes are far below 2^24"
+                    )]
+                    let source = (pixel as f32 + 0.5) / source_len_f;
+                    self.encoded_of(source) * encoded_len_f
+                })
+                .collect();
+        }
+        let center = self.center;
+        let scale = self.scale;
+        let inv_scale = 1.0 / scale;
+        let inv_source_len = 1.0 / source_len_f;
+        let before_band = before.fovea / scale;
+        let after_band = after.fovea / scale;
+
+        // Partition pixel indices into left periphery, linear fovea band, and right periphery
+        // so each contiguous segment runs without per-pixel side selection or Side::new calls.
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped to 0..=source_len"
+        )]
+        let index_for =
+            |coord: f32| (coord * source_len_f - 0.5).ceil().clamp(0.0, source_len_f) as usize;
+        let band_start = index_for(center - before.fovea);
+        let band_end = index_for(center + after.fovea);
+
+        let mut positions = vec![0.0_f32; source_len];
+        let before_origin = (center - before_band) * encoded_len_f;
+        let before_scale = encoded_len_f * inv_scale;
+        let before_offset = center - before.fovea - 0.5 * inv_source_len;
+        for (pixel, slot) in positions[..band_start].iter_mut().enumerate() {
+            #[expect(clippy::cast_precision_loss, reason = "image sizes are far below 2^24")]
+            let beyond = before_offset - pixel as f32 * inv_source_len;
+            *slot = before_origin - (beyond * before_scale) / (1.0 + before.falloff * beyond);
+        }
+        let linear_slope = inv_source_len * inv_scale * encoded_len_f;
+        let linear_origin = (center + (0.5 * inv_source_len - center) * inv_scale) * encoded_len_f;
+        for (offset, slot) in positions[band_start..band_end].iter_mut().enumerate() {
+            #[expect(clippy::cast_precision_loss, reason = "image sizes are far below 2^24")]
+            let pixel = (band_start + offset) as f32;
+            *slot = pixel.mul_add(linear_slope, linear_origin);
+        }
+        let after_origin = (center + after_band) * encoded_len_f;
+        let after_scale = encoded_len_f * inv_scale;
+        let after_offset = 0.5 * inv_source_len - center - after.fovea;
+        for (offset, slot) in positions[band_end..].iter_mut().enumerate() {
+            #[expect(clippy::cast_precision_loss, reason = "image sizes are far below 2^24")]
+            let beyond = (band_end + offset) as f32 * inv_source_len + after_offset;
+            *slot = after_origin + (beyond * after_scale) / (1.0 + after.falloff * beyond);
+        }
+        positions
     }
 
-    fn side_of(&self, position: f32) -> (Side, f32) {
-        let [before, after] = self.sides();
+    #[inline]
+    fn side_geometry(&self, position: f32) -> (f32, f32, f32) {
         if position < self.center {
-            (before, -1.0)
+            (self.center, -1.0, self.center - position)
         } else {
-            (after, 1.0)
+            (1.0 - self.center, 1.0, position - self.center)
         }
     }
 }
@@ -204,6 +294,7 @@ pub struct Side {
 
 impl Side {
     /// The side of an axis with `scale` and `fovea` that is `length` long in both images.
+    #[inline]
     fn new(scale: f32, fovea: f32, length: f32) -> Self {
         if scale >= 1.0 || length <= 0.0 {
             return Self {
@@ -212,32 +303,14 @@ impl Side {
             };
         }
         let fovea = fovea.min(0.5 * scale * length);
-        // Solves fovea / scale + t / (scale * (1 + falloff * t)) = length at t = length - fovea.
-        let falloff = length * (1.0 - scale) / ((scale * length - fovea) * (length - fovea));
+        let falloff = Self::falloff(scale, fovea, length);
         Self { fovea, falloff }
     }
 
-    fn encoded_distance(self, scale: f32, source: f32) -> f32 {
-        if source <= self.fovea {
-            return source / scale;
-        }
-        let beyond = source - self.fovea;
-        self.fovea / scale + beyond / (scale * (1.0 + self.falloff * beyond))
-    }
-
-    fn source_distance(self, scale: f32, encoded: f32) -> f32 {
-        let band = self.fovea / scale;
-        if encoded <= band {
-            return encoded * scale;
-        }
-        let beyond = encoded - band;
-        self.fovea + scale * beyond / (1.0 - scale * self.falloff * beyond)
-    }
-
-    fn source_span(self, scale: f32, encoded: f32) -> f32 {
-        let beyond = (encoded - self.fovea / scale).max(0.0);
-        let denominator = 1.0 - scale * self.falloff * beyond;
-        scale / (denominator * denominator)
+    #[inline]
+    fn falloff(scale: f32, fovea: f32, length: f32) -> f32 {
+        // Solves fovea / scale + t / (scale * (1 + falloff * t)) = length at t = length - fovea.
+        length * (1.0 - scale) / ((scale * length - fovea) * (length - fovea))
     }
 }
 
@@ -509,5 +582,97 @@ mod tests {
             prop_assert!((slope - span).abs() < 2e-2 * span.max(1.0), "{slope} {span}");
             prop_assert!(span >= axis.scale * (1.0 - 1e-5));
         }
+
+        #[test]
+        fn encoded_positions_matches_encoded_of(
+            axis in axis(),
+            source_len in 1usize..=256,
+            encoded_len in 1usize..=256,
+        ) {
+            let positions = axis.encoded_positions(source_len, encoded_len);
+            prop_assert_eq!(positions.len(), source_len);
+            #[expect(clippy::cast_precision_loss, reason = "test lengths are at most 256")]
+            let (src_f, enc_f) = (source_len as f32, encoded_len as f32);
+            for (pixel, &got) in positions.iter().enumerate() {
+                #[expect(clippy::cast_precision_loss, reason = "test lengths are at most 256")]
+                let expected = axis.encoded_of((pixel as f32 + 0.5) / src_f) * enc_f;
+                prop_assert!(
+                    (got - expected).abs() < 2e-4,
+                    "pixel {pixel}: got {got}, expected {expected}, axis={axis:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn encoded_positions_empty_and_bit_exact_single_eval() {
+        let axis = Axis::aligned(2160, 1512, 0.38, 0.15);
+        assert_eq!(axis.encoded_positions(0, 1512), [] as [f32; 0]);
+        let [before, after] = axis.sides();
+        for i in 0..=100 {
+            let pos = f32::from(u8::try_from(i).expect("<= 100")) / 100.0;
+            let (side, sign) = if pos < axis.center {
+                (before, -1.0_f32)
+            } else {
+                (after, 1.0_f32)
+            };
+            let dist = (pos - axis.center).abs();
+            let ref_enc = axis.center
+                + sign
+                    * if dist <= side.fovea {
+                        dist / axis.scale
+                    } else {
+                        let beyond = dist - side.fovea;
+                        side.fovea / axis.scale
+                            + beyond / (axis.scale * (1.0 + side.falloff * beyond))
+                    };
+            let band = side.fovea / axis.scale;
+            let ref_src = axis.center
+                + sign
+                    * if dist <= band {
+                        dist * axis.scale
+                    } else {
+                        let beyond = dist - band;
+                        side.fovea
+                            + axis.scale * beyond / (1.0 - axis.scale * side.falloff * beyond)
+                    };
+            let beyond_span = (dist - band).max(0.0);
+            let denom = 1.0 - axis.scale * side.falloff * beyond_span;
+            let ref_span = axis.scale / (denom * denom);
+
+            assert_eq!(
+                axis.encoded_of(pos).to_bits(),
+                ref_enc.to_bits(),
+                "enc {pos}"
+            );
+            assert_eq!(
+                axis.source_of(pos).to_bits(),
+                ref_src.to_bits(),
+                "src {pos}"
+            );
+            assert_eq!(
+                axis.source_span(pos).to_bits(),
+                ref_span.to_bits(),
+                "span {pos}"
+            );
+        }
+    }
+
+    #[test]
+    fn handles_negative_fovea_and_nan_without_panicking() {
+        let negative = Axis {
+            center: 0.5,
+            scale: 0.5,
+            fovea: -0.1,
+        };
+        let positions = negative.encoded_positions(16, 16);
+        assert_eq!(positions.len(), 16);
+        for (pixel, position) in positions.iter().enumerate() {
+            let source = (f32::from(u8::try_from(pixel).unwrap()) + 0.5) / 16.0;
+            let expected = negative.encoded_of(source) * 16.0;
+            assert_eq!(position.to_bits(), expected.to_bits(), "pixel {pixel}");
+        }
+        let valid = Axis::aligned(2160, 1512, 0.5, 0.15);
+        assert_eq!(valid.source_span(f32::NAN), valid.scale);
     }
 }
