@@ -580,9 +580,6 @@ impl ServerSession {
             // Keyframes and recovery frames are larger than the frames around
             // them, so the queue they build says nothing about the path.
             let burst = metadata.reference_of(frame_index) != Some(frame_index.wrapping_sub(1));
-            let mut reserved = sealer
-                .reserve_batch(shards.len())
-                .map_err(|_| Error::CountersExhausted)?;
             let mut pacer = Pacer::new(model.spread(len), shards.len());
             let datagram_len = usize::from(ShardHeader::LEN) + server.fec.shard_payload() + TAG_LEN;
             let mut first_error = None;
@@ -590,6 +587,12 @@ impl ServerSession {
             while pos < shards.len() {
                 let (end, now_ns) = pacer.wait_and_batch(pos);
                 let batch_len = end - pos;
+                // Reserve counters after pacing so concurrent senders (e.g.
+                // the other eye, audio, clock sync) do not get ahead of
+                // unsent shards and trigger phantom gaps in LossTracker.
+                let mut reserved = sealer
+                    .reserve_batch(batch_len)
+                    .map_err(|_| Error::CountersExhausted)?;
                 scratch.batch_bytes.clear();
                 scratch.batch_bytes.reserve(batch_len * datagram_len);
                 scratch.batch_ranges.clear();

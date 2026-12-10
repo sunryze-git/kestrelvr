@@ -1161,6 +1161,7 @@ impl ClientCore {
                 Err(error)
                     if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
                 {
+                    receiver.sync_link();
                     if receiver.reassembler.has_pending() {
                         let now = Instant::now();
                         receiver.reassembler.expire(now, &mut receiver.outcomes);

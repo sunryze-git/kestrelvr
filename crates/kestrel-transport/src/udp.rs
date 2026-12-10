@@ -160,20 +160,23 @@ mod batch {
         /// `recvmmsg` syscall.
         pub(crate) fn recv(&mut self, socket: &UdpSocket) -> io::Result<usize> {
             let storage_base = self.storage.as_mut_ptr();
-            let addrs_base = self.addrs.as_mut_ptr();
-            let iovs_base = self.iovs.as_mut_ptr();
-            let addr_len =
-                libc::socklen_t::try_from(size_of::<libc::sockaddr_storage>()).expect("fits");
             for i in 0..self.capacity {
                 // SAFETY: `i < self.capacity`, so `i * SLOT_STRIDE` is within `self.storage`.
                 let slot_ptr = unsafe { storage_base.add(i * SLOT_STRIDE) };
                 self.iovs[i].iov_base = slot_ptr.cast::<libc::c_void>();
                 self.iovs[i].iov_len = MAX_DATAGRAM;
+            }
+            let addrs_base = self.addrs.as_mut_ptr();
+            let iovs_base = self.iovs.as_mut_ptr();
+            let addr_len =
+                libc::socklen_t::try_from(size_of::<libc::sockaddr_storage>()).expect("fits");
+            for i in 0..self.capacity {
                 let hdr = &mut self.msgs[i].msg_hdr;
                 // SAFETY: `i < self.capacity`, so `addrs_base.add(i)` is within `self.addrs`.
                 hdr.msg_name = unsafe { addrs_base.add(i) }.cast::<libc::c_void>();
                 hdr.msg_namelen = addr_len;
-                // SAFETY: `i < self.capacity`, so `iovs_base.add(i)` is within `self.iovs`.
+                // SAFETY: `i < self.capacity`, so `iovs_base.add(i)` is within `self.iovs`;
+                // `self.iovs` is not mutated again before the syscall completes.
                 hdr.msg_iov = unsafe { iovs_base.add(i) };
                 hdr.msg_iovlen = 1;
                 hdr.msg_control = std::ptr::null_mut();
@@ -265,21 +268,24 @@ mod batch {
         let fd = socket.as_raw_fd();
 
         for chunk in ranges.chunks(SEND_BATCH_SIZE) {
-            let iovs_ptr = iovs.as_mut_ptr();
             for (i, &(start, end)) in chunk.iter().enumerate() {
                 let slice = &buf[start..end];
                 iovs[i].iov_base = slice.as_ptr().cast_mut().cast::<libc::c_void>();
                 iovs[i].iov_len = slice.len();
-                let hdr = &mut msgs[i].msg_hdr;
+            }
+            let iovs_ptr = iovs.as_mut_ptr();
+            for (i, msg) in msgs[..chunk.len()].iter_mut().enumerate() {
+                let hdr = &mut msg.msg_hdr;
                 hdr.msg_name = addr_ptr;
                 hdr.msg_namelen = raw_len;
-                // SAFETY: `i < chunk.len() <= SEND_BATCH_SIZE`, so `iovs_ptr.add(i)` is in bounds.
+                // SAFETY: `i < chunk.len() <= SEND_BATCH_SIZE`, so `iovs_ptr.add(i)` is in bounds
+                // and `iovs` is not accessed through another reference before `sendmmsg` returns.
                 hdr.msg_iov = unsafe { iovs_ptr.add(i) };
                 hdr.msg_iovlen = 1;
                 hdr.msg_control = std::ptr::null_mut();
                 hdr.msg_controllen = 0;
                 hdr.msg_flags = 0;
-                msgs[i].msg_len = 0;
+                msg.msg_len = 0;
             }
             let mut sent = 0usize;
             while sent < chunk.len() {
