@@ -4,8 +4,10 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use kestrel_decode::bench_support::h265_sps_visible_size;
-use kestrel_decode::{Codec, contains_keyframe};
+use kestrel_decode::bench_support::{
+    PlanarSource, fill_nv12_from_yuv420p, fill_p010_from_yuv420p10le, h265_sps_visible_size,
+};
+use kestrel_decode::{Codec, Nv12Planes, P010Planes, contains_keyframe};
 
 struct CountingAlloc;
 
@@ -97,5 +99,49 @@ fn bitstream_keyframe_and_sps_parsing_do_not_allocate() {
 
     let (size, allocs) = count_allocs(|| h265_sps_visible_size(&h265_pframe));
     assert_eq!(size, None);
+    assert_eq!(allocs, 0);
+}
+
+#[test]
+fn steady_state_plane_conversion_does_not_allocate() {
+    let (width, height) = (128usize, 64usize);
+    let chroma_width = width / 2;
+    let chroma_height = height / 2;
+    let y = vec![0x40u8; width * height];
+    let u = vec![0x80u8; chroma_width * chroma_height];
+    let v = vec![0x80u8; chroma_width * chroma_height];
+    let nv12_src = PlanarSource {
+        y: &y,
+        y_stride: width,
+        u: &u,
+        u_stride: chroma_width,
+        v: &v,
+        v_stride: chroma_width,
+        width,
+        chroma_width,
+        height,
+    };
+    let mut nv12 = Nv12Planes::default();
+    fill_nv12_from_yuv420p(&nv12_src, &mut nv12);
+    let ((), allocs) = count_allocs(|| fill_nv12_from_yuv420p(&nv12_src, &mut nv12));
+    assert_eq!(allocs, 0);
+
+    let y10 = vec![0x01u8; width * 2 * height];
+    let u10 = vec![0x02u8; chroma_width * 2 * chroma_height];
+    let v10 = vec![0x03u8; chroma_width * 2 * chroma_height];
+    let p010_src = PlanarSource {
+        y: &y10,
+        y_stride: width * 2,
+        u: &u10,
+        u_stride: chroma_width * 2,
+        v: &v10,
+        v_stride: chroma_width * 2,
+        width,
+        chroma_width,
+        height,
+    };
+    let mut p010 = P010Planes::default();
+    fill_p010_from_yuv420p10le(&p010_src, &mut p010);
+    let ((), allocs) = count_allocs(|| fill_p010_from_yuv420p10le(&p010_src, &mut p010));
     assert_eq!(allocs, 0);
 }

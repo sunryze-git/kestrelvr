@@ -262,15 +262,12 @@ fn fill_nv12(frame: &VideoFrame, planes: &mut Nv12Planes) -> Result<(), DecodeEr
     match frame.format() {
         Pixel::NV12 => {
             planes.y_stride = frame.stride(0);
-            planes.y.clear();
-            planes
-                .y
-                .extend_from_slice(&frame.data(0)[..planes.y_stride * height]);
+            crate::convert::copy_plane(&frame.data(0)[..planes.y_stride * height], &mut planes.y);
             planes.uv_stride = frame.stride(1);
-            planes.uv.clear();
-            planes
-                .uv
-                .extend_from_slice(&frame.data(1)[..planes.uv_stride * chroma_height]);
+            crate::convert::copy_plane(
+                &frame.data(1)[..planes.uv_stride * chroma_height],
+                &mut planes.uv,
+            );
             Ok(())
         }
         Pixel::YUV420P | Pixel::YUVJ420P => {
@@ -312,14 +309,11 @@ fn fill_p010(frame: &VideoFrame, planes: &mut P010Planes) -> Result<(), DecodeEr
         Pixel::P010LE => {
             planes.y_stride = frame.stride(0);
             planes.uv_stride = frame.stride(1);
-            planes.y.clear();
-            planes
-                .y
-                .extend_from_slice(&frame.data(0)[..planes.y_stride * height]);
-            planes.uv.clear();
-            planes
-                .uv
-                .extend_from_slice(&frame.data(1)[..planes.uv_stride * chroma_height]);
+            crate::convert::copy_plane(&frame.data(0)[..planes.y_stride * height], &mut planes.y);
+            crate::convert::copy_plane(
+                &frame.data(1)[..planes.uv_stride * chroma_height],
+                &mut planes.uv,
+            );
             Ok(())
         }
         Pixel::YUV420P10LE => {
