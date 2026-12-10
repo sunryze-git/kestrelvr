@@ -5,7 +5,7 @@
 use std::num::NonZeroI64;
 use std::ops::RangeInclusive;
 
-use crate::codec::{Put, Reader, decode_known, put_record};
+use crate::codec::{decode_known, put_record_header};
 use crate::datagram::StreamId;
 use crate::error::{DecodeError, EncodeError};
 
@@ -164,98 +164,157 @@ impl FeedbackRecord {
     /// bytes or more than 5461 receive samples.
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         match self {
-            Self::Loss(loss) => put_record(out, Self::LOSS, |out| {
-                out.put_u64(loss.highest_counter);
+            Self::Loss(loss) => {
+                let len = 8usize.saturating_add(loss.bitmap.len());
+                let len16 = u16::try_from(len).map_err(|_| EncodeError::RecordTooLong { len })?;
+                let mut head = [0u8; 12];
+                put_record_header(&mut head, 0, Self::LOSS, len16);
+                head[4..12].copy_from_slice(&loss.highest_counter.to_le_bytes());
+                out.reserve(4 + len);
+                out.extend_from_slice(&head);
                 out.extend_from_slice(&loss.bitmap);
-            }),
-            Self::ReceiveTimes(samples) => put_record(out, Self::RECEIVE_TIMES, |out| {
-                for sample in samples {
-                    out.put_u64(sample.counter);
-                    out.put_u32(sample.time_us);
+            }
+            Self::ReceiveTimes(samples) => {
+                let len = samples.len().saturating_mul(ReceiveSample::LEN);
+                let len16 = u16::try_from(len).map_err(|_| EncodeError::RecordTooLong { len })?;
+                let start = out.len();
+                out.resize(start + 4 + len, 0);
+                put_record_header(out, start, Self::RECEIVE_TIMES, len16);
+                let (chunks, _) = out[start + 4..].as_chunks_mut::<{ ReceiveSample::LEN }>();
+                for (dst, sample) in chunks.iter_mut().zip(samples) {
+                    dst[0..8].copy_from_slice(&sample.counter.to_le_bytes());
+                    dst[8..12].copy_from_slice(&sample.time_us.to_le_bytes());
                 }
-            }),
-            Self::FrameTimes(times) => put_record(out, Self::FRAME_TIMES, |out| {
-                out.put_u8(times.stream.0);
-                out.put_u32(times.frame_index);
-                for stage in times.stages() {
-                    out.put_i64(stage.map_or(0, NonZeroI64::get));
+            }
+            Self::FrameTimes(times) => {
+                let mut buf = [0u8; 4 + 53];
+                put_record_header(&mut buf, 0, Self::FRAME_TIMES, 53);
+                buf[4] = times.stream.0;
+                buf[5..9].copy_from_slice(&times.frame_index.to_le_bytes());
+                for (i, stage) in times.stages().into_iter().enumerate() {
+                    let off = 9 + i * 8;
+                    buf[off..off + 8]
+                        .copy_from_slice(&stage.map_or(0, NonZeroI64::get).to_le_bytes());
                 }
-            }),
-            Self::DisplayTiming(timing) => put_record(out, Self::DISPLAY_TIMING, |out| {
-                out.put_i64(timing.predicted_display_time);
-                out.put_i64(timing.predicted_display_period_ns);
-                out.put_i64(timing.latch_time);
-            }),
-            Self::AudioPlayback(playback) => put_record(out, Self::AUDIO_PLAYBACK, |out| {
-                out.put_u32(playback.timestamp);
-                out.put_i64(playback.played);
-            }),
-            Self::AudioCapture(capture) => put_record(out, Self::AUDIO_CAPTURE, |out| {
-                out.put_u32(capture.timestamp);
-                out.put_i64(capture.captured);
-            }),
+                out.extend_from_slice(&buf);
+            }
+            Self::DisplayTiming(timing) => {
+                let mut buf = [0u8; 4 + 24];
+                put_record_header(&mut buf, 0, Self::DISPLAY_TIMING, 24);
+                buf[4..12].copy_from_slice(&timing.predicted_display_time.to_le_bytes());
+                buf[12..20].copy_from_slice(&timing.predicted_display_period_ns.to_le_bytes());
+                buf[20..28].copy_from_slice(&timing.latch_time.to_le_bytes());
+                out.extend_from_slice(&buf);
+            }
+            Self::AudioPlayback(playback) => {
+                let mut buf = [0u8; 4 + 12];
+                put_record_header(&mut buf, 0, Self::AUDIO_PLAYBACK, 12);
+                buf[4..8].copy_from_slice(&playback.timestamp.to_le_bytes());
+                buf[8..16].copy_from_slice(&playback.played.to_le_bytes());
+                out.extend_from_slice(&buf);
+            }
+            Self::AudioCapture(capture) => {
+                let mut buf = [0u8; 4 + 12];
+                put_record_header(&mut buf, 0, Self::AUDIO_CAPTURE, 12);
+                buf[4..8].copy_from_slice(&capture.timestamp.to_le_bytes());
+                buf[8..16].copy_from_slice(&capture.captured.to_le_bytes());
+                out.extend_from_slice(&buf);
+            }
         }
+        Ok(())
     }
 
     fn decode(tag: u16, value: &[u8]) -> Option<Result<Self, DecodeError>> {
-        Self::read(tag, &mut Reader::new(value)).transpose()
+        Self::read(tag, value).transpose()
     }
 
-    fn read(tag: u16, reader: &mut Reader<'_>) -> Result<Option<Self>, DecodeError> {
+    fn read(tag: u16, value: &[u8]) -> Result<Option<Self>, DecodeError> {
         Ok(Some(match tag {
-            Self::LOSS => Self::Loss(LossReport {
-                highest_counter: reader.u64()?,
-                bitmap: reader.rest().to_vec(),
-            }),
+            Self::LOSS => {
+                let (head, bitmap) = value
+                    .split_first_chunk::<8>()
+                    .ok_or(DecodeError::Truncated)?;
+                Self::Loss(LossReport {
+                    highest_counter: u64::from_le_bytes(*head),
+                    bitmap: bitmap.to_vec(),
+                })
+            }
             Self::RECEIVE_TIMES => {
-                let (entries, rest) = reader.rest().as_chunks::<{ ReceiveSample::LEN }>();
+                let (entries, rest) = value.as_chunks::<{ ReceiveSample::LEN }>();
                 if !rest.is_empty() {
                     return Err(DecodeError::Length {
                         expected: entries.len() * ReceiveSample::LEN,
-                        actual: reader.rest().len(),
+                        actual: value.len(),
                     });
                 }
                 Self::ReceiveTimes(
                     entries
                         .iter()
-                        .map(|entry| {
-                            let mut entry = Reader::new(entry);
-                            Ok(ReceiveSample {
-                                counter: entry.u64()?,
-                                time_us: entry.u32()?,
-                            })
+                        .map(|entry| ReceiveSample {
+                            counter: u64::from_le_bytes([
+                                entry[0], entry[1], entry[2], entry[3], entry[4], entry[5],
+                                entry[6], entry[7],
+                            ]),
+                            time_us: u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]),
                         })
-                        .collect::<Result<_, DecodeError>>()?,
+                        .collect(),
                 )
             }
             Self::FRAME_TIMES => {
-                let stream = StreamId(reader.u8()?);
-                let frame_index = reader.u32()?;
-                let mut stage = || reader.i64().map(NonZeroI64::new);
+                let b = value.first_chunk::<53>().ok_or(DecodeError::Truncated)?;
+                let stage = |off: usize| {
+                    NonZeroI64::new(i64::from_le_bytes([
+                        b[off],
+                        b[off + 1],
+                        b[off + 2],
+                        b[off + 3],
+                        b[off + 4],
+                        b[off + 5],
+                        b[off + 6],
+                        b[off + 7],
+                    ]))
+                };
                 Self::FrameTimes(FrameTimes {
-                    stream,
-                    frame_index,
-                    first_shard_received: stage()?,
-                    reassembled: stage()?,
-                    decode_start: stage()?,
-                    decode_end: stage()?,
-                    composited: stage()?,
-                    displayed: stage()?,
+                    stream: StreamId(b[0]),
+                    frame_index: u32::from_le_bytes([b[1], b[2], b[3], b[4]]),
+                    first_shard_received: stage(5),
+                    reassembled: stage(13),
+                    decode_start: stage(21),
+                    decode_end: stage(29),
+                    composited: stage(37),
+                    displayed: stage(45),
                 })
             }
-            Self::DISPLAY_TIMING => Self::DisplayTiming(DisplayTiming {
-                predicted_display_time: reader.i64()?,
-                predicted_display_period_ns: reader.i64()?,
-                latch_time: reader.i64()?,
-            }),
-            Self::AUDIO_PLAYBACK => Self::AudioPlayback(AudioPlayback {
-                timestamp: reader.u32()?,
-                played: reader.i64()?,
-            }),
-            Self::AUDIO_CAPTURE => Self::AudioCapture(AudioCapture {
-                timestamp: reader.u32()?,
-                captured: reader.i64()?,
-            }),
+            Self::DISPLAY_TIMING => {
+                let b = value.first_chunk::<24>().ok_or(DecodeError::Truncated)?;
+                Self::DisplayTiming(DisplayTiming {
+                    predicted_display_time: i64::from_le_bytes([
+                        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                    ]),
+                    predicted_display_period_ns: i64::from_le_bytes([
+                        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
+                    ]),
+                    latch_time: i64::from_le_bytes([
+                        b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23],
+                    ]),
+                })
+            }
+            Self::AUDIO_PLAYBACK => {
+                let b = value.first_chunk::<12>().ok_or(DecodeError::Truncated)?;
+                Self::AudioPlayback(AudioPlayback {
+                    timestamp: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                    played: i64::from_le_bytes([b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11]]),
+                })
+            }
+            Self::AUDIO_CAPTURE => {
+                let b = value.first_chunk::<12>().ok_or(DecodeError::Truncated)?;
+                Self::AudioCapture(AudioCapture {
+                    timestamp: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                    captured: i64::from_le_bytes([
+                        b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11],
+                    ]),
+                })
+            }
             _ => return Ok(None),
         }))
     }
@@ -272,6 +331,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::codec::put_record;
 
     #[test]
     fn display_periods_give_their_refresh_rate() {

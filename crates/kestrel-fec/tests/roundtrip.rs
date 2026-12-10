@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use kestrel_fec::{
     Config, ConfigError, DecodeError, Decoder, EncodeError, Encoder, LENGTH_PREFIX, MAX_BLOCKS,
-    Shard, Unrecoverable,
+    ReusableEncoder, Shard, Unrecoverable,
 };
 use proptest::prelude::*;
 
@@ -67,6 +67,14 @@ proptest! {
         (config, ratio, frame, dice) in scenario(),
     ) {
         let shards = Encoder::new(config).encode(&frame, ratio).expect("encodes");
+        let mut reusable = ReusableEncoder::new(config);
+        let reusable_shards: Vec<_> = reusable
+            .encode(&frame, ratio)
+            .expect("encodes")
+            .iter()
+            .map(|s| s.to_shard())
+            .collect();
+        prop_assert_eq!(&reusable_shards, &shards);
         let tagged: Vec<_> = shards.iter().zip(&dice).collect();
 
         // Keep k random shards of each block.
@@ -82,10 +90,23 @@ proptest! {
         }
         kept.sort_by_key(|(_, (_, order, _))| *order);
 
-        let arrivals = kept.into_iter().flat_map(|(shard, (_, _, twice))| {
-            std::iter::repeat_n(shard.clone(), 1 + usize::from(*twice))
-        });
-        prop_assert_eq!(decode_all(config, arrivals), Some(frame));
+        let arrivals: Vec<_> = kept
+            .into_iter()
+            .flat_map(|(shard, (_, _, twice))| {
+                std::iter::repeat_n(shard.clone(), 1 + usize::from(*twice))
+            })
+            .collect();
+        prop_assert_eq!(decode_all(config, arrivals.iter().cloned()), Some(frame.clone()));
+
+        let mut reusable_decoder = Decoder::new(config);
+        let mut recovered = None;
+        for shard in &arrivals {
+            if let Some(bytes) = reusable_decoder.push_ref(shard.as_shard_ref()).expect("valid") {
+                recovered = Some(bytes.to_vec());
+                break;
+            }
+        }
+        prop_assert_eq!(recovered, Some(frame));
     }
 
     #[test]
@@ -510,4 +531,219 @@ fn parity_count_per_block_comes_from_the_function_capped_at_k() {
     assert_eq!(shapes, [(4, 4, 8), (3, 3, 6)]);
     let parity_only = shards.into_iter().filter(|s| s.index >= s.data_count);
     assert_eq!(decode_all(config, parity_only), Some(original));
+}
+
+#[test]
+fn reusable_encoder_matches_encoder_across_varying_frame_sizes() {
+    let config = config(16, 4);
+    let stateless = Encoder::new(config);
+    let mut reusable = ReusableEncoder::new(config);
+    assert_eq!(reusable.config(), config);
+
+    // Exercise shortest frame, exact multiples, partial tails, single-block,
+    // multi-block, zero parity, high parity, and shrinking/growing reuse.
+    for (len, ratio) in [
+        (LENGTH_PREFIX, 0.0),
+        (LENGTH_PREFIX, 0.5),
+        (16, 0.25),
+        (17, 0.25),
+        (64, 0.5),
+        (65, 1.0),
+        (250, 0.3),
+        (20, 0.1),
+        (300, 0.0),
+        (300, 0.5),
+    ] {
+        let original = frame(len);
+        let expected = stateless.encode(&original, ratio).expect("encodes");
+        let encoded = reusable.encode(&original, ratio).expect("encodes");
+        assert_eq!(encoded.len(), expected.len());
+        assert!(!encoded.is_empty());
+        let actual: Vec<Shard> = encoded.iter().map(|s| s.to_shard()).collect();
+        assert_eq!(actual, expected, "mismatch for len={len} ratio={ratio}");
+    }
+}
+
+#[test]
+fn reusable_encoder_rejects_invalid_input() {
+    let mut encoder = ReusableEncoder::new(config(1200, 256));
+    assert!(matches!(
+        encoder.encode(&frame(8), -0.1),
+        Err(EncodeError::ParityRatio(_))
+    ));
+    assert_eq!(
+        encoder.encode(&[1, 0], 0.1).expect_err("short frame"),
+        EncodeError::LengthPrefix {
+            declared: None,
+            actual: 2
+        }
+    );
+}
+
+#[test]
+fn reusable_decoder_resets_cleanly_across_lossless_lossy_abandoned_and_out_of_order_frames() {
+    let config = config(16, 4);
+    let mut encoder = ReusableEncoder::new(config);
+    let mut decoder = Decoder::new(config);
+    assert_eq!(decoder.config(), config);
+
+    // 1. Multi-block lossless frame, shards arriving in order.
+    let f1 = frame(100);
+    let shards1: Vec<_> = encoder
+        .encode(&f1, 0.5)
+        .expect("encodes")
+        .iter()
+        .map(|s| s.to_shard())
+        .collect();
+    let mut delivered = None;
+    for shard in &shards1 {
+        if let Some(bytes) = decoder.push_ref(shard.as_shard_ref()).expect("valid") {
+            delivered = Some(bytes.to_vec());
+            break;
+        }
+    }
+    assert_eq!(delivered, Some(f1.clone()));
+    assert!(!decoder.used_parity());
+    assert_eq!(decoder.frame(), Some(f1.as_slice()));
+    assert_eq!(decoder.unrecoverable(), None);
+    // Late shard after delivery is ignored while frame remains readable.
+    assert_eq!(decoder.push_ref(shards1[0].as_shard_ref()), Ok(None));
+    assert_eq!(decoder.frame(), Some(f1.as_slice()));
+
+    // 2. Reset, then abandon an incomplete frame partway through.
+    decoder.reset();
+    assert_eq!(decoder.frame(), None);
+    assert_eq!(decoder.push_ref(shards1[0].as_shard_ref()), Ok(None));
+    assert!(decoder.unrecoverable().is_some());
+
+    // 3. Reset, then feed a lossy frame with blocks arriving in reverse order.
+    decoder.reset();
+    let f2 = frame(150);
+    let shards2: Vec<_> = encoder
+        .encode(&f2, 0.5)
+        .expect("encodes")
+        .iter()
+        .filter(|s| s.meta.index != 0)
+        .map(|s| s.to_shard())
+        .collect();
+    let mut delivered = None;
+    for shard in shards2.iter().rev() {
+        if let Some(bytes) = decoder.push_ref(shard.as_shard_ref()).expect("valid") {
+            delivered = Some(bytes.to_vec());
+            break;
+        }
+    }
+    assert_eq!(delivered, Some(f2.clone()));
+    assert!(decoder.used_parity());
+    assert_eq!(decoder.frame(), Some(f2.as_slice()));
+
+    // 4. Reset after an inconsistent frame clears the sticky failure.
+    decoder.reset();
+    let mut broken = shards1;
+    broken[0].payload[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+    let mut err = None;
+    for shard in &broken {
+        if let Err(error) = decoder.push_ref(shard.as_shard_ref()) {
+            err = Some(error);
+            break;
+        }
+    }
+    assert!(matches!(err, Some(DecodeError::Inconsistent(_))));
+
+    // 5. Reset with a different config and decode cleanly.
+    let other_config = config_with(24, 6);
+    decoder.reset_with(other_config);
+    assert_eq!(decoder.config(), other_config);
+    let f3 = frame(200);
+    let shards3 = Encoder::new(other_config)
+        .encode(&f3, 0.25)
+        .expect("encodes");
+    let mut delivered = None;
+    for shard in &shards3 {
+        if let Some(bytes) = decoder.push_ref(shard.as_shard_ref()).expect("valid") {
+            delivered = Some(bytes.to_vec());
+            break;
+        }
+    }
+    assert_eq!(delivered, Some(f3));
+}
+
+fn config_with(payload: usize, max_data: u16) -> Config {
+    Config::new(payload, max_data).expect("valid config")
+}
+
+#[test]
+fn frames_beyond_the_eager_slab_recover_through_sparse_blocks() {
+    // 5000 shards of 1200 B make 6 MB blocks. The first fits the 8 MiB eager
+    // slab; the second spills into sparse storage.
+    let config = config(1200, 5000);
+    let original = frame(14_000_000);
+    let shards = Encoder::new(config)
+        .encode(&original, 0.02)
+        .expect("encodes");
+    let blocks = blocks_of(&shards);
+    assert!(blocks.len() >= 3, "frame must span several blocks");
+
+    // Drop the first two data shards and the last data shard of each block,
+    // then deliver the blocks in reverse order, shards reversed.
+    let delivered: Vec<&Shard> = shards
+        .iter()
+        .filter(|shard| {
+            let last = shard.data_count - 1;
+            shard.index != 0 && shard.index != 1 && shard.index != last
+        })
+        .rev()
+        .collect();
+    assert!(delivered.len() < shards.len());
+
+    let mut by_push = Decoder::new(config);
+    let recovered = delivered
+        .iter()
+        .find_map(|shard| by_push.push((*shard).clone()).expect("valid shard"));
+    assert!(
+        recovered.as_deref().is_some_and(|bytes| bytes == original),
+        "frame not recovered byte for byte"
+    );
+    assert!(by_push.used_parity());
+
+    let mut by_slice = Decoder::new(config);
+    let recovered = delivered.iter().find_map(|shard| {
+        by_slice
+            .push_slice(shard.meta(), &shard.payload)
+            .expect("valid shard")
+            .map(<[u8]>::to_vec)
+    });
+    assert!(
+        recovered.as_deref().is_some_and(|bytes| bytes == original),
+        "frame not recovered byte for byte"
+    );
+}
+
+#[test]
+fn sparse_large_blocks_do_not_amplify_memory_or_overflow() {
+    // 256 single-shard blocks claiming k=32767 at 2400 B/shard would demand
+    // ~20.1 GB if eagerly resized; sparse ingestion rejects > u32::MAX frame
+    // bytes and stores only arrived shards below that bound.
+    let big = Config::new(2400, 32767).expect("valid config");
+    let mut decoder = Decoder::new(big);
+    let payload = vec![0u8; 2400];
+    let mut rejected = false;
+    for block in 0u8..=255 {
+        let meta = kestrel_fec::ShardMeta {
+            block,
+            index: 0,
+            data_count: 32767,
+            parity_count: 0,
+        };
+        match decoder.push_slice(meta, &payload) {
+            Ok(None) => {}
+            Err(DecodeError::Inconsistent(_)) => {
+                rejected = true;
+                break;
+            }
+            other => panic!("unexpected result at block {block}: {other:?}"),
+        }
+    }
+    assert!(rejected, "20 GB of declared blocks must be rejected");
+    decoder.reset();
 }
