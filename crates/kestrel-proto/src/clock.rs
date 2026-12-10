@@ -3,7 +3,6 @@
 //! server queries, the client answers, and the server maps headset `XrTime`
 //! to its monotonic clock.
 
-use crate::codec::{Put, Reader};
 use crate::error::DecodeError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -32,18 +31,22 @@ impl ClockSync {
     pub fn encode(&self, out: &mut Vec<u8>) {
         match *self {
             Self::Query { server_send_ns } => {
-                out.put_u8(Self::QUERY);
-                out.put_u64(server_send_ns);
+                let mut buf = [0u8; 9];
+                buf[0] = Self::QUERY;
+                buf[1..9].copy_from_slice(&server_send_ns.to_le_bytes());
+                out.extend_from_slice(&buf);
             }
             Self::Response {
                 server_send_ns,
                 client_receive,
                 client_send,
             } => {
-                out.put_u8(Self::RESPONSE);
-                out.put_u64(server_send_ns);
-                out.put_i64(client_receive);
-                out.put_i64(client_send);
+                let mut buf = [0u8; 25];
+                buf[0] = Self::RESPONSE;
+                buf[1..9].copy_from_slice(&server_send_ns.to_le_bytes());
+                buf[9..17].copy_from_slice(&client_receive.to_le_bytes());
+                buf[17..25].copy_from_slice(&client_send.to_le_bytes());
+                out.extend_from_slice(&buf);
             }
         }
     }
@@ -55,16 +58,32 @@ impl ClockSync {
     /// Fails on an unknown message kind or a body shorter than its kind
     /// requires.
     pub fn decode(body: &[u8]) -> Result<Self, DecodeError> {
-        let mut reader = Reader::new(body);
-        match reader.u8()? {
-            Self::QUERY => Ok(Self::Query {
-                server_send_ns: reader.u64()?,
-            }),
-            Self::RESPONSE => Ok(Self::Response {
-                server_send_ns: reader.u64()?,
-                client_receive: reader.i64()?,
-                client_send: reader.i64()?,
-            }),
+        let Some(&kind) = body.first() else {
+            return Err(DecodeError::Truncated);
+        };
+        match kind {
+            Self::QUERY => {
+                let b = body.first_chunk::<9>().ok_or(DecodeError::Truncated)?;
+                Ok(Self::Query {
+                    server_send_ns: u64::from_le_bytes([
+                        b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8],
+                    ]),
+                })
+            }
+            Self::RESPONSE => {
+                let b = body.first_chunk::<25>().ok_or(DecodeError::Truncated)?;
+                Ok(Self::Response {
+                    server_send_ns: u64::from_le_bytes([
+                        b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8],
+                    ]),
+                    client_receive: i64::from_le_bytes([
+                        b[9], b[10], b[11], b[12], b[13], b[14], b[15], b[16],
+                    ]),
+                    client_send: i64::from_le_bytes([
+                        b[17], b[18], b[19], b[20], b[21], b[22], b[23], b[24],
+                    ]),
+                })
+            }
             other => Err(DecodeError::InvalidValue {
                 what: "clock sync kind",
                 value: other.into(),
