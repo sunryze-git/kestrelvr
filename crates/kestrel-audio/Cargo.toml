@@ -25,10 +25,15 @@ ndk = { workspace = true, optional = true, features = ["api-level-28", "audio"] 
 
 [dev-dependencies]
 anyhow.workspace = true
+criterion.workspace = true
 kestrel-netsim.workspace = true
 kestrel-proto.workspace = true
 kestrel-transport.workspace = true
 tempfile.workspace = true
+
+[[bench]]
+name = "resampler"
+harness = false
 
 [lints]
 workspace = true

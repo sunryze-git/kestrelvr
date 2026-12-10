@@ -132,6 +132,7 @@ fn rpc(tx_id: Option<u32>, kind: u8, message: TableValue) -> Vec<u8> {
 /// `HandshakeRequest { driver_name, bone_mask }`, asking for each bone's body
 /// part, orientation and tail, which leaves out the `Bone` fields the client
 /// does not read.
+#[must_use]
 pub fn handshake_request(tx_id: u32) -> Vec<u8> {
     let mask = [bone::BODY_PART, bone::ORIENTATION, bone::TAIL_POSITION]
         .into_iter()
@@ -149,6 +150,7 @@ pub fn handshake_request(tx_id: u32) -> Vec<u8> {
 
 /// Asks which bones go to which output. The rewrite answers this request and
 /// then sends each change to every connection.
+#[must_use]
 pub fn bone_routing_settings_request(tx_id: u32) -> Vec<u8> {
     rpc(
         Some(tx_id),
@@ -157,6 +159,7 @@ pub fn bone_routing_settings_request(tx_id: u32) -> Vec<u8> {
     )
 }
 
+#[must_use]
 pub fn driver_settings_request(tx_id: u32) -> Vec<u8> {
     rpc(
         Some(tx_id),
@@ -168,6 +171,7 @@ pub fn driver_settings_request(tx_id: u32) -> Vec<u8> {
 /// `AddTrackerRequest { hardware_identifier, display_name, manufacturer,
 /// body_part }`. The rewrite keeps the tracker's settings under its hardware
 /// identifier.
+#[must_use]
 pub fn add_tracker_request(tx_id: u32, device: FedDevice) -> Vec<u8> {
     driver(
         Some(tx_id),
@@ -184,6 +188,7 @@ pub fn add_tracker_request(tx_id: u32, device: FedDevice) -> Vec<u8> {
 /// velocities are left out: the rewrite ignores the angular velocity and
 /// turns the linear velocity into an acceleration with its axes swapped
 /// (`solarxr/driver/incoming.kt`).
+#[must_use]
 pub fn update_tracker_position(tracker_id: u16, pose: Pose) -> Vec<u8> {
     driver(
         None,
@@ -196,6 +201,7 @@ pub fn update_tracker_position(tracker_id: u16, pose: Pose) -> Vec<u8> {
 }
 
 /// `UpdateTrackerStatus { tracker_id, status }`.
+#[must_use]
 pub fn update_tracker_status(tracker_id: u16, status: TrackerStatus) -> Vec<u8> {
     driver(
         None,
@@ -455,7 +461,7 @@ pub fn driver_setting(
 /// The server side of the rewrite's driver protocol, for the fake server in
 /// the tests. Like the rewrite, it leaves out fields that hold their default.
 #[cfg(test)]
-pub mod server {
+pub(crate) mod server {
     use super::{bundle, driver_message, header, rpc_message};
     use crate::flatbuf::{DecodeError, Table, TableValue, Value};
     use crate::{Pose, Quat, Vec3};

@@ -60,7 +60,7 @@ fn windowed_sinc(distance: f64) -> f64 {
 
 /// Decoded frames and the read position into them.
 #[derive(Debug)]
-pub(crate) struct Resampler {
+pub struct Resampler {
     /// Interleaved frames. `frames[0]` is frame `base` of everything pushed,
     /// counting the silence the reader starts on.
     frames: VecDeque<[f32; CHANNELS]>,
@@ -72,7 +72,8 @@ pub(crate) struct Resampler {
 }
 
 impl Resampler {
-    pub(crate) fn new() -> Self {
+    #[must_use]
+    pub fn new() -> Self {
         // Build the filter here, not on the first output quantum.
         LazyLock::force(&FILTER);
         let mut resampler = Self {
@@ -87,7 +88,7 @@ impl Resampler {
 
     /// Drops every frame and starts again on silence, so the first frame
     /// pushed afterwards plays after the filter's left half.
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.base += self.frames.len() as u64;
         self.frames.clear();
         self.blocks.clear();
@@ -98,7 +99,7 @@ impl Resampler {
     }
 
     /// Appends one decoded packet whose first sample has `timestamp`.
-    pub(crate) fn push(&mut self, timestamp: u32, samples: &[f32]) {
+    pub fn push(&mut self, timestamp: u32, samples: &[f32]) {
         debug_assert_eq!(samples.len(), PACKET_FRAMES * CHANNELS);
         self.blocks
             .push_back((self.base + self.frames.len() as u64, timestamp));
@@ -107,18 +108,27 @@ impl Resampler {
     }
 
     /// Timestamp of the last block pushed.
-    pub(crate) fn last_timestamp(&self) -> Option<u32> {
+    #[must_use]
+    pub fn last_timestamp(&self) -> Option<u32> {
         self.blocks.back().map(|&(_, timestamp)| timestamp)
     }
 
     /// Frames queued, including those behind the read position that the
     /// filter still reads.
-    pub(crate) fn len(&self) -> usize {
+    #[must_use]
+    pub fn len(&self) -> usize {
         self.frames.len()
     }
 
+    /// Whether no frames are queued.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
     /// Frames ahead of the read position.
-    pub(crate) fn ahead(&self) -> f64 {
+    #[must_use]
+    pub fn ahead(&self) -> f64 {
         #[allow(clippy::cast_precision_loss)]
         let len = self.frames.len() as f64;
         len - self.position
@@ -126,7 +136,8 @@ impl Resampler {
 
     /// Frames that must be queued to produce `count` output frames at
     /// `rate`.
-    pub(crate) fn needed(&self, count: usize, rate: f64) -> usize {
+    #[must_use]
+    pub fn needed(&self, count: usize, rate: f64) -> usize {
         #[allow(clippy::cast_precision_loss)]
         let last = self.position + (count.saturating_sub(1)) as f64 * rate;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -136,7 +147,8 @@ impl Resampler {
 
     /// Stream timestamp of the frame at the read position, if it is not
     /// part of the silence the reader started on.
-    pub(crate) fn timestamp(&self) -> Option<u32> {
+    #[must_use]
+    pub fn timestamp(&self) -> Option<u32> {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let frame = self.base + self.position.floor() as u64;
         let &(start, timestamp) = self
@@ -152,7 +164,7 @@ impl Resampler {
     /// Writes interleaved output frames to `out`, reading `rate` input
     /// frames per output frame, until `out` is full or the input runs out.
     /// Returns the frames written.
-    pub(crate) fn produce(&mut self, out: &mut [f32], rate: f64) -> usize {
+    pub fn produce(&mut self, out: &mut [f32], rate: f64) -> usize {
         let mut written = 0;
         for frame in out.as_chunks_mut::<CHANNELS>().0 {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -196,6 +208,12 @@ impl Resampler {
         while self.blocks.len() > 1 && self.blocks[1].0 <= self.base {
             self.blocks.pop_front();
         }
+    }
+}
+
+impl Default for Resampler {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

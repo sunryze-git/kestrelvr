@@ -29,7 +29,7 @@ mod encode;
 mod foveation;
 mod gaze;
 mod microphone;
-mod pacing;
+pub mod pacing;
 pub mod pose;
 mod recovery;
 mod slimevr;

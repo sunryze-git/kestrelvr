@@ -13,7 +13,12 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 tempfile.workspace = true
+
+[[bench]]
+name = "solarxr"
+harness = false
 
 [lints]
 workspace = true

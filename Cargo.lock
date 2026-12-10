@@ -1821,6 +1821,7 @@ name = "kestrel-audio"
 version = "26.11.0"
 dependencies = [
  "anyhow",
+ "criterion",
  "kestrel-netsim",
  "kestrel-proto",
  "kestrel-transport",
@@ -2075,6 +2076,7 @@ dependencies = [
  "anyhow",
  "ash",
  "clap",
+ "criterion",
  "cxx",
  "glam",
  "kestrel-audio",
@@ -2115,6 +2117,7 @@ dependencies = [
 name = "kestrel-solarxr"
 version = "26.11.0"
 dependencies = [
+ "criterion",
  "nix 0.32.0",
  "tempfile",
  "thiserror 2.0.21",
