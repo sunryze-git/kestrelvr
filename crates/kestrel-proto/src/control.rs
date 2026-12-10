@@ -7,7 +7,7 @@
 
 use bitflags::bitflags;
 
-use crate::codec::{FieldReader, FieldValue, FieldWriter, Put, Reader, exact, validate_records};
+use crate::codec::{FieldReader, FieldValue, FieldWriter, Put, exact, exact_ref, validate_records};
 use crate::datagram::StreamId;
 use crate::error::{DecodeError, EncodeError};
 use crate::frame::AlphaBand;
@@ -36,11 +36,10 @@ impl ProtocolVersion {
 
 impl FieldValue for ProtocolVersion {
     fn decode(value: &[u8]) -> Result<Self, DecodeError> {
-        let bytes = exact::<4>(value)?;
-        let mut reader = Reader::new(&bytes);
+        let bytes = exact_ref::<4>(value)?;
         Ok(Self {
-            major: reader.u16()?,
-            minor: reader.u16()?,
+            major: u16::from_le_bytes([bytes[0], bytes[1]]),
+            minor: u16::from_le_bytes([bytes[2], bytes[3]]),
         })
     }
 

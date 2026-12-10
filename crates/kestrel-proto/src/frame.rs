@@ -3,7 +3,7 @@
 use bitflags::bitflags;
 pub use kestrel_foveation::{Axis, Foveation};
 
-use crate::codec::{FieldReader, FieldValue, FieldWriter, Put, Reader};
+use crate::codec::{FieldReader, FieldValue, Put, f32s_le, put_record_header, write_f32s};
 use crate::error::{DecodeError, EncodeError};
 use crate::types::{Fov, Pose};
 
@@ -32,7 +32,8 @@ impl FieldValue for FrameFlags {
 /// A longer value carries fields of a later minor version, which are ignored.
 impl FieldValue for Foveation {
     fn decode(value: &[u8]) -> Result<Self, DecodeError> {
-        let [center_x, center_y, scale_x, scale_y, fovea_x, fovea_y] = Reader::new(value).f32s()?;
+        let bytes = value.first_chunk::<24>().ok_or(DecodeError::Truncated)?;
+        let [center_x, center_y, scale_x, scale_y, fovea_x, fovea_y] = f32s_le(bytes);
         let foveation = Self {
             x: Axis {
                 center: center_x,
@@ -56,15 +57,25 @@ impl FieldValue for Foveation {
     }
 
     fn encode(&self, out: &mut Vec<u8>) {
-        out.put_f32s(&[
-            self.x.center,
-            self.y.center,
-            self.x.scale,
-            self.y.scale,
-            self.x.fovea,
-            self.y.fovea,
-        ]);
+        let mut buf = [0u8; 24];
+        write_foveation_bytes(self, &mut buf);
+        out.extend_from_slice(&buf);
     }
+}
+
+#[inline]
+fn write_foveation_bytes(foveation: &Foveation, out: &mut [u8]) {
+    write_f32s(
+        out,
+        [
+            foveation.x.center,
+            foveation.y.center,
+            foveation.x.scale,
+            foveation.y.scale,
+            foveation.x.fovea,
+            foveation.y.fovea,
+        ],
+    );
 }
 
 /// What the client needs to present one eye's frame.
@@ -93,11 +104,12 @@ impl FrameMetadata {
     const REFERENCE: u16 = 5;
     const FOVEATION: u16 = 6;
     /// Four records with 4-byte headers and 8, 28, 16 and 1 value bytes.
-    const REQUIRED_LEN: usize = 4 * 4 + 8 + Pose::LEN + 16 + 1;
+    const REQUIRED_LEN: usize = 4 * 4 + 8 + Pose::LEN + Fov::LEN + 1;
     /// The reference record, 4 header and 4 value bytes.
     const REFERENCE_LEN: usize = 4 + 4;
     /// The foveation record, 4 header and 24 value bytes.
     const FOVEATION_LEN: usize = 4 + 24;
+    const MAX_ENCODED_LEN: usize = Self::REQUIRED_LEN + Self::REFERENCE_LEN + Self::FOVEATION_LEN;
 
     fn encoded_len(&self) -> usize {
         Self::REQUIRED_LEN
@@ -118,14 +130,39 @@ impl FrameMetadata {
         }
     }
 
-    fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
-        let mut fields = FieldWriter::new(out);
-        fields.put(Self::DISPLAY_TIME, &self.display_time)?;
-        fields.put(Self::VIEW_POSE, &self.view_pose)?;
-        fields.put(Self::FOV, &self.fov)?;
-        fields.put(Self::FLAGS, &self.flags)?;
-        fields.put_opt(Self::REFERENCE, self.reference.as_ref())?;
-        fields.put_opt(Self::FOVEATION, self.foveation.as_ref())
+    fn write_into(&self, out: &mut [u8], start: usize) -> usize {
+        // Tag 1: display_time (8 bytes)
+        put_record_header(out, start, Self::DISPLAY_TIME, 8);
+        out[start + 4..start + 12].copy_from_slice(&self.display_time.to_le_bytes());
+        // Tag 2: view_pose (28 bytes)
+        put_record_header(out, start + 12, Self::VIEW_POSE, 28);
+        self.view_pose.write_bytes(&mut out[start + 16..start + 44]);
+        // Tag 3: fov (16 bytes)
+        put_record_header(out, start + 44, Self::FOV, 16);
+        self.fov.write_bytes(&mut out[start + 48..start + 64]);
+        // Tag 4: flags (1 byte)
+        put_record_header(out, start + 64, Self::FLAGS, 1);
+        out[start + 68] = self.flags.bits();
+
+        let mut pos = start + Self::REQUIRED_LEN;
+        if let Some(reference) = self.reference {
+            put_record_header(out, pos, Self::REFERENCE, 4);
+            out[pos + 4..pos + 8].copy_from_slice(&reference.to_le_bytes());
+            pos += Self::REFERENCE_LEN;
+        }
+        if let Some(foveation) = &self.foveation {
+            put_record_header(out, pos, Self::FOVEATION, 24);
+            write_foveation_bytes(foveation, &mut out[pos + 4..pos + 28]);
+            pos += Self::FOVEATION_LEN;
+        }
+        pos
+    }
+
+    #[cfg(test)]
+    fn encode(&self, out: &mut Vec<u8>) {
+        let mut buf = [0u8; Self::MAX_ENCODED_LEN];
+        let len = self.write_into(&mut buf, 0);
+        out.extend_from_slice(&buf[..len]);
     }
 
     fn decode(body: &[u8]) -> Result<Self, DecodeError> {
@@ -205,12 +242,8 @@ impl FramePrefix {
     /// Fails if `buf` is shorter than the prefix or the prefix declares zero
     /// blocks.
     pub fn decode(buf: &[u8]) -> Result<Self, DecodeError> {
-        Self::read(&mut Reader::new(buf))
-    }
-
-    fn read(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        let frame_len = reader.u32()?;
-        let block_count = reader.u8()?;
+        let &[b0, b1, b2, b3, block_count] =
+            buf.first_chunk::<5>().ok_or(DecodeError::Truncated)?;
         if block_count == 0 {
             return Err(DecodeError::InvalidValue {
                 what: "block count",
@@ -218,7 +251,7 @@ impl FramePrefix {
             });
         }
         Ok(Self {
-            frame_len,
+            frame_len: u32::from_le_bytes([b0, b1, b2, b3]),
             block_count,
         })
     }
@@ -246,21 +279,25 @@ impl<'a> FramePayload<'a> {
     ///
     /// Fails if the payload exceeds 4 GiB.
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
-        let start = out.len();
-        out.put_u32(0);
-        out.put_u8(self.block_count);
-        out.put_u16(0);
-        self.metadata.encode(out)?;
-        let len = out.len() - start - FramePrefix::LEN;
-        let metadata_len = u16::try_from(len).map_err(|_| EncodeError::RecordTooLong { len })?;
-        out.extend_from_slice(self.bitstream);
-        let frame_len = out.len() - start;
+        let metadata_len = self.metadata.encoded_len();
+        let header_len = FramePrefix::LEN + metadata_len;
+        let frame_len = header_len + self.bitstream.len();
         let Ok(frame_len32) = u32::try_from(frame_len) else {
-            out.truncate(start);
             return Err(EncodeError::PayloadTooLarge { len: frame_len });
         };
-        out[start..start + 4].copy_from_slice(&frame_len32.to_le_bytes());
-        out[start + 5..start + 7].copy_from_slice(&metadata_len.to_le_bytes());
+        let metadata_len16 = u16::try_from(metadata_len)
+            .map_err(|_| EncodeError::RecordTooLong { len: metadata_len })?;
+
+        let mut header = [0u8; FramePrefix::LEN + FrameMetadata::MAX_ENCODED_LEN];
+        header[0..4].copy_from_slice(&frame_len32.to_le_bytes());
+        header[4] = self.block_count;
+        header[5..7].copy_from_slice(&metadata_len16.to_le_bytes());
+        let written = self.metadata.write_into(&mut header, FramePrefix::LEN);
+        debug_assert_eq!(written, header_len);
+
+        out.reserve(frame_len);
+        out.extend_from_slice(&header[..written]);
+        out.extend_from_slice(self.bitstream);
         Ok(())
     }
 
@@ -272,18 +309,20 @@ impl<'a> FramePayload<'a> {
     /// is malformed or incomplete.
     pub fn decode(buf: &'a [u8]) -> Result<Self, DecodeError> {
         let prefix = FramePrefix::decode(buf)?;
-        let frame = usize::try_from(prefix.frame_len)
-            .ok()
-            .and_then(|len| buf.get(..len))
-            .ok_or(DecodeError::Truncated)?;
-        let mut reader = Reader::new(frame);
-        FramePrefix::read(&mut reader)?;
-        let metadata_len = reader.u16()?;
-        let metadata = FrameMetadata::decode(reader.bytes(usize::from(metadata_len))?)?;
+        let frame_len = usize::try_from(prefix.frame_len).map_err(|_| DecodeError::Truncated)?;
+        if frame_len < FramePrefix::LEN || frame_len > buf.len() {
+            return Err(DecodeError::Truncated);
+        }
+        let metadata_len = usize::from(u16::from_le_bytes([buf[5], buf[6]]));
+        let metadata_end = FramePrefix::LEN + metadata_len;
+        if metadata_end > frame_len {
+            return Err(DecodeError::Truncated);
+        }
+        let metadata = FrameMetadata::decode(&buf[FramePrefix::LEN..metadata_end])?;
         Ok(Self {
             block_count: prefix.block_count,
             metadata,
-            bitstream: reader.rest(),
+            bitstream: &buf[metadata_end..frame_len],
         })
     }
 }
@@ -391,7 +430,7 @@ mod tests {
         metadata.reference = Some(3);
         assert_eq!(metadata.reference_of(7), Some(3));
         let mut out = Vec::new();
-        metadata.encode(&mut out).unwrap();
+        metadata.encode(&mut out);
         assert_eq!(out[out.len() - 8..], [5, 0, 4, 0, 3, 0, 0, 0]);
         metadata.flags = FrameFlags::KEYFRAME;
         assert_eq!(metadata.reference_of(7), None);
@@ -413,7 +452,7 @@ mod tests {
             foveation: Some(Foveation { x: axis, y: axis }),
         };
         let mut out = Vec::new();
-        metadata.encode(&mut out).unwrap();
+        metadata.encode(&mut out);
         let record = &out[out.len() - 28..];
         assert_eq!(record[..4], [6, 0, 24, 0]);
         assert_eq!(record[4..8], 0.5f32.to_le_bytes());
@@ -425,7 +464,7 @@ mod tests {
             ..metadata
         };
         let mut without = Vec::new();
-        older.encode(&mut without).unwrap();
+        older.encode(&mut without);
         assert_eq!(out[..without.len()], without);
         assert_eq!(FrameMetadata::decode(&without), Ok(older));
         assert_eq!(FrameMetadata::decode(&out), Ok(metadata));
@@ -434,18 +473,22 @@ mod tests {
     #[test]
     fn a_longer_foveation_record_is_read_and_a_wrong_one_rejected() {
         let mut value = Vec::new();
-        value.put_f32s(&[0.5, 0.5, 0.6, 0.6, 0.1, 0.1, 42.0]);
+        for f in [0.5f32, 0.5, 0.6, 0.6, 0.1, 0.1, 42.0] {
+            value.extend_from_slice(&f.to_le_bytes());
+        }
         let foveation = Foveation::decode(&value).unwrap();
         assert!((foveation.y.scale - 0.6).abs() < f32::EPSILON);
         for wrong in [
-            [0.5, 0.5, 0.0, 0.6, 0.1, 0.1],
+            [0.5f32, 0.5, 0.0, 0.6, 0.1, 0.1],
             [0.5, 0.5, 1.5, 0.6, 0.1, 0.1],
             [1.0, 0.5, 0.6, 0.6, 0.1, 0.1],
             [0.5, f32::NAN, 0.6, 0.6, 0.1, 0.1],
             [0.5, 0.5, 0.6, 0.6, 0.6, 0.1],
         ] {
             let mut value = Vec::new();
-            value.put_f32s(&wrong);
+            for f in wrong {
+                value.extend_from_slice(&f.to_le_bytes());
+            }
             assert!(Foveation::decode(&value).is_err(), "{wrong:?}");
         }
         assert_eq!(Foveation::decode(&value[..20]), Err(DecodeError::Truncated));
@@ -483,7 +526,7 @@ mod tests {
         ) {
             let mut fields = Vec::new();
             put_record(&mut fields, tag, |out| out.extend_from_slice(&value)).unwrap();
-            metadata.encode(&mut fields).unwrap();
+            metadata.encode(&mut fields);
             prop_assert_eq!(FrameMetadata::decode(&fields), Ok(metadata));
         }
 

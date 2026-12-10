@@ -3,7 +3,7 @@
 
 use bitflags::bitflags;
 
-use crate::codec::{FieldValue, Put, Reader, exact};
+use crate::codec::{FieldValue, Put, exact_ref, f32s_le, write_f32s};
 use crate::error::DecodeError;
 
 /// `XrPosef`: orientation quaternion `x, y, z, w`, then position in meters.
@@ -16,26 +16,30 @@ pub struct Pose {
 impl Pose {
     pub(crate) const LEN: usize = 28;
 
-    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        Ok(Self {
-            orientation: reader.f32s()?,
-            position: reader.f32s()?,
-        })
+    #[inline]
+    pub(crate) fn from_slice(bytes: &[u8]) -> Self {
+        Self {
+            orientation: f32s_le(&bytes[0..16]),
+            position: f32s_le(&bytes[16..28]),
+        }
     }
 
-    pub(crate) fn write(&self, out: &mut Vec<u8>) {
-        out.put_f32s(&self.orientation);
-        out.put_f32s(&self.position);
+    #[inline]
+    pub(crate) fn write_bytes(&self, out: &mut [u8]) {
+        write_f32s(&mut out[0..16], self.orientation);
+        write_f32s(&mut out[16..28], self.position);
     }
 }
 
 impl FieldValue for Pose {
     fn decode(value: &[u8]) -> Result<Self, DecodeError> {
-        Self::read(&mut Reader::new(&exact::<{ Self::LEN }>(value)?))
+        Ok(Self::from_slice(exact_ref::<{ Self::LEN }>(value)?))
     }
 
     fn encode(&self, out: &mut Vec<u8>) {
-        self.write(out);
+        let mut buf = [0u8; Self::LEN];
+        self.write_bytes(&mut buf);
+        out.extend_from_slice(&buf);
     }
 }
 
@@ -47,16 +51,18 @@ pub struct Velocity {
 }
 
 impl Velocity {
-    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        Ok(Self {
-            linear: reader.f32s()?,
-            angular: reader.f32s()?,
-        })
+    #[inline]
+    pub(crate) fn from_slice(bytes: &[u8]) -> Self {
+        Self {
+            linear: f32s_le(&bytes[0..12]),
+            angular: f32s_le(&bytes[12..24]),
+        }
     }
 
-    pub(crate) fn write(&self, out: &mut Vec<u8>) {
-        out.put_f32s(&self.linear);
-        out.put_f32s(&self.angular);
+    #[inline]
+    pub(crate) fn write_bytes(&self, out: &mut [u8]) {
+        write_f32s(&mut out[0..12], self.linear);
+        write_f32s(&mut out[12..24], self.angular);
     }
 }
 
@@ -70,48 +76,60 @@ pub struct Fov {
 }
 
 impl Fov {
-    fn read(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        let [angle_left, angle_right, angle_up, angle_down] = reader.f32s()?;
-        Ok(Self {
+    pub(crate) const LEN: usize = 16;
+
+    #[inline]
+    pub(crate) fn from_slice(bytes: &[u8]) -> Self {
+        let [angle_left, angle_right, angle_up, angle_down] = f32s_le(bytes);
+        Self {
             angle_left,
             angle_right,
             angle_up,
             angle_down,
-        })
+        }
     }
 
-    fn write(&self, out: &mut Vec<u8>) {
-        out.put_f32s(&[
-            self.angle_left,
-            self.angle_right,
-            self.angle_up,
-            self.angle_down,
-        ]);
+    #[inline]
+    pub(crate) fn write_bytes(&self, out: &mut [u8]) {
+        write_f32s(
+            out,
+            [
+                self.angle_left,
+                self.angle_right,
+                self.angle_up,
+                self.angle_down,
+            ],
+        );
     }
 }
 
 impl FieldValue for Fov {
     fn decode(value: &[u8]) -> Result<Self, DecodeError> {
-        Self::read(&mut Reader::new(&exact::<16>(value)?))
+        Ok(Self::from_slice(exact_ref::<{ Self::LEN }>(value)?))
     }
 
     fn encode(&self, out: &mut Vec<u8>) {
-        self.write(out);
+        let mut buf = [0u8; Self::LEN];
+        self.write_bytes(&mut buf);
+        out.extend_from_slice(&buf);
     }
 }
 
 /// The left eye's field of view, then the right eye's.
 impl FieldValue for [Fov; 2] {
     fn decode(value: &[u8]) -> Result<Self, DecodeError> {
-        let bytes = exact::<32>(value)?;
-        let mut reader = Reader::new(&bytes);
-        Ok([Fov::read(&mut reader)?, Fov::read(&mut reader)?])
+        let bytes = exact_ref::<32>(value)?;
+        Ok([
+            Fov::from_slice(&bytes[0..Fov::LEN]),
+            Fov::from_slice(&bytes[Fov::LEN..32]),
+        ])
     }
 
     fn encode(&self, out: &mut Vec<u8>) {
-        for fov in self {
-            fov.write(out);
-        }
+        let mut buf = [0u8; 32];
+        self[0].write_bytes(&mut buf[0..Fov::LEN]);
+        self[1].write_bytes(&mut buf[Fov::LEN..32]);
+        out.extend_from_slice(&buf);
     }
 }
 
@@ -137,8 +155,9 @@ pub enum Hand {
 }
 
 impl Hand {
-    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        match reader.u8()? {
+    #[inline]
+    pub(crate) fn from_byte(byte: u8) -> Result<Self, DecodeError> {
+        match byte {
             0 => Ok(Self::Left),
             1 => Ok(Self::Right),
             other => Err(DecodeError::InvalidValue {
@@ -158,11 +177,10 @@ pub struct ViewSize {
 
 impl FieldValue for ViewSize {
     fn decode(value: &[u8]) -> Result<Self, DecodeError> {
-        let bytes = exact::<4>(value)?;
-        let mut reader = Reader::new(&bytes);
+        let bytes = exact_ref::<4>(value)?;
         Ok(Self {
-            width: reader.u16()?,
-            height: reader.u16()?,
+            width: u16::from_le_bytes([bytes[0], bytes[1]]),
+            height: u16::from_le_bytes([bytes[2], bytes[3]]),
         })
     }
 

@@ -3,75 +3,11 @@
 
 use crate::error::{DecodeError, EncodeError};
 
-/// Reads little-endian values from the front of a slice.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Reader<'a> {
-    buf: &'a [u8],
-}
-
-impl<'a> Reader<'a> {
-    pub(crate) fn new(buf: &'a [u8]) -> Self {
-        Self { buf }
-    }
-
-    pub(crate) fn rest(&self) -> &'a [u8] {
-        self.buf
-    }
-
-    pub(crate) fn bytes(&mut self, len: usize) -> Result<&'a [u8], DecodeError> {
-        let (head, tail) = self
-            .buf
-            .split_at_checked(len)
-            .ok_or(DecodeError::Truncated)?;
-        self.buf = tail;
-        Ok(head)
-    }
-
-    pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
-        let (head, tail) = self.buf.split_first_chunk().ok_or(DecodeError::Truncated)?;
-        self.buf = tail;
-        Ok(*head)
-    }
-
-    pub(crate) fn u8(&mut self) -> Result<u8, DecodeError> {
-        self.array().map(u8::from_le_bytes)
-    }
-
-    pub(crate) fn u16(&mut self) -> Result<u16, DecodeError> {
-        self.array().map(u16::from_le_bytes)
-    }
-
-    pub(crate) fn u32(&mut self) -> Result<u32, DecodeError> {
-        self.array().map(u32::from_le_bytes)
-    }
-
-    pub(crate) fn u64(&mut self) -> Result<u64, DecodeError> {
-        self.array().map(u64::from_le_bytes)
-    }
-
-    pub(crate) fn i64(&mut self) -> Result<i64, DecodeError> {
-        self.array().map(i64::from_le_bytes)
-    }
-
-    pub(crate) fn f32(&mut self) -> Result<f32, DecodeError> {
-        self.array().map(f32::from_le_bytes)
-    }
-
-    pub(crate) fn f32s<const N: usize>(&mut self) -> Result<[f32; N], DecodeError> {
-        let bytes = self.bytes(N * 4)?;
-        let (chunks, _) = bytes.as_chunks::<4>();
-        Ok(std::array::from_fn(|i| f32::from_le_bytes(chunks[i])))
-    }
-}
-
 /// Appends little-endian values.
 pub(crate) trait Put {
     fn put_u8(&mut self, value: u8);
     fn put_u16(&mut self, value: u16);
     fn put_u32(&mut self, value: u32);
-    fn put_u64(&mut self, value: u64);
-    fn put_i64(&mut self, value: i64);
-    fn put_f32s(&mut self, values: &[f32]);
 }
 
 impl Put for Vec<u8> {
@@ -86,35 +22,18 @@ impl Put for Vec<u8> {
     fn put_u32(&mut self, value: u32) {
         self.extend_from_slice(&value.to_le_bytes());
     }
-
-    fn put_u64(&mut self, value: u64) {
-        self.extend_from_slice(&value.to_le_bytes());
-    }
-
-    fn put_i64(&mut self, value: i64) {
-        self.extend_from_slice(&value.to_le_bytes());
-    }
-
-    fn put_f32s(&mut self, values: &[f32]) {
-        self.reserve(values.len() * 4);
-        for value in values {
-            self.extend_from_slice(&value.to_le_bytes());
-        }
-    }
 }
 
 /// Iterates over `tag u16, length u16, value` records. After the first
 /// truncated record it yields that error once and then stops.
 #[derive(Debug, Clone)]
 pub(crate) struct Records<'a> {
-    reader: Reader<'a>,
+    buf: &'a [u8],
 }
 
 impl<'a> Records<'a> {
     pub(crate) fn new(buf: &'a [u8]) -> Self {
-        Self {
-            reader: Reader::new(buf),
-        }
+        Self { buf }
     }
 }
 
@@ -122,20 +41,20 @@ impl<'a> Iterator for Records<'a> {
     type Item = Result<(u16, &'a [u8]), DecodeError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.reader.buf.is_empty() {
+        if self.buf.is_empty() {
             return None;
         }
-        let Some(([t0, t1, l0, l1], rest)) = self.reader.buf.split_first_chunk::<4>() else {
-            self.reader.buf = &[];
+        let Some(([t0, t1, l0, l1], rest)) = self.buf.split_first_chunk::<4>() else {
+            self.buf = &[];
             return Some(Err(DecodeError::Truncated));
         };
         let tag = u16::from_le_bytes([*t0, *t1]);
         let len = usize::from(u16::from_le_bytes([*l0, *l1]));
         let Some((value, tail)) = rest.split_at_checked(len) else {
-            self.reader.buf = &[];
+            self.buf = &[];
             return Some(Err(DecodeError::Truncated));
         };
-        self.reader.buf = tail;
+        self.buf = tail;
         Some(Ok((tag, value)))
     }
 }
@@ -193,12 +112,40 @@ pub(crate) trait FieldValue: Sized {
     fn encode(&self, out: &mut Vec<u8>);
 }
 
-/// Splits a field value of exactly `N` bytes.
+/// Splits a field value of exactly `N` bytes by value.
 pub(crate) fn exact<const N: usize>(value: &[u8]) -> Result<[u8; N], DecodeError> {
+    exact_ref(value).copied()
+}
+
+/// Borrows a field value of exactly `N` bytes without copying.
+pub(crate) fn exact_ref<const N: usize>(value: &[u8]) -> Result<&[u8; N], DecodeError> {
     value.try_into().map_err(|_| DecodeError::Length {
         expected: N,
         actual: value.len(),
     })
+}
+
+/// Reads `N` little-endian `f32` values from the start of `bytes`.
+#[inline]
+pub(crate) fn f32s_le<const N: usize>(bytes: &[u8]) -> [f32; N] {
+    let (chunks, _) = bytes[..N * 4].as_chunks::<4>();
+    std::array::from_fn(|i| f32::from_le_bytes(chunks[i]))
+}
+
+/// Writes `N` little-endian `f32` values at the start of `buf`.
+#[inline]
+pub(crate) fn write_f32s<const N: usize>(buf: &mut [u8], values: [f32; N]) {
+    let (chunks, _) = buf[..N * 4].as_chunks_mut::<4>();
+    for (dst, value) in chunks.iter_mut().zip(values) {
+        *dst = value.to_le_bytes();
+    }
+}
+
+/// Writes a 4-byte TLV record header (`tag u16, len u16`) at `offset`.
+#[inline]
+pub(crate) fn put_record_header(buf: &mut [u8], offset: usize, tag: u16, len: u16) {
+    buf[offset..offset + 2].copy_from_slice(&tag.to_le_bytes());
+    buf[offset + 2..offset + 4].copy_from_slice(&len.to_le_bytes());
 }
 
 macro_rules! int_field {
