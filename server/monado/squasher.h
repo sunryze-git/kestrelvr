@@ -43,9 +43,9 @@ class LayerSquasher {
     bool squash(const comp_layer *layers, uint32_t layer_count,
                 const std::array<EyeView, 2> &views);
 
-    // Waits until the GPU has finished the last squash and returns its GPU
-    // time, if the device reports one.
-    std::optional<uint64_t> wait();
+    // Waits until the GPU has finished the last squash. When `measure_gpu` is
+    // true, reads back the GPU timestamp query and returns its duration.
+    std::optional<uint64_t> wait(bool measure_gpu = false);
 
     VkImage image(uint32_t eye) const { return images_.color[eye].image; }
 

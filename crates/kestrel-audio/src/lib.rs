@@ -33,6 +33,7 @@ pub mod pipewire;
 pub use packetizer::{Packet, Packetizer};
 pub use playout::{Playout, PlayoutMark, PlayoutStats, pull_from};
 pub use queue::{Quantum, QuantumReceiver, QuantumSender, quantum_queue};
+pub use resample::Resampler;
 
 /// Sample rate of the stream and of both ends' audio.
 pub const SAMPLE_RATE: u32 = 48_000;

@@ -1,13 +1,12 @@
 //! Pose history and prediction for Monado's pose queries.
 
-use std::collections::VecDeque;
-
 use glam::{Quat, Vec3};
 use kestrel_proto::{Pose, PoseFlags, Velocity};
 
 /// Samples kept. The headset sends one per frame or more often, so this
 /// covers at least the last 100 ms at 120 Hz.
 const HISTORY: usize = 16;
+const _: () = assert!(HISTORY.is_power_of_two());
 
 /// Furthest a pose is extrapolated past the newest sample.
 const MAX_EXTRAPOLATION_NS: i64 = 50_000_000;
@@ -61,10 +60,19 @@ impl Motion {
 }
 
 /// Recent poses of one tracked point on the server's monotonic clock.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PoseHistory {
-    /// Oldest first, strictly increasing in time.
-    samples: VecDeque<Sample>,
+    /// Ring buffer of recent samples, oldest at `head`, strictly increasing in
+    /// time.
+    samples: [Sample; HISTORY],
+    head: usize,
+    len: usize,
+}
+
+impl Default for PoseHistory {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -76,36 +84,59 @@ struct Sample {
     angular_velocity: Option<Vec3>,
 }
 
+impl Sample {
+    const ZERO: Self = Self {
+        time_ns: 0,
+        orientation: Quat::IDENTITY,
+        position: Vec3::ZERO,
+        linear_velocity: None,
+        angular_velocity: None,
+    };
+}
+
 impl PoseHistory {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            samples: VecDeque::new(),
+            samples: [Sample::ZERO; HISTORY],
+            head: 0,
+            len: 0,
         }
+    }
+
+    #[inline]
+    fn slot(&self, index: usize) -> usize {
+        (self.head + index) & (HISTORY - 1)
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> &Sample {
+        &self.samples[self.slot(index)]
     }
 
     /// Adds a pose sampled at `time_ns`. Samples older than the newest one,
     /// which UDP reordering produces, are dropped. Returns whether the
     /// sample was added.
     pub fn push(&mut self, time_ns: i64, motion: &Motion) -> bool {
-        if self
-            .samples
-            .back()
-            .is_some_and(|newest| newest.time_ns >= time_ns)
-        {
+        if self.len > 0 && self.get(self.len - 1).time_ns >= time_ns {
             return false;
         }
-        if self.samples.len() == HISTORY {
-            self.samples.pop_front();
-        }
         let pose = &motion.pose;
-        self.samples.push_back(Sample {
+        let sample = Sample {
             time_ns,
             orientation: Quat::from_array(pose.orientation).normalize(),
             position: Vec3::from_array(pose.position),
             linear_velocity: motion.linear_velocity.map(Vec3::from_array),
             angular_velocity: motion.angular_velocity.map(Vec3::from_array),
-        });
+        };
+        if self.len == HISTORY {
+            self.samples[self.head] = sample;
+            self.head = (self.head + 1) & (HISTORY - 1);
+        } else {
+            let slot = self.slot(self.len);
+            self.samples[slot] = sample;
+            self.len += 1;
+        }
         true
     }
 
@@ -116,19 +147,28 @@ impl PoseHistory {
     /// estimated from the two newest samples.
     #[must_use]
     pub fn predict(&self, at_ns: i64) -> Motion {
-        let (Some(oldest), Some(newest)) = (self.samples.front(), self.samples.back()) else {
+        if self.len == 0 {
             return Motion::still(STATIONARY);
-        };
+        }
+        let oldest = self.get(0);
         if at_ns <= oldest.time_ns {
             return oldest.motion();
         }
+        let newest = self.get(self.len - 1);
         if at_ns >= newest.time_ns {
             return self.extrapolate(at_ns);
         }
-        let after = self
-            .samples
-            .partition_point(|sample| sample.time_ns <= at_ns);
-        let (a, b) = (&self.samples[after - 1], &self.samples[after]);
+        let mut lo = 1;
+        let mut hi = self.len - 1;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.get(mid).time_ns <= at_ns {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let (a, b) = (self.get(lo - 1), self.get(lo));
         let t = fraction(at_ns - a.time_ns, b.time_ns - a.time_ns);
         let lerp = |from: Option<Vec3>, to: Option<Vec3>| {
             from.zip(to).map(|(from, to)| from.lerp(to, t).to_array())
@@ -141,30 +181,59 @@ impl PoseHistory {
     }
 
     fn extrapolate(&self, at_ns: i64) -> Motion {
-        let count = self.samples.len();
-        let newest = &self.samples[count - 1];
+        let newest = self.get(self.len - 1);
         let ahead_ns = (at_ns - newest.time_ns).min(MAX_EXTRAPOLATION_NS);
-        // A fraction of 1 is the newest sample, 2 is one more interval along.
-        let estimated = (count >= 2).then(|| {
-            let previous = &self.samples[count - 2];
-            previous.towards(
-                newest,
-                1.0 + fraction(ahead_ns, newest.time_ns - previous.time_ns),
-            )
-        });
-        let seconds = fraction(ahead_ns, 1_000_000_000);
-        let position = match (newest.linear_velocity, estimated) {
-            (Some(velocity), _) => (newest.position + velocity * seconds).to_array(),
-            (None, Some(estimated)) => estimated.position,
-            (None, None) => newest.position.to_array(),
-        };
-        let orientation = match (newest.angular_velocity, estimated) {
-            (Some(velocity), _) => (Quat::from_scaled_axis(velocity * seconds)
-                * newest.orientation)
-                .normalize()
-                .to_array(),
-            (None, Some(estimated)) => estimated.orientation,
-            (None, None) => newest.orientation.to_array(),
+        // Only fall back to the previous sample when a reported velocity is
+        // missing. A fraction of 1 is the newest sample, 2 is one more interval along.
+        let (position, orientation) = match (newest.linear_velocity, newest.angular_velocity) {
+            (Some(linear), Some(angular)) => {
+                let seconds = fraction(ahead_ns, 1_000_000_000);
+                (
+                    (newest.position + linear * seconds).to_array(),
+                    (Quat::from_scaled_axis(angular * seconds) * newest.orientation)
+                        .normalize()
+                        .to_array(),
+                )
+            }
+            (None, None) => {
+                if self.len >= 2 {
+                    let previous = self.get(self.len - 2);
+                    let pose = previous.towards(
+                        newest,
+                        1.0 + fraction(ahead_ns, newest.time_ns - previous.time_ns),
+                    );
+                    (pose.position, pose.orientation)
+                } else {
+                    (newest.position.to_array(), newest.orientation.to_array())
+                }
+            }
+            (Some(linear), None) => {
+                let seconds = fraction(ahead_ns, 1_000_000_000);
+                let orientation = if self.len >= 2 {
+                    let previous = self.get(self.len - 2);
+                    let t = 1.0 + fraction(ahead_ns, newest.time_ns - previous.time_ns);
+                    previous.orientation_towards(newest, t)
+                } else {
+                    newest.orientation.to_array()
+                };
+                ((newest.position + linear * seconds).to_array(), orientation)
+            }
+            (None, Some(angular)) => {
+                let seconds = fraction(ahead_ns, 1_000_000_000);
+                let position = if self.len >= 2 {
+                    let previous = self.get(self.len - 2);
+                    let t = 1.0 + fraction(ahead_ns, newest.time_ns - previous.time_ns);
+                    previous.position.lerp(newest.position, t).to_array()
+                } else {
+                    newest.position.to_array()
+                };
+                (
+                    position,
+                    (Quat::from_scaled_axis(angular * seconds) * newest.orientation)
+                        .normalize()
+                        .to_array(),
+                )
+            }
         };
         Motion {
             pose: Pose {
@@ -188,17 +257,24 @@ impl Sample {
         }
     }
 
-    /// Moves from this sample towards `to` at constant linear and angular
-    /// velocity; `t` is 0 here and 1 at `to`, and may be larger.
-    fn towards(&self, to: &Self, t: f32) -> Pose {
+    /// Rotates from this sample towards `to` at constant angular velocity;
+    /// `t` is 0 here and 1 at `to`, and may be larger.
+    fn orientation_towards(&self, to: &Self, t: f32) -> [f32; 4] {
         let mut delta = to.orientation * self.orientation.inverse();
         // q and -q are the same rotation; take the short way round.
         if delta.w < 0.0 {
             delta = -delta;
         }
-        let orientation = Quat::from_scaled_axis(delta.to_scaled_axis() * t) * self.orientation;
+        (Quat::from_scaled_axis(delta.to_scaled_axis() * t) * self.orientation)
+            .normalize()
+            .to_array()
+    }
+
+    /// Moves from this sample towards `to` at constant linear and angular
+    /// velocity; `t` is 0 here and 1 at `to`, and may be larger.
+    fn towards(&self, to: &Self, t: f32) -> Pose {
         Pose {
-            orientation: orientation.normalize().to_array(),
+            orientation: self.orientation_towards(to, t),
             position: self.position.lerp(to.position, t).to_array(),
         }
     }
@@ -480,7 +556,7 @@ mod tests {
             let n = i64::try_from(n).expect("small");
             history.push((20 + n) * MS, &Motion::still(pose(0.0, [0.0; 3])));
         }
-        assert_eq!(history.samples.len(), HISTORY);
-        assert_eq!(history.samples[0].time_ns, 21 * MS);
+        assert_eq!(history.len, HISTORY);
+        assert_eq!(history.get(0).time_ns, 21 * MS);
     }
 }

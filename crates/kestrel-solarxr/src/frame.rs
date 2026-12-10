@@ -18,6 +18,10 @@ pub const RECEIVE_LIMIT: usize = 1 << 20;
 
 const HEADER: usize = 4;
 
+/// Stack buffer size for small frames so per-tick tracker updates avoid heap
+/// allocation in [`write_frame`].
+const STACK_FRAME_LIMIT: usize = 512;
+
 /// Writes `payload` as one frame, refusing a frame longer than `limit`.
 ///
 /// # Errors
@@ -31,8 +35,15 @@ pub fn write_frame(writer: &mut impl Write, payload: &[u8], limit: usize) -> io:
             format!("a {len}-byte frame is over the {limit}-byte limit"),
         ));
     }
+    let header = u32::try_from(len).map_err(io::Error::other)?.to_le_bytes();
+    if len <= STACK_FRAME_LIMIT {
+        let mut frame = [0u8; STACK_FRAME_LIMIT];
+        frame[..HEADER].copy_from_slice(&header);
+        frame[HEADER..len].copy_from_slice(payload);
+        return writer.write_all(&frame[..len]);
+    }
     let mut frame = Vec::with_capacity(len);
-    frame.extend_from_slice(&u32::try_from(len).map_err(io::Error::other)?.to_le_bytes());
+    frame.extend_from_slice(&header);
     frame.extend_from_slice(payload);
     writer.write_all(&frame)
 }

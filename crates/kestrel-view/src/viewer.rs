@@ -289,13 +289,46 @@ fn receive_frame(stream: &Stream, size: Size) -> Option<Frame> {
         .filter(|&stride| stride >= row)
         .unwrap_or(row);
     let bytes = data.data()?.get(offset..offset.checked_add(length)?)?;
+    let pixels = copy_frame_pixels(bytes, size, stride)?;
+    Some(Frame { size, data: pixels })
+}
+
+/// Copies packed `BGRx` pixels from `bytes` (with row stride `stride`) into a
+/// contiguous buffer, taking a single bulk copy when rows are already packed.
+fn copy_frame_pixels(bytes: &[u8], size: Size, stride: usize) -> Option<Vec<u8>> {
+    let row = size.stride() as usize;
     let rows = size.height as usize;
-    if rows == 0 || bytes.len() < stride * (rows - 1) + row {
+    if rows == 0 || bytes.len() < stride.checked_mul(rows - 1)?.checked_add(row)? {
         return None;
+    }
+    if stride == row {
+        return Some(bytes.get(..size.bytes())?.to_vec());
     }
     let mut pixels = Vec::with_capacity(size.bytes());
     for line in bytes.chunks(stride).take(rows) {
         pixels.extend_from_slice(line.get(..row)?);
     }
-    Some(Frame { size, data: pixels })
+    Some(pixels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copies_packed_and_strided_frames() {
+        let size = Size {
+            width: 2,
+            height: 2,
+        };
+        let packed = vec![1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255];
+        assert_eq!(copy_frame_pixels(&packed, size, 8), Some(packed.clone()));
+
+        let mut strided = Vec::new();
+        strided.extend_from_slice(&packed[..8]);
+        strided.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+        strided.extend_from_slice(&packed[8..]);
+        assert_eq!(copy_frame_pixels(&strided, size, 12), Some(packed));
+        assert_eq!(copy_frame_pixels(&strided[..19], size, 12), None);
+    }
 }

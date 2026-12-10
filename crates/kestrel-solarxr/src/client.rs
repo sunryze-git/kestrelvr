@@ -773,13 +773,13 @@ impl Driver<'_> {
             }
             let status = match pose {
                 Some(pose) => {
-                    self.send(&rewrite::update_tracker_position(tracker_id, pose))?;
+                    self.send(&rewrite::encode_update_tracker_position(tracker_id, pose))?;
                     TrackerStatus::Ok
                 }
                 None => TrackerStatus::Disconnected,
             };
             if sent_status != Some(status) {
-                self.send(&rewrite::update_tracker_status(tracker_id, status))?;
+                self.send(&rewrite::encode_update_tracker_status(tracker_id, status))?;
             }
             self.sent[device as usize] = (Some(count), Some(status));
         }

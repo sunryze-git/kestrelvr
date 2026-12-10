@@ -15,7 +15,7 @@ mod client;
 mod feeder;
 mod flatbuf;
 pub mod frame;
-mod rewrite;
+pub mod rewrite;
 pub mod socket;
 mod v21;
 
