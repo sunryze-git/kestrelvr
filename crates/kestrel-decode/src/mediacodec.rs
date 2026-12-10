@@ -55,6 +55,10 @@ impl From<DeviceError> for DecodeError {
     }
 }
 
+/// How long a discarded picture is expected to still be crossing `BufferQueue`.
+/// Android may drop it instead (flush, reader at its image limit).
+const STALE_PICTURE_TTL: Duration = Duration::from_millis(200);
+
 /// The decoder state machine over any [`Device`].
 pub(crate) struct Machine<D: Device> {
     pub(crate) device: D,
@@ -78,7 +82,7 @@ struct InFlight {
     rendered_count: usize,
     /// Rendered pictures discarded by `recover()` or a timed-out `drain()` that
     /// may still be crossing `BufferQueue` into `AImageReader`.
-    stale_rendered: usize,
+    stale: StalePictures,
     /// Newer access units queued when the last picture came out. A decoder
     /// that holds pictures back is not waited for.
     output_delay: usize,
@@ -88,6 +92,39 @@ struct InFlight {
     /// A picture went wrong since the last call; reported as
     /// [`DecodeError::NeedKeyframe`].
     failure: Option<(u64, String)>,
+}
+
+/// Discarded pictures still expected from the reader. A picture Android
+/// dropped never arrives, so the expectation lapses [`STALE_PICTURE_TTL`] after
+/// the latest discard.
+#[derive(Clone, Copy, Debug, Default)]
+struct StalePictures {
+    count: usize,
+    discarded_at: Option<Instant>,
+}
+
+impl StalePictures {
+    fn add(&mut self, count: usize, now: Instant) {
+        if count == 0 {
+            return;
+        }
+        if !self.is_expected(now) {
+            self.count = 0;
+        }
+        self.count += count;
+        self.discarded_at = Some(now);
+    }
+
+    fn arrived(&mut self) {
+        self.count = self.count.saturating_sub(1);
+    }
+
+    fn is_expected(&self, now: Instant) -> bool {
+        self.count > 0
+            && self
+                .discarded_at
+                .is_some_and(|at| now.saturating_duration_since(at) < STALE_PICTURE_TTL)
+    }
 }
 
 #[derive(Debug)]
@@ -134,7 +171,7 @@ impl<D: Device> Machine<D> {
         let started = Instant::now();
         let deadline = started + FRAME_WAIT;
         if !self.flight.pending.is_empty()
-            || self.flight.stale_rendered > 0
+            || self.flight.stale.is_expected(Instant::now())
             || self.awaiting_keyframe
         {
             self.service(output)?;
@@ -203,9 +240,10 @@ impl<D: Device> Machine<D> {
             self.drain(output)?;
         }
         self.device.flush()?;
-        let stale_rendered = self.flight.stale_rendered + self.flight.rendered_count;
+        let mut stale = self.flight.stale;
+        stale.add(self.flight.rendered_count, Instant::now());
         self.flight = InFlight {
-            stale_rendered,
+            stale,
             ..InFlight::default()
         };
         self.awaiting_keyframe = true;
@@ -356,7 +394,9 @@ impl<D: Device> Machine<D> {
     /// of that input still coming out of the decoder go back unseen.
     fn recover(&mut self, frame_id: u64, reason: String) -> DecodeError {
         self.flight.pending.clear();
-        self.flight.stale_rendered += self.flight.rendered_count;
+        self.flight
+            .stale
+            .add(self.flight.rendered_count, Instant::now());
         self.flight.rendered_count = 0;
         self.awaiting_keyframe = true;
         DecodeError::NeedKeyframe { frame_id, reason }
@@ -365,8 +405,9 @@ impl<D: Device> Machine<D> {
 
 impl InFlight {
     fn has_reader_pictures(&self) -> bool {
-        self.rendered_count > 0 || self.stale_rendered > 0
+        self.rendered_count > 0 || self.stale.is_expected(Instant::now())
     }
+
     /// Whether an output buffer holds the picture of a pending access unit,
     /// and so goes to the reader.
     fn render(&mut self, buffer: &OutputBuffer) -> bool {
@@ -412,7 +453,7 @@ impl InFlight {
             .take(self.rendered_count)
             .position(|pending| Some(pending.pts_us) == pts_us)
         else {
-            self.stale_rendered = self.stale_rendered.saturating_sub(1);
+            self.stale.arrived();
             return;
         };
         // The reader hands out pictures in the order they were rendered, so
