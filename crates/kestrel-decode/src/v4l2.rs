@@ -10,8 +10,8 @@
 //! (`Documentation/userspace-api/media/v4l/dev-decoder.rst`).
 
 mod device;
-#[cfg(test)]
-mod fake;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod fake;
 mod ioctl;
 #[cfg(test)]
 mod tests;
@@ -219,8 +219,8 @@ struct Queued {
 }
 
 /// The decoder state machine over any [`Device`].
-struct Machine<D: Device> {
-    device: D,
+pub(crate) struct Machine<D: Device> {
+    pub(crate) device: D,
     codec: Codec,
     free_output: Vec<usize>,
     output_count: usize,
@@ -310,7 +310,11 @@ struct Pending {
 }
 
 impl<D: Device> Machine<D> {
-    fn new(mut device: D, codec: Codec, options: &V4l2Options) -> Result<Self, DecodeError> {
+    pub(crate) fn new(
+        mut device: D,
+        codec: Codec,
+        options: &V4l2Options,
+    ) -> Result<Self, DecodeError> {
         let fourcc = coded_fourcc(codec);
         device.subscribe_source_change()?;
         let buffer_size = options
@@ -362,7 +366,7 @@ impl<D: Device> Machine<D> {
         })
     }
 
-    fn decode(
+    pub(crate) fn decode(
         &mut self,
         unit: &AccessUnit<'_>,
         output: &mut Vec<DecodedFrame>,
@@ -511,7 +515,7 @@ impl<D: Device> Machine<D> {
         Ok(())
     }
 
-    fn poll(&mut self, output: &mut Vec<DecodedFrame>) -> Result<(), DecodeError> {
+    pub(crate) fn poll(&mut self, output: &mut Vec<DecodedFrame>) -> Result<(), DecodeError> {
         if self.pending.is_empty() {
             return Ok(());
         }
@@ -525,7 +529,7 @@ impl<D: Device> Machine<D> {
     }
 
     /// Requeues the CAPTURE buffers of frames dropped since the last call.
-    fn requeue_released(&mut self) {
+    pub(crate) fn requeue_released(&mut self) {
         if let Err(error) = self.try_requeue_released() {
             tracing::warn!("cannot return a V4L2 CAPTURE buffer: {error}");
         }

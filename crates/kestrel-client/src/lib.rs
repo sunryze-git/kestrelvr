@@ -13,6 +13,8 @@
 //! finds the eye size the stream is a share of, and [`settings`] keeps the
 //! stream settings the user chose on the headset.
 
+#[doc(hidden)]
+pub mod bench_support;
 mod client;
 pub mod discovery;
 pub mod display;

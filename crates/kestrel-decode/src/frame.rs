@@ -160,9 +160,8 @@ impl HardwareBuffer {
         }
     }
 
-    /// A value with a dangling pointer, for tests that check only when the
-    /// release guard drops.
-    #[cfg(test)]
+    /// A value with a dangling pointer, for tests and internal benchmarks that
+    /// check only when the release guard drops.
     pub(crate) fn without_buffer(release: Box<dyn Send>) -> Self {
         Self {
             raw: NonNull::dangling(),

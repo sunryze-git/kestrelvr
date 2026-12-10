@@ -11,9 +11,13 @@
 
 #[cfg(all(feature = "mediacodec", target_os = "android"))]
 mod android;
+#[cfg_attr(
+    not(any(all(feature = "mediacodec", target_os = "android"), test)),
+    allow(dead_code)
+)]
 mod device;
-#[cfg(test)]
-mod fake;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod fake;
 #[cfg(test)]
 mod tests;
 
@@ -32,6 +36,10 @@ const FRAME_WAIT: Duration = Duration::from_millis(40);
 
 /// How long [`Decoder::flush`](crate::Decoder::flush) waits for the decoder
 /// to drain.
+#[cfg_attr(
+    not(any(all(feature = "mediacodec", target_os = "android"), test)),
+    allow(dead_code)
+)]
 const DRAIN_WAIT: Duration = Duration::from_millis(500);
 
 /// Longest single wait for an output buffer. A picture reaching the reader
@@ -46,8 +54,8 @@ impl From<DeviceError> for DecodeError {
 }
 
 /// The decoder state machine over any [`Device`].
-struct Machine<D: Device> {
-    device: D,
+pub(crate) struct Machine<D: Device> {
+    pub(crate) device: D,
     codec: Codec,
     /// Presentation time of the next access unit. The decoder numbers its
     /// input itself, so frame ids skipped before a recovery frame are not
@@ -85,7 +93,7 @@ struct Pending {
 }
 
 impl<D: Device> Machine<D> {
-    fn new(device: D, codec: Codec) -> Self {
+    pub(crate) fn new(device: D, codec: Codec) -> Self {
         Self {
             device,
             codec,
@@ -95,7 +103,7 @@ impl<D: Device> Machine<D> {
         }
     }
 
-    fn decode(
+    pub(crate) fn decode(
         &mut self,
         unit: &AccessUnit<'_>,
         output: &mut Vec<DecodedFrame>,
@@ -162,6 +170,10 @@ impl<D: Device> Machine<D> {
         self.report_failure()
     }
 
+    #[cfg_attr(
+        not(any(all(feature = "mediacodec", target_os = "android"), test)),
+        allow(dead_code)
+    )]
     fn flush(&mut self, output: &mut Vec<DecodedFrame>) -> Result<(), DecodeError> {
         if !self.flight.pending.is_empty() {
             self.drain(output)?;
@@ -172,7 +184,7 @@ impl<D: Device> Machine<D> {
         Ok(())
     }
 
-    fn poll(&mut self, output: &mut Vec<DecodedFrame>) -> Result<(), DecodeError> {
+    pub(crate) fn poll(&mut self, output: &mut Vec<DecodedFrame>) -> Result<(), DecodeError> {
         if self.flight.pending.is_empty() {
             return Ok(());
         }
@@ -185,6 +197,10 @@ impl<D: Device> Machine<D> {
     }
 
     /// Queues the end of the stream and returns every picture before it.
+    #[cfg_attr(
+        not(any(all(feature = "mediacodec", target_os = "android"), test)),
+        allow(dead_code)
+    )]
     fn drain(&mut self, output: &mut Vec<DecodedFrame>) -> Result<(), DecodeError> {
         let deadline = Instant::now() + DRAIN_WAIT;
         self.flight.drained = false;
@@ -200,6 +216,7 @@ impl<D: Device> Machine<D> {
                 .filter(|remaining| !remaining.is_zero());
             let Some(remaining) = remaining else {
                 if self.flight.drained {
+                    #[cfg(any(feature = "mediacodec", feature = "v4l2", test))]
                     tracing::debug!("MediaCodec pictures did not reach the image reader");
                     return Ok(());
                 }
@@ -258,7 +275,10 @@ impl<D: Device> Machine<D> {
             {
                 Output::Released => {}
                 Output::FormatChanged(format) => {
+                    #[cfg(any(feature = "mediacodec", feature = "v4l2", test))]
                     tracing::info!("MediaCodec output format: {format}");
+                    #[cfg(not(any(feature = "mediacodec", feature = "v4l2", test)))]
+                    let _ = format;
                 }
                 Output::Empty => return Ok(()),
             }

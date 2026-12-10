@@ -259,13 +259,13 @@ fn backend_error(error: ffmpeg::Error) -> DecodeError {
 fn fill_nv12(frame: &VideoFrame, planes: &mut Nv12Planes) -> Result<(), DecodeError> {
     let height = frame.height() as usize;
     let chroma_height = height.div_ceil(2);
-    planes.y_stride = frame.stride(0);
-    planes.y.clear();
-    planes
-        .y
-        .extend_from_slice(&frame.data(0)[..planes.y_stride * height]);
     match frame.format() {
         Pixel::NV12 => {
+            planes.y_stride = frame.stride(0);
+            planes.y.clear();
+            planes
+                .y
+                .extend_from_slice(&frame.data(0)[..planes.y_stride * height]);
             planes.uv_stride = frame.stride(1);
             planes.uv.clear();
             planes
@@ -274,17 +274,18 @@ fn fill_nv12(frame: &VideoFrame, planes: &mut Nv12Planes) -> Result<(), DecodeEr
             Ok(())
         }
         Pixel::YUV420P | Pixel::YUVJ420P => {
-            let chroma_width = frame.plane_width(1) as usize;
-            planes.uv_stride = chroma_width * 2;
-            planes.uv.clear();
-            planes.uv.resize(planes.uv_stride * chroma_height, 0);
-            for (row, uv_row) in planes.uv.chunks_exact_mut(planes.uv_stride).enumerate() {
-                let cb = &frame.data(1)[row * frame.stride(1)..][..chroma_width];
-                let cr = &frame.data(2)[row * frame.stride(2)..][..chroma_width];
-                for ((pair, &cb), &cr) in uv_row.as_chunks_mut::<2>().0.iter_mut().zip(cb).zip(cr) {
-                    pair.copy_from_slice(&[cb, cr]);
-                }
-            }
+            let source = crate::convert::PlanarSource {
+                y: frame.data(0),
+                y_stride: frame.stride(0),
+                u: frame.data(1),
+                u_stride: frame.stride(1),
+                v: frame.data(2),
+                v_stride: frame.stride(2),
+                width: frame.width() as usize,
+                chroma_width: frame.plane_width(1) as usize,
+                height,
+            };
+            crate::convert::fill_nv12_from_yuv420p(&source, planes);
             Ok(())
         }
         other => Err(unsupported(other)),
@@ -322,39 +323,18 @@ fn fill_p010(frame: &VideoFrame, planes: &mut P010Planes) -> Result<(), DecodeEr
             Ok(())
         }
         Pixel::YUV420P10LE => {
-            let to_p010 = |sample: &[u8; 2]| (u16::from_le_bytes(*sample) << 6).to_le_bytes();
-            planes.y_stride = width * 2;
-            planes.y.clear();
-            planes.y.resize(planes.y_stride * height, 0);
-            for (row, y_row) in planes.y.chunks_exact_mut(planes.y_stride).enumerate() {
-                let source = &frame.data(0)[row * frame.stride(0)..][..width * 2];
-                for (out, sample) in y_row
-                    .as_chunks_mut::<2>()
-                    .0
-                    .iter_mut()
-                    .zip(source.as_chunks::<2>().0)
-                {
-                    *out = to_p010(sample);
-                }
-            }
-            let chroma_width = frame.plane_width(1) as usize;
-            planes.uv_stride = chroma_width * 4;
-            planes.uv.clear();
-            planes.uv.resize(planes.uv_stride * chroma_height, 0);
-            for (row, uv_row) in planes.uv.chunks_exact_mut(planes.uv_stride).enumerate() {
-                let cb = &frame.data(1)[row * frame.stride(1)..][..chroma_width * 2];
-                let cr = &frame.data(2)[row * frame.stride(2)..][..chroma_width * 2];
-                for ((pair, cb), cr) in uv_row
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(cb.as_chunks::<2>().0)
-                    .zip(cr.as_chunks::<2>().0)
-                {
-                    let [cb, cr] = [to_p010(cb), to_p010(cr)];
-                    *pair = [cb[0], cb[1], cr[0], cr[1]];
-                }
-            }
+            let source = crate::convert::PlanarSource {
+                y: frame.data(0),
+                y_stride: frame.stride(0),
+                u: frame.data(1),
+                u_stride: frame.stride(1),
+                v: frame.data(2),
+                v_stride: frame.stride(2),
+                width,
+                chroma_width: frame.plane_width(1) as usize,
+                height,
+            };
+            crate::convert::fill_p010_from_yuv420p10le(&source, planes);
             Ok(())
         }
         other => Err(unsupported(other)),

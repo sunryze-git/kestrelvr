@@ -39,9 +39,14 @@ nix = { workspace = true, optional = true, features = ["fs"] }
 ndk = { workspace = true, optional = true, features = ["api-level-26", "nativewindow"] }
 
 [dev-dependencies]
+criterion.workspace = true
 kestrel-netsim.workspace = true
 png.workspace = true
 tempfile.workspace = true
+
+[[bench]]
+name = "client"
+harness = false
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 kestrel-decode = { workspace = true, features = ["v4l2"] }

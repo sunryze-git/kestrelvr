@@ -382,34 +382,8 @@ impl Client {
             .eyes
             .each_ref()
             .map(|eye| eye.shown.as_ref().map(|frame| frame.metadata.display_time));
-        let mut chosen = [None, None];
-        let mut superseded = [Vec::new(), Vec::new()];
-        {
-            let mut left = self.eyes[0]
-                .slot
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let mut right = self.eyes[1]
-                .slot
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let left_times: Vec<i64> = left
-                .iter()
-                .map(|frame| frame.metadata.display_time)
-                .collect();
-            let right_times: Vec<i64> = right
-                .iter()
-                .map(|frame| frame.metadata.display_time)
-                .collect();
-            let picked = select_frames([&left_times, &right_times], shown, timing);
-            let slots = [&mut *left, &mut *right];
-            for index in [0, 1] {
-                if let Some(pick) = picked[index] {
-                    superseded[index].extend(slots[index].drain(..pick));
-                    chosen[index] = slots[index].pop_front();
-                }
-            }
-        }
+        let (chosen, superseded) =
+            choose_from_slots([&self.eyes[0].slot, &self.eyes[1].slot], shown, timing);
         for (index, frames) in superseded.into_iter().enumerate() {
             for frame in frames {
                 self.shared.send_frame_times(frame.times);
@@ -694,11 +668,41 @@ impl Drop for Client {
     }
 }
 
+/// Locks both eye slots, selects the best due pair or solo frame, and returns
+/// the chosen and superseded frames.
+pub(crate) fn choose_from_slots(
+    eye_slots: [&Slot; 2],
+    shown: [Option<i64>; 2],
+    timing: &FrameTiming,
+) -> ([Option<EyeFrame>; 2], [Vec<EyeFrame>; 2]) {
+    let mut chosen = [None, None];
+    let mut superseded = [Vec::new(), Vec::new()];
+    let mut left = eye_slots[0].lock().unwrap_or_else(PoisonError::into_inner);
+    let mut right = eye_slots[1].lock().unwrap_or_else(PoisonError::into_inner);
+    let left_times: Vec<i64> = left
+        .iter()
+        .map(|frame| frame.metadata.display_time)
+        .collect();
+    let right_times: Vec<i64> = right
+        .iter()
+        .map(|frame| frame.metadata.display_time)
+        .collect();
+    let picked = select_frames([&left_times, &right_times], shown, timing);
+    let slots = [&mut *left, &mut *right];
+    for index in [0, 1] {
+        if let Some(pick) = picked[index] {
+            superseded[index].extend(slots[index].drain(..pick));
+            chosen[index] = slots[index].pop_front();
+        }
+    }
+    (chosen, superseded)
+}
+
 /// Picks which queued frame (by index in each eye's slot) to present at
 /// `timing`. Prefers the newest due pair whose display times are within a
 /// quarter refresh period. Without a pair, shows a due frame alone only when
 /// its partner cannot arrive.
-fn select_frames(
+pub(crate) fn select_frames(
     slots: [&[i64]; 2],
     shown: [Option<i64>; 2],
     timing: &FrameTiming,

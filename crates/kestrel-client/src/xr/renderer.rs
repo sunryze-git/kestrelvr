@@ -2976,4 +2976,125 @@ pub(crate) mod tests {
             target.destroy(&gpu.device);
         }
     }
+
+    struct DrawCase {
+        name: &'static str,
+        foveation: Option<Foveation>,
+        sharp: bool,
+        alpha: Option<AlphaFormat>,
+        alpha_blended: bool,
+    }
+
+    fn time_draw_case(
+        renderer: &mut Renderer,
+        frame: &DecodedFrame,
+        targets: [Target; 2],
+        case: &DrawCase,
+    ) {
+        renderer.filter_budget.sharp = case.sharp;
+        let picture = Picture {
+            frame,
+            is_new: false,
+            foveation: case.foveation,
+            alpha: case.alpha,
+            alpha_blended: case.alpha_blended,
+        };
+        let initial = Picture {
+            is_new: true,
+            ..picture
+        };
+        renderer
+            .draw([Some(initial), Some(initial)], targets, false)
+            .expect("initial draw");
+        renderer.finish_pending().expect("initial finish");
+        for _ in 0..10 {
+            renderer
+                .draw([Some(picture), Some(picture)], targets, false)
+                .expect("warmup");
+            renderer.finish_pending().expect("warmup finish");
+        }
+        let mut gpu_us = Vec::with_capacity(100);
+        let mut submit_us = Vec::with_capacity(100);
+        for _ in 0..100 {
+            let start = Instant::now();
+            renderer
+                .draw([Some(picture), Some(picture)], targets, false)
+                .expect("draw");
+            submit_us.push(start.elapsed().as_secs_f64() * 1e6);
+            renderer.finish_pending().expect("finish");
+            if let Some(gpu_time) = renderer.read_gpu_time() {
+                gpu_us.push(gpu_time.as_secs_f64() * 1e6);
+            }
+        }
+        gpu_us.sort_by(f64::total_cmp);
+        submit_us.sort_by(f64::total_cmp);
+        let gpu_median = gpu_us.get(gpu_us.len() / 2).copied().unwrap_or(0.0);
+        let gpu_p95 = gpu_us.get(gpu_us.len() * 95 / 100).copied().unwrap_or(0.0);
+        let submit_median = submit_us[submit_us.len() / 2];
+        println!(
+            "{}: GPU median {gpu_median:.1} us, p95 {gpu_p95:.1} us; CPU submit median {submit_median:.1} us",
+            case.name
+        );
+    }
+
+    #[test]
+    #[ignore = "needs a GPU with Vulkan 1.3; run with --no-capture to see timings"]
+    fn gpu_draw_timing_at_headset_resolution() {
+        let gpu = Gpu::standalone().expect("a Vulkan 1.3 GPU");
+        let format = vk::Format::R8G8B8A8_SRGB;
+        let target_extent = vk::Extent2D {
+            width: 2704,
+            height: 2704,
+        };
+        let encoded_width = 2028u32;
+        let encoded_height = 2028u32;
+        let axis = kestrel_foveation::Axis::aligned(target_extent.width, encoded_width, 0.5, 0.15);
+        let foveation = Foveation { x: axis, y: axis };
+
+        let mut renderer = Renderer::new(&gpu, format).expect("renderer");
+        let test_targets = [0, 1].map(|_| TestTarget::new(&renderer, format, target_extent));
+        let targets = test_targets.each_ref().map(TestTarget::target);
+        let frame = quadrant_frame(encoded_width, encoded_height);
+        let alpha_format = AlphaFormat {
+            picture_height: 1920,
+            scale: 4,
+        };
+        let cases = [
+            DrawCase {
+                name: "foveated_cubic_2704",
+                foveation: Some(foveation),
+                sharp: true,
+                alpha: None,
+                alpha_blended: false,
+            },
+            DrawCase {
+                name: "foveated_bilinear_2704",
+                foveation: Some(foveation),
+                sharp: false,
+                alpha: None,
+                alpha_blended: false,
+            },
+            DrawCase {
+                name: "foveated_cubic_alpha_2704",
+                foveation: Some(foveation),
+                sharp: true,
+                alpha: Some(alpha_format),
+                alpha_blended: true,
+            },
+            DrawCase {
+                name: "unfoveated_cubic_2704",
+                foveation: None,
+                sharp: true,
+                alpha: None,
+                alpha_blended: false,
+            },
+        ];
+        for case in &cases {
+            time_draw_case(&mut renderer, &frame, targets, case);
+        }
+        drop(renderer);
+        for target in test_targets {
+            target.destroy(&gpu.device);
+        }
+    }
 }
