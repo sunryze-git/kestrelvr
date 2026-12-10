@@ -193,6 +193,7 @@ pub struct Device {
     pub(crate) video_encode_queue_instance: khr::video_encode_queue::Instance,
     memory_properties: vk::PhysicalDeviceMemoryProperties,
     compute_queue: Queue,
+    compute_queue_flags: vk::QueueFlags,
     encode_queues: Vec<Queue>,
     av1: bool,
     quantization_map: bool,
@@ -319,6 +320,12 @@ impl Device {
         // SAFETY: `physical_device` belongs to `instance`.
         let memory_properties =
             unsafe { instance.get_physical_device_memory_properties(physical_device) };
+        // SAFETY: `physical_device` belongs to `instance`.
+        let queue_props =
+            unsafe { instance.get_physical_device_queue_family_properties(physical_device) };
+        let compute_queue_flags = queue_props
+            .get(compute_queue.family_index as usize)
+            .map_or(vk::QueueFlags::empty(), |props| props.queue_flags);
         Self {
             video_queue_instance: khr::video_queue::Instance::load(&entry, &instance),
             video_queue: khr::video_queue::Device::load(&instance, &device),
@@ -330,6 +337,7 @@ impl Device {
             device,
             memory_properties,
             compute_queue,
+            compute_queue_flags,
             encode_queues,
             av1: false,
             quantization_map: false,
@@ -410,6 +418,47 @@ impl Device {
                 .map(|(index, _)| index)
         };
         find(required | preferred).or_else(|| find(required))
+    }
+
+    /// Property flags of memory type `index`.
+    pub(crate) fn memory_type_flags(&self, index: u32) -> vk::MemoryPropertyFlags {
+        self.memory_properties.memory_types[index as usize].property_flags
+    }
+
+    /// Scoped image memory barrier making prior writes on the compute queue visible to
+    /// sampled reads in a compute shader, using only pipeline stages supported by the compute
+    /// queue family.
+    pub(crate) fn compute_input_read_barrier(
+        &self,
+        image: vk::Image,
+        layout: vk::ImageLayout,
+        array_layer: u32,
+    ) -> vk::ImageMemoryBarrier2<'static> {
+        let mut src_stage =
+            vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::ALL_TRANSFER;
+        let mut src_access =
+            vk::AccessFlags2::SHADER_STORAGE_WRITE | vk::AccessFlags2::TRANSFER_WRITE;
+        if self.compute_queue_flags.contains(vk::QueueFlags::GRAPHICS) {
+            src_stage |= vk::PipelineStageFlags2::ALL_GRAPHICS;
+            src_access |= vk::AccessFlags2::COLOR_ATTACHMENT_WRITE;
+        }
+        vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(src_stage)
+            .src_access_mask(src_access)
+            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+            .old_layout(layout)
+            .new_layout(layout)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: array_layer,
+                layer_count: 1,
+            })
     }
 }
 

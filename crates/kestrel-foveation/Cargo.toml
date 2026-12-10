@@ -8,7 +8,12 @@ repository.workspace = true
 publish.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 proptest.workspace = true
+
+[[bench]]
+name = "warp"
+harness = false
 
 [lints]
 workspace = true

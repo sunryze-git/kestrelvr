@@ -128,10 +128,8 @@ impl ControlLink {
             Role::Client => (&keys.control_c2s, &keys.control_s2c),
             Role::Server => (&keys.control_s2c, &keys.control_c2s),
         };
-        let _ = self.openers.send(ControlOpener::new(receive.clone()));
-        let _ = self
-            .outgoing
-            .send(Outgoing::Seal(ControlSealer::new(send.clone())));
+        let _ = self.openers.send(ControlOpener::new(receive));
+        let _ = self.outgoing.send(Outgoing::Seal(ControlSealer::new(send)));
     }
 
     /// Queues `Close`; the connection closes once it is written.
