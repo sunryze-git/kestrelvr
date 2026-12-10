@@ -1,7 +1,7 @@
 //! Head and controller poses for the desktop: a stationary or slowly turning
 //! head with mouse look on top, two controllers that follow the head with
-//! the buttons the keyboard or a script holds, and scripted gaze and
-//! fingers.
+//! the buttons the keyboard or a script holds, and a scripted gaze and
+//! hands.
 
 use std::f32::consts::TAU;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -10,11 +10,12 @@ use std::time::{Duration, Instant};
 use glam::{Quat, Vec3};
 use kestrel_client::PoseSource;
 use kestrel_proto::input::{
-    ControllerPose, EyeGaze, FingerCurlFlags, FingerCurls, Haptics, HeadPose, InputRecord,
+    ControllerPose, EyeGaze, HandJointFlags, HandJoints, Haptics, HeadPose, InputRecord,
 };
 use kestrel_proto::{Hand, Pose, PoseFlags, Velocity};
 
 use crate::controls::{self, Held, Names};
+use crate::hand;
 
 /// Standing eye height in meters.
 const EYE_HEIGHT: f32 = 1.6;
@@ -57,8 +58,7 @@ pub struct Look {
     pub pitch: f32,
 }
 
-/// What the head, the controllers, the eyes and the fingers do on their
-/// own.
+/// What the head, the controllers, the eyes and the hands do on their own.
 #[derive(Debug, Clone, Copy, Default)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -71,8 +71,8 @@ pub struct Scripts {
     pub press_buttons: bool,
     /// Send a gaze that circles straight ahead.
     pub gaze: bool,
-    /// Send finger curls that close and open each hand.
-    pub finger_curls: bool,
+    /// Send hand joints that close and open each hand.
+    pub hand_joints: bool,
 }
 
 #[derive(Debug)]
@@ -140,27 +140,21 @@ impl DesktopPoses {
         }
     }
 
-    /// Active finger curls of `hand` that close the hand from the thumb to
-    /// the little finger and open it again once every [`FINGER_PERIOD`],
+    /// Active joints of `hand` that close the hand from the thumb to the
+    /// little finger and open it again once every [`FINGER_PERIOD`],
     /// starting open.
-    fn finger_curls(&mut self, hand: Hand, time: i64) -> FingerCurls {
+    fn hand_joints(&mut self, hand: Hand, time: i64) -> HandJoints {
         let phase = TAU * self.seconds(time) / FINGER_PERIOD;
-        FingerCurls {
+        let curls = std::array::from_fn(|finger| {
+            #[expect(clippy::cast_precision_loss, reason = "a finger index is tiny")]
+            let lag = FINGER_LAG * finger as f32;
+            (1.0 - (phase - lag).max(0.0).cos()) / 2.0
+        });
+        HandJoints {
             time,
             hand,
-            flags: FingerCurlFlags::ACTIVE,
-            curls: std::array::from_fn(|finger| {
-                #[expect(clippy::cast_precision_loss, reason = "a finger index is tiny")]
-                let lag = FINGER_LAG * finger as f32;
-                let share = (1.0 - (phase - lag).max(0.0).cos()) / 2.0;
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    reason = "the share is within 0 to 1"
-                )]
-                let thousandths = (share * 1000.0).round() as u16;
-                thousandths
-            }),
+            flags: HandJointFlags::ACTIVE,
+            joints: hand::joints(hand, curls),
         }
     }
 
@@ -212,8 +206,8 @@ impl PoseSource for DesktopPoses {
             records.push(InputRecord::ControllerInput(controls::input(
                 &controls, hand, time,
             )));
-            if self.scripts.finger_curls {
-                records.push(InputRecord::FingerCurls(self.finger_curls(hand, time)));
+            if self.scripts.hand_joints {
+                records.push(InputRecord::HandJoints(self.hand_joints(hand, time)));
             }
         }
     }
@@ -347,39 +341,37 @@ mod tests {
         poses(false, Look::default(), Held::new())
     }
 
-    fn curls(poses: &mut DesktopPoses, time: i64) -> Vec<FingerCurls> {
+    fn hands(poses: &mut DesktopPoses, time: i64) -> Vec<HandJoints> {
         sample(poses, time)
             .into_iter()
             .filter_map(|record| match record {
-                InputRecord::FingerCurls(curls) => Some(curls),
+                InputRecord::HandJoints(hand) => Some(hand),
                 _ => None,
             })
             .collect()
     }
 
     #[test]
-    fn the_scripted_fingers_close_and_open_both_hands() {
+    fn the_scripted_hands_close_and_open() {
         let mut poses = scripted(Scripts {
-            finger_curls: true,
+            hand_joints: true,
             ..Scripts::default()
         });
-        let open = curls(&mut poses, 0);
+        let open = hands(&mut poses, 0);
         assert_eq!(
-            open.iter().map(|curls| curls.hand).collect::<Vec<_>>(),
+            open.iter().map(|hand| hand.hand).collect::<Vec<_>>(),
             [Hand::Left, Hand::Right]
         );
-        assert!(
-            open.iter()
-                .all(|curls| curls.flags == FingerCurlFlags::ACTIVE && curls.curls == [0; 5])
-        );
+        assert!(open.iter().all(|hand| hand.flags == HandJointFlags::ACTIVE));
+        assert_eq!(open[0].joints, hand::joints(Hand::Left, [0.0; 5]));
         // Half a period on, the thumb is closed and the others follow it.
-        let closing = curls(&mut poses, 1_000_000_000);
-        let [thumb, index, middle, ring, little] = closing[0].curls;
-        assert_eq!(thumb, 1000);
-        assert!(thumb > index && index > middle && middle > ring && ring > little);
-        assert_eq!(closing[0].curls, closing[1].curls);
+        let closing = hands(&mut poses, 1_000_000_000);
+        let thumb_tip = 5;
+        assert_ne!(closing[0].joints[thumb_tip], open[0].joints[thumb_tip]);
+        let reopened = hands(&mut poses, 2_000_000_000);
+        assert_eq!(reopened[0].joints[thumb_tip], open[0].joints[thumb_tip]);
         let mut without = scripted(Scripts::default());
-        assert_eq!(curls(&mut without, 0), []);
+        assert_eq!(hands(&mut without, 0), []);
     }
 
     fn head(poses: &mut DesktopPoses, time: i64) -> HeadPose {

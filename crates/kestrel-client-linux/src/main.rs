@@ -7,6 +7,7 @@ mod audio;
 mod console;
 mod controls;
 mod discover;
+mod hand;
 mod headless;
 mod lobby;
 mod microphone;
@@ -101,11 +102,11 @@ struct Args {
     /// follows it.
     #[arg(long, conflicts_with = "openxr")]
     gaze: bool,
-    /// Send active finger curls for both hands that close each hand from
-    /// the thumb to the little finger and open it again every 2 seconds, as
-    /// controller finger tracking would.
+    /// Send active joints for both hands, posed in each controller's grip
+    /// space, that close each hand from the thumb to the little finger and
+    /// open it again every 2 seconds, as controller hand tracking would.
     #[arg(long, conflicts_with = "openxr")]
-    finger_curls: bool,
+    hand_joints: bool,
     /// Eye size in pixels to ask the server for, such as 2160x2160. The
     /// default is the size in the saved stream settings, else the Quest 2's,
     /// 1832x1920.
@@ -220,7 +221,7 @@ fn main() -> anyhow::Result<()> {
         motion: args.motion,
         press_buttons: args.press_buttons,
         gaze: args.gaze,
-        finger_curls: args.finger_curls,
+        hand_joints: args.hand_joints,
     };
     let clock = XrClock::monotonic();
     let audio = args.audio();
@@ -263,12 +264,12 @@ fn main() -> anyhow::Result<()> {
 }
 
 /// The tracking the desktop modes send: controllers and haptics, the eye
-/// gaze with `--gaze` and finger curls with `--finger-curls`.
+/// gaze with `--gaze` and hand joints with `--hand-joints`.
 fn desktop_tracking(scripts: Scripts) -> TrackingSet {
     let mut tracking =
         TrackingSet::CONTROLLER_POSE | TrackingSet::CONTROLLER_INPUT | TrackingSet::HAPTICS;
     tracking.set(TrackingSet::EYE_GAZE, scripts.gaze);
-    tracking.set(TrackingSet::FINGER_CURLS, scripts.finger_curls);
+    tracking.set(TrackingSet::HAND_JOINTS, scripts.hand_joints);
     tracking
 }
 
