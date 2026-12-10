@@ -6,6 +6,15 @@ use crate::{Config, DecodeError, LENGTH_PREFIX, MAX_BLOCKS, Shard, ShardMeta, Sh
 
 const ABSENT: u16 = u16::MAX;
 
+/// Maximum per-frame data slab preallocated eagerly as blocks arrive. Real VR
+/// frames stay well below this and hit the zero-allocation direct-indexed fast
+/// path; sparse or adversarial blocks beyond this threshold store only arrived
+/// shards until `k` shards arrive.
+const MAX_EAGER_SLAB_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum slab capacity kept across [`Decoder::reset`].
+const MAX_RETAINED_SLAB_BYTES: usize = 8 * 1024 * 1024;
+
 /// Collects the shards of one frame and rebuilds it.
 ///
 /// Create one decoder per frame with [`Decoder::new`], or keep a decoder across
@@ -27,6 +36,8 @@ pub struct Decoder {
     parity_slab: Vec<u8>,
     parity_slab_used: usize,
     parity_entries: Vec<ParityEntry>,
+    /// Arrived data shards of sparse blocks (only used beyond `MAX_EAGER_SLAB_BYTES`).
+    sparse_data_entries: Vec<SparseDataEntry>,
     /// Flat `u64` word storage backing each block's received-shard bitset.
     bitset_words: Vec<u64>,
     /// Reused only when blocks arrive out of order and [`push_slice`](Self::push_slice)
@@ -41,6 +52,7 @@ pub struct Decoder {
     failure: Option<DecodeError>,
     recovered_blocks: usize,
     covered_data_shards: usize,
+    covered_data_bytes: u64,
     max_block_id: u8,
     blocks_in_order: bool,
 }
@@ -79,6 +91,7 @@ impl Decoder {
             parity_slab: Vec::new(),
             parity_slab_used: 0,
             parity_entries: Vec::new(),
+            sparse_data_entries: Vec::new(),
             bitset_words: Vec::new(),
             assembled: Vec::new(),
             rs: None,
@@ -88,6 +101,7 @@ impl Decoder {
             failure: None,
             recovered_blocks: 0,
             covered_data_shards: 0,
+            covered_data_bytes: 0,
             max_block_id: 0,
             blocks_in_order: true,
         }
@@ -103,6 +117,15 @@ impl Decoder {
     /// keeping its slabs and Reed-Solomon workspace allocated.
     pub fn reset(&mut self) {
         self.clear_active_blocks();
+        if self.data_slab.capacity() > MAX_RETAINED_SLAB_BYTES {
+            self.data_slab = Vec::new();
+        }
+        if self.parity_slab.capacity() > MAX_RETAINED_SLAB_BYTES {
+            self.parity_slab = Vec::new();
+        }
+        if self.assembled.capacity() > MAX_RETAINED_SLAB_BYTES {
+            self.assembled = Vec::new();
+        }
         self.data_slab_used = 0;
         self.parity_slab_used = 0;
         self.frame_length = None;
@@ -111,6 +134,7 @@ impl Decoder {
         self.failure = None;
         self.recovered_blocks = 0;
         self.covered_data_shards = 0;
+        self.covered_data_bytes = 0;
         self.max_block_id = 0;
         self.blocks_in_order = true;
     }
@@ -258,6 +282,7 @@ impl Decoder {
         }
         self.blocks.clear();
         self.parity_entries.clear();
+        self.sparse_data_entries.clear();
         self.bitset_words.clear();
     }
 
@@ -338,8 +363,23 @@ impl Decoder {
 
         let shard_payload = self.config.shard_payload();
         if shard_idx < shape.data {
-            let offset = self.blocks[slot].data_offset + shard_idx * shard_payload;
-            self.data_slab[offset..offset + shard_payload].copy_from_slice(payload);
+            if self.blocks[slot].sparse {
+                let slab_offset = self.parity_slab_used;
+                let needed = slab_offset + shard_payload;
+                if self.parity_slab.len() < needed {
+                    self.parity_slab.resize(needed, 0);
+                }
+                self.parity_slab[slab_offset..needed].copy_from_slice(payload);
+                self.parity_slab_used = needed;
+                self.sparse_data_entries.push(SparseDataEntry {
+                    block_slot: u16::try_from(slot).expect("at most MAX_BLOCKS blocks"),
+                    shard_index: meta.index,
+                    slab_offset,
+                });
+            } else {
+                let offset = self.blocks[slot].data_offset + shard_idx * shard_payload;
+                self.data_slab[offset..offset + shard_payload].copy_from_slice(payload);
+            }
             self.blocks[slot].data_received += 1;
         } else {
             let slab_offset = self.parity_slab_used;
@@ -395,12 +435,38 @@ impl Decoder {
         }
 
         let shard_payload = self.config.shard_payload();
-        let data_offset = self.data_slab_used;
-        let needed = data_offset + shape.data * shard_payload;
-        if self.data_slab.len() < needed {
-            self.data_slab.resize(needed, 0);
+        let block_bytes_u64 = (shape.data as u64)
+            .checked_mul(shard_payload as u64)
+            .ok_or(DecodeError::Inconsistent(
+                "blocks hold more data than a frame can hold",
+            ))?;
+        let new_covered_bytes = self.covered_data_bytes.checked_add(block_bytes_u64).ok_or(
+            DecodeError::Inconsistent("blocks hold more data than a frame can hold"),
+        )?;
+        // A valid frame carries a u32 byte length prefix, so padded block bytes
+        // cannot exceed u32::MAX + shard_payload - 1.
+        let max_frame_bytes = u64::from(u32::MAX) + (shard_payload as u64).saturating_sub(1);
+        if new_covered_bytes > max_frame_bytes || usize::try_from(new_covered_bytes).is_err() {
+            return Err(DecodeError::Inconsistent(
+                "blocks hold more data than a frame can hold",
+            ));
         }
-        self.data_slab_used = needed;
+
+        let block_bytes = usize::try_from(block_bytes_u64).expect("checked above");
+        let (data_offset, sparse) = match self.data_slab_used.checked_add(block_bytes) {
+            Some(needed) if needed <= MAX_EAGER_SLAB_BYTES => {
+                let offset = self.data_slab_used;
+                if self.data_slab.len() < needed {
+                    self.data_slab.resize(needed, 0);
+                }
+                self.data_slab_used = needed;
+                (offset, false)
+            }
+            _ => {
+                self.blocks_in_order = false;
+                (0, true)
+            }
+        };
 
         let bitset_offset = self.bitset_words.len();
         let bitset_words = shape.total().div_ceil(64);
@@ -410,6 +476,7 @@ impl Decoder {
             id: block_id,
             shape,
             data_offset,
+            sparse,
             bitset_offset,
             bitset_words,
             received_count: 0,
@@ -419,10 +486,43 @@ impl Decoder {
         self.block_slot[usize::from(block_id)] =
             u16::try_from(slot).expect("at most MAX_BLOCKS blocks");
         self.covered_data_shards += shape.data;
+        self.covered_data_bytes = new_covered_bytes;
         Ok(slot)
     }
 
     fn recover_block(&mut self, slot: usize) -> Result<(), DecodeError> {
+        let shard_payload = self.config.shard_payload();
+        if self.blocks[slot].sparse {
+            let block_bytes = self.blocks[slot]
+                .shape
+                .data
+                .checked_mul(shard_payload)
+                .ok_or(DecodeError::Inconsistent(
+                    "blocks hold more data than a frame can hold",
+                ))?;
+            let data_offset = self.data_slab_used;
+            let needed = data_offset
+                .checked_add(block_bytes)
+                .ok_or(DecodeError::Inconsistent(
+                    "blocks hold more data than a frame can hold",
+                ))?;
+            if self.data_slab.len() < needed {
+                self.data_slab.resize(needed, 0);
+            }
+            self.data_slab_used = needed;
+            let slot_u16 = u16::try_from(slot).expect("at most MAX_BLOCKS blocks");
+            for entry in &self.sparse_data_entries {
+                if entry.block_slot == slot_u16 {
+                    let dst = data_offset + usize::from(entry.shard_index) * shard_payload;
+                    let src = entry.slab_offset;
+                    self.data_slab[dst..dst + shard_payload]
+                        .copy_from_slice(&self.parity_slab[src..src + shard_payload]);
+                }
+            }
+            self.blocks[slot].data_offset = data_offset;
+            self.blocks[slot].sparse = false;
+        }
+
         let block = &self.blocks[slot];
         let BlockShape { data: k, parity: m } = block.shape;
         if block.data_received == k {
@@ -430,7 +530,6 @@ impl Decoder {
             return Ok(());
         }
 
-        let shard_payload = self.config.shard_payload();
         let data_offset = block.data_offset;
         let bitset_offset = block.bitset_offset;
         let bitset_words = block.bitset_words;
@@ -585,11 +684,19 @@ struct Block {
     id: u8,
     shape: BlockShape,
     data_offset: usize,
+    sparse: bool,
     bitset_offset: usize,
     bitset_words: usize,
     received_count: usize,
     data_received: usize,
     recovered: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SparseDataEntry {
+    block_slot: u16,
+    shard_index: u16,
+    slab_offset: usize,
 }
 
 #[derive(Clone, Copy, Debug)]

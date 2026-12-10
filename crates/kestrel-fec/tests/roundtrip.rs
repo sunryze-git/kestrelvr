@@ -671,3 +671,32 @@ fn reusable_decoder_resets_cleanly_across_lossless_lossy_abandoned_and_out_of_or
 fn config_with(payload: usize, max_data: u16) -> Config {
     Config::new(payload, max_data).expect("valid config")
 }
+
+#[test]
+fn sparse_large_blocks_do_not_amplify_memory_or_overflow() {
+    // 256 single-shard blocks claiming k=32767 at 2400 B/shard would demand
+    // ~20.1 GB if eagerly resized; sparse ingestion rejects > u32::MAX frame
+    // bytes and stores only arrived shards below that bound.
+    let big = Config::new(2400, 32767).expect("valid config");
+    let mut decoder = Decoder::new(big);
+    let payload = vec![0u8; 2400];
+    let mut rejected = false;
+    for block in 0u8..=255 {
+        let meta = kestrel_fec::ShardMeta {
+            block,
+            index: 0,
+            data_count: 32767,
+            parity_count: 0,
+        };
+        match decoder.push_slice(meta, &payload) {
+            Ok(None) => {}
+            Err(DecodeError::Inconsistent(_)) => {
+                rejected = true;
+                break;
+            }
+            other => panic!("unexpected result at block {block}: {other:?}"),
+        }
+    }
+    assert!(rejected, "20 GB of declared blocks must be rejected");
+    decoder.reset();
+}
