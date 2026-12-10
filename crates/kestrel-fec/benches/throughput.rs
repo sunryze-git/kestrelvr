@@ -1,7 +1,7 @@
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use kestrel_fec::{Config, Decoder, Encoder, LENGTH_PREFIX};
 
-const FRAME_SIZES: [usize; 2] = [100_000, 500_000];
+const FRAME_SIZES: [usize; 3] = [100_000, 250_000, 500_000];
 const PARITY_RATIO: f32 = 0.1;
 
 fn frame(size: usize) -> Vec<u8> {
@@ -24,14 +24,34 @@ fn throughput(c: &mut Criterion) {
             b.iter(|| encoder.encode(&frame, PARITY_RATIO).expect("encodes"));
         });
 
+        let all_shards = encoder.encode(&frame, PARITY_RATIO).expect("encodes");
+
+        // All data shards arrive intact: no parity recovery needed.
+        let lossless: Vec<_> = all_shards
+            .iter()
+            .filter(|shard| shard.index < shard.data_count)
+            .cloned()
+            .collect();
+        group.bench_function(format!("decode_lossless_{}k", size / 1000), |b| {
+            b.iter_batched(
+                || lossless.clone(),
+                |shards| {
+                    let mut decoder = Decoder::new(config);
+                    shards
+                        .into_iter()
+                        .find_map(|shard| decoder.push(shard).expect("valid shard"))
+                        .expect("frame recovers")
+                },
+                BatchSize::LargeInput,
+            );
+        });
+
         // Dropping the first data shard of every block forces parity decoding.
-        let lossy: Vec<_> = encoder
-            .encode(&frame, PARITY_RATIO)
-            .expect("encodes")
+        let lossy: Vec<_> = all_shards
             .into_iter()
             .filter(|shard| shard.index != 0)
             .collect();
-        group.bench_function(format!("decode_{}k", size / 1000), |b| {
+        group.bench_function(format!("decode_lossy_{}k", size / 1000), |b| {
             b.iter_batched(
                 || lossy.clone(),
                 |shards| {

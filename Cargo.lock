@@ -2028,6 +2028,7 @@ name = "kestrel-proto"
 version = "26.11.0"
 dependencies = [
  "bitflags 2.13.2",
+ "criterion",
  "kestrel-foveation",
  "proptest",
  "thiserror 2.0.21",
