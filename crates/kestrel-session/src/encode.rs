@@ -2,6 +2,7 @@
 //! reports when the GPU is done with the swapchain image, and then sends the
 //! bitstream.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
@@ -37,6 +38,8 @@ pub struct EyeEncoders {
     stream: Arc<Stream>,
     /// Left first.
     threads: Vec<EyeThread>,
+    /// Per-stereo-frame counter for the diagnostic tear-probe strip, when enabled.
+    tear_probe: Option<AtomicU32>,
 }
 
 #[derive(Debug)]
@@ -83,9 +86,15 @@ impl EyeEncoders {
                 handle,
             });
         }
+        let tear_probe = tear_probe_enabled(std::env::var("KESTREL_TEAR_PROBE").ok().as_deref())
+            .then(|| AtomicU32::new(0));
+        if tear_probe.is_some() {
+            info!("tear probe overlay enabled");
+        }
         Ok(Self {
             stream: Arc::clone(stream),
             threads,
+            tear_probe,
         })
     }
 
@@ -99,6 +108,10 @@ impl EyeEncoders {
         if !self.stream.is_link_up() {
             return Ok(());
         }
+        let tear_probe = self
+            .tear_probe
+            .as_ref()
+            .map(|counter| counter.fetch_add(1, Ordering::Relaxed));
         let commit_ns = monotonic_ns();
         let display_time_ns = u64::try_from(frame.display_time_ns).unwrap_or(commit_ns);
         let sent: Vec<bool> = self
@@ -106,8 +119,10 @@ impl EyeEncoders {
             .iter()
             .zip(&frame.eyes)
             .map(|(thread, eye)| {
+                let mut input = input_image(eye);
+                input.tear_probe = tear_probe;
                 let job = Job {
-                    input: input_image(eye),
+                    input,
                     pose: Pose {
                         orientation: eye.pose.orientation,
                         position: eye.pose.position,
@@ -165,7 +180,12 @@ pub(crate) fn input_image(eye: &ffi::EyeImage) -> InputImage {
         foveation: None,
         alpha: false,
         qp_ramp: None,
+        tear_probe: None,
     }
+}
+
+fn tear_probe_enabled(value: Option<&str>) -> bool {
+    value.is_some_and(|value| !value.is_empty() && value != "0")
 }
 
 /// What a frame was encoded with, for its metadata and telemetry.
@@ -355,6 +375,7 @@ impl Worker {
         let mut flags = FrameFlags::empty();
         flags.set(FrameFlags::KEYFRAME, frame.frame_type == FrameType::Idr);
         flags.set(FrameFlags::ALPHA_BLEND, alpha_blend);
+        flags.set(FrameFlags::TEAR_PROBE, job.input.tear_probe.is_some());
         let metadata = FrameMetadata {
             display_time: session
                 .clock_offset()
@@ -474,5 +495,14 @@ mod tests {
         assert_eq!(padded_to(&frame, 100), frame);
         assert_eq!(padded_to(&frame, 90), frame);
         assert_eq!(padded_to(&frame, 102).len(), 102);
+    }
+
+    #[test]
+    fn tear_probe_env_values() {
+        assert!(!tear_probe_enabled(None));
+        assert!(!tear_probe_enabled(Some("")));
+        assert!(!tear_probe_enabled(Some("0")));
+        assert!(tear_probe_enabled(Some("1")));
+        assert!(tear_probe_enabled(Some("true")));
     }
 }

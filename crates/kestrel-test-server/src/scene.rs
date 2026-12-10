@@ -167,6 +167,7 @@ impl EyeScene {
             foveation: None,
             alpha: false,
             qp_ramp: None,
+            tear_probe: None,
         })
     }
 

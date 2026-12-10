@@ -26,6 +26,8 @@ layout(push_constant) uniform PushConstants {
     // The size of the image the picture is sampled from, in texels. A decoder's buffer can be
     // larger than its picture.
     vec2 image_size;
+    // Nonzero to stamp the headset tear-probe strip with counter `tear_probe - 1`.
+    uint tear_probe;
 } pc;
 
 const uint WARPED = 1u;
@@ -45,6 +47,53 @@ const float TINT_SHARE = 0.3;
 // The dot's radius and its dark ring's outer radius, in swapchain pixels.
 const float DOT_RADIUS = 7.0;
 const float RING_RADIUS = 10.0;
+
+const float PROBE_STRIP_MIN = 0.56;
+const float PROBE_STRIP_MAX = 0.62;
+const float PROBE_STRIP_CENTER = 0.59;
+const float PROBE_CELL_W = 0.014;
+const float PROBE_CELL_H = 0.014;
+const float PROBE_BOX_HALF_W = 0.025;
+const float PROBE_BOX_HALF_H = 0.039;
+
+const vec3 PROBE_COLORS[8] = vec3[8](
+    vec3(1.0, 0.0, 0.0),
+    vec3(0.0, 1.0, 0.0),
+    vec3(0.0, 0.0, 1.0),
+    vec3(1.0, 1.0, 0.0),
+    vec3(0.0, 1.0, 1.0),
+    vec3(1.0, 0.0, 1.0),
+    vec3(1.0, 0.5, 0.0),
+    vec3(1.0, 1.0, 1.0));
+
+// 3x5 bitmaps for hex digits 0-F, 3 bits per row from top to bottom.
+const uint PROBE_GLYPHS[16] = uint[16](
+    075557u, 026227u, 071747u, 071717u,
+    055711u, 074717u, 074757u, 071111u,
+    075757u, 075717u, 025755u, 065656u,
+    074447u, 065556u, 074747u, 074744u);
+
+vec3 tear_probe_strip(vec2 pos, uint frame, float px_u) {
+    float border = min(2.0 * px_u, 0.008);
+    if (pos.x < PROBE_STRIP_MIN + border || pos.x > PROBE_STRIP_MAX - border) {
+        return vec3(0.0);
+    }
+    float center_v = clamp(round(pos.y * 4.0) * 0.25, 0.25, 0.75);
+    float du = pos.x - PROBE_STRIP_CENTER;
+    float dv = pos.y - center_v;
+    if (abs(du) <= PROBE_BOX_HALF_W && abs(dv) <= PROBE_BOX_HALF_H) {
+        int col = int(floor((du + 1.5 * PROBE_CELL_W) / PROBE_CELL_W));
+        int row = int(floor((dv + 2.5 * PROBE_CELL_H) / PROBE_CELL_H));
+        if (col >= 0 && col < 3 && row >= 0 && row < 5) {
+            uint bit = uint((4 - row) * 3 + (2 - col));
+            if (((PROBE_GLYPHS[frame & 15u] >> bit) & 1u) != 0u) {
+                return vec3(1.0);
+            }
+        }
+        return vec3(0.0);
+    }
+    return PROBE_COLORS[frame & 7u];
+}
 
 layout(location = 0) in vec2 uv;
 layout(location = 0) out vec4 color;
@@ -154,5 +203,13 @@ void main() {
     if ((pc.flags & SHOW_BAND) != 0u) {
         shown = show_band(shown);
     }
-    color = vec4(shown, (pc.flags & ALPHA) != 0u ? alpha_at(at) : 1.0);
+    float alpha = (pc.flags & ALPHA) != 0u ? alpha_at(at) : 1.0;
+    if (pc.tear_probe != 0u) {
+        float px_u = max(fwidth(uv.x), 1.0 / 4096.0);
+        if (uv.x >= PROBE_STRIP_MIN && uv.x <= PROBE_STRIP_MAX) {
+            shown = srgb_to_linear(tear_probe_strip(uv, pc.tear_probe - 1u, px_u));
+            alpha = 1.0;
+        }
+    }
+    color = vec4(shown, alpha);
 }

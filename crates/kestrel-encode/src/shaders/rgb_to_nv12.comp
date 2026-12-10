@@ -43,12 +43,61 @@ layout(push_constant) uniform PushConstants {
     ivec4 alpha_band;
     // Nonzero to write the source's alpha into the band. Zero writes an opaque band.
     uint alpha_source;
+    // Nonzero to stamp the pre-encode tear-probe strip with counter `tear_probe - 1`.
+    uint tear_probe;
 } pc;
 
 const vec3 BT709_LUMA = vec3(0.2126, 0.7152, 0.0722);
 
 // The most samples per axis that average one picture texel's footprint.
 const int MAX_TAPS = 8;
+
+const float PROBE_STRIP_MIN = 0.38;
+const float PROBE_STRIP_MAX = 0.44;
+const float PROBE_STRIP_CENTER = 0.41;
+const float PROBE_CELL_W = 0.014;
+const float PROBE_CELL_H = 0.014;
+const float PROBE_BOX_HALF_W = 0.025;
+const float PROBE_BOX_HALF_H = 0.039;
+
+const vec3 PROBE_COLORS[8] = vec3[8](
+    vec3(1.0, 0.0, 0.0),
+    vec3(0.0, 1.0, 0.0),
+    vec3(0.0, 0.0, 1.0),
+    vec3(1.0, 1.0, 0.0),
+    vec3(0.0, 1.0, 1.0),
+    vec3(1.0, 0.0, 1.0),
+    vec3(1.0, 0.5, 0.0),
+    vec3(1.0, 1.0, 1.0));
+
+// 3x5 bitmaps for hex digits 0-F, 3 bits per row from top to bottom.
+const uint PROBE_GLYPHS[16] = uint[16](
+    075557u, 026227u, 071747u, 071717u,
+    055711u, 074717u, 074757u, 071111u,
+    075757u, 075717u, 025755u, 065656u,
+    074447u, 065556u, 074747u, 074744u);
+
+vec3 tear_probe_strip(vec2 uv, uint frame, float px_u) {
+    float border = min(2.0 * px_u, 0.008);
+    if (uv.x < PROBE_STRIP_MIN + border || uv.x > PROBE_STRIP_MAX - border) {
+        return vec3(0.0);
+    }
+    float center_v = clamp(round(uv.y * 4.0) * 0.25, 0.25, 0.75);
+    float du = uv.x - PROBE_STRIP_CENTER;
+    float dv = uv.y - center_v;
+    if (abs(du) <= PROBE_BOX_HALF_W && abs(dv) <= PROBE_BOX_HALF_H) {
+        int col = int(floor((du + 1.5 * PROBE_CELL_W) / PROBE_CELL_W));
+        int row = int(floor((dv + 2.5 * PROBE_CELL_H) / PROBE_CELL_H));
+        if (col >= 0 && col < 3 && row >= 0 && row < 5) {
+            uint bit = uint((4 - row) * 3 + (2 - col));
+            if (((PROBE_GLYPHS[frame & 15u] >> bit) & 1u) != 0u) {
+                return vec3(1.0);
+            }
+        }
+        return vec3(0.0);
+    }
+    return PROBE_COLORS[frame & 7u];
+}
 
 // The stored UNORM value of full range code `value * CODE_MAX + offset` (ITU-T H.273), rounded.
 vec2 quantize(vec2 value, float offset) {
@@ -147,6 +196,13 @@ void main() {
             vec3 rgb = picture_texel(luma_pos);
             if (pc.srgb_source != 0) {
                 rgb = linear_to_srgb(rgb);
+            }
+            if (pc.tear_probe != 0u && luma_pos.x <= pc.picture_max.x && luma_pos.y <= pc.picture_max.y) {
+                vec2 picture_size = vec2(pc.picture_max + 1);
+                vec2 uv = (vec2(luma_pos) + 0.5) / picture_size;
+                if (uv.x >= PROBE_STRIP_MIN && uv.x <= PROBE_STRIP_MAX) {
+                    rgb = tear_probe_strip(uv, pc.tear_probe - 1u, 1.0 / picture_size.x);
+                }
             }
             float y = dot(rgb, BT709_LUMA);
             imageStore(luma, luma_pos, vec4(quantize(vec2(y), 0.0).x));

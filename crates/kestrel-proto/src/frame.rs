@@ -15,6 +15,8 @@ bitflags! {
         /// The app ended the frame with `XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND`,
         /// so the picture's alpha band holds its alpha. From minor version 8.
         const ALPHA_BLEND = 1 << 1;
+        /// Stamp the headset diagnostic tear-probe strip before `xrEndFrame`.
+        const TEAR_PROBE = 1 << 7;
     }
 }
 
@@ -457,6 +459,35 @@ mod tests {
             FramePrefix::decode(&[7, 0, 0, 0, 0, 0, 0]),
             Err(DecodeError::InvalidValue { .. })
         ));
+    }
+
+    #[test]
+    fn tear_probe_flag_round_trips() {
+        assert_eq!(FrameFlags::TEAR_PROBE.bits(), 1 << 7);
+        for flags in [
+            FrameFlags::TEAR_PROBE,
+            FrameFlags::KEYFRAME | FrameFlags::TEAR_PROBE,
+            FrameFlags::KEYFRAME | FrameFlags::ALPHA_BLEND | FrameFlags::TEAR_PROBE,
+        ] {
+            let metadata = FrameMetadata {
+                display_time: 123_456,
+                view_pose: Pose::default(),
+                fov: Fov::default(),
+                flags,
+                reference: None,
+                foveation: None,
+            };
+            let payload = FramePayload {
+                block_count: 1,
+                metadata,
+                bitstream: &[1, 2, 3],
+            };
+            let mut out = Vec::new();
+            payload.encode(&mut out).unwrap();
+            let decoded = FramePayload::decode(&out).unwrap();
+            assert_eq!(decoded, payload);
+            assert!(decoded.metadata.flags.contains(FrameFlags::TEAR_PROBE));
+        }
     }
 
     proptest! {

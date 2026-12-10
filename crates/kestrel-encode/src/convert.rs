@@ -42,6 +42,8 @@ pub(crate) struct Source {
     pub srgb: bool,
     /// The warp from the image to the picture. Without it the image is the picture's size.
     pub foveation: Option<Foveation>,
+    /// Frame counter for the diagnostic tear-probe strip, when enabled.
+    pub tear_probe: Option<u32>,
 }
 
 /// The pipeline and its descriptor set, bound to one NV12 or P010 picture.
@@ -239,6 +241,7 @@ impl Converter {
                 [band.top, band.rows, picture.width / band.scale, band.scale].map(u32::cast_signed)
             }),
             alpha_source: u32::from(alpha.is_some_and(|(_, from_source)| from_source)),
+            tear_probe: encode_tear_probe(source.tear_probe),
         };
         // SAFETY: the caller guarantees the set is idle and the command buffer is recording.
         unsafe {
@@ -307,10 +310,16 @@ struct PushConstants {
     /// Top row, rows per strip, strip width and scale, or a top of `i32::MAX` without a band.
     alpha_band: [i32; 4],
     alpha_source: u32,
+    /// Zero when disabled, or `(frame & 0x7fff_ffff) + 1` so `tear_probe - 1` is the counter.
+    tear_probe: u32,
+}
+
+fn encode_tear_probe(frame: Option<u32>) -> u32 {
+    frame.map_or(0, |counter| (counter & 0x7fff_ffff) + 1)
 }
 
 impl PushConstants {
-    const SIZE: u32 = 100;
+    const SIZE: u32 = 104;
 
     fn to_bytes(&self) -> [u8; Self::SIZE as usize] {
         let mut bytes = [0; Self::SIZE as usize];
@@ -329,6 +338,7 @@ impl PushConstants {
             self.alpha_band[2].to_ne_bytes(),
             self.alpha_band[3].to_ne_bytes(),
             self.alpha_source.to_ne_bytes(),
+            self.tear_probe.to_ne_bytes(),
         ];
         for (chunk, word) in bytes[ShaderWarp::SIZE..]
             .as_chunks_mut::<4>()
@@ -346,7 +356,33 @@ impl PushConstants {
 pub(crate) mod tests {
     use std::{io::ErrorKind, path::Path, process::Command};
 
-    use super::{NV12_SHADER, P010_SHADER};
+    use super::{Foveation, NV12_SHADER, P010_SHADER, PushConstants, encode_tear_probe};
+
+    #[test]
+    fn push_constants_pack_tear_probe() {
+        assert_eq!(PushConstants::SIZE, 104);
+        assert_eq!(encode_tear_probe(None), 0);
+        assert_eq!(encode_tear_probe(Some(0)), 1);
+        assert_eq!(encode_tear_probe(Some(15)), 16);
+        let wrapped = encode_tear_probe(Some(u32::MAX));
+        assert_ne!(wrapped, 0);
+        assert_eq!((wrapped - 1) & 15, 15);
+
+        let constants = PushConstants {
+            warp: Foveation::IDENTITY.shader_warp(),
+            source_size: [1920.0, 1080.0],
+            picture_max: [1919, 1079],
+            source_max: [1919, 1079],
+            srgb_source: 1,
+            resample: 0,
+            alpha_band: [i32::MAX, 0, 0, 0],
+            alpha_source: 0,
+            tear_probe: encode_tear_probe(Some(7)),
+        };
+        let bytes = constants.to_bytes();
+        assert_eq!(bytes.len(), 104);
+        assert_eq!(bytes[100..104], 8u32.to_ne_bytes());
+    }
 
     #[test]
     fn spirv_matches_source() {

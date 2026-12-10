@@ -190,6 +190,8 @@ pub struct InputImage {
     /// The region to code more finely, in an encoder with [`Config::qp_ramp`]. The ramp's
     /// fractions are of the picture's colour, as the encoder is configured for it.
     pub qp_ramp: Option<QpRamp>,
+    /// Stamp the pre-encode diagnostic tear-probe strip using this frame counter.
+    pub tear_probe: Option<u32>,
 }
 
 /// One encoded frame.
@@ -726,6 +728,7 @@ impl Encoder {
                     extent: input.extent,
                     srgb,
                     foveation: input.foveation,
+                    tear_probe: input.tear_probe,
                 },
                 vk::Extent2D {
                     width: self.config.width,

@@ -384,6 +384,7 @@ impl Client {
             .map(|eye| eye.shown.as_ref().map(|frame| frame.metadata.display_time));
         let mut chosen = [None, None];
         let mut superseded = [Vec::new(), Vec::new()];
+        let selection;
         {
             let mut left = self.eyes[0]
                 .slot
@@ -401,14 +402,35 @@ impl Client {
                 .iter()
                 .map(|frame| frame.metadata.display_time)
                 .collect();
-            let picked = select_frames([&left_times, &right_times], shown, timing);
+            selection = select_frames([&left_times, &right_times], shown, timing);
             let slots = [&mut *left, &mut *right];
             for index in [0, 1] {
-                if let Some(pick) = picked[index] {
+                if let Some(pick) = selection.indices[index] {
                     superseded[index].extend(slots[index].drain(..pick));
                     chosen[index] = slots[index].pop_front();
                 }
             }
+        }
+        if let ([Some(left_shown), Some(right_shown)], Some((eye, frame, reason))) = (
+            shown,
+            match (&chosen, selection.alone_reasons) {
+                ([Some(frame), None], [Some(reason), _]) => Some((Eye::Left, frame, reason)),
+                ([None, Some(frame)], [_, Some(reason)]) => Some((Eye::Right, frame, reason)),
+                _ => None,
+            },
+        ) {
+            let other_shown_display_time = match eye {
+                Eye::Left => right_shown,
+                Eye::Right => left_shown,
+            };
+            tracing::info!(
+                ?eye,
+                ?reason,
+                frame_display_time = frame.metadata.display_time,
+                other_shown_display_time,
+                predicted_display_time = timing.predicted_display_time,
+                "showing single eye alone"
+            );
         }
         for (index, frames) in superseded.into_iter().enumerate() {
             for frame in frames {
@@ -694,6 +716,25 @@ impl Drop for Client {
     }
 }
 
+/// Why one eye's frame was chosen without a matching partner in the other eye.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AloneReason {
+    /// The other eye already holds or showed a newer trusted frame past the pair window.
+    OtherMovedPast,
+    /// The frame waited at least `PAIR_WAIT_NS` past its display time without a partner.
+    PairTimeout,
+    /// The frame's display time is too far ahead of `predicted_display_time` to trust.
+    UntrustedTimestamp,
+}
+
+/// Which queued frame (by index) was selected for each eye, plus the fallback reason when
+/// chosen without a pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FrameSelection {
+    indices: [Option<usize>; 2],
+    alone_reasons: [Option<AloneReason>; 2],
+}
+
 /// Picks which queued frame (by index in each eye's slot) to present at
 /// `timing`. Prefers the newest due pair whose display times are within a
 /// quarter refresh period. Without a pair, shows a due frame alone only when
@@ -702,7 +743,7 @@ fn select_frames(
     slots: [&[i64]; 2],
     shown: [Option<i64>; 2],
     timing: &FrameTiming,
-) -> [Option<usize>; 2] {
+) -> FrameSelection {
     let period = timing.predicted_display_period_ns.max(0);
     let due_by = timing.predicted_display_time.saturating_add(period / 2);
     let untrusted_after = timing.predicted_display_time.saturating_add(MAX_WAIT_NS);
@@ -727,7 +768,10 @@ fn select_frames(
         }
     }
     if let Some((li, ri, _)) = best_pair {
-        return [Some(li), Some(ri)];
+        return FrameSelection {
+            indices: [Some(li), Some(ri)],
+            alone_reasons: [None, None],
+        };
     }
 
     let newest_trusted = [0, 1].map(|eye| {
@@ -737,16 +781,33 @@ fn select_frames(
             .filter(|&t| t <= untrusted_after)
             .max()
     });
-    [0, 1].map(|eye| {
+    let mut indices = [None, None];
+    let mut alone_reasons = [None, None];
+    for eye in [0, 1] {
         let other_newest = newest_trusted[1 - eye];
-        (0..due_len[eye]).rev().find(|&index| {
+        if let Some((index, reason)) = (0..due_len[eye]).rev().find_map(|index| {
             let display_time = slots[eye][index];
-            display_time > untrusted_after
-                || timing.predicted_display_time.saturating_sub(display_time) >= PAIR_WAIT_NS
-                || other_newest
-                    .is_some_and(|other| other > display_time.saturating_add(pair_tolerance))
-        })
-    })
+            let reason = if display_time > untrusted_after {
+                AloneReason::UntrustedTimestamp
+            } else if other_newest
+                .is_some_and(|other| other > display_time.saturating_add(pair_tolerance))
+            {
+                AloneReason::OtherMovedPast
+            } else if timing.predicted_display_time.saturating_sub(display_time) >= PAIR_WAIT_NS {
+                AloneReason::PairTimeout
+            } else {
+                return None;
+            };
+            Some((index, reason))
+        }) {
+            indices[eye] = Some(index);
+            alone_reasons[eye] = Some(reason);
+        }
+    }
+    FrameSelection {
+        indices,
+        alone_reasons,
+    }
 }
 
 fn frames_pair(left_time: i64, right_time: i64, tolerance: i64) -> bool {
@@ -775,25 +836,37 @@ mod tests {
         // Single pair within quarter period.
         assert_eq!(
             select_frames([&[t0], &[t0 + PERIOD_NS / 4]], [None, None], &timing(t0)),
-            [Some(0), Some(0)]
+            FrameSelection {
+                indices: [Some(0), Some(0)],
+                alone_reasons: [None, None],
+            }
         );
 
         // Two due pairs pick the newest and leave nothing behind.
         assert_eq!(
             select_frames([&[t0, t1], &[t0, t1]], [None, None], &timing(t1)),
-            [Some(1), Some(1)]
+            FrameSelection {
+                indices: [Some(1), Some(1)],
+                alone_reasons: [None, None],
+            }
         );
 
         // A newer unpaired frame in one slot stays for the next refresh.
         assert_eq!(
             select_frames([&[t0, t1], &[t0]], [None, None], &timing(t1)),
-            [Some(0), Some(0)]
+            FrameSelection {
+                indices: [Some(0), Some(0)],
+                alone_reasons: [None, None],
+            }
         );
 
         // A future frame past due_by is not paired yet.
         assert_eq!(
             select_frames([&[t0, t2], &[t0, t2]], [None, None], &timing(t0)),
-            [Some(0), Some(0)]
+            FrameSelection {
+                indices: [Some(0), Some(0)],
+                alone_reasons: [None, None],
+            }
         );
     }
 
@@ -803,7 +876,10 @@ mod tests {
         let t1 = t0 + PERIOD_NS;
         assert_eq!(
             select_frames([&[t1], &[]], [Some(t0), Some(t0)], &timing(t1)),
-            [None, None]
+            FrameSelection {
+                indices: [None, None],
+                alone_reasons: [None, None],
+            }
         );
         // Outside quarter period does not pair: the other eye already has a
         // newer trusted frame past `t1 + period / 4`, so `t1` shows alone while
@@ -814,7 +890,10 @@ mod tests {
                 [Some(t0), Some(t0)],
                 &timing(t1),
             ),
-            [Some(0), None]
+            FrameSelection {
+                indices: [Some(0), None],
+                alone_reasons: [Some(AloneReason::OtherMovedPast), None],
+            }
         );
     }
 
@@ -827,13 +906,19 @@ mod tests {
         // Other eye already has a newer trusted frame in its slot (even if not due yet).
         assert_eq!(
             select_frames([&[t1], &[t2]], [Some(t0), Some(t0)], &timing(t1)),
-            [Some(0), None]
+            FrameSelection {
+                indices: [Some(0), None],
+                alone_reasons: [Some(AloneReason::OtherMovedPast), None],
+            }
         );
 
         // Other eye already presented a newer trusted frame.
         assert_eq!(
             select_frames([&[t1], &[]], [Some(t0), Some(t2)], &timing(t1)),
-            [Some(0), None]
+            FrameSelection {
+                indices: [Some(0), None],
+                alone_reasons: [Some(AloneReason::OtherMovedPast), None],
+            }
         );
     }
 
@@ -846,13 +931,19 @@ mod tests {
         // Just under 30 ms still waits.
         assert_eq!(
             select_frames([&[t0], &[]], [None, None], &timing(at_timeout - 1)),
-            [None, None]
+            FrameSelection {
+                indices: [None, None],
+                alone_reasons: [None, None],
+            }
         );
 
         // At 30 ms shows the timed-out frame alone, leaving a newer waiting frame in the slot.
         assert_eq!(
             select_frames([&[t0, t1], &[]], [None, None], &timing(at_timeout)),
-            [Some(0), None]
+            FrameSelection {
+                indices: [Some(0), None],
+                alone_reasons: [Some(AloneReason::PairTimeout), None],
+            }
         );
     }
 
@@ -864,19 +955,28 @@ mod tests {
         // Single eye with an untrusted display time shows immediately.
         assert_eq!(
             select_frames([&[far], &[]], [None, None], &timing(now)),
-            [Some(0), None]
+            FrameSelection {
+                indices: [Some(0), None],
+                alone_reasons: [Some(AloneReason::UntrustedTimestamp), None],
+            }
         );
 
         // Matching untrusted display times still pair.
         assert_eq!(
             select_frames([&[far], &[far]], [None, None], &timing(now)),
-            [Some(0), Some(0)]
+            FrameSelection {
+                indices: [Some(0), Some(0)],
+                alone_reasons: [None, None],
+            }
         );
 
         // An untrusted frame in the other eye does not count as a newer trusted frame.
         assert_eq!(
             select_frames([&[now], &[far]], [None, None], &timing(now)),
-            [None, Some(0)]
+            FrameSelection {
+                indices: [None, Some(0)],
+                alone_reasons: [None, Some(AloneReason::UntrustedTimestamp)],
+            }
         );
     }
 }

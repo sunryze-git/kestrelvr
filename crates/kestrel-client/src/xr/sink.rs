@@ -88,6 +88,33 @@ pub struct XrSink {
     performance_level: Option<xr::PerfSettingsLevelEXT>,
     capture: Capture,
     counts: FrameCounts,
+    tear_probe: TearProbe,
+}
+
+/// State for the headset's diagnostic tear-probe strip.
+struct TearProbe {
+    forced: bool,
+    frame: u32,
+}
+
+impl TearProbe {
+    fn from_env() -> Self {
+        Self {
+            forced: std::env::var("KESTREL_TEAR_PROBE")
+                .is_ok_and(|value| !value.is_empty() && value != "0"),
+            frame: 0,
+        }
+    }
+
+    fn next(&mut self, eyes: &[EyeView<'_>; 2]) -> Option<u32> {
+        let current = self.frame;
+        self.frame = self.frame.wrapping_add(1);
+        (self.forced
+            || eyes
+                .iter()
+                .any(|eye| eye.frame.metadata.flags.contains(FrameFlags::TEAR_PROBE)))
+        .then_some(current)
+    }
 }
 
 /// One eye's swapchain and a view of each of its images.
@@ -183,6 +210,7 @@ impl XrSink {
                 Capture::Unavailable
             },
             counts: FrameCounts::default(),
+            tear_probe: TearProbe::from_env(),
         }
     }
 
@@ -484,7 +512,8 @@ impl XrSink {
             })
         });
         let read_back = matches!(self.capture, Capture::Requested);
-        let drawn = self.renderer.draw(pictures, targets, read_back);
+        let tear_probe = self.tear_probe.next(&eyes);
+        let drawn = self.renderer.draw(pictures, targets, read_back, tear_probe);
         // Released even when drawing failed, so the swapchains stay usable.
         let released = self.swapchains.each_mut().map(|eye| {
             eye.swapchain

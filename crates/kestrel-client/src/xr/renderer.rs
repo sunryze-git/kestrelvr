@@ -76,8 +76,8 @@ pub(crate) struct Picture<'a> {
 
 /// Bytes of `eye.frag`'s push constants: the warp, whether to apply it,
 /// show its band and draw alpha, the alpha band's layout, the picture's
-/// sizes and the size of the image it is sampled from.
-const PUSH_CONSTANTS_SIZE: u32 = 104;
+/// sizes, the size of the image it is sampled from and the tear-probe counter.
+const PUSH_CONSTANTS_SIZE: u32 = 108;
 
 #[cfg(target_os = "linux")]
 const SHOWN_STORAGE: &str = "the OpenXR renderer shows frames in system memory or dmabufs";
@@ -454,8 +454,9 @@ impl Renderer {
         pictures: [Option<Picture<'_>>; 2],
         targets: [Target; 2],
         read_back: bool,
+        tear_probe: Option<u32>,
     ) -> Result<Option<[EyeImage; 2]>, Error> {
-        self.draw_pictures(pictures, targets, read_back)
+        self.draw_pictures(pictures, targets, read_back, tear_probe)
     }
 
     /// Waits for any asynchronous draw in flight to finish on the GPU,
@@ -523,6 +524,7 @@ impl Renderer {
         pictures: [Option<Picture<'_>>; 2],
         targets: [Target; 2],
         read_back: bool,
+        tear_probe: Option<u32>,
     ) -> Result<Option<[EyeImage; 2]>, Error> {
         // Ensure the previous submission finished before reusing the command
         // buffer, descriptor sets, textures, imports or query pool.
@@ -548,7 +550,7 @@ impl Renderer {
         let layouts = pictures.map(|picture| picture.map(PictureLayout::of));
         let sources = prepared.map(|prepared| prepared.map(|prepared| prepared.source));
         let submitted = self
-            .record(prepared, layouts, targets, read_backs.as_ref())
+            .record(prepared, layouts, targets, read_backs.as_ref(), tear_probe)
             .and_then(|()| self.submit());
         if submitted.is_ok() {
             self.in_flight = Some(InFlight {
@@ -602,6 +604,7 @@ impl Renderer {
         layouts: [Option<PictureLayout>; 2],
         targets: [Target; 2],
         read_backs: Option<&[ReadBack; 2]>,
+        tear_probe: Option<u32>,
     ) -> Result<(), Error> {
         let device = &self.device;
         let command_buffer = self.command_buffer;
@@ -636,7 +639,7 @@ impl Renderer {
         }
         for (eye, target) in targets.iter().enumerate() {
             let binding = prepared[eye].map(|prepared| prepared.binding);
-            self.record_draw(*target, binding, layouts[eye]);
+            self.record_draw(*target, binding, layouts[eye], tear_probe);
         }
         for source in sources {
             // SAFETY: the command buffer is recording, after the acquire and the draws.
@@ -852,7 +855,13 @@ impl Renderer {
 
     /// Records a draw into `target`: the picture `binding` samples, laid out
     /// as `layout` says, or a clear to black without one.
-    fn record_draw(&self, target: Target, binding: Option<Binding>, layout: Option<PictureLayout>) {
+    fn record_draw(
+        &self,
+        target: Target,
+        binding: Option<Binding>,
+        layout: Option<PictureLayout>,
+        tear_probe: Option<u32>,
+    ) {
         let device = &self.device;
         let command_buffer = self.command_buffer;
         let range = color_range();
@@ -914,6 +923,7 @@ impl Renderer {
                         self.show_band,
                         binding.filters_linearly && self.filter_budget.sharp,
                         binding.image_size,
+                        tear_probe,
                     ),
                 );
                 device.cmd_bind_pipeline(
@@ -1443,6 +1453,7 @@ fn push_constants(
     show_band: bool,
     cubic: bool,
     image_size: [u32; 2],
+    tear_probe: Option<u32>,
 ) -> [u8; PUSH_CONSTANTS_SIZE as usize] {
     const WARPED: u32 = 1;
     const SHOW_BAND: u32 = 2;
@@ -1494,9 +1505,11 @@ fn push_constants(
         image_size[1],
     ]
     .map(|value| value as f32);
-    for (chunk, value) in bytes[64..].as_chunks_mut::<4>().0.iter_mut().zip(floats) {
+    for (chunk, value) in bytes[64..104].as_chunks_mut::<4>().0.iter_mut().zip(floats) {
         *chunk = value.to_ne_bytes();
     }
+    let tear_probe = tear_probe.map_or(0u32, |counter| (counter & 0x7fff_ffff) + 1);
+    bytes[104..108].copy_from_slice(&tear_probe.to_ne_bytes());
     bytes
 }
 
@@ -1805,6 +1818,32 @@ pub(crate) mod tests {
             &[("eye.vert", VERTEX_SHADER), ("eye.frag", FRAGMENT_SHADER)],
             "src/xr/renderer.rs",
         );
+    }
+
+    #[test]
+    fn push_constants_pack_tear_probe() {
+        assert_eq!(PUSH_CONSTANTS_SIZE, 108);
+        let layout = PictureLayout {
+            warp: None,
+            band: None,
+            alpha_blended: false,
+            width: 1280,
+            colour_height: 720,
+            height: 720,
+        };
+        let disabled = push_constants(layout, false, false, [1280, 720], None);
+        assert_eq!(disabled[104..108], 0u32.to_ne_bytes());
+
+        let zero = push_constants(layout, false, false, [1280, 720], Some(0));
+        assert_eq!(zero[104..108], 1u32.to_ne_bytes());
+
+        let seven = push_constants(layout, false, false, [1280, 720], Some(7));
+        assert_eq!(seven[104..108], 8u32.to_ne_bytes());
+
+        let wrapped = push_constants(layout, false, false, [1280, 720], Some(u32::MAX));
+        let word = u32::from_ne_bytes(wrapped[104..108].try_into().unwrap());
+        assert_ne!(word, 0);
+        assert_eq!((word - 1) & 15, 15);
     }
 
     /// Compiles each shader in `src/xr/shaders` and checks that its
@@ -2170,6 +2209,7 @@ pub(crate) mod tests {
                     [Some(picture), None],
                     test_targets.each_ref().map(TestTarget::target),
                     true,
+                    None,
                 )
                 .expect("draw")
                 .expect("read back");
@@ -2208,6 +2248,7 @@ pub(crate) mod tests {
                         [Some(picture), None],
                         test_targets.each_ref().map(TestTarget::target),
                         true,
+                        None,
                     )
                     .expect("draw")
                     .expect("read back");
@@ -2258,6 +2299,7 @@ pub(crate) mod tests {
                 ],
                 test_targets.each_ref().map(TestTarget::target),
                 true,
+                None,
             )
             .expect("draw")
             .expect("read back");
@@ -2357,6 +2399,7 @@ pub(crate) mod tests {
                 ],
                 test_targets.each_ref().map(TestTarget::target),
                 true,
+                None,
             )
             .expect("draw")
             .expect("read back");
@@ -2415,6 +2458,7 @@ pub(crate) mod tests {
                     ],
                     test_targets.each_ref().map(TestTarget::target),
                     true,
+                    None,
                 )
                 .expect("draw")
                 .expect("read back");
@@ -2447,6 +2491,81 @@ pub(crate) mod tests {
             (250, 250),
         ] {
             assert_eq!(rgb(&shown, x, y), rgb(&plain, x, y), "({x}, {y}) changed");
+        }
+        for target in test_targets {
+            target.destroy(&gpu.device);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU with Vulkan 1.3"]
+    fn draws_tear_probe_strip_when_enabled() {
+        let gpu = Gpu::standalone().expect("a Vulkan 1.3 GPU");
+        let format = vk::Format::R8G8B8A8_SRGB;
+        let mut renderer = Renderer::new(&gpu, format).expect("renderer");
+        let extent = vk::Extent2D {
+            width: 256,
+            height: 256,
+        };
+        let test_targets = [0, 1].map(|_| TestTarget::new(&renderer, format, extent));
+        let frame = quadrant_frame(128, 128);
+        let draw = |renderer: &mut Renderer, tear_probe: Option<u32>| {
+            let [left, _] = renderer
+                .draw(
+                    [
+                        Some(Picture {
+                            frame: &frame,
+                            is_new: true,
+                            foveation: None,
+                            alpha_blended: false,
+                            alpha: None,
+                        }),
+                        None,
+                    ],
+                    test_targets.each_ref().map(TestTarget::target),
+                    true,
+                    tear_probe,
+                )
+                .expect("draw")
+                .expect("read back");
+            left
+        };
+        let rgb = |image: &EyeImage, x: u32, y: u32| {
+            let at = 3 * (y * image.width + x) as usize;
+            [image.rgb[at], image.rgb[at + 1], image.rgb[at + 2]]
+        };
+        let plain = draw(&mut renderer, None);
+        let probe_0 = draw(&mut renderer, Some(0));
+        let probe_1 = draw(&mut renderer, Some(1));
+
+        // Strip center u = 0.59 -> x = 151; v = 0.10 -> y = 26 (outside digit boxes).
+        let strip_0 = rgb(&probe_0, 151, 26);
+        let strip_1 = rgb(&probe_1, 151, 26);
+        let plain_at_strip = rgb(&plain, 151, 26);
+        assert_eq!(strip_0, [255, 0, 0], "frame 0 strip should be red");
+        assert_eq!(strip_1, [0, 255, 0], "frame 1 strip should be green");
+        assert_ne!(plain_at_strip, strip_0);
+        assert_ne!(plain_at_strip, strip_1);
+
+        // Digit box centered at (u = 0.59, v = 0.50) -> (151, 128) has both white and black pixels.
+        let mut saw_white = false;
+        let mut saw_black = false;
+        for y in 118..=138 {
+            for x in 145..=157 {
+                let pixel = rgb(&probe_0, x, y);
+                saw_white |= pixel == [255, 255, 255];
+                saw_black |= pixel == [0, 0, 0];
+            }
+        }
+        assert!(
+            saw_white && saw_black,
+            "expected black and white digit pixels"
+        );
+
+        // Pixels outside [0.56, 0.62] (x < 143 or x > 159) stay unchanged.
+        for (x, y) in [(10, 10), (100, 128), (138, 128), (166, 128), (240, 240)] {
+            assert_eq!(rgb(&probe_0, x, y), rgb(&plain, x, y), "({x}, {y}) changed");
+            assert_eq!(rgb(&probe_1, x, y), rgb(&plain, x, y), "({x}, {y}) changed");
         }
         for target in test_targets {
             target.destroy(&gpu.device);
@@ -2630,6 +2749,7 @@ pub(crate) mod tests {
                     [None, Some(picture)],
                     test_targets.each_ref().map(TestTarget::target),
                     true,
+                    None,
                 )
                 .expect("draw")
                 .expect("read back");
@@ -2644,6 +2764,7 @@ pub(crate) mod tests {
                     [None, None],
                     test_targets.each_ref().map(TestTarget::target),
                     false,
+                    None,
                 )
                 .expect("draw");
         }
@@ -2677,7 +2798,7 @@ pub(crate) mod tests {
 
         assert!(renderer.in_flight.is_none());
         let async_out = renderer
-            .draw([Some(picture), None], targets, false)
+            .draw([Some(picture), None], targets, false, None)
             .expect("async draw");
         assert!(async_out.is_none());
         assert!(renderer.in_flight.is_some());
@@ -2692,7 +2813,7 @@ pub(crate) mod tests {
         }
 
         let [left, right] = renderer
-            .draw([Some(picture), None], targets, true)
+            .draw([Some(picture), None], targets, true, None)
             .expect("read-back draw")
             .expect("read back");
         assert!(renderer.in_flight.is_none());
@@ -2731,6 +2852,7 @@ pub(crate) mod tests {
                 [None, Some(picture)],
                 test_targets.each_ref().map(TestTarget::target),
                 true,
+                None,
             )
             .expect("draw")
             .expect("read back");
@@ -2933,6 +3055,7 @@ pub(crate) mod tests {
                         }),
                         targets,
                         true,
+                        None,
                     )
                     .expect("draw")
                     .expect("read back");
