@@ -392,34 +392,53 @@ pub(crate) fn reference_info(frame_type: FrameType) -> native::StdVideoEncodeAV1
 /// Appends a stream of OBUs with size fields to `out` without its padding OBUs, which carry no
 /// frame data. A stream that does not parse is appended whole.
 pub(crate) fn append_without_padding(stream: &[u8], out: &mut Vec<u8>) {
-    let Some(obus) = obus(stream) else {
+    // Validate the OBU framing without allocating; if no padding OBU is present, append in one copy.
+    let mut offset = 0;
+    let mut first_padding = None;
+    while offset < stream.len() {
+        let Some((obu_type, len)) = next_obu(&stream[offset..]) else {
+            out.extend_from_slice(stream);
+            return;
+        };
+        if obu_type == OBU_PADDING && first_padding.is_none() {
+            first_padding = Some(offset);
+        }
+        offset += len;
+    }
+    let Some(first_padding) = first_padding else {
         out.extend_from_slice(stream);
         return;
     };
-    for (obu_type, obu) in obus {
-        if obu_type != OBU_PADDING {
-            out.extend_from_slice(obu);
+
+    out.extend_from_slice(&stream[..first_padding]);
+    let mut copy_from = first_padding;
+    let mut cursor = first_padding;
+    while cursor < stream.len() {
+        let (obu_type, len) = next_obu(&stream[cursor..]).expect("already validated");
+        if obu_type == OBU_PADDING {
+            out.extend_from_slice(&stream[copy_from..cursor]);
+            cursor += len;
+            copy_from = cursor;
+        } else {
+            cursor += len;
         }
     }
+    out.extend_from_slice(&stream[copy_from..]);
 }
 
-/// The type and bytes of each OBU, or `None` if one lacks a size field or overruns the stream.
-fn obus(mut stream: &[u8]) -> Option<Vec<(u8, &[u8])>> {
-    let mut obus = Vec::new();
-    while let Some(&header) = stream.first() {
-        let has_extension = header & 0b100 != 0;
-        let has_size = header & 0b10 != 0;
-        if !has_size {
-            return None;
-        }
-        let header_len = 1 + usize::from(has_extension);
-        let (size, size_len) = leb128(stream.get(header_len..)?)?;
-        let end = (header_len + size_len).checked_add(size)?;
-        let obu = stream.get(..end)?;
-        obus.push(((header >> 3) & 0x0f, obu));
-        stream = &stream[end..];
+/// Parses one OBU header and size field at the start of `stream`, returning `(obu_type, byte_len)`.
+#[inline]
+fn next_obu(stream: &[u8]) -> Option<(u8, usize)> {
+    let &header = stream.first()?;
+    let has_extension = header & 0b100 != 0;
+    let has_size = header & 0b10 != 0;
+    if !has_size {
+        return None;
     }
-    Some(obus)
+    let header_len = 1 + usize::from(has_extension);
+    let (size, size_len) = leb128(stream.get(header_len..)?)?;
+    let end = (header_len + size_len).checked_add(size)?;
+    (end <= stream.len()).then_some(((header >> 3) & 0x0f, end))
 }
 
 /// An unsigned LEB128 value of at most eight bytes, and its length.
@@ -552,5 +571,35 @@ mod tests {
         let mut out = Vec::new();
         append_without_padding(&[0x30, 1, 2], &mut out);
         assert_eq!(out, [0x30, 1, 2]);
+    }
+
+    #[test]
+    fn av1_padding_stripping_handles_fast_path_extensions_and_malformed_streams() {
+        // Fast path: no padding OBUs, including an OBU with extension header byte.
+        let seq = [0x0a, 0x02, 0x11, 0x22];
+        let ext_frame = [0x36, 0x00, 0x03, 0xaa, 0xbb, 0xcc];
+        let no_padding = [&seq[..], &ext_frame].concat();
+        let mut out = Vec::new();
+        append_without_padding(&no_padding, &mut out);
+        assert_eq!(out, no_padding);
+
+        // Leading, consecutive, and trailing padding OBUs.
+        let pad0 = [0x7a, 0x00];
+        let pad_ext = [0x7e, 0x00, 0x02, 0x00, 0x00];
+        let mixed = [&pad0[..], &pad_ext, &seq, &pad0, &ext_frame, &pad_ext].concat();
+        out.clear();
+        append_without_padding(&mixed, &mut out);
+        assert_eq!(out, no_padding);
+
+        // Padding followed by a truncated OBU must leave the whole stream untouched.
+        let truncated = [&pad0[..], &[0x32, 0x05, 0xaa, 0xbb]].concat();
+        out.clear();
+        append_without_padding(&truncated, &mut out);
+        assert_eq!(out, truncated);
+
+        // Empty stream.
+        out.clear();
+        append_without_padding(&[], &mut out);
+        assert_eq!(out, [] as [u8; 0]);
     }
 }

@@ -25,9 +25,10 @@ const RESERVED_FRAMES: usize = 16_384;
 const RESERVED_BLOCKS: usize = 64;
 
 /// Row `p` holds the taps for a read position `p / PHASES` past an input
-/// frame, each row normalized to unit gain at DC.
-static FILTER: LazyLock<Vec<[f32; TAPS]>> = LazyLock::new(|| {
-    (0..=PHASES)
+/// frame, each row normalized to unit gain at DC. Stored as a compact 32 KiB
+/// table so all phases stay L1d-resident.
+static FILTER: LazyLock<Box<[[f32; TAPS]; PHASES + 1]>> = LazyLock::new(|| {
+    let rows: Vec<[f32; TAPS]> = (0..=PHASES)
         .map(|phase| {
             #[allow(clippy::cast_precision_loss)]
             let fraction = phase as f64 / PHASES as f64;
@@ -41,7 +42,8 @@ static FILTER: LazyLock<Vec<[f32; TAPS]>> = LazyLock::new(|| {
             #[allow(clippy::cast_possible_truncation)]
             row.map(|coefficient| (coefficient / sum) as f32)
         })
-        .collect()
+        .collect();
+    rows.into_boxed_slice().try_into().expect("PHASES + 1 rows")
 });
 
 /// The lowpass filter at `distance` input frames from the read position,
@@ -60,7 +62,7 @@ fn windowed_sinc(distance: f64) -> f64 {
 
 /// Decoded frames and the read position into them.
 #[derive(Debug)]
-pub(crate) struct Resampler {
+pub struct Resampler {
     /// Interleaved frames. `frames[0]` is frame `base` of everything pushed,
     /// counting the silence the reader starts on.
     frames: VecDeque<[f32; CHANNELS]>,
@@ -72,7 +74,8 @@ pub(crate) struct Resampler {
 }
 
 impl Resampler {
-    pub(crate) fn new() -> Self {
+    #[must_use]
+    pub fn new() -> Self {
         // Build the filter here, not on the first output quantum.
         LazyLock::force(&FILTER);
         let mut resampler = Self {
@@ -87,7 +90,7 @@ impl Resampler {
 
     /// Drops every frame and starts again on silence, so the first frame
     /// pushed afterwards plays after the filter's left half.
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.base += self.frames.len() as u64;
         self.frames.clear();
         self.blocks.clear();
@@ -98,7 +101,7 @@ impl Resampler {
     }
 
     /// Appends one decoded packet whose first sample has `timestamp`.
-    pub(crate) fn push(&mut self, timestamp: u32, samples: &[f32]) {
+    pub fn push(&mut self, timestamp: u32, samples: &[f32]) {
         debug_assert_eq!(samples.len(), PACKET_FRAMES * CHANNELS);
         self.blocks
             .push_back((self.base + self.frames.len() as u64, timestamp));
@@ -107,18 +110,27 @@ impl Resampler {
     }
 
     /// Timestamp of the last block pushed.
-    pub(crate) fn last_timestamp(&self) -> Option<u32> {
+    #[must_use]
+    pub fn last_timestamp(&self) -> Option<u32> {
         self.blocks.back().map(|&(_, timestamp)| timestamp)
     }
 
     /// Frames queued, including those behind the read position that the
     /// filter still reads.
-    pub(crate) fn len(&self) -> usize {
+    #[must_use]
+    pub fn len(&self) -> usize {
         self.frames.len()
     }
 
+    /// Whether no frames are queued.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
     /// Frames ahead of the read position.
-    pub(crate) fn ahead(&self) -> f64 {
+    #[must_use]
+    pub fn ahead(&self) -> f64 {
         #[allow(clippy::cast_precision_loss)]
         let len = self.frames.len() as f64;
         len - self.position
@@ -126,17 +138,25 @@ impl Resampler {
 
     /// Frames that must be queued to produce `count` output frames at
     /// `rate`.
-    pub(crate) fn needed(&self, count: usize, rate: f64) -> usize {
-        #[allow(clippy::cast_precision_loss)]
-        let last = self.position + (count.saturating_sub(1)) as f64 * rate;
+    #[must_use]
+    pub fn needed(&self, count: usize, rate: f64) -> usize {
+        const FRAC_BITS: u32 = 32;
+        const FRAC_SCALE: f64 = 4_294_967_296.0; // 2^32
+        // Match `produce`'s Q32.32 rounding so `needed(count, rate) <= len()`
+        // guarantees `produce` writes all `count` frames.
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let last = last.floor() as usize;
+        let pos_fp = (self.position * FRAC_SCALE).round() as u64;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let step_fp = (rate * FRAC_SCALE).round() as u64;
+        #[allow(clippy::cast_possible_truncation)]
+        let last = ((pos_fp + (count.saturating_sub(1)) as u64 * step_fp) >> FRAC_BITS) as usize;
         last + HALF_TAPS + 1
     }
 
     /// Stream timestamp of the frame at the read position, if it is not
     /// part of the silence the reader started on.
-    pub(crate) fn timestamp(&self) -> Option<u32> {
+    #[must_use]
+    pub fn timestamp(&self) -> Option<u32> {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let frame = self.base + self.position.floor() as u64;
         let &(start, timestamp) = self
@@ -152,32 +172,96 @@ impl Resampler {
     /// Writes interleaved output frames to `out`, reading `rate` input
     /// frames per output frame, until `out` is full or the input runs out.
     /// Returns the frames written.
-    pub(crate) fn produce(&mut self, out: &mut [f32], rate: f64) -> usize {
+    pub fn produce(&mut self, out: &mut [f32], rate: f64) -> usize {
+        const FRAC_BITS: u32 = 32;
+        const FRAC_SCALE: f64 = 4_294_967_296.0; // 2^32
+        const PHASE_SHIFT: u32 = FRAC_BITS - 8; // PHASES == 256 == 2^8
+        const BLEND_MASK: u64 = (1u64 << PHASE_SHIFT) - 1;
+        const BLEND_SCALE: f32 = 1.0 / 16_777_216.0; // 2^-24, exact in f32
+        const _: () = assert!(PHASES == 256 && PHASE_SHIFT == 24);
+
+        let out_frames = out.as_chunks_mut::<CHANNELS>().0;
+        if out_frames.is_empty() {
+            return 0;
+        }
+        let filter = &**FILTER;
+        let (front, back) = self.frames.as_slices();
+        let front_len = front.len();
+        let total_len = front_len + back.len();
+
+        // Step the read position in Q32.32 fixed point (~2.3e-10 frame
+        // precision) so the inner loop extracts integer index, filter phase
+        // and blend factor with bit shifts instead of libm `floor()` calls.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let mut pos_fp = (self.position * FRAC_SCALE).round() as u64;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let step_fp = (rate * FRAC_SCALE).round() as u64;
         let mut written = 0;
-        for frame in out.as_chunks_mut::<CHANNELS>().0 {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let index = self.position.floor() as usize;
-            if index + HALF_TAPS >= self.frames.len() {
-                break;
+
+        // Fast path when the whole output batch sits inside the contiguous
+        // front slice of the ring buffer (the common case, avoiding any
+        // wrap-around check inside the sample loop).
+        #[allow(clippy::cast_possible_truncation)]
+        let last_index = ((pos_fp + (out_frames.len() - 1) as u64 * step_fp) >> FRAC_BITS) as usize;
+        if last_index + HALF_TAPS < front_len {
+            for frame in out_frames {
+                #[allow(clippy::cast_possible_truncation)]
+                let index = (pos_fp >> FRAC_BITS) as usize;
+                #[allow(clippy::cast_possible_truncation)]
+                let row = ((pos_fp >> PHASE_SHIFT) & 0xff) as usize;
+                #[allow(clippy::cast_precision_loss)]
+                let blend = (pos_fp & BLEND_MASK) as f32 * BLEND_SCALE;
+                let first = index + 1 - HALF_TAPS;
+                let Some(window) = front
+                    .get(first..)
+                    .and_then(<[[f32; CHANNELS]]>::first_chunk::<TAPS>)
+                else {
+                    break;
+                };
+                let sum = convolve(window, &filter[row], &filter[row + 1], blend);
+                frame.copy_from_slice(&sum);
+                pos_fp += step_fp;
+                written += 1;
             }
-            #[allow(clippy::cast_precision_loss)]
-            let phase = (self.position - index as f64) * PHASES as f64;
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let row = (phase.floor() as usize).min(PHASES - 1);
-            #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-            let blend = (phase - row as f64) as f32;
-            let (low, high) = (&FILTER[row], &FILTER[row + 1]);
-            let first = index + 1 - HALF_TAPS;
-            let mut sum = [0.0f32; CHANNELS];
-            for tap in 0..TAPS {
-                let coefficient = low[tap] + (high[tap] - low[tap]) * blend;
-                let input = self.frames[first + tap];
-                sum[0] += coefficient * input[0];
-                sum[1] += coefficient * input[1];
+        } else {
+            for frame in out_frames {
+                #[allow(clippy::cast_possible_truncation)]
+                let index = (pos_fp >> FRAC_BITS) as usize;
+                if index + HALF_TAPS >= total_len {
+                    break;
+                }
+                #[allow(clippy::cast_possible_truncation)]
+                let row = ((pos_fp >> PHASE_SHIFT) & 0xff) as usize;
+                #[allow(clippy::cast_precision_loss)]
+                let blend = (pos_fp & BLEND_MASK) as f32 * BLEND_SCALE;
+                let (low, high) = (&filter[row], &filter[row + 1]);
+                let first = index + 1 - HALF_TAPS;
+                let sum = if let Some(window) = front
+                    .get(first..)
+                    .and_then(<[[f32; CHANNELS]]>::first_chunk::<TAPS>)
+                {
+                    convolve(window, low, high, blend)
+                } else if let Some(offset) = first.checked_sub(front_len)
+                    && let Some(window) = back
+                        .get(offset..)
+                        .and_then(<[[f32; CHANNELS]]>::first_chunk::<TAPS>)
+                {
+                    convolve(window, low, high, blend)
+                } else {
+                    let head = &front[first..];
+                    let mut window = [[0.0f32; CHANNELS]; TAPS];
+                    window[..head.len()].copy_from_slice(head);
+                    window[head.len()..].copy_from_slice(&back[..TAPS - head.len()]);
+                    convolve(&window, low, high, blend)
+                };
+                frame.copy_from_slice(&sum);
+                pos_fp += step_fp;
+                written += 1;
             }
-            frame.copy_from_slice(&sum);
-            self.position += rate;
-            written += 1;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        {
+            self.position += written as f64 * rate;
         }
         self.drop_history();
         written
@@ -197,6 +281,51 @@ impl Resampler {
             self.blocks.pop_front();
         }
     }
+}
+
+impl Default for Resampler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Evaluates the 32-tap stereo FIR filter over a contiguous slice using
+/// 4-wide interleaved accumulators (two stereo pairs per 128-bit vector,
+/// unrolled 2x) so LLVM generates contiguous packed SSE2/NEON loads and ops
+/// without deinterleaving or spilling registers.
+#[inline]
+fn convolve(
+    window: &[[f32; CHANNELS]; TAPS],
+    low: &[f32; TAPS],
+    high: &[f32; TAPS],
+    blend: f32,
+) -> [f32; CHANNELS] {
+    let mut acc0 = [0.0f32; 4];
+    let mut acc1 = [0.0f32; 4];
+    let (window_chunks, _) = window.as_chunks::<4>();
+    let (low_chunks, _) = low.as_chunks::<4>();
+    let (high_chunks, _) = high.as_chunks::<4>();
+    for ((w, l), h) in window_chunks.iter().zip(low_chunks).zip(high_chunks) {
+        let c0 = l[0] + (h[0] - l[0]) * blend;
+        let c1 = l[1] + (h[1] - l[1]) * blend;
+        let c2 = l[2] + (h[2] - l[2]) * blend;
+        let c3 = l[3] + (h[3] - l[3]) * blend;
+        let c_lo = [c0, c0, c1, c1];
+        let c_hi = [c2, c2, c3, c3];
+        let w_lo = [w[0][0], w[0][1], w[1][0], w[1][1]];
+        let w_hi = [w[2][0], w[2][1], w[3][0], w[3][1]];
+        for lane in 0..4 {
+            acc0[lane] += c_lo[lane] * w_lo[lane];
+            acc1[lane] += c_hi[lane] * w_hi[lane];
+        }
+    }
+    let sum = [
+        acc0[0] + acc1[0],
+        acc0[1] + acc1[1],
+        acc0[2] + acc1[2],
+        acc0[3] + acc1[3],
+    ];
+    [sum[0] + sum[2], sum[1] + sum[3]]
 }
 
 #[cfg(test)]
@@ -284,5 +413,64 @@ mod tests {
         let mut out = vec![0.0; 2 * 1000];
         assert_eq!(resampler.produce(&mut out, 1.0), PACKET_FRAMES - HALF_TAPS);
         assert_eq!(resampler.produce(&mut out, 1.0), 0);
+    }
+
+    #[test]
+    fn contiguous_and_wrapped_ring_positions_keep_full_accuracy() {
+        // Push and produce well past RESERVED_FRAMES (16_384) so the VecDeque
+        // wraps around its backing buffer multiple times, exercising front,
+        // straddling and back slice paths.
+        let rate = 1.000_3;
+        let frequency = 1000.0;
+        let mut resampler = Resampler::new();
+        let mut out = vec![0.0; 2 * 256];
+        let mut total_produced = 0usize;
+        let mut saw_wrapped = false;
+        let mut worst = 0.0f64;
+        for block in 0..80 {
+            resampler.push(
+                u32::try_from(block * PACKET_FRAMES).expect("fits u32"),
+                &sine(frequency, block * PACKET_FRAMES, PACKET_FRAMES),
+            );
+            while resampler.needed(256, rate) <= resampler.len() {
+                if !resampler.frames.as_slices().1.is_empty() {
+                    saw_wrapped = true;
+                }
+                let written = resampler.produce(&mut out, rate);
+                assert_eq!(written, 256);
+                for (i, frame) in out.as_chunks::<2>().0.iter().enumerate() {
+                    let k = total_produced + i;
+                    if k >= 64 {
+                        #[allow(clippy::cast_precision_loss)]
+                        let at = k as f64 * rate;
+                        let ideal =
+                            0.5 * (2.0 * PI * frequency * at / f64::from(SAMPLE_RATE)).sin();
+                        assert!((f64::from(frame[0]) + f64::from(frame[1])).abs() < 1e-6);
+                        worst = worst.max((f64::from(frame[0]) - ideal).abs() / 0.5);
+                    }
+                }
+                total_produced += written;
+            }
+        }
+        assert!(saw_wrapped, "ring buffer never wrapped during test");
+        assert!(worst < 2e-3, "worst wrapped error {worst}");
+    }
+
+    #[test]
+    fn needed_matches_q32_32_boundary_rounding() {
+        let mut resampler = Resampler::new();
+        resampler.push(0, &sine(440.0, 0, PACKET_FRAMES));
+        let rate = 1.0 - 1e-10;
+        let count = PACKET_FRAMES - HALF_TAPS + 1;
+        let mut out = vec![0.0; 2 * count];
+        if resampler.needed(count, rate) <= resampler.len() {
+            assert_eq!(resampler.produce(&mut out, rate), count);
+        } else {
+            assert_eq!(resampler.needed(count - 1, rate), resampler.len());
+            assert_eq!(
+                resampler.produce(&mut out[..2 * (count - 1)], rate),
+                count - 1
+            );
+        }
     }
 }

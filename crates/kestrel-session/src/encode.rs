@@ -1,14 +1,15 @@
-//! One encoder thread per eye. Each encodes its eye of a committed frame,
-//! reports when the GPU is done with the swapchain image, and then sends the
-//! bitstream.
+//! One encoder thread and one sender thread per eye. Each encoder thread
+//! encodes its eye of a committed frame, reports when the GPU is done with
+//! the swapchain image, and hands the bitstream to its sender thread over a
+//! bounded channel so GPU encoding overlaps with FEC, crypto and paced sends.
 
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 
 use anyhow::{Context, Result, bail};
 use ash::vk::{self, Handle as _};
-use kestrel_encode::{BitDepth, Codec, Device, Encoder, FrameType, InputImage};
+use kestrel_encode::{BitDepth, Codec, Device, EncodedFrame, Encoder, FrameType, InputImage};
 use kestrel_proto::feedback;
 use kestrel_proto::frame::{Foveation, FrameFlags, FrameMetadata};
 use kestrel_proto::{Fov, Pose};
@@ -16,9 +17,14 @@ use kestrel_transport::{Eye, monotonic_ns};
 use tracing::{error, info, warn};
 
 use crate::ffi;
-use crate::recovery::{Answer, Recovery};
+use crate::recovery::{Answer, InFlight, Recovery};
 use crate::stream::{Connection, Stream};
 use crate::telemetry::EyeFrame;
+
+/// Encoded frames buffered per eye between the encoder and sender threads.
+/// Capacity 1 lets frame N+1 finish encoding while frame N is still pacing
+/// over UDP, while bounding queued latency under a network stall to one frame.
+const SEND_QUEUE_CAPACITY: usize = 1;
 
 /// An eye's share of a committed frame.
 struct Job {
@@ -31,61 +37,103 @@ struct Job {
     alpha_blend: bool,
 }
 
-/// The encoder threads of both eyes.
+/// The encoder and sender threads of both eyes.
 #[derive(Debug)]
 pub struct EyeEncoders {
     stream: Arc<Stream>,
     /// Left first.
-    threads: Vec<EyeThread>,
+    threads: [EyeThread; 2],
 }
 
 #[derive(Debug)]
 struct EyeThread {
-    /// Dropping it stops the thread.
-    jobs: SyncSender<Job>,
+    /// Dropping it stops the encoder thread, which then drops its sender
+    /// channel and stops the sender thread.
+    jobs: Option<SyncSender<Job>>,
     /// One message per job, once the GPU has read the image.
     gpu_done: Receiver<()>,
-    handle: JoinHandle<()>,
+    encode_handle: Option<JoinHandle<()>>,
+    send_handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for EyeThread {
+    fn drop(&mut self) {
+        drop(self.jobs.take());
+        if let Some(handle) = self.encode_handle.take()
+            && handle.join().is_err()
+        {
+            warn!("an encoder thread panicked");
+        }
+        if let Some(handle) = self.send_handle.take()
+            && handle.join().is_err()
+        {
+            warn!("a sender thread panicked");
+        }
+    }
+}
+
+fn start_eye_thread(
+    eye: Eye,
+    device: &Arc<Device>,
+    stream: &Arc<Stream>,
+    queues: usize,
+) -> Result<EyeThread> {
+    let (jobs, job_receiver) = mpsc::sync_channel(1);
+    let (gpu_done_sender, gpu_done) = mpsc::sync_channel(1);
+    let (send_jobs, send_receiver) = mpsc::sync_channel(SEND_QUEUE_CAPACITY);
+    let send_handle = thread::Builder::new()
+        .name(format!("kestrel-send-{eye:?}").to_lowercase())
+        .spawn(move || send_loop(eye, &send_receiver))
+        .context("cannot start a sender thread")?;
+    let worker = Worker {
+        eye,
+        device: Arc::clone(device),
+        queue: eye as usize % queues,
+        encoder: None,
+        stream: Arc::clone(stream),
+        sent_to: Weak::new(),
+        recovery: Arc::new(Mutex::new(Recovery::default())),
+        skips_connection: false,
+        gpu_done: gpu_done_sender,
+        send_jobs,
+    };
+    let encode_handle = match thread::Builder::new()
+        .name(format!("kestrel-encode-{eye:?}").to_lowercase())
+        .spawn(move || worker.run(&job_receiver))
+        .context("cannot start an encoder thread")
+    {
+        Ok(handle) => handle,
+        Err(error) => {
+            // `worker` was moved into the failed spawn and dropped, closing `send_jobs`.
+            let _ = send_handle.join();
+            return Err(error);
+        }
+    };
+    Ok(EyeThread {
+        jobs: Some(jobs),
+        gpu_done,
+        encode_handle: Some(encode_handle),
+        send_handle: Some(send_handle),
+    })
 }
 
 impl EyeEncoders {
-    /// Starts an encoder thread per eye on `device`, each on its own encode
-    /// queue where the device has two. A thread creates its encoder for the
-    /// first headset and again for one that needs other encoder settings.
+    /// Starts an encoder thread and sender thread per eye on `device`, each
+    /// encoder on its own encode queue where the device has two. A thread
+    /// creates its encoder for the first headset and again for one that needs
+    /// other encoder settings.
     ///
     /// # Errors
     ///
     /// Fails if a thread cannot start.
     pub fn start(device: &Arc<Device>, stream: &Arc<Stream>) -> Result<Self> {
         let queues = device.encode_queues().len();
-        let mut threads = Vec::new();
-        for eye in Eye::BOTH {
-            let (jobs, job_receiver) = mpsc::sync_channel(1);
-            let (gpu_done_sender, gpu_done) = mpsc::sync_channel(1);
-            let worker = Worker {
-                eye,
-                device: Arc::clone(device),
-                queue: eye as usize % queues,
-                encoder: None,
-                stream: Arc::clone(stream),
-                sent_to: Weak::new(),
-                recovery: Recovery::default(),
-                skips_connection: false,
-                gpu_done: gpu_done_sender,
-            };
-            let handle = thread::Builder::new()
-                .name(format!("kestrel-encode-{eye:?}").to_lowercase())
-                .spawn(move || worker.run(&job_receiver))
-                .context("cannot start an encoder thread")?;
-            threads.push(EyeThread {
-                jobs,
-                gpu_done,
-                handle,
-            });
-        }
+        let [left, right] = Eye::BOTH;
+        let left_thread = start_eye_thread(left, device, stream, queues)?;
+        let right_thread = start_eye_thread(right, device, stream, queues)?;
         Ok(Self {
             stream: Arc::clone(stream),
-            threads,
+            threads: [left_thread, right_thread],
         })
     }
 
@@ -101,35 +149,34 @@ impl EyeEncoders {
         }
         let commit_ns = monotonic_ns();
         let display_time_ns = u64::try_from(frame.display_time_ns).unwrap_or(commit_ns);
-        let sent: Vec<bool> = self
-            .threads
-            .iter()
-            .zip(&frame.eyes)
-            .map(|(thread, eye)| {
-                let job = Job {
-                    input: input_image(eye),
-                    pose: Pose {
-                        orientation: eye.pose.orientation,
-                        position: eye.pose.position,
-                    },
-                    fov: Fov {
-                        angle_left: eye.fov.angle_left,
-                        angle_right: eye.fov.angle_right,
-                        angle_up: eye.fov.angle_up,
-                        angle_down: eye.fov.angle_down,
-                    },
-                    display_time_ns,
-                    commit_ns,
-                    alpha_blend: frame.alpha_blend,
-                };
-                thread.jobs.send(job).is_ok()
-            })
-            .collect();
+        let mut sent = [false; 2];
+        for ((slot, thread), eye) in sent.iter_mut().zip(&self.threads).zip(&frame.eyes) {
+            let job = Job {
+                input: input_image(eye),
+                pose: Pose {
+                    orientation: eye.pose.orientation,
+                    position: eye.pose.position,
+                },
+                fov: Fov {
+                    angle_left: eye.fov.angle_left,
+                    angle_right: eye.fov.angle_right,
+                    angle_up: eye.fov.angle_up,
+                    angle_down: eye.fov.angle_down,
+                },
+                display_time_ns,
+                commit_ns,
+                alpha_blend: frame.alpha_blend,
+            };
+            *slot = thread
+                .jobs
+                .as_ref()
+                .is_some_and(|jobs| jobs.send(job).is_ok());
+        }
         // Waits for every eye that took its job, even if the other did not,
         // so that no thread still reads an image when this returns.
         let mut all_done = true;
-        for (thread, sent) in self.threads.iter().zip(sent) {
-            all_done &= sent && thread.gpu_done.recv().is_ok();
+        for (thread, was_sent) in self.threads.iter().zip(sent) {
+            all_done &= was_sent && thread.gpu_done.recv().is_ok();
         }
         if !all_done {
             bail!("an encoder thread has stopped");
@@ -140,10 +187,22 @@ impl EyeEncoders {
 
 impl Drop for EyeEncoders {
     fn drop(&mut self) {
-        for EyeThread { jobs, handle, .. } in self.threads.drain(..) {
-            drop(jobs);
-            if handle.join().is_err() {
+        // Close both job channels first so both eyes stop in parallel.
+        for thread in &mut self.threads {
+            drop(thread.jobs.take());
+        }
+        for thread in &mut self.threads {
+            if let Some(handle) = thread.encode_handle.take()
+                && handle.join().is_err()
+            {
                 warn!("an encoder thread panicked");
+            }
+        }
+        for thread in &mut self.threads {
+            if let Some(handle) = thread.send_handle.take()
+                && handle.join().is_err()
+            {
+                warn!("a sender thread panicked");
             }
         }
     }
@@ -181,6 +240,20 @@ struct Sent {
     frame_rate: u32,
 }
 
+/// An encoded eye frame handed to the per-eye sender thread for FEC,
+/// encryption and paced UDP transmission.
+struct SendJob {
+    connection: Arc<Connection>,
+    recovery: Arc<Mutex<Recovery>>,
+    ticket: InFlight,
+    frame: EncodedFrame,
+    pose: Pose,
+    fov: Fov,
+    display_time_ns: u64,
+    commit_ns: u64,
+    sent: Sent,
+}
+
 struct Worker {
     eye: Eye,
     device: Arc<Device>,
@@ -192,12 +265,15 @@ struct Worker {
     stream: Arc<Stream>,
     /// The connection of the last frame. A new one starts with a keyframe.
     sent_to: Weak<Connection>,
-    /// The frames sent to `sent_to`, for answering recovery requests.
-    recovery: Recovery,
+    /// The frames sent to `sent_to`, shared with the sender thread for
+    /// recovery tracking. Replaced on a new connection so in-flight frames of
+    /// an old connection never touch the new one's state.
+    recovery: Arc<Mutex<Recovery>>,
     /// Whether no encoder could be created for `sent_to`, so this eye sends
     /// that headset nothing.
     skips_connection: bool,
     gpu_done: SyncSender<()>,
+    send_jobs: SyncSender<SendJob>,
 }
 
 impl Worker {
@@ -207,9 +283,13 @@ impl Worker {
                 let _ = self.gpu_done.send(());
                 continue;
             };
-            let new_connection = !Weak::ptr_eq(&self.sent_to, &Arc::downgrade(&connection));
+            // `self.sent_to` keeps the old ArcInner allocation alive until
+            // overwritten, so pointer equality uniquely identifies the same
+            // connection without bumping weak refcounts on every frame.
+            let new_connection = !std::ptr::eq(self.sent_to.as_ptr(), Arc::as_ptr(&connection));
             if new_connection {
-                self.recovery = Recovery::default();
+                self.sent_to = Arc::downgrade(&connection);
+                self.recovery = Arc::new(Mutex::new(Recovery::default()));
                 self.skips_connection = self
                     .follow_connection(&connection)
                     .inspect_err(|error| {
@@ -220,7 +300,6 @@ impl Worker {
                     })
                     .is_err();
             }
-            self.sent_to = Arc::downgrade(&connection);
             // A 10-bit headset that gets no pictures reconnects for 8-bit.
             let Some((encoder, _)) = self.encoder.as_mut().filter(|_| !self.skips_connection)
             else {
@@ -230,6 +309,8 @@ impl Worker {
             let wanted = connection.take_wanted(self.eye);
             let answer = self
                 .recovery
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
                 .answer(&wanted.requests, |number| encoder.holds(number));
             if wanted.keyframe || new_connection {
                 encoder.request_idr();
@@ -265,20 +346,47 @@ impl Worker {
             let _ = self.gpu_done.send(());
             let config = encoder.config();
             match result {
-                Ok(frame) => self.send(
-                    &connection,
-                    &job,
-                    &frame,
-                    &Sent {
-                        foveation: sent_warp,
-                        alpha_blend,
-                        encode_start_ns,
-                        encode_end_ns,
-                        bitrate_bps: config.bitrate,
-                        frame_rate: config.frame_rate,
-                    },
-                ),
-                Err(error) => warn!("cannot encode the {:?} eye: {error}", self.eye),
+                Ok(frame) => {
+                    let keyframe = frame.frame_type == FrameType::Idr;
+                    let ticket = self
+                        .recovery
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .begin_send(keyframe);
+                    let send_job = SendJob {
+                        connection,
+                        recovery: Arc::clone(&self.recovery),
+                        ticket,
+                        frame,
+                        pose: job.pose,
+                        fov: job.fov,
+                        display_time_ns: job.display_time_ns,
+                        commit_ns: job.commit_ns,
+                        sent: Sent {
+                            foveation: sent_warp,
+                            alpha_blend,
+                            encode_start_ns,
+                            encode_end_ns,
+                            bitrate_bps: config.bitrate,
+                            frame_rate: config.frame_rate,
+                        },
+                    };
+                    if let Err(error) = self.send_jobs.send(send_job) {
+                        let job = error.0;
+                        job.recovery
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .cancel_send(job.ticket);
+                        warn!("the {:?} eye sender thread has stopped", self.eye);
+                    }
+                }
+                Err(error) => {
+                    self.recovery
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .cancel_pending_answer();
+                    warn!("cannot encode the {:?} eye: {error}", self.eye);
+                }
             }
         }
     }
@@ -335,77 +443,89 @@ impl Worker {
         self.encoder = Some((encoder, wanted));
         Ok(())
     }
+}
 
-    fn send(
-        &mut self,
-        connection: &Connection,
-        job: &Job,
-        frame: &kestrel_encode::EncodedFrame,
-        sent: &Sent,
-    ) {
-        let Sent {
-            foveation,
-            alpha_blend,
-            encode_start_ns,
-            encode_end_ns,
-            bitrate_bps,
-            frame_rate,
-        } = *sent;
-        let session = connection.session();
-        let mut flags = FrameFlags::empty();
-        flags.set(FrameFlags::KEYFRAME, frame.frame_type == FrameType::Idr);
-        flags.set(FrameFlags::ALPHA_BLEND, alpha_blend);
-        let metadata = FrameMetadata {
-            display_time: session
-                .clock_offset()
-                .map_or(job.display_time_ns.cast_signed(), |clock| {
-                    clock.to_xr_time(job.display_time_ns)
-                }),
-            view_pose: job.pose,
-            fov: job.fov,
-            flags,
-            reference: frame
-                .reference
-                .and_then(|number| self.recovery.frame_index(number)),
-            foveation,
-        };
-        let padded;
-        let data = match connection.padded_frame_size(bitrate_bps, frame_rate) {
-            Some(size) if frame.data.len() < size => {
-                padded = padded_to(&frame.data, size);
-                &padded
+fn send_loop(eye: Eye, jobs: &Receiver<SendJob>) {
+    for job in jobs {
+        send_encoded(eye, job);
+    }
+}
+
+fn send_encoded(eye: Eye, mut job: SendJob) {
+    let Sent {
+        foveation,
+        alpha_blend,
+        encode_start_ns,
+        encode_end_ns,
+        bitrate_bps,
+        frame_rate,
+    } = job.sent;
+    let session = job.connection.session();
+    let keyframe = job.frame.frame_type == FrameType::Idr;
+    let mut flags = FrameFlags::empty();
+    flags.set(FrameFlags::KEYFRAME, keyframe);
+    flags.set(FrameFlags::ALPHA_BLEND, alpha_blend);
+    let reference = job.frame.reference.and_then(|number| {
+        job.recovery
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .frame_index(number)
+    });
+    let metadata = FrameMetadata {
+        display_time: session
+            .clock_offset()
+            .map_or(job.display_time_ns.cast_signed(), |clock| {
+                clock.to_xr_time(job.display_time_ns)
+            }),
+        view_pose: job.pose,
+        fov: job.fov,
+        flags,
+        reference,
+        foveation,
+    };
+    if let Some(size) = job.connection.padded_frame_size(bitrate_bps, frame_rate)
+        && job.frame.data.len() < size
+    {
+        pad_in_place(&mut job.frame.data, size);
+    }
+    let recovers = job
+        .frame
+        .reference
+        .is_some_and(|reference| reference + 1 != job.frame.number);
+    match session.send_frame(eye, &metadata, &job.frame.data) {
+        Ok(frame_index) => {
+            let send_done_ns = monotonic_ns();
+            job.recovery
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .finish_send(job.ticket, frame_index, job.frame.number);
+            if recovers {
+                info!(
+                    "{eye:?} eye frame {frame_index} recovers from frame {:?}",
+                    metadata.reference
+                );
             }
-            _ => &frame.data,
-        };
-        let keyframe = frame.frame_type == FrameType::Idr;
-        let recovers = frame
-            .reference
-            .is_some_and(|reference| reference + 1 != frame.number);
-        match session.send_frame(self.eye, &metadata, data) {
-            Ok(frame_index) => {
-                self.recovery.sent(frame_index, frame.number, keyframe);
-                if recovers {
-                    info!(
-                        "{:?} eye frame {frame_index} recovers from frame {:?}",
-                        self.eye, metadata.reference
-                    );
-                }
-                connection.telemetry().record(&EyeFrame {
-                    eye: self.eye,
-                    frame_index,
-                    commit_ns: job.commit_ns,
-                    display_ns: job.display_time_ns,
-                    keyframe,
-                    recovers,
-                    encode_start_ns,
-                    encode_end_ns,
-                    send_done_ns: monotonic_ns(),
-                    gpu_encode: frame.timing.gpu_encode,
-                    bytes: data.len(),
-                    bitrate_bps,
-                });
-            }
-            Err(error) => warn!("cannot send the {:?} eye: {error}", self.eye),
+            job.connection.telemetry().record(&EyeFrame {
+                eye,
+                frame_index,
+                commit_ns: job.commit_ns,
+                display_ns: job.display_time_ns,
+                keyframe,
+                recovers,
+                encode_start_ns,
+                encode_end_ns,
+                send_done_ns,
+                gpu_encode: job.frame.timing.gpu_encode,
+                bytes: job.frame.data.len(),
+                bitrate_bps,
+            });
+        }
+        Err(error) => {
+            job.recovery
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .cancel_send(job.ticket);
+            warn!("cannot send the {eye:?} eye: {error}");
         }
     }
 }
@@ -437,25 +557,43 @@ fn follow_frame_rate(encoder: &mut Encoder, connection: &Connection, eye: Eye) {
 /// NAL unit header of H.265 filler data (type 38, layer 0, temporal id 0).
 const FILLER_NAL_HEADER: [u8; 2] = [38 << 1, 1];
 
-/// `frame` followed by a filler data NAL unit that brings it to `size`
-/// bytes, or `frame` alone if the shortfall is too small for one. Decoders
-/// skip filler data, as they skip RADV's own CBR filler.
-fn padded_to(frame: &[u8], size: usize) -> Vec<u8> {
+/// Appends an H.265 filler data NAL unit to `frame` in place so its length
+/// reaches `size` bytes, or leaves `frame` alone if the shortfall is too small
+/// for one. Decoders skip filler data, as they skip RADV's own CBR filler.
+fn pad_in_place(frame: &mut Vec<u8>, size: usize) {
     // Start code, header and the RBSP trailing byte.
     const OVERHEAD: usize = 3 + FILLER_NAL_HEADER.len() + 1;
-    let mut padded = frame.to_vec();
     if let Some(payload) = size.checked_sub(frame.len() + OVERHEAD) {
-        padded.extend_from_slice(&[0, 0, 1]);
-        padded.extend_from_slice(&FILLER_NAL_HEADER);
-        padded.resize(padded.len() + payload, 0xff);
-        padded.push(0x80);
+        frame.reserve(OVERHEAD + payload);
+        frame.extend_from_slice(&[0, 0, 1]);
+        frame.extend_from_slice(&FILLER_NAL_HEADER);
+        frame.resize(frame.len() + payload, 0xff);
+        frame.push(0x80);
     }
-    padded
 }
 
 #[cfg(test)]
 mod tests {
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use kestrel_encode::Timing;
+    use kestrel_proto::ViewSize;
+    use kestrel_proto::control::{AudioSet, Capabilities, CodecSet, FecSet, TrackingSet};
+    use kestrel_transport::{
+        Client, ClientConfig, ClientEvent, ClientKeys, Server, ServerConfig, ServerKeys,
+    };
+
     use super::*;
+    use crate::display::Display;
+    use crate::stream::{Listening, StreamOptions};
+
+    fn padded_to(frame: &[u8], size: usize) -> Vec<u8> {
+        let mut padded = frame.to_vec();
+        pad_in_place(&mut padded, size);
+        padded
+    }
 
     #[test]
     fn pads_to_the_size_with_one_filler_unit() {
@@ -474,5 +612,315 @@ mod tests {
         assert_eq!(padded_to(&frame, 100), frame);
         assert_eq!(padded_to(&frame, 90), frame);
         assert_eq!(padded_to(&frame, 102).len(), 102);
+    }
+
+    #[test]
+    fn decoupled_sender_overlaps_encode_and_send_in_fifo_order() {
+        let frames = 10u32;
+        let encode_time = Duration::from_millis(4);
+        let send_time = Duration::from_millis(3);
+
+        // Baseline: synchronous encode + send on one thread.
+        let sync_start = Instant::now();
+        for _ in 0..frames {
+            thread::sleep(encode_time);
+            thread::sleep(send_time);
+        }
+        let sync_elapsed = sync_start.elapsed();
+
+        // Pipelined: encoder hands encoded frames to a dedicated sender thread
+        // over a bounded channel of `SEND_QUEUE_CAPACITY`, matching `Worker`.
+        let (send_tx, send_rx) = mpsc::sync_channel::<(u32, InFlight)>(SEND_QUEUE_CAPACITY);
+        let recovery = Arc::new(Mutex::new(Recovery::default()));
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let encode_active = Arc::new(AtomicBool::new(false));
+        let overlapped = Arc::new(AtomicBool::new(false));
+
+        let sender = thread::spawn({
+            let recovery = Arc::clone(&recovery);
+            let received = Arc::clone(&received);
+            let encode_active = Arc::clone(&encode_active);
+            let overlapped = Arc::clone(&overlapped);
+            move || {
+                for (index, ticket) in send_rx {
+                    // Check at both start and midpoint of sending so OS wakeup
+                    // jitter cannot hide concurrent encoding.
+                    if encode_active.load(Ordering::Acquire) {
+                        overlapped.store(true, Ordering::Relaxed);
+                    }
+                    thread::sleep(send_time / 2);
+                    if encode_active.load(Ordering::Acquire) {
+                        overlapped.store(true, Ordering::Relaxed);
+                    }
+                    thread::sleep(send_time.saturating_sub(send_time / 2));
+                    recovery
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .finish_send(ticket, index, u64::from(index));
+                    received
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(index);
+                }
+            }
+        });
+
+        let pipe_start = Instant::now();
+        for index in 0..frames {
+            encode_active.store(true, Ordering::Release);
+            thread::sleep(encode_time);
+            encode_active.store(false, Ordering::Release);
+            let ticket = recovery
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .begin_send(index == 0);
+            send_tx.send((index, ticket)).expect("sender running");
+        }
+        drop(send_tx);
+        sender.join().expect("sender finishes");
+        let pipe_elapsed = pipe_start.elapsed();
+
+        let order = received.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(*order, (0..frames).collect::<Vec<_>>());
+        assert!(
+            overlapped.load(Ordering::Relaxed),
+            "encode never overlapped with an active send"
+        );
+        // Synchronous takes ~70 ms; pipelined takes ~43 ms.
+        assert!(
+            pipe_elapsed < sync_elapsed * 4 / 5,
+            "pipelined ({pipe_elapsed:?}) did not significantly beat synchronous ({sync_elapsed:?})"
+        );
+        for index in 0..frames {
+            assert_eq!(
+                recovery
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .frame_index(u64::from(index)),
+                Some(index)
+            );
+        }
+    }
+
+    struct LoopbackSession {
+        stream: Stream,
+        connection: Arc<Connection>,
+        receivers: kestrel_transport::ClientReceivers,
+        _client: Client,
+        _dirs: [tempfile::TempDir; 2],
+    }
+
+    fn connect_loopback_stream() -> LoopbackSession {
+        let server_dir = tempfile::tempdir().expect("server tempdir");
+        let client_dir = tempfile::tempdir().expect("client tempdir");
+        let server_keys = ServerKeys::open(server_dir.path()).expect("server keys");
+        let client_keys = ClientKeys::open(client_dir.path()).expect("client keys");
+        server_keys
+            .add_headset(client_keys.public_key(), None)
+            .expect("pair headset");
+
+        let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let caps = Capabilities {
+            codecs: CodecSet::H265,
+            fec: FecSet::REED_SOLOMON_GF16,
+            tracking: TrackingSet::empty(),
+            audio: AudioSet::empty(),
+        };
+        let mut server_config = ServerConfig::new(loopback, caps, server_keys.clone());
+        server_config.pacing = 0.25;
+        let server = Server::bind(server_config).expect("server binds");
+        let addr = server.local_addr();
+        client_keys
+            .add_server(&addr.to_string(), None, server_keys.public_key())
+            .expect("add server");
+
+        let mut client_config = ClientConfig::new(
+            addr,
+            caps,
+            ViewSize {
+                width: 1832,
+                height: 1920,
+            },
+            vec![90_000],
+            client_keys,
+        );
+        client_config.udp_bind = loopback;
+        let (client, receivers) = Client::connect(client_config).expect("client starts");
+
+        let stream = Stream::start(
+            Listening {
+                server: Arc::new(Mutex::new(server)),
+                link: None,
+            },
+            StreamOptions::default(),
+            &Display::default(),
+            None,
+            || {},
+        )
+        .expect("stream starts");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match receivers.events.recv_timeout(left) {
+                Ok(ClientEvent::Connected { .. }) => break,
+                Ok(_) => {}
+                Err(error) => panic!("client did not connect: {error}"),
+            }
+        }
+        while !stream.is_link_up() {
+            assert!(Instant::now() < deadline, "stream link never came up");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let connection = stream.connection().expect("connected");
+        LoopbackSession {
+            stream,
+            connection,
+            receivers,
+            _client: client,
+            _dirs: [server_dir, client_dir],
+        }
+    }
+
+    fn make_send_job(
+        connection: &Arc<Connection>,
+        recovery: &Arc<Mutex<Recovery>>,
+        number: u64,
+        data: Vec<u8>,
+        encode_time: Duration,
+        encode_start_ns: u64,
+        encode_end_ns: u64,
+    ) -> SendJob {
+        let keyframe = number == 0;
+        let ticket = recovery
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .begin_send(keyframe);
+        SendJob {
+            connection: Arc::clone(connection),
+            recovery: Arc::clone(recovery),
+            ticket,
+            frame: EncodedFrame {
+                data,
+                frame_type: if keyframe {
+                    FrameType::Idr
+                } else {
+                    FrameType::P
+                },
+                number,
+                reference: number.checked_sub(1),
+                timing: Timing {
+                    total: encode_time,
+                    gpu_convert: None,
+                    gpu_encode: None,
+                },
+            },
+            pose: Pose {
+                orientation: [0.0, 0.0, 0.0, 1.0],
+                position: [0.0, 1.6, 0.0],
+            },
+            fov: Fov {
+                angle_left: -0.8,
+                angle_right: 0.8,
+                angle_up: 0.8,
+                angle_down: -0.8,
+            },
+            display_time_ns: encode_end_ns + 20_000_000,
+            commit_ns: encode_start_ns,
+            sent: Sent {
+                foveation: None,
+                alpha_blend: false,
+                encode_start_ns,
+                encode_end_ns,
+                bitrate_bps: 60_000_000,
+                frame_rate: 90,
+            },
+        }
+    }
+
+    #[test]
+    fn send_loop_overlaps_real_paced_transport_with_encoding() {
+        let loopback = connect_loopback_stream();
+        let connection = &loopback.connection;
+
+        // At 60 Mbit/s and 90 Hz (~83 KB/frame) with 25% pacing, each frame
+        // paces over ~2.8 ms on the sender thread.
+        let frame_count = 12u64;
+        let payload = vec![0x5a_u8; 80_000];
+        let encode_time = Duration::from_millis(3);
+
+        // Measure synchronous encode + send_encoded on one thread.
+        let sync_recovery = Arc::new(Mutex::new(Recovery::default()));
+        let sync_start = Instant::now();
+        for number in 0..frame_count {
+            let start_ns = monotonic_ns();
+            thread::sleep(encode_time);
+            let end_ns = monotonic_ns();
+            let job = make_send_job(
+                connection,
+                &sync_recovery,
+                number,
+                payload.clone(),
+                encode_time,
+                start_ns,
+                end_ns,
+            );
+            send_encoded(Eye::Left, job);
+        }
+        let sync_elapsed = sync_start.elapsed();
+
+        // Measure decoupled encode + `send_loop` thread on the right eye.
+        let pipe_recovery = Arc::new(Mutex::new(Recovery::default()));
+        let (send_tx, send_rx) = mpsc::sync_channel(SEND_QUEUE_CAPACITY);
+        let sender = thread::spawn(move || send_loop(Eye::Right, &send_rx));
+        let pipe_start = Instant::now();
+        for number in 0..frame_count {
+            let start_ns = monotonic_ns();
+            thread::sleep(encode_time);
+            let end_ns = monotonic_ns();
+            let job = make_send_job(
+                connection,
+                &pipe_recovery,
+                number,
+                payload.clone(),
+                encode_time,
+                start_ns,
+                end_ns,
+            );
+            send_tx.send(job).expect("sender running");
+        }
+        drop(send_tx);
+        sender.join().expect("sender finishes");
+        let pipe_elapsed = pipe_start.elapsed();
+
+        // Verify all pipelined frames arrived in order with valid references
+        // and recorded telemetry.
+        for expected in 0..u32::try_from(frame_count).expect("small count") {
+            let received = loopback
+                .receivers
+                .right
+                .recv_timeout(Duration::from_secs(5))
+                .expect("client received right-eye frame");
+            assert_eq!(received.frame_index, expected);
+            assert_eq!(received.metadata.reference, expected.checked_sub(1));
+            assert!(
+                connection
+                    .telemetry()
+                    .sent_frame(Eye::Right, expected)
+                    .is_some()
+            );
+        }
+        let count_f64 = f64::from(u32::try_from(frame_count).expect("small count"));
+        println!(
+            "encode/send overlap ({frame_count} frames, 80 KB, 25% pacing): \
+             sync={sync_elapsed:?} ({:.2} ms/frame), pipe={pipe_elapsed:?} ({:.2} ms/frame)",
+            sync_elapsed.as_secs_f64() * 1000.0 / count_f64,
+            pipe_elapsed.as_secs_f64() * 1000.0 / count_f64,
+        );
+        assert!(
+            pipe_elapsed < sync_elapsed * 4 / 5,
+            "pipelined ({pipe_elapsed:?}) did not beat synchronous ({sync_elapsed:?})"
+        );
+        loopback.stream.end();
     }
 }

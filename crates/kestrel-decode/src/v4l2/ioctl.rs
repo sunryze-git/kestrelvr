@@ -15,7 +15,7 @@ use nix::sys::mman::{MapFlags, ProtFlags, mmap, munmap};
 
 use super::device::{
     CaptureFormat, Command, Dequeued, Device, DeviceError, DoneBuffer, Event, ExportedBuffer,
-    Queue, Wait, fail,
+    Queue, ReadyFlags, Wait, fail,
 };
 use super::fourcc_name;
 
@@ -475,17 +475,20 @@ impl Device for IoctlDevice {
             Ok(0) => Ok(Wait::TimedOut),
             Ok(_) => {
                 let ready = PollFlags::POLLIN | PollFlags::POLLOUT | PollFlags::POLLPRI;
-                if fds[0]
-                    .revents()
-                    .is_some_and(|events| events.intersects(ready))
+                if let Some(events) = fds[0].revents()
+                    && events.intersects(ready)
                 {
-                    Ok(Wait::Ready)
+                    Ok(Wait::Ready(ReadyFlags {
+                        event: events.contains(PollFlags::POLLPRI),
+                        output: events.contains(PollFlags::POLLOUT),
+                        capture: events.contains(PollFlags::POLLIN),
+                    }))
                 } else {
                     // POLLERR alone: neither queue has a buffer in flight.
                     Ok(Wait::Idle)
                 }
             }
-            Err(Errno::EINTR) => Ok(Wait::Ready),
+            Err(Errno::EINTR) => Ok(Wait::Ready(ReadyFlags::ALL)),
             Err(errno) => Err(DeviceError {
                 operation: "poll",
                 errno,

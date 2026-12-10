@@ -1821,6 +1821,7 @@ name = "kestrel-audio"
 version = "26.11.0"
 dependencies = [
  "anyhow",
+ "criterion",
  "kestrel-netsim",
  "kestrel-proto",
  "kestrel-transport",
@@ -1859,6 +1860,7 @@ name = "kestrel-client"
 version = "26.11.0"
 dependencies = [
  "ash",
+ "criterion",
  "egui",
  "kestrel-decode",
  "kestrel-foveation",
@@ -1945,6 +1947,7 @@ dependencies = [
 name = "kestrel-decode"
 version = "26.11.0"
 dependencies = [
+ "criterion",
  "ffmpeg-next",
  "ndk",
  "nix 0.32.0",
@@ -1974,6 +1977,7 @@ dependencies = [
  "anyhow",
  "ash",
  "clap",
+ "criterion",
  "kestrel-foveation",
  "serde_json",
  "thiserror 2.0.21",
@@ -1995,6 +1999,7 @@ dependencies = [
 name = "kestrel-foveation"
 version = "26.11.0"
 dependencies = [
+ "criterion",
  "proptest",
 ]
 
@@ -2076,6 +2081,7 @@ dependencies = [
  "anyhow",
  "ash",
  "clap",
+ "criterion",
  "cxx",
  "glam",
  "kestrel-audio",
@@ -2116,6 +2122,7 @@ dependencies = [
 name = "kestrel-solarxr"
 version = "26.11.0"
 dependencies = [
+ "criterion",
  "nix 0.32.0",
  "tempfile",
  "thiserror 2.0.21",

@@ -6,14 +6,15 @@
 //! dmabufs from V4L2 and `AHardwareBuffer`s from `MediaCodec`.
 
 mod annexb;
+#[doc(hidden)]
+pub mod bench_support;
+mod convert;
 mod frame;
-#[cfg(all(feature = "v4l2", target_os = "linux"))]
 mod h265_sps;
 mod obu;
 
 #[cfg(feature = "ffmpeg")]
 pub mod ffmpeg;
-#[cfg(any(all(feature = "mediacodec", target_os = "android"), test))]
 pub mod mediacodec;
 #[cfg(all(feature = "v4l2", target_os = "linux"))]
 pub mod v4l2;

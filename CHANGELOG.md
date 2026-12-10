@@ -19,11 +19,15 @@ User-visible changes to KestrelVR. The format follows [Keep a Changelog](https:/
 - The headset draws each eye at the stream's eye resolution. An eye resolution above 100% was scaled down to the panel's size before the headset's lens correction.
 - The headset enlarges the outer part of a foveated picture with a Catmull-Rom filter, which keeps edges sharper than the bilinear filter it used. It goes back to the bilinear filter while drawing does not fit the display's refresh interval.
 - With the PC's `bitrate` setting on `auto`, a headset can choose up to 200 Mbit/s per eye. Streams still start at the default for their refresh rate.
+- The server encodes one eye while the other eye's packets are still being sent. Paced sending throughput is 1.91x higher, and the audio resampler and SolarXR tracker encoding use less CPU.
+- The headset and the Linux client find NAL units and convert decoded pictures faster, and draw each eye with a shader specialized for its settings. MediaCodec and V4L2 decoders are polled more often between frames.
+- The server converts frames to the encoder's format up to 2.1x faster on the GPU and reads encoded bitstreams from cached memory, which lowers encode latency.
 - On Linux and Android the transport sends and receives datagrams in batches and paces them with a 200 us timer. On loopback at 90 Hz, 500 KB frames are delivered in a median of 2.7 ms instead of 3.4 ms. A datagram that fails to send no longer drops the rest of its batch.
 - Forward error correction and packet headers use less CPU and make no per-frame allocations on the encode and decode paths.
 
 ### Fixed
 
+- A malformed H.265 sequence parameter set can no longer overflow the picture size calculation.
 - Both eyes now present frames from the same server display time together, and decoder threads drain finished pictures while waiting for the next network frame, eliminating stereo eye desync.
 - Apps draw the corners of each eye. Black wedges showed at the bottom corners on a Quest, most of all while turning the head.
 - AV1 with Passthrough on now streams on GPUs whose AV1 encoder needs picture heights in multiples of more than 2. The eye's encoder failed to start there, and that eye showed nothing.

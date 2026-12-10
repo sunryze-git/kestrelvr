@@ -14,7 +14,7 @@ use kestrel_audio::{
 use kestrel_proto::control::AudioSet;
 use tracing::{debug, info, warn};
 
-use crate::STREAM;
+use crate::stream;
 
 /// Quanta waiting for the encoder: about 340 ms at 256 frames. Quanta that
 /// find the queue full are dropped and leave a timestamp gap.
@@ -120,10 +120,7 @@ fn encode_quantum(
         packetizer.skip(ns_frames(cycle_ns - expected));
     }
     *expected_ns = Some(cycle_ns + frames_ns(frames));
-    let connection = STREAM
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .upgrade()
+    let connection = stream()
         .and_then(|stream| stream.connection())
         .filter(|connection| {
             connection.is_link_up()

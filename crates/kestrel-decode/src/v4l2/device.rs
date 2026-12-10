@@ -90,11 +90,27 @@ pub enum Event {
     Other,
 }
 
+/// Which V4L2 queues or events `poll` reported as ready.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadyFlags {
+    pub event: bool,
+    pub output: bool,
+    pub capture: bool,
+}
+
+impl ReadyFlags {
+    pub const ALL: Self = Self {
+        event: true,
+        output: true,
+        capture: true,
+    };
+}
+
 /// Result of waiting on the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wait {
-    /// A buffer or event may be ready.
-    Ready,
+    /// One or more queues or events may be ready.
+    Ready(ReadyFlags),
     TimedOut,
     /// Neither queue has work in flight, so nothing will become ready.
     Idle,
