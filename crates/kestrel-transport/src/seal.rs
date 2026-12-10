@@ -142,10 +142,14 @@ pub(crate) struct CountersExhausted;
 
 impl DatagramSealer {
     pub(crate) fn new(direction: Direction, key: Key) -> Self {
+        Self::with_start_counter(direction, key, 0)
+    }
+
+    pub(crate) fn with_start_counter(direction: Direction, key: Key, next: u64) -> Self {
         Self {
             direction,
             state: Mutex::new(SealerState {
-                next: 0,
+                next,
                 epoch: 0,
                 key,
             }),
