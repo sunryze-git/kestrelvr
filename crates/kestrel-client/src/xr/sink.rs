@@ -442,21 +442,42 @@ impl XrSink {
                 .space(&self.space)
                 .views(views)
         });
-        let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::Vulkan>> = Vec::new();
+        #[cfg(feature = "lobby")]
+        let mut quads: [Option<xr::CompositionLayerQuad<'_, xr::Vulkan>>; 2] = [None, None];
+        #[cfg(feature = "lobby")]
+        if let Some(panel) = &self.panel {
+            for (slot, quad) in quads.iter_mut().zip(panel.layers(&self.space)) {
+                *slot = Some(quad);
+            }
+        }
+        let mut layer_storage: [Option<&xr::CompositionLayerBase<'_, xr::Vulkan>>; 3] =
+            [None, None, None];
+        let mut layer_count = 0;
         if let Some(projection) = &projection {
-            layers.push(projection);
+            layer_storage[layer_count] = Some(projection);
+            layer_count += 1;
         }
         #[cfg(feature = "lobby")]
-        let quads: Vec<_> = self
-            .panel
-            .iter()
-            .flat_map(|panel| panel.layers(&self.space))
-            .collect();
-        #[cfg(feature = "lobby")]
-        layers.extend(quads.iter().map(|quad| &**quad));
+        for quad in quads.iter().flatten() {
+            layer_storage[layer_count] = Some(quad);
+            layer_count += 1;
+        }
+        // `xr::FrameStream::end` takes `&[&CompositionLayerBase]`; copy the
+        // populated prefix without heap allocation.
+        let mut layers: [&xr::CompositionLayerBase<'_, xr::Vulkan>; 3];
+        let layer_slice: &[&xr::CompositionLayerBase<'_, xr::Vulkan>] =
+            if let Some(first) = layer_storage[0] {
+                layers = [first; 3];
+                for i in 1..layer_count {
+                    layers[i] = layer_storage[i].expect("layer prefix is populated");
+                }
+                &layers[..layer_count]
+            } else {
+                &[]
+            };
         let blend_mode = self.blend_mode(projection.is_some(), alpha_blended);
         self.stream
-            .end(display_time, blend_mode, &layers)
+            .end(display_time, blend_mode, layer_slice)
             .call("xrEndFrame")?;
         if projection.is_some() {
             self.counts.projected += 1;
