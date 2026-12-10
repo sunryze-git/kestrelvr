@@ -266,6 +266,7 @@ mod batch {
         // SAFETY: see above.
         let mut msgs: [libc::mmsghdr; SEND_BATCH_SIZE] = unsafe { mem::zeroed() };
         let fd = socket.as_raw_fd();
+        let mut first_error = None;
 
         for chunk in ranges.chunks(SEND_BATCH_SIZE) {
             for (i, &(start, end)) in chunk.iter().enumerate() {
@@ -287,8 +288,7 @@ mod batch {
                 hdr.msg_flags = 0;
                 msg.msg_len = 0;
             }
-            let mut sent = 0usize;
-            while sent < chunk.len() {
+            let result = send_chunk(chunk.len(), |sent| {
                 let vlen =
                     libc::c_uint::try_from(chunk.len() - sent).expect("chunk fits in c_uint");
                 // SAFETY: `fd` is a valid open UDP socket; `msgs[sent..chunk.len()]` are
@@ -296,26 +296,41 @@ mod batch {
                 // `raw_addr`, and `iovs`, all alive for the duration of this syscall.
                 let ret = unsafe { libc::sendmmsg(fd, msgs[sent..].as_mut_ptr(), vlen, 0) };
                 match ret.cmp(&0) {
-                    std::cmp::Ordering::Greater => {
-                        sent += usize::try_from(ret).expect("positive");
-                    }
-                    std::cmp::Ordering::Equal => {
-                        return Err(io::Error::new(
-                            ErrorKind::WriteZero,
-                            "sendmmsg sent zero datagrams",
-                        ));
-                    }
-                    std::cmp::Ordering::Less => {
-                        let err = io::Error::last_os_error();
-                        if err.kind() == ErrorKind::Interrupted {
-                            continue;
-                        }
-                        return Err(err);
-                    }
+                    std::cmp::Ordering::Greater => Ok(usize::try_from(ret).expect("positive")),
+                    std::cmp::Ordering::Equal => Err(io::Error::new(
+                        ErrorKind::WriteZero,
+                        "sendmmsg sent zero datagrams",
+                    )),
+                    std::cmp::Ordering::Less => Err(io::Error::last_os_error()),
+                }
+            });
+            if let Err(err) = result {
+                first_error.get_or_insert(err);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// Drives `deliver(sent)` until `count` messages are consumed. `deliver` returns how many
+    /// messages from index `sent` it delivered. A failed message is skipped so one transient
+    /// error does not drop the rest of the chunk; the first error is returned at the end.
+    pub(super) fn send_chunk(
+        count: usize,
+        mut deliver: impl FnMut(usize) -> io::Result<usize>,
+    ) -> io::Result<()> {
+        let mut sent = 0usize;
+        let mut first_error = None;
+        while sent < count {
+            match deliver(sent) {
+                Ok(n) => sent += n,
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                Err(err) => {
+                    first_error.get_or_insert(err);
+                    sent += 1;
                 }
             }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     fn socket_addr_to_raw(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
@@ -552,5 +567,21 @@ mod tests {
         send_batch(&sender, to, &buf, &[]).expect("empty batch");
         send_batch(&sender, to, &buf, &ranges[..1]).expect("single batch");
         assert_eq!(recv.recv(&receiver).expect("received single"), 1);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn send_chunk_skips_failed_message_and_reports_first_error() {
+        let mut calls = Vec::new();
+        let result = super::batch::send_chunk(5, |sent| {
+            calls.push(sent);
+            match sent {
+                1 => Err(io::Error::from_raw_os_error(105)),
+                3 => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+                _ => Ok(1),
+            }
+        });
+        assert_eq!(calls, [0, 1, 2, 3, 4]);
+        assert_eq!(result.expect_err("first error").raw_os_error(), Some(105));
     }
 }
