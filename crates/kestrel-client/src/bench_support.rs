@@ -1,6 +1,7 @@
 //! Internal benchmark harnesses exposed solely for `benches/client.rs`.
 
-use std::sync::PoisonError;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use kestrel_decode::{DecodedFrame, FrameStorage, Nv12Planes};
@@ -12,7 +13,7 @@ use kestrel_transport::Eye;
 use crate::FrameTiming;
 use crate::client::{choose_from_slots, select_frames};
 use crate::sink::EyeFrame;
-use crate::worker::Slot;
+use crate::worker::{SLOT_FRAMES, Slot};
 
 /// Exposes `client::select_frames` for benchmarks.
 #[must_use]
@@ -29,6 +30,7 @@ pub fn pair_frames(
 #[derive(Debug)]
 pub struct SlotPairingHarness {
     slots: [Slot; 2],
+    superseded: [Vec<EyeFrame>; 2],
     pool: Vec<EyeFrame>,
 }
 
@@ -47,7 +49,14 @@ impl SlotPairingHarness {
             pool.push(dummy_eye_frame(eye, index, 0));
         }
         Self {
-            slots: [Slot::default(), Slot::default()],
+            slots: [
+                Arc::new(Mutex::new(VecDeque::with_capacity(SLOT_FRAMES))),
+                Arc::new(Mutex::new(VecDeque::with_capacity(SLOT_FRAMES))),
+            ],
+            superseded: [
+                Vec::with_capacity(SLOT_FRAMES),
+                Vec::with_capacity(SLOT_FRAMES),
+            ],
             pool,
         }
     }
@@ -81,17 +90,19 @@ impl SlotPairingHarness {
             }
         }
         let shown = [Some(base_time), Some(base_time)];
-        let (chosen, superseded) =
-            choose_from_slots([&self.slots[0], &self.slots[1]], shown, timing);
+        let chosen = choose_from_slots(
+            [&self.slots[0], &self.slots[1]],
+            shown,
+            timing,
+            &mut self.superseded,
+        );
         let mut count = 0;
         for frame in chosen.into_iter().flatten() {
             count += 1;
             self.pool.push(frame);
         }
-        for frames in superseded {
-            for frame in frames {
-                self.pool.push(frame);
-            }
+        for frames in &mut self.superseded {
+            self.pool.append(frames);
         }
         // Drain any remaining unpaired frames back to the pool.
         for slot in &self.slots {

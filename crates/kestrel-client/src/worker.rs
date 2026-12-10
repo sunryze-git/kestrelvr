@@ -41,7 +41,7 @@ pub(crate) type Slot = Arc<Mutex<VecDeque<EyeFrame>>>;
 
 /// Frames a slot holds. A frame decoded into a full slot replaces the
 /// oldest, which counts as superseded.
-const SLOT_FRAMES: usize = 4;
+pub(crate) const SLOT_FRAMES: usize = 4;
 
 /// What workers tell the render loop.
 #[derive(Debug)]

@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::mem;
 use std::net::SocketAddr;
 use std::num::NonZeroI64;
@@ -18,7 +19,7 @@ use crate::error::Error;
 use crate::pose::{self, PoseSource};
 use crate::sink::{EyeFrame, EyeView, FrameSink, FrameTiming, PictureError};
 use crate::stats::{DisplayStats, FrameOutcome, FrameRecord};
-use crate::worker::{Report, Shared, Slot, Worker};
+use crate::worker::{Report, SLOT_FRAMES, Shared, Slot, Worker};
 
 /// A frame stamped for later than this after the display time being
 /// composed is shown at once rather than held: its display time cannot be
@@ -76,7 +77,12 @@ pub struct Client {
     ten_bit_failure: Option<String>,
     /// Predicted display time of the previous present.
     last_display_time: Option<i64>,
+    /// Reusable buffer for frames finished since the last `take_records` /
+    /// `drain_records`.
     records: Vec<FrameRecord>,
+    /// Reusable buffer for frames superseded while picking the next pair.
+    superseded: [Vec<EyeFrame>; 2],
+    /// Reusable buffer for pose samples.
     input: Vec<InputRecord>,
     audio: Option<Receiver<AudioPacket>>,
 }
@@ -186,7 +192,7 @@ impl Client {
         let eye = |frames| EyeState {
             frames: Arc::new(Mutex::new(frames)),
             worker: None,
-            slot: Slot::default(),
+            slot: Arc::new(Mutex::new(VecDeque::with_capacity(SLOT_FRAMES))),
             shown: None,
             display: DisplayStats::default(),
         };
@@ -208,8 +214,12 @@ impl Client {
             codecs,
             ten_bit_failure: None,
             last_display_time: None,
-            records: Vec::new(),
-            input: Vec::new(),
+            records: Vec::with_capacity(16),
+            superseded: [
+                Vec::with_capacity(SLOT_FRAMES),
+                Vec::with_capacity(SLOT_FRAMES),
+            ],
+            input: Vec::with_capacity(16),
             audio: Some(receivers.audio),
         })
     }
@@ -280,6 +290,12 @@ impl Client {
     /// Records of the frames finished since the last call.
     pub fn take_records(&mut self) -> Vec<FrameRecord> {
         mem::take(&mut self.records)
+    }
+
+    /// Drains the records of frames finished since the last call, reusing the
+    /// internal buffer across frames.
+    pub fn drain_records(&mut self) -> std::vec::Drain<'_, FrameRecord> {
+        self.records.drain(..)
     }
 
     /// Runs one iteration of the render loop: handles connection events and
@@ -382,10 +398,14 @@ impl Client {
             .eyes
             .each_ref()
             .map(|eye| eye.shown.as_ref().map(|frame| frame.metadata.display_time));
-        let (chosen, superseded) =
-            choose_from_slots([&self.eyes[0].slot, &self.eyes[1].slot], shown, timing);
-        for (index, frames) in superseded.into_iter().enumerate() {
-            for frame in frames {
+        let chosen = choose_from_slots(
+            [&self.eyes[0].slot, &self.eyes[1].slot],
+            shown,
+            timing,
+            &mut self.superseded,
+        );
+        for index in [0, 1] {
+            for frame in self.superseded[index].drain(..) {
                 self.shared.send_frame_times(frame.times);
                 self.records.push(FrameRecord::new(
                     frame.eye,
@@ -668,34 +688,50 @@ impl Drop for Client {
     }
 }
 
-/// Locks both eye slots, selects the best due pair or solo frame, and returns
-/// the chosen and superseded frames.
+/// Locks both eye slots, selects the best due pair or solo frame, and writes
+/// superseded frames into `superseded` without heap allocation when `superseded`
+/// has capacity for a slot.
 pub(crate) fn choose_from_slots(
     eye_slots: [&Slot; 2],
     shown: [Option<i64>; 2],
     timing: &FrameTiming,
-) -> ([Option<EyeFrame>; 2], [Vec<EyeFrame>; 2]) {
+    superseded: &mut [Vec<EyeFrame>; 2],
+) -> [Option<EyeFrame>; 2] {
+    superseded[0].clear();
+    superseded[1].clear();
     let mut chosen = [None, None];
-    let mut superseded = [Vec::new(), Vec::new()];
     let mut left = eye_slots[0].lock().unwrap_or_else(PoisonError::into_inner);
     let mut right = eye_slots[1].lock().unwrap_or_else(PoisonError::into_inner);
-    let left_times: Vec<i64> = left
-        .iter()
-        .map(|frame| frame.metadata.display_time)
-        .collect();
-    let right_times: Vec<i64> = right
-        .iter()
-        .map(|frame| frame.metadata.display_time)
-        .collect();
-    let picked = select_frames([&left_times, &right_times], shown, timing);
+    if left.is_empty() && right.is_empty() {
+        return chosen;
+    }
+    let mut left_times = [0i64; SLOT_FRAMES];
+    let mut left_len = 0;
+    for frame in left.iter().take(SLOT_FRAMES) {
+        left_times[left_len] = frame.metadata.display_time;
+        left_len += 1;
+    }
+    let mut right_times = [0i64; SLOT_FRAMES];
+    let mut right_len = 0;
+    for frame in right.iter().take(SLOT_FRAMES) {
+        right_times[right_len] = frame.metadata.display_time;
+        right_len += 1;
+    }
+    let picked = select_frames(
+        [&left_times[..left_len], &right_times[..right_len]],
+        shown,
+        timing,
+    );
     let slots = [&mut *left, &mut *right];
     for index in [0, 1] {
         if let Some(pick) = picked[index] {
-            superseded[index].extend(slots[index].drain(..pick));
+            if pick > 0 {
+                superseded[index].extend(slots[index].drain(..pick));
+            }
             chosen[index] = slots[index].pop_front();
         }
     }
-    (chosen, superseded)
+    chosen
 }
 
 /// Picks which queued frame (by index in each eye's slot) to present at

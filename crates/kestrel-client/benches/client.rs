@@ -210,7 +210,7 @@ fn bench_run_frame(c: &mut Criterion) {
             client
                 .run_frame(&mut sink, &mut poses)
                 .expect("steady run_frame");
-            black_box(client.take_records().len())
+            black_box(client.drain_records().count())
         });
     });
     group.finish();

@@ -61,11 +61,9 @@ fn run_loop(
         if matches!(client.state(), State::Pairing(_)) {
             last_record = Instant::now();
         }
-        let records = client.take_records();
-        if !records.is_empty() {
+        if telemetry.add(client.drain_records())? {
             last_record = Instant::now();
         }
-        telemetry.add(&records)?;
         if let Some(interval) = telemetry.summary_due(Counts::of(client))? {
             println!(
                 "{}",
