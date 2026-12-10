@@ -184,6 +184,13 @@ impl Congestion {
         self.history.record(counter, send_us, bytes, burst);
     }
 
+    /// Records a batch of media datagrams sent in one pacing quantum.
+    pub(crate) fn sent_batch(&mut self, records: &[(u64, u32, usize)], burst: bool) {
+        for &(counter, send_us, bytes) in records {
+            self.history.record(counter, send_us, bytes, burst);
+        }
+    }
+
     /// Takes the client's receive times of sampled datagrams.
     pub(crate) fn received(&mut self, samples: &[ReceiveSample]) {
         for sample in samples {

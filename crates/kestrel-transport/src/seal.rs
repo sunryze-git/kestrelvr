@@ -41,7 +41,20 @@ fn nonce(prefix: u32, counter: u64) -> Nonce {
 
 /// Encrypts `buf[from..]` in place under `cipher` and appends the tag.
 fn encrypt(cipher: &ChaCha20Poly1305, nonce: &Nonce, buf: &mut Vec<u8>, from: usize) {
-    let (associated, plaintext) = buf.split_at_mut(from);
+    encrypt_at(cipher, nonce, buf, 0, from);
+}
+
+/// Encrypts `buf[offset + header_len..]` in place with associated data
+/// `buf[offset..offset + header_len]` and appends the tag.
+fn encrypt_at(
+    cipher: &ChaCha20Poly1305,
+    nonce: &Nonce,
+    buf: &mut Vec<u8>,
+    offset: usize,
+    header_len: usize,
+) {
+    let slice = &mut buf[offset..];
+    let (associated, plaintext) = slice.split_at_mut(header_len);
     let tag = cipher
         .encrypt_inout_detached(nonce, associated, plaintext.into())
         .expect("messages are far below the ChaCha20 length limit");
@@ -347,6 +360,13 @@ impl ReservedSlot<'_> {
     pub(crate) fn seal(self, datagram: &mut Vec<u8>, header_len: usize) {
         let nonce = nonce(self.direction as u32, self.counter);
         encrypt(self.cipher, &nonce, datagram, header_len);
+    }
+
+    /// Encrypts a datagram appended at `offset` in `buf`, authenticating
+    /// `buf[offset..offset + header_len]` and appending the tag.
+    pub(crate) fn seal_at(self, buf: &mut Vec<u8>, offset: usize, header_len: usize) {
+        let nonce = nonce(self.direction as u32, self.counter);
+        encrypt_at(self.cipher, &nonce, buf, offset, header_len);
     }
 }
 

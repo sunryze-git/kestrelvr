@@ -122,6 +122,9 @@ mod batch {
     /// L1 cache set.
     const SLOT_STRIDE: usize = MAX_DATAGRAM.next_multiple_of(64) + 64;
 
+    /// Maximum datagrams sent in a single `sendmmsg` syscall.
+    pub(crate) const SEND_BATCH_SIZE: usize = 64;
+
     /// Reusable batch receive buffers for `recvmmsg(MSG_WAITFORONE)`.
     pub(crate) struct RecvBatch {
         capacity: usize,
@@ -238,6 +241,121 @@ mod batch {
         libc::MSG_WAITFORONE
     }
 
+    /// Sends every slice in `ranges` (offsets into `buf`) to `to` using `sendmmsg`.
+    pub(crate) fn send_batch(
+        socket: &UdpSocket,
+        to: SocketAddr,
+        buf: &[u8],
+        ranges: &[(usize, usize)],
+    ) -> io::Result<()> {
+        if ranges.is_empty() {
+            return Ok(());
+        }
+        if ranges.len() == 1 {
+            let (start, end) = ranges[0];
+            socket.send_to(&buf[start..end], to)?;
+            return Ok(());
+        }
+        let (mut raw_addr, raw_len) = socket_addr_to_raw(to);
+        let addr_ptr = (&raw mut raw_addr).cast::<libc::c_void>();
+        // SAFETY: `iovec` and `mmsghdr` are C POD structs where all-zero is valid.
+        let mut iovs: [libc::iovec; SEND_BATCH_SIZE] = unsafe { mem::zeroed() };
+        // SAFETY: see above.
+        let mut msgs: [libc::mmsghdr; SEND_BATCH_SIZE] = unsafe { mem::zeroed() };
+        let fd = socket.as_raw_fd();
+
+        for chunk in ranges.chunks(SEND_BATCH_SIZE) {
+            let iovs_ptr = iovs.as_mut_ptr();
+            for (i, &(start, end)) in chunk.iter().enumerate() {
+                let slice = &buf[start..end];
+                iovs[i].iov_base = slice.as_ptr().cast_mut().cast::<libc::c_void>();
+                iovs[i].iov_len = slice.len();
+                let hdr = &mut msgs[i].msg_hdr;
+                hdr.msg_name = addr_ptr;
+                hdr.msg_namelen = raw_len;
+                // SAFETY: `i < chunk.len() <= SEND_BATCH_SIZE`, so `iovs_ptr.add(i)` is in bounds.
+                hdr.msg_iov = unsafe { iovs_ptr.add(i) };
+                hdr.msg_iovlen = 1;
+                hdr.msg_control = std::ptr::null_mut();
+                hdr.msg_controllen = 0;
+                hdr.msg_flags = 0;
+                msgs[i].msg_len = 0;
+            }
+            let mut sent = 0usize;
+            while sent < chunk.len() {
+                let vlen =
+                    libc::c_uint::try_from(chunk.len() - sent).expect("chunk fits in c_uint");
+                // SAFETY: `fd` is a valid open UDP socket; `msgs[sent..chunk.len()]` are
+                // initialized `mmsghdr` entries pointing into `buf` (read-only by kernel),
+                // `raw_addr`, and `iovs`, all alive for the duration of this syscall.
+                let ret = unsafe { libc::sendmmsg(fd, msgs[sent..].as_mut_ptr(), vlen, 0) };
+                match ret.cmp(&0) {
+                    std::cmp::Ordering::Greater => {
+                        sent += usize::try_from(ret).expect("positive");
+                    }
+                    std::cmp::Ordering::Equal => {
+                        return Err(io::Error::new(
+                            ErrorKind::WriteZero,
+                            "sendmmsg sent zero datagrams",
+                        ));
+                    }
+                    std::cmp::Ordering::Less => {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn socket_addr_to_raw(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
+        // SAFETY: `sockaddr_storage` is a C POD struct where all-zero is valid.
+        let mut storage: libc::sockaddr_storage = unsafe { mem::zeroed() };
+        match addr {
+            SocketAddr::V4(v4) => {
+                // SAFETY: `sockaddr_in` is a C POD struct where all-zero is valid.
+                let mut sin: libc::sockaddr_in = unsafe { mem::zeroed() };
+                sin.sin_family = libc::sa_family_t::try_from(libc::AF_INET).expect("AF_INET fits");
+                sin.sin_port = v4.port().to_be();
+                sin.sin_addr = libc::in_addr {
+                    s_addr: u32::from_ne_bytes(v4.ip().octets()),
+                };
+                // SAFETY: `sockaddr_storage` is at least as large and aligned as `sockaddr_in`.
+                unsafe {
+                    std::ptr::from_mut(&mut storage)
+                        .cast::<libc::sockaddr_in>()
+                        .write(sin);
+                }
+                let len = libc::socklen_t::try_from(size_of::<libc::sockaddr_in>()).expect("fits");
+                (storage, len)
+            }
+            SocketAddr::V6(v6) => {
+                // SAFETY: `sockaddr_in6` is a C POD struct where all-zero is valid.
+                let mut sin6: libc::sockaddr_in6 = unsafe { mem::zeroed() };
+                sin6.sin6_family =
+                    libc::sa_family_t::try_from(libc::AF_INET6).expect("AF_INET6 fits");
+                sin6.sin6_port = v6.port().to_be();
+                sin6.sin6_flowinfo = v6.flowinfo();
+                sin6.sin6_addr = libc::in6_addr {
+                    s6_addr: v6.ip().octets(),
+                };
+                sin6.sin6_scope_id = v6.scope_id();
+                // SAFETY: `sockaddr_storage` is at least as large and aligned as `sockaddr_in6`.
+                unsafe {
+                    std::ptr::from_mut(&mut storage)
+                        .cast::<libc::sockaddr_in6>()
+                        .write(sin6);
+                }
+                let len = libc::socklen_t::try_from(size_of::<libc::sockaddr_in6>()).expect("fits");
+                (storage, len)
+            }
+        }
+    }
+
     fn raw_to_socket_addr(
         storage: &libc::sockaddr_storage,
         len: libc::socklen_t,
@@ -286,6 +404,20 @@ mod batch {
 
     use super::MAX_DATAGRAM;
 
+    pub(crate) const SEND_BATCH_SIZE: usize = 64;
+
+    pub(crate) fn send_batch(
+        socket: &UdpSocket,
+        to: SocketAddr,
+        buf: &[u8],
+        ranges: &[(usize, usize)],
+    ) -> io::Result<()> {
+        for &(start, end) in ranges {
+            socket.send_to(&buf[start..end], to)?;
+        }
+        Ok(())
+    }
+
     pub(crate) struct RecvBatch {
         buf: Vec<u8>,
         received: Option<(usize, SocketAddr)>,
@@ -313,7 +445,7 @@ mod batch {
     }
 }
 
-pub(crate) use batch::RecvBatch;
+pub(crate) use batch::{RecvBatch, SEND_BATCH_SIZE, send_batch};
 
 #[cfg(test)]
 mod tests {
@@ -376,5 +508,43 @@ mod tests {
         let mut seen = None;
         batch.for_each(|pkt, from| seen = Some((pkt.to_vec(), from)));
         assert_eq!(seen, Some((b"hello-v6".to_vec(), sender_addr)));
+    }
+
+    #[test]
+    fn send_batch_delivers_single_and_multi_chunk_bursts() {
+        let receiver = bind(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)).expect("receiver");
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("timeout");
+        let sender = bind(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)).expect("sender");
+        let to = receiver.local_addr().expect("receiver addr");
+
+        let mut buf = Vec::new();
+        let mut ranges = Vec::new();
+        // 80 packets exercises > SEND_BATCH_SIZE (64) multi-chunk sendmmsg.
+        for i in 0..80u8 {
+            let start = buf.len();
+            buf.extend_from_slice(&[i; 1200]);
+            ranges.push((start, buf.len()));
+        }
+        send_batch(&sender, to, &buf, &ranges).expect("batch sent");
+
+        let mut recv = RecvBatch::new(64);
+        let mut got = Vec::new();
+        while got.len() < 80 {
+            let n = recv.recv(&receiver).expect("received");
+            assert!(n >= 1);
+            recv.for_each(|pkt, _| {
+                assert_eq!(pkt.len(), 1200);
+                got.push(pkt[0]);
+            });
+        }
+        let expected: Vec<u8> = (0..80).collect();
+        assert_eq!(got, expected);
+
+        // Single-packet fast path and empty batch.
+        send_batch(&sender, to, &buf, &[]).expect("empty batch");
+        send_batch(&sender, to, &buf, &ranges[..1]).expect("single batch");
+        assert_eq!(recv.recv(&receiver).expect("received single"), 1);
     }
 }
