@@ -673,6 +673,53 @@ fn config_with(payload: usize, max_data: u16) -> Config {
 }
 
 #[test]
+fn frames_beyond_the_eager_slab_recover_through_sparse_blocks() {
+    // 5000 shards of 1200 B make 6 MB blocks. The first fits the 8 MiB eager
+    // slab; the second spills into sparse storage.
+    let config = config(1200, 5000);
+    let original = frame(14_000_000);
+    let shards = Encoder::new(config)
+        .encode(&original, 0.02)
+        .expect("encodes");
+    let blocks = blocks_of(&shards);
+    assert!(blocks.len() >= 3, "frame must span several blocks");
+
+    // Drop the first two data shards and the last data shard of each block,
+    // then deliver the blocks in reverse order, shards reversed.
+    let delivered: Vec<&Shard> = shards
+        .iter()
+        .filter(|shard| {
+            let last = shard.data_count - 1;
+            shard.index != 0 && shard.index != 1 && shard.index != last
+        })
+        .rev()
+        .collect();
+    assert!(delivered.len() < shards.len());
+
+    let mut by_push = Decoder::new(config);
+    let recovered = delivered
+        .iter()
+        .find_map(|shard| by_push.push((*shard).clone()).expect("valid shard"));
+    assert!(
+        recovered.as_deref().is_some_and(|bytes| bytes == original),
+        "frame not recovered byte for byte"
+    );
+    assert!(by_push.used_parity());
+
+    let mut by_slice = Decoder::new(config);
+    let recovered = delivered.iter().find_map(|shard| {
+        by_slice
+            .push_slice(shard.meta(), &shard.payload)
+            .expect("valid shard")
+            .map(<[u8]>::to_vec)
+    });
+    assert!(
+        recovered.as_deref().is_some_and(|bytes| bytes == original),
+        "frame not recovered byte for byte"
+    );
+}
+
+#[test]
 fn sparse_large_blocks_do_not_amplify_memory_or_overflow() {
     // 256 single-shard blocks claiming k=32767 at 2400 B/shard would demand
     // ~20.1 GB if eagerly resized; sparse ingestion rejects > u32::MAX frame
