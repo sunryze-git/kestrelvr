@@ -19,6 +19,8 @@ fn throughput(c: &mut Criterion) {
     let config = Config::new(1200, 256).expect("valid config");
     let encoder = Encoder::new(config);
     let mut reusable_encoder = ReusableEncoder::new(config);
+    let mut reusable_lossless_decoder = Decoder::new(config);
+    let mut reusable_lossy_decoder = Decoder::new(config);
     let mut group = c.benchmark_group("fec");
     for size in FRAME_SIZES {
         let frame = frame(size);
@@ -58,6 +60,21 @@ fn throughput(c: &mut Criterion) {
                 BatchSize::LargeInput,
             );
         });
+        group.bench_function(format!("reusable_decode_lossless_{}k", size / 1000), |b| {
+            b.iter(|| {
+                reusable_lossless_decoder.reset();
+                for shard in &lossless {
+                    if let Some(recovered) = reusable_lossless_decoder
+                        .push_ref(shard.as_shard_ref())
+                        .expect("valid shard")
+                    {
+                        black_box(recovered);
+                        return;
+                    }
+                }
+                panic!("frame did not recover");
+            });
+        });
 
         // Dropping the first data shard of every block forces parity decoding.
         let lossy: Vec<_> = all_shards
@@ -76,6 +93,21 @@ fn throughput(c: &mut Criterion) {
                 },
                 BatchSize::LargeInput,
             );
+        });
+        group.bench_function(format!("reusable_decode_lossy_{}k", size / 1000), |b| {
+            b.iter(|| {
+                reusable_lossy_decoder.reset();
+                for shard in &lossy {
+                    if let Some(recovered) = reusable_lossy_decoder
+                        .push_ref(shard.as_shard_ref())
+                        .expect("valid shard")
+                    {
+                        black_box(recovered);
+                        return;
+                    }
+                }
+                panic!("frame did not recover");
+            });
         });
     }
     group.finish();

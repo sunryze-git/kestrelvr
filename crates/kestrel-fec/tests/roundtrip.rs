@@ -90,10 +90,23 @@ proptest! {
         }
         kept.sort_by_key(|(_, (_, order, _))| *order);
 
-        let arrivals = kept.into_iter().flat_map(|(shard, (_, _, twice))| {
-            std::iter::repeat_n(shard.clone(), 1 + usize::from(*twice))
-        });
-        prop_assert_eq!(decode_all(config, arrivals), Some(frame));
+        let arrivals: Vec<_> = kept
+            .into_iter()
+            .flat_map(|(shard, (_, _, twice))| {
+                std::iter::repeat_n(shard.clone(), 1 + usize::from(*twice))
+            })
+            .collect();
+        prop_assert_eq!(decode_all(config, arrivals.iter().cloned()), Some(frame.clone()));
+
+        let mut reusable_decoder = Decoder::new(config);
+        let mut recovered = None;
+        for shard in &arrivals {
+            if let Some(bytes) = reusable_decoder.push_ref(shard.as_shard_ref()).expect("valid") {
+                recovered = Some(bytes.to_vec());
+                break;
+            }
+        }
+        prop_assert_eq!(recovered, Some(frame));
     }
 
     #[test]
@@ -565,4 +578,96 @@ fn reusable_encoder_rejects_invalid_input() {
             actual: 2
         }
     );
+}
+
+#[test]
+fn reusable_decoder_resets_cleanly_across_lossless_lossy_abandoned_and_out_of_order_frames() {
+    let config = config(16, 4);
+    let mut encoder = ReusableEncoder::new(config);
+    let mut decoder = Decoder::new(config);
+    assert_eq!(decoder.config(), config);
+
+    // 1. Multi-block lossless frame, shards arriving in order.
+    let f1 = frame(100);
+    let shards1: Vec<_> = encoder
+        .encode(&f1, 0.5)
+        .expect("encodes")
+        .iter()
+        .map(|s| s.to_shard())
+        .collect();
+    let mut delivered = None;
+    for shard in &shards1 {
+        if let Some(bytes) = decoder.push_ref(shard.as_shard_ref()).expect("valid") {
+            delivered = Some(bytes.to_vec());
+            break;
+        }
+    }
+    assert_eq!(delivered, Some(f1.clone()));
+    assert!(!decoder.used_parity());
+    assert_eq!(decoder.frame(), Some(f1.as_slice()));
+    assert_eq!(decoder.unrecoverable(), None);
+    // Late shard after delivery is ignored while frame remains readable.
+    assert_eq!(decoder.push_ref(shards1[0].as_shard_ref()), Ok(None));
+    assert_eq!(decoder.frame(), Some(f1.as_slice()));
+
+    // 2. Reset, then abandon an incomplete frame partway through.
+    decoder.reset();
+    assert_eq!(decoder.frame(), None);
+    assert_eq!(decoder.push_ref(shards1[0].as_shard_ref()), Ok(None));
+    assert!(decoder.unrecoverable().is_some());
+
+    // 3. Reset, then feed a lossy frame with blocks arriving in reverse order.
+    decoder.reset();
+    let f2 = frame(150);
+    let shards2: Vec<_> = encoder
+        .encode(&f2, 0.5)
+        .expect("encodes")
+        .iter()
+        .filter(|s| s.meta.index != 0)
+        .map(|s| s.to_shard())
+        .collect();
+    let mut delivered = None;
+    for shard in shards2.iter().rev() {
+        if let Some(bytes) = decoder.push_ref(shard.as_shard_ref()).expect("valid") {
+            delivered = Some(bytes.to_vec());
+            break;
+        }
+    }
+    assert_eq!(delivered, Some(f2.clone()));
+    assert!(decoder.used_parity());
+    assert_eq!(decoder.frame(), Some(f2.as_slice()));
+
+    // 4. Reset after an inconsistent frame clears the sticky failure.
+    decoder.reset();
+    let mut broken = shards1;
+    broken[0].payload[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+    let mut err = None;
+    for shard in &broken {
+        if let Err(error) = decoder.push_ref(shard.as_shard_ref()) {
+            err = Some(error);
+            break;
+        }
+    }
+    assert!(matches!(err, Some(DecodeError::Inconsistent(_))));
+
+    // 5. Reset with a different config and decode cleanly.
+    let other_config = config_with(24, 6);
+    decoder.reset_with(other_config);
+    assert_eq!(decoder.config(), other_config);
+    let f3 = frame(200);
+    let shards3 = Encoder::new(other_config)
+        .encode(&f3, 0.25)
+        .expect("encodes");
+    let mut delivered = None;
+    for shard in &shards3 {
+        if let Some(bytes) = decoder.push_ref(shard.as_shard_ref()).expect("valid") {
+            delivered = Some(bytes.to_vec());
+            break;
+        }
+    }
+    assert_eq!(delivered, Some(f3));
+}
+
+fn config_with(payload: usize, max_data: u16) -> Config {
+    Config::new(payload, max_data).expect("valid config")
 }
