@@ -214,7 +214,7 @@ impl Axis {
         #[expect(clippy::cast_precision_loss, reason = "image sizes are far below 2^24")]
         let (source_len_f, encoded_len_f) = (source_len as f32, encoded_len as f32);
         let [before, after] = self.sides();
-        if !self.is_valid() || before.fovea < 0.0 || after.fovea < 0.0 {
+        if !self.is_valid() {
             return (0..source_len)
                 .map(|pixel| {
                     #[expect(
@@ -667,6 +667,11 @@ mod tests {
         };
         let positions = negative.encoded_positions(16, 16);
         assert_eq!(positions.len(), 16);
+        for (pixel, position) in positions.iter().enumerate() {
+            let source = (f32::from(u8::try_from(pixel).unwrap()) + 0.5) / 16.0;
+            let expected = negative.encoded_of(source) * 16.0;
+            assert_eq!(position.to_bits(), expected.to_bits(), "pixel {pixel}");
+        }
         let valid = Axis::aligned(2160, 1512, 0.5, 0.15);
         assert_eq!(valid.source_span(f32::NAN), valid.scale);
     }

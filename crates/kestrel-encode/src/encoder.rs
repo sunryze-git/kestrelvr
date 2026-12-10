@@ -693,11 +693,15 @@ impl Encoder {
                     0,
                 );
             }
-            // The picture's previous frame has completed, so its old contents can be discarded
-            // without a source stage. When no wait semaphore covers the input, make prior writes
-            // on this queue to the input image layer visible to the compute shader.
-            let mut image_barriers = [vk::ImageMemoryBarrier2::default(); 2];
-            image_barriers[0] = vk::ImageMemoryBarrier2::default()
+            // Covers writes to the input submitted earlier to this queue, from any stage. The
+            // picture's previous frame has completed, so its old contents can be discarded
+            // without a source stage. A wait semaphore already covers the input.
+            let memory_barrier = vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ);
+            let picture_barrier = vk::ImageMemoryBarrier2::default()
                 .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                 .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
                 .old_layout(vk::ImageLayout::UNDEFINED)
@@ -706,20 +710,16 @@ impl Encoder {
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .image(resources.picture.image)
                 .subresource_range(color_range(0, 1));
-            let barrier_count = if input.wait.is_some() {
-                1
-            } else {
-                image_barriers[1] = resources.device.compute_input_read_barrier(
-                    input.image,
-                    input.layout,
-                    input.array_layer,
-                );
-                2
-            };
+            let memory_barriers = [memory_barrier];
             device.cmd_pipeline_barrier2(
                 cmd,
                 &vk::DependencyInfo::default()
-                    .image_memory_barriers(&image_barriers[..barrier_count]),
+                    .memory_barriers(if input.wait.is_some() {
+                        &[]
+                    } else {
+                        &memory_barriers
+                    })
+                    .image_memory_barriers(slice::from_ref(&picture_barrier)),
             );
             self.converter.record(
                 device,
