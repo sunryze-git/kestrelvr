@@ -23,6 +23,9 @@ const P010_SHADER: &[u8] = include_bytes!("shaders/rgb_to_p010.spv");
 /// Workgroup size in each dimension, `local_size_x` and `local_size_y` in the shader.
 const WORKGROUP_SIZE: u32 = 16;
 
+/// Bounded cache capacity for input image views and their paired descriptor sets.
+pub(crate) const INPUT_CACHE_SLOTS: usize = 16;
+
 /// Input formats the shader reads. The sRGB ones are re-encoded after sampling.
 pub(crate) fn is_srgb(format: vk::Format) -> Option<bool> {
     match format {
@@ -44,12 +47,13 @@ pub(crate) struct Source {
     pub foveation: Option<Foveation>,
 }
 
-/// The pipeline and its descriptor set, bound to one NV12 or P010 picture.
+/// The pipeline and its descriptor sets, bound to one NV12 or P010 picture.
 pub(crate) struct Converter {
     sampler: vk::Sampler,
     set_layout: vk::DescriptorSetLayout,
     pool: vk::DescriptorPool,
-    set: vk::DescriptorSet,
+    sets: [vk::DescriptorSet; INPUT_CACHE_SLOTS],
+    bound: [(vk::ImageView, vk::ImageLayout); INPUT_CACHE_SLOTS],
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
 }
@@ -67,7 +71,8 @@ impl Converter {
             sampler: vk::Sampler::null(),
             set_layout: vk::DescriptorSetLayout::null(),
             pool: vk::DescriptorPool::null(),
-            set: vk::DescriptorSet::null(),
+            sets: [vk::DescriptorSet::null(); INPUT_CACHE_SLOTS],
+            bound: [(vk::ImageView::null(), vk::ImageLayout::UNDEFINED); INPUT_CACHE_SLOTS],
             pipeline_layout: vk::PipelineLayout::null(),
             pipeline: vk::Pipeline::null(),
         };
@@ -105,43 +110,50 @@ impl Converter {
         self.set_layout = unsafe { device.create_descriptor_set_layout(&layout_info, None) }
             .call("vkCreateDescriptorSetLayout")?;
 
+        let slot_count = u32::try_from(INPUT_CACHE_SLOTS).expect("cache slot count fits u32");
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: 1,
+                descriptor_count: slot_count,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_IMAGE,
-                descriptor_count: 2,
+                descriptor_count: 2 * slot_count,
             },
         ];
         let pool_info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(1)
+            .max_sets(slot_count)
             .pool_sizes(&pool_sizes);
         // SAFETY: `pool_info` is valid.
         self.pool = unsafe { device.create_descriptor_pool(&pool_info, None) }
             .call("vkCreateDescriptorPool")?;
-        let set_layouts = [self.set_layout];
+        let set_layouts = [self.set_layout; INPUT_CACHE_SLOTS];
         let allocate_info = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(self.pool)
             .set_layouts(&set_layouts);
-        // SAFETY: the pool has room for this one set.
-        self.set = unsafe { device.allocate_descriptor_sets(&allocate_info) }
-            .call("vkAllocateDescriptorSets")?[0];
+        // SAFETY: the pool has room for `INPUT_CACHE_SLOTS` sets.
+        let allocated = unsafe { device.allocate_descriptor_sets(&allocate_info) }
+            .call("vkAllocateDescriptorSets")?;
+        self.sets.copy_from_slice(&allocated);
 
         let planes = [luma, chroma].map(|view| {
             [vk::DescriptorImageInfo::default()
                 .image_view(view)
                 .image_layout(vk::ImageLayout::GENERAL)]
         });
-        let writes = [1, 2].map(|binding| {
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.set)
-                .dst_binding(binding)
-                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                .image_info(&planes[binding as usize - 1])
-        });
-        // SAFETY: the set is not in use and the views are valid storage views.
+        let mut writes = Vec::with_capacity(2 * INPUT_CACHE_SLOTS);
+        for set in self.sets {
+            for binding in [1_u32, 2] {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(binding)
+                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                        .image_info(&planes[binding as usize - 1]),
+                );
+            }
+        }
+        // SAFETY: the sets are not in use and the views are valid storage views.
         unsafe { device.update_descriptor_sets(&writes, &[]) };
 
         let push_constant_ranges = [vk::PushConstantRange {
@@ -150,7 +162,7 @@ impl Converter {
             size: PushConstants::SIZE,
         }];
         let pipeline_layout_info = vk::PipelineLayoutCreateInfo::default()
-            .set_layouts(&set_layouts)
+            .set_layouts(std::slice::from_ref(&self.set_layout))
             .push_constant_ranges(&push_constant_ranges);
         // SAFETY: `pipeline_layout_info` and what it points to are valid.
         self.pipeline_layout =
@@ -190,31 +202,49 @@ impl Converter {
         Ok(())
     }
 
+    /// Marks descriptor slot `slot` stale after its cached input image view is replaced.
+    pub(crate) fn invalidate_slot(&mut self, slot: usize) {
+        self.bound[slot] = (vk::ImageView::null(), vk::ImageLayout::UNDEFINED);
+    }
+
     /// Records the conversion of `source` into the output picture of `picture` size, coded at
-    /// `coded` size. The picture must be in `GENERAL` layout.
+    /// `coded` size, using descriptor cache `slot`. The picture must be in `GENERAL` layout.
     ///
     /// # Safety
     ///
     /// `command_buffer` must be recording on a compute queue, and no submitted command buffer
     /// may still use this converter.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "descriptor cache slot is paired with the input view"
+    )]
     pub(crate) unsafe fn record(
-        &self,
+        &mut self,
         device: &ash::Device,
         command_buffer: vk::CommandBuffer,
+        slot: usize,
         source: &Source,
         picture: vk::Extent2D,
         alpha: Option<(AlphaBand, bool)>,
         coded: vk::Extent2D,
     ) {
-        let source_info = [vk::DescriptorImageInfo::default()
-            .sampler(self.sampler)
-            .image_view(source.view)
-            .image_layout(source.layout)];
-        let write = vk::WriteDescriptorSet::default()
-            .dst_set(self.set)
-            .dst_binding(0)
-            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .image_info(&source_info);
+        let set = self.sets[slot];
+        if self.bound[slot] != (source.view, source.layout) {
+            let source_info = [vk::DescriptorImageInfo::default()
+                .sampler(self.sampler)
+                .image_view(source.view)
+                .image_layout(source.layout)];
+            let write = vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&source_info);
+            // SAFETY: the caller guarantees the set is idle.
+            unsafe {
+                device.update_descriptor_sets(std::slice::from_ref(&write), &[]);
+            }
+            self.bound[slot] = (source.view, source.layout);
+        }
         #[expect(
             clippy::cast_precision_loss,
             reason = "image sizes are far below f32's integer precision"
@@ -242,7 +272,6 @@ impl Converter {
         };
         // SAFETY: the caller guarantees the set is idle and the command buffer is recording.
         unsafe {
-            device.update_descriptor_sets(std::slice::from_ref(&write), &[]);
             device.cmd_bind_pipeline(
                 command_buffer,
                 vk::PipelineBindPoint::COMPUTE,
@@ -253,7 +282,7 @@ impl Converter {
                 vk::PipelineBindPoint::COMPUTE,
                 self.pipeline_layout,
                 0,
-                &[self.set],
+                &[set],
                 &[],
             );
             device.cmd_push_constants(
@@ -584,7 +613,7 @@ pub(crate) mod tests {
             slice::from_raw_parts_mut(src_buf.mapping, src_buf.size).copy_from_slice(rgba);
         }
 
-        let converter =
+        let mut converter =
             Converter::new(vk_dev, luma_img.view, chroma_img.view, case.depth).expect("converter");
 
         let range = vk::ImageSubresourceRange {
@@ -728,7 +757,15 @@ pub(crate) mod tests {
                     query_pool,
                     0,
                 );
-                converter.record(vk_dev, cmd, &source, case.picture, case.alpha, case.coded);
+                converter.record(
+                    vk_dev,
+                    cmd,
+                    0,
+                    &source,
+                    case.picture,
+                    case.alpha,
+                    case.coded,
+                );
                 vk_dev.cmd_write_timestamp2(
                     cmd,
                     vk::PipelineStageFlags2::COMPUTE_SHADER,

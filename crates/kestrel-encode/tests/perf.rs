@@ -159,6 +159,33 @@ fn bench_gpu_encode_pipeline() {
         );
     }
 
+    // Check which memory type RADV allows for VIDEO_ENCODE_DST_KHR bitstreams.
+    let probe_buf_info = vk::BufferCreateInfo::default()
+        .size(1024 * 1024)
+        .usage(vk::BufferUsageFlags::VIDEO_ENCODE_DST_KHR)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE);
+    // SAFETY: valid create info on live device; buffer is destroyed immediately.
+    let bitstream_reqs = unsafe {
+        let buf = device
+            .device()
+            .create_buffer(&probe_buf_info, None)
+            .expect("probe buffer");
+        let reqs = device.device().get_buffer_memory_requirements(buf);
+        device.device().destroy_buffer(buf, None);
+        reqs
+    };
+    let cached_mask = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_CACHED;
+    let chosen_bitstream_type = (0..mem_props.memory_type_count).find(|&i| {
+        bitstream_reqs.memory_type_bits & (1 << i) != 0
+            && mem_props.memory_types[i as usize]
+                .property_flags
+                .contains(cached_mask)
+    });
+    println!(
+        "  VIDEO_ENCODE_DST_KHR memory_type_bits={:#x}, HOST_CACHED type={chosen_bitstream_type:?}",
+        bitstream_reqs.memory_type_bits
+    );
+
     let full = vk::Extent2D {
         width: 2160,
         height: 2160,
@@ -383,5 +410,49 @@ fn bench_gpu_view_scaler() {
         }
         println!("\n[view] {label}");
         summarize("submit+wait", &mut times_us);
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan Video encode; verifies input view cache LRU eviction"]
+fn input_view_cache_handles_lru_eviction_on_gpu() {
+    let device = Device::new().expect("Vulkan Video encode device");
+    let config = Config {
+        width: 384,
+        height: 256,
+        frame_rate: 90,
+        max_frame_rate: 90,
+        bitrate: 5_000_000,
+        rate_control: RateControl {
+            mode: RateControlMode::Cbr,
+            buffer_frames: 2,
+        },
+        quality_level: 1,
+        codec: Codec::H265,
+        bit_depth: BitDepth::Eight,
+        alpha_band: None,
+        qp_ramp: false,
+    };
+    let mut encoder = Encoder::new(Arc::clone(&device), 0, config).expect("create encoder");
+    // Allocate 20 live images simultaneously (exceeds the 16-slot view cache) so every handle
+    // stays distinct while exercising cache fill, hits, LRU eviction, and descriptor updates.
+    let uploads: Vec<Upload> = (0..20)
+        .map(|i| {
+            let mut u = Upload::new(&device, 384, 256, vk::Format::R8G8B8A8_UNORM);
+            fill_pattern(u.pixels(), 384, i);
+            u.copy();
+            u
+        })
+        .collect();
+    for round in 0..2 {
+        for upload in &uploads {
+            let input = upload.input();
+            // SAFETY: upload stays alive for the whole loop and is owned by the compute queue.
+            let frame = unsafe { encoder.encode(&input) }.expect("encode frame across cache churn");
+            assert!(
+                !frame.data.is_empty(),
+                "round {round} produced an empty frame"
+            );
+        }
     }
 }
