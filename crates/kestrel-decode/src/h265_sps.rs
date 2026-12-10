@@ -58,7 +58,7 @@ fn parse_sps(sps: &[u8]) -> Option<(u32, u32)> {
     if bits.read(1)? == 0 {
         return Some((width, height));
     }
-    let (sub_width, sub_height) = match chroma_format {
+    let (sub_width, sub_height): (u32, u32) = match chroma_format {
         1 if !separate_planes => (2, 2),
         2 if !separate_planes => (2, 1),
         _ => (1, 1),
@@ -70,8 +70,8 @@ fn parse_sps(sps: &[u8]) -> Option<(u32, u32)> {
         bits.exp_golomb()?,
     ];
     Some((
-        width.checked_sub(sub_width * left.checked_add(right)?)?,
-        height.checked_sub(sub_height * top.checked_add(bottom)?)?,
+        width.checked_sub(sub_width.checked_mul(left.checked_add(right)?)?)?,
+        height.checked_sub(sub_height.checked_mul(top.checked_add(bottom)?)?)?,
     ))
 }
 
@@ -175,5 +175,49 @@ pub mod tests {
         access_unit.extend_from_slice(&CROPPED_SPS[..20]);
         assert_eq!(super::visible_size(&access_unit), None);
         assert_eq!(super::visible_size(&[0, 0, 1, 0x26, 1, 9]), None);
+    }
+
+    /// An SPS with a 4:2:0 conformance window of `left` and `right` columns.
+    fn sps_with_window(left: u32, right: u32) -> Vec<u8> {
+        fn exp_golomb(bits: &mut Vec<bool>, value: u32) {
+            let coded = u64::from(value) + 1;
+            let length = 64 - coded.leading_zeros() as usize;
+            bits.extend(std::iter::repeat_n(false, length - 1));
+            bits.extend((0..length).rev().map(|bit| coded >> bit & 1 == 1));
+        }
+        let mut bits = vec![false; 4 + 3 + 1 + 88 + 8];
+        for value in [0, 1, 64, 64] {
+            exp_golomb(&mut bits, value);
+        }
+        bits.push(true);
+        for value in [left, right, 0, 0] {
+            exp_golomb(&mut bits, value);
+        }
+        bits.push(true);
+        let mut sps = vec![0x42, 0x01];
+        for chunk in bits.chunks(8) {
+            let byte = chunk.iter().enumerate().fold(0u8, |byte, (index, &bit)| {
+                byte | u8::from(bit) << (7 - index)
+            });
+            if sps.len() >= 2 && sps[sps.len() - 2..] == [0, 0] && byte <= 3 {
+                sps.push(3);
+            }
+            sps.push(byte);
+        }
+        sps
+    }
+
+    #[test]
+    fn visible_size_reads_a_synthetic_window() {
+        let mut access_unit = vec![0, 0, 1];
+        access_unit.extend(sps_with_window(2, 4));
+        assert_eq!(super::visible_size(&access_unit), Some((52, 64)));
+    }
+
+    #[test]
+    fn visible_size_rejects_a_window_that_overflows() {
+        let mut access_unit = vec![0, 0, 1];
+        access_unit.extend(sps_with_window(0x7fff_ffff, 1));
+        assert_eq!(super::visible_size(&access_unit), None);
     }
 }
