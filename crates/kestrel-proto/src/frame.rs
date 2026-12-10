@@ -129,7 +129,7 @@ impl FrameMetadata {
     }
 
     fn decode(body: &[u8]) -> Result<Self, DecodeError> {
-        let fields = FieldReader::new(body)?;
+        let fields = FieldReader::<7>::new(body)?;
         Ok(Self {
             display_time: fields.required(Self::DISPLAY_TIME)?,
             view_pose: fields.required(Self::VIEW_POSE)?,

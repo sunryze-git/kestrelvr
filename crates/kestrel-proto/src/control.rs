@@ -7,7 +7,7 @@
 
 use bitflags::bitflags;
 
-use crate::codec::{FieldReader, FieldValue, FieldWriter, Put, Reader, exact};
+use crate::codec::{FieldReader, FieldValue, FieldWriter, Put, Reader, exact, validate_records};
 use crate::datagram::StreamId;
 use crate::error::{DecodeError, EncodeError};
 use crate::frame::AlphaBand;
@@ -329,7 +329,7 @@ impl AuthPayload {
     ///
     /// Fails if the payload is not a well-formed field set.
     pub fn decode(payload: &[u8]) -> Result<Self, DecodeError> {
-        FieldReader::new(payload).map(|_| Self)
+        validate_records(payload).map(|()| Self)
     }
 }
 
@@ -951,7 +951,7 @@ impl ControlMessage {
     }
 
     fn read_body(message_type: u16, body: &[u8]) -> Result<Received, DecodeError> {
-        let fields = || FieldReader::new(body);
+        let fields = || FieldReader::<16>::new(body);
         let message = match message_type {
             Self::HELLO => Self::Hello(Hello::read(&fields()?)?),
             Self::WELCOME => Self::Welcome(Welcome::read(&fields()?)?),
@@ -968,7 +968,7 @@ impl ControlMessage {
             Self::SETTINGS => Self::Settings(Settings::read(&fields()?)?),
             Self::SETTINGS_REQUEST => Self::SettingsRequest(Settings::read(&fields()?)?),
             Self::HEARTBEAT => {
-                fields()?;
+                validate_records(body)?;
                 Self::Heartbeat
             }
             Self::RECOVERY_REQUEST => Self::RecoveryRequest(RecoveryRequest::read(&fields()?)?),
@@ -1107,7 +1107,7 @@ pub fn peek_version(buf: &[u8]) -> Result<Option<ProtocolVersion>, DecodeError> 
                 ControlMessage::HELLO | ControlMessage::WELCOME
             ) =>
         {
-            FieldReader::new(frame.body)?.required(1).map(Some)
+            FieldReader::<2>::new(frame.body)?.required(1).map(Some)
         }
         _ => Ok(None),
     }

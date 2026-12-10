@@ -58,11 +58,9 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn f32s<const N: usize>(&mut self) -> Result<[f32; N], DecodeError> {
-        let mut out = [0.0; N];
-        for value in &mut out {
-            *value = self.f32()?;
-        }
-        Ok(out)
+        let bytes = self.bytes(N * 4)?;
+        let (chunks, _) = bytes.as_chunks::<4>();
+        Ok(std::array::from_fn(|i| f32::from_le_bytes(chunks[i])))
     }
 }
 
@@ -98,6 +96,7 @@ impl Put for Vec<u8> {
     }
 
     fn put_f32s(&mut self, values: &[f32]) {
+        self.reserve(values.len() * 4);
         for value in values {
             self.extend_from_slice(&value.to_le_bytes());
         }
@@ -123,19 +122,31 @@ impl<'a> Iterator for Records<'a> {
     type Item = Result<(u16, &'a [u8]), DecodeError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.reader.rest().is_empty() {
+        if self.reader.buf.is_empty() {
             return None;
         }
-        let record = (|| {
-            let tag = self.reader.u16()?;
-            let len = self.reader.u16()?;
-            Ok((tag, self.reader.bytes(usize::from(len))?))
-        })();
-        if record.is_err() {
-            self.reader = Reader::new(&[]);
-        }
-        Some(record)
+        let Some(([t0, t1, l0, l1], rest)) = self.reader.buf.split_first_chunk::<4>() else {
+            self.reader.buf = &[];
+            return Some(Err(DecodeError::Truncated));
+        };
+        let tag = u16::from_le_bytes([*t0, *t1]);
+        let len = usize::from(u16::from_le_bytes([*l0, *l1]));
+        let Some((value, tail)) = rest.split_at_checked(len) else {
+            self.reader.buf = &[];
+            return Some(Err(DecodeError::Truncated));
+        };
+        self.reader.buf = tail;
+        Some(Ok((tag, value)))
     }
+}
+
+/// Validates that `body` is a complete sequence of TLV records without indexing
+/// any fields.
+pub(crate) fn validate_records(body: &[u8]) -> Result<(), DecodeError> {
+    for record in Records::new(body) {
+        record?;
+    }
+    Ok(())
 }
 
 /// Appends one record whose value is written by `write_value`.
@@ -289,29 +300,75 @@ impl<'a> FieldWriter<'a> {
     }
 }
 
-/// Reads a set of fields. Unknown tags are ignored; a known tag that appears
-/// twice is an error.
+/// Reads a set of fields in a single pass. Unknown tags are ignored; a known
+/// tag that appears twice is an error.
+///
+/// Tags below `N` (at most 32) are indexed directly on the stack for O(1)
+/// lookup without heap allocation. Higher tags fall back to scanning `body`.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct FieldReader<'a> {
+pub(crate) struct FieldReader<'a, const N: usize = 16> {
+    values: [&'a [u8]; N],
+    seen: u32,
+    duplicate: u32,
     body: &'a [u8],
+    has_overflow: bool,
 }
 
-impl<'a> FieldReader<'a> {
+impl<'a, const N: usize> FieldReader<'a, N> {
     pub(crate) fn new(body: &'a [u8]) -> Result<Self, DecodeError> {
+        const { assert!(N <= 32, "FieldReader bitmask holds at most 32 tags") };
+        let mut values = [&[][..]; N];
+        let mut seen = 0u32;
+        let mut duplicate = 0u32;
+        let mut has_overflow = false;
         for record in Records::new(body) {
-            record?;
+            let (tag, value) = record?;
+            let idx = usize::from(tag);
+            if idx < N {
+                let bit = 1u32 << idx;
+                if seen & bit != 0 {
+                    duplicate |= bit;
+                } else {
+                    seen |= bit;
+                    values[idx] = value;
+                }
+            } else {
+                has_overflow = true;
+            }
         }
-        Ok(Self { body })
+        Ok(Self {
+            values,
+            seen,
+            duplicate,
+            body,
+            has_overflow,
+        })
     }
 
     fn find(&self, tag: u16) -> Result<Option<&'a [u8]>, DecodeError> {
-        let mut matches = Records::new(self.body)
-            .filter_map(Result::ok)
-            .filter(|&(found, _)| found == tag)
-            .map(|(_, value)| value);
-        let first = matches.next();
-        if matches.next().is_some() {
-            return Err(DecodeError::DuplicateField(tag));
+        let idx = usize::from(tag);
+        if idx < N {
+            let bit = 1u32 << idx;
+            if self.duplicate & bit != 0 {
+                return Err(DecodeError::DuplicateField(tag));
+            }
+            if self.seen & bit != 0 {
+                return Ok(Some(self.values[idx]));
+            }
+            return Ok(None);
+        }
+        if !self.has_overflow {
+            return Ok(None);
+        }
+        let mut first = None;
+        for record in Records::new(self.body) {
+            let (found, value) = record?;
+            if found == tag {
+                if first.is_some() {
+                    return Err(DecodeError::DuplicateField(tag));
+                }
+                first = Some(value);
+            }
         }
         Ok(first)
     }
@@ -352,7 +409,7 @@ mod tests {
         let mut writer = FieldWriter::new(&mut body);
         writer.put(1, &5u8).unwrap();
         writer.put(1, &6u8).unwrap();
-        let reader = FieldReader::new(&body).unwrap();
+        let reader = FieldReader::<16>::new(&body).unwrap();
         assert_eq!(
             reader.required::<u8>(1),
             Err(DecodeError::DuplicateField(1))
@@ -360,10 +417,30 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_unknown_fields_are_ignored_and_high_tags_work() {
+        let mut body = Vec::new();
+        let mut writer = FieldWriter::new(&mut body);
+        writer.put(9, &1u8).unwrap();
+        writer.put(9, &2u8).unwrap();
+        writer.put(200, &3u8).unwrap();
+        writer.put(200, &4u8).unwrap();
+        writer.put(1, &42u8).unwrap();
+        writer.put(100, &77u8).unwrap();
+        let reader = FieldReader::<16>::new(&body).unwrap();
+        assert_eq!(reader.required::<u8>(1), Ok(42));
+        assert_eq!(reader.required::<u8>(100), Ok(77));
+        assert_eq!(
+            reader.optional::<u8>(200),
+            Err(DecodeError::DuplicateField(200))
+        );
+        assert_eq!(reader.optional::<u8>(150), Ok(None));
+    }
+
+    #[test]
     fn wrong_scalar_length_is_rejected() {
         let mut body = Vec::new();
         FieldWriter::new(&mut body).put(1, &5u8).unwrap();
-        let reader = FieldReader::new(&body).unwrap();
+        let reader = FieldReader::<16>::new(&body).unwrap();
         assert_eq!(
             reader.required::<u16>(1),
             Err(DecodeError::Length {
