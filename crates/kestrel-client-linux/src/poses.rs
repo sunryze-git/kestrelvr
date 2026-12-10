@@ -364,12 +364,14 @@ mod tests {
         );
         assert!(open.iter().all(|hand| hand.flags == HandJointFlags::ACTIVE));
         assert_eq!(open[0].joints, hand::joints(Hand::Left, [0.0; 5]));
-        // Half a period on, the thumb is closed and the others follow it.
-        let closing = hands(&mut poses, 1_000_000_000);
-        let thumb_tip = 5;
-        assert_ne!(closing[0].joints[thumb_tip], open[0].joints[thumb_tip]);
+        let tips = [5, 10, 15, 20, 25];
+        let moved = |hand: &HandJoints| tips.map(|tip| hand.joints[tip] != open[0].joints[tip]);
+        // A tenth of a period on, only the thumb and index have started to close.
+        let closing = hands(&mut poses, 200_000_000);
+        assert_eq!(moved(&closing[0]), [true, true, false, false, false]);
+        // A period on, the thumb is open again and the others are still opening.
         let reopened = hands(&mut poses, 2_000_000_000);
-        assert_eq!(reopened[0].joints[thumb_tip], open[0].joints[thumb_tip]);
+        assert_eq!(moved(&reopened[0]), [false, true, true, true, true]);
         let mut without = scripted(Scripts::default());
         assert_eq!(hands(&mut without, 0), []);
     }

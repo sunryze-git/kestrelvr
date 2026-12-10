@@ -7,7 +7,7 @@ use kestrel_proto::input::{HAND_JOINT_COUNT, HandJoint};
 use kestrel_proto::{Hand, Pose};
 
 /// The left wrist joint in the grip's space, where SteamVR 2.19.5 puts it on
-/// the Steam Frame (results/frame-hand-tracking.md). In joint space -Z
+/// the Steam Frame (docs/results/frame-hand-tracking.md). In joint space -Z
 /// points to the fingers and +Y out of the back of the hand.
 const LEFT_WRIST_IN_GRIP: (Vec3, Quat) = (
     Vec3::new(-0.0309, 0.0439, 0.0631),
