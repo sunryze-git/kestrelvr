@@ -90,27 +90,111 @@ impl EyeGaze {
     }
 }
 
+/// Joints per hand, `XR_HAND_JOINT_COUNT_EXT`.
+pub const HAND_JOINT_COUNT: usize = 26;
+
+/// Tenths of a millimeter per meter, the unit of joint positions and radii.
+const TENTHS_MM_PER_METER: f32 = 10_000.0;
+
+/// What a quaternion component of 1 becomes.
+const QUATERNION_SCALE: f32 = 32_767.0;
+
 bitflags! {
-    /// State of a [`FingerCurls`] record.
+    /// State of a [`HandJoints`] record.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-    pub struct FingerCurlFlags: u8 {
-        /// The curls hold the hand's current fingers.
+    pub struct HandJointFlags: u8 {
+        /// The joints hold the hand's current pose.
         const ACTIVE = 1 << 0;
     }
 }
 
-/// How far each finger of one hand is curled, sampled on the headset, from
-/// protocol minor version 10.
+/// One joint of a [`HandJoints`] record, in the units it is sent in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HandJoint {
+    /// x, y and z in tenths of a millimeter.
+    pub position: [i16; 3],
+    /// Quaternion x, y, z and w, each scaled by 32 767.
+    pub orientation: [i16; 4],
+    /// Tenths of a millimeter.
+    pub radius: u8,
+}
+
+impl HandJoint {
+    /// A joint at `pose`, in meters, with `radius_m` in meters. Values the
+    /// record cannot hold saturate, and NaN becomes 0.
+    #[must_use]
+    pub fn new(pose: &Pose, radius_m: f32) -> Self {
+        // Float to integer casts saturate and turn NaN into 0.
+        #[expect(clippy::cast_possible_truncation, reason = "the cast saturates")]
+        let to_i16 = |value: f32| value.round() as i16;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "the cast saturates"
+        )]
+        let to_u8 = |value: f32| value.round() as u8;
+        Self {
+            position: pose
+                .position
+                .map(|meters| to_i16(meters * TENTHS_MM_PER_METER)),
+            orientation: pose
+                .orientation
+                .map(|component| to_i16(component * QUATERNION_SCALE)),
+            radius: to_u8(radius_m * TENTHS_MM_PER_METER),
+        }
+    }
+
+    /// The joint's pose with the position in meters and a unit quaternion.
+    /// An all-zero quaternion is the identity.
+    #[must_use]
+    pub fn pose(&self) -> Pose {
+        let orientation = self.orientation.map(f32::from);
+        let norm = orientation.iter().map(|c| c * c).sum::<f32>().sqrt();
+        Pose {
+            orientation: if norm == 0.0 {
+                [0.0, 0.0, 0.0, 1.0]
+            } else {
+                orientation.map(|c| c / norm)
+            },
+            position: self
+                .position
+                .map(|tenths| f32::from(tenths) / TENTHS_MM_PER_METER),
+        }
+    }
+
+    /// The joint's radius in meters.
+    #[must_use]
+    pub fn radius_m(&self) -> f32 {
+        f32::from(self.radius) / TENTHS_MM_PER_METER
+    }
+
+    fn read(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            position: reader.i16s()?,
+            orientation: reader.i16s()?,
+            radius: reader.u8()?,
+        })
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        out.put_i16s(&self.position);
+        out.put_i16s(&self.orientation);
+        out.put_u8(self.radius);
+    }
+}
+
+/// The joints of the hand holding one controller, sampled on the headset,
+/// from protocol minor version 10.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct FingerCurls {
+pub struct HandJoints {
     /// Sample time as headset `XrTime`, the time of the controller pose
     /// sampled with it.
     pub time: i64,
     pub hand: Hand,
-    pub flags: FingerCurlFlags,
-    /// Thumb, index, middle, ring and little finger, each in thousandths
-    /// from 0, straight, to 1000, fully curled.
-    pub curls: [u16; 5],
+    pub flags: HandJointFlags,
+    /// In `XrHandJointEXT` order, located in the controller's grip space.
+    /// All zero while [`HandJointFlags::ACTIVE`] is clear.
+    pub joints: [HandJoint; HAND_JOINT_COUNT],
 }
 
 /// Server to client: start a vibration, after `XrHapticVibration`.
@@ -126,13 +210,17 @@ pub struct Haptics {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a datagram holds at most eight records, and boxing would lose Copy"
+)]
 pub enum InputRecord {
     HeadPose(HeadPose),
     ControllerPose(ControllerPose),
     ControllerInput(ControllerInput),
     Haptics(Haptics),
     EyeGaze(EyeGaze),
-    FingerCurls(FingerCurls),
+    HandJoints(HandJoints),
 }
 
 impl InputRecord {
@@ -141,7 +229,7 @@ impl InputRecord {
     const CONTROLLER_INPUT: u16 = 3;
     const HAPTICS: u16 = 4;
     const EYE_GAZE: u16 = 5;
-    const FINGER_CURLS: u16 = 6;
+    const HAND_JOINTS: u16 = 6;
 
     /// Appends the record.
     ///
@@ -181,12 +269,12 @@ impl InputRecord {
                 out.put_u8(gaze.flags.bits());
                 out.put_f32s(&gaze.direction);
             }),
-            Self::FingerCurls(fingers) => put_record(out, Self::FINGER_CURLS, |out| {
-                out.put_i64(fingers.time);
-                out.put_u8(fingers.hand as u8);
-                out.put_u8(fingers.flags.bits());
-                for curl in fingers.curls {
-                    out.put_u16(curl);
+            Self::HandJoints(hand) => put_record(out, Self::HAND_JOINTS, |out| {
+                out.put_i64(hand.time);
+                out.put_u8(hand.hand as u8);
+                out.put_u8(hand.flags.bits());
+                for joint in &hand.joints {
+                    joint.write(out);
                 }
             }),
         }
@@ -231,18 +319,21 @@ impl InputRecord {
                 flags: PoseFlags::from_bits_retain(reader.u8()?),
                 direction: reader.f32s()?,
             }),
-            Self::FINGER_CURLS => Self::FingerCurls(FingerCurls {
-                time: reader.i64()?,
-                hand: Hand::read(reader)?,
-                flags: FingerCurlFlags::from_bits_retain(reader.u8()?),
-                curls: [
-                    reader.u16()?,
-                    reader.u16()?,
-                    reader.u16()?,
-                    reader.u16()?,
-                    reader.u16()?,
-                ],
-            }),
+            Self::HAND_JOINTS => {
+                let time = reader.i64()?;
+                let hand = Hand::read(reader)?;
+                let flags = HandJointFlags::from_bits_retain(reader.u8()?);
+                let mut joints = [HandJoint::default(); HAND_JOINT_COUNT];
+                for joint in &mut joints {
+                    *joint = HandJoint::read(reader)?;
+                }
+                Self::HandJoints(HandJoints {
+                    time,
+                    hand,
+                    flags,
+                    joints,
+                })
+            }
             _ => return Ok(None),
         }))
     }
@@ -256,6 +347,8 @@ pub fn decode(body: &[u8]) -> impl Iterator<Item = Result<InputRecord, DecodeErr
 
 #[cfg(test)]
 mod tests {
+    use std::f32::consts::FRAC_1_SQRT_2;
+
     use proptest::prelude::*;
 
     use super::*;
@@ -344,17 +437,36 @@ mod tests {
                 time(),
                 strategy::hand(),
                 any::<u8>(),
-                proptest::array::uniform5(any::<u16>()),
+                proptest::array::uniform26(joint()),
             )
-                .prop_map(|(time, hand, flags, curls)| {
-                    InputRecord::FingerCurls(FingerCurls {
+                .prop_map(|(time, hand, flags, joints)| {
+                    InputRecord::HandJoints(HandJoints {
                         time,
                         hand,
-                        flags: FingerCurlFlags::from_bits_retain(flags),
-                        curls,
+                        flags: HandJointFlags::from_bits_retain(flags),
+                        joints,
                     })
                 }),
         ]
+    }
+
+    fn joint() -> impl Strategy<Value = HandJoint> {
+        (any::<[i16; 3]>(), any::<[i16; 4]>(), any::<u8>()).prop_map(
+            |(position, orientation, radius)| HandJoint {
+                position,
+                orientation,
+                radius,
+            },
+        )
+    }
+
+    fn inactive_hand(hand: Hand) -> HandJoints {
+        HandJoints {
+            time: 0,
+            hand,
+            flags: HandJointFlags::empty(),
+            joints: [HandJoint::default(); HAND_JOINT_COUNT],
+        }
     }
 
     fn encode_all(records: &[InputRecord]) -> Vec<u8> {
@@ -401,17 +513,12 @@ mod tests {
                 flags: PoseFlags::empty(),
                 direction: [0.0, 0.0, -1.0],
             }),
-            InputRecord::FingerCurls(FingerCurls {
-                time: 0,
-                hand: Hand::Left,
-                flags: FingerCurlFlags::empty(),
-                curls: [0; 5],
-            }),
+            InputRecord::HandJoints(inactive_hand(Hand::Left)),
         ]
         .iter()
         .map(|record| encode_all(&[*record]).len() - 4)
         .collect();
-        assert_eq!(lengths, [61, 90, 29, 17, 21, 20]);
+        assert_eq!(lengths, [61, 90, 29, 17, 21, 400]);
     }
 
     #[test]
@@ -429,22 +536,88 @@ mod tests {
     }
 
     #[test]
-    fn finger_curls_are_little_endian_from_thumb_to_little() {
-        let out = encode_all(&[InputRecord::FingerCurls(FingerCurls {
+    fn hand_joints_are_little_endian_in_joint_order() {
+        let mut joints = [HandJoint::default(); HAND_JOINT_COUNT];
+        joints[0] = HandJoint {
+            position: [1, -2, 300],
+            orientation: [0, 0, -32_767, 1],
+            radius: 85,
+        };
+        joints[25].radius = 7;
+        let out = encode_all(&[InputRecord::HandJoints(HandJoints {
             time: 1,
             hand: Hand::Right,
-            flags: FingerCurlFlags::ACTIVE,
-            curls: [0, 250, 500, 750, 1000],
+            flags: HandJointFlags::ACTIVE,
+            joints,
         })]);
         #[rustfmt::skip]
-        let expected = [
-            6, 0, 20, 0,
+        let head = [
+            6, 0, 0x90, 0x01,
             1, 0, 0, 0, 0, 0, 0, 0,
             1,
             1,
-            0x00, 0x00, 0xfa, 0x00, 0xf4, 0x01, 0xee, 0x02, 0xe8, 0x03,
+            0x01, 0x00, 0xfe, 0xff, 0x2c, 0x01,
+            0x00, 0x00, 0x00, 0x00, 0x01, 0x80, 0x01, 0x00,
+            85,
         ];
-        assert_eq!(out, expected);
+        assert_eq!(out.len(), 404);
+        assert_eq!(out[..head.len()], head);
+        assert_eq!(out[head.len()..403], [0; 403 - 29]);
+        assert_eq!(out[403], 7);
+    }
+
+    #[test]
+    fn joints_quantize_to_tenths_of_a_millimeter() {
+        let pose = Pose {
+            orientation: [0.0, 0.0, FRAC_1_SQRT_2, FRAC_1_SQRT_2],
+            position: [0.012_34, -0.1, 0.000_04],
+        };
+        let joint = HandJoint::new(&pose, 0.008_5);
+        assert_eq!(
+            joint,
+            HandJoint {
+                position: [123, -1000, 0],
+                orientation: [0, 0, 23_170, 23_170],
+                radius: 85,
+            }
+        );
+        let back = joint.pose();
+        assert!((back.position[0] - 0.0123).abs() < 1e-7);
+        assert!((back.orientation[2] - FRAC_1_SQRT_2).abs() < 1e-6);
+        assert!((joint.radius_m() - 0.0085).abs() < 1e-7);
+    }
+
+    #[test]
+    fn out_of_range_joints_saturate() {
+        let pose = Pose {
+            orientation: [2.0, -2.0, f32::NAN, f32::INFINITY],
+            position: [4.0, -4.0, f32::NAN],
+        };
+        assert_eq!(
+            HandJoint::new(&pose, 0.1),
+            HandJoint {
+                position: [i16::MAX, i16::MIN, 0],
+                orientation: [i16::MAX, i16::MIN, 0, i16::MAX],
+                radius: u8::MAX,
+            }
+        );
+        assert_eq!(HandJoint::new(&Pose::default(), -1.0).radius, 0);
+    }
+
+    #[test]
+    fn decoded_orientations_are_unit_quaternions() {
+        let joint = HandJoint {
+            position: [0; 3],
+            orientation: [100, 0, 0, 100],
+            radius: 0,
+        };
+        let [x, y, z, w] = joint.pose().orientation;
+        assert!((x - FRAC_1_SQRT_2).abs() < 1e-6);
+        assert!((w - x).abs() < 1e-6 && y == 0.0 && z == 0.0);
+        assert_eq!(
+            HandJoint::default().pose().orientation,
+            [0.0, 0.0, 0.0, 1.0]
+        );
     }
 
     #[test]

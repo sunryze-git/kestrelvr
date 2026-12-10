@@ -69,3 +69,82 @@ pub(crate) fn send_audio(
     socket.send_to(&datagram, to)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use kestrel_proto::input::{
+        Buttons, ControllerInput, ControllerPose, EyeGaze, HAND_JOINT_COUNT, HandJoint,
+        HandJointFlags, HandJoints, HeadPose, InputRecord,
+    };
+    use kestrel_proto::{Hand, Pose, PoseFlags, Velocity};
+    use zeroize::Zeroizing;
+
+    use super::*;
+    use crate::MAX_SHARD_PAYLOAD;
+    use crate::seal::Direction;
+
+    /// Every record a client sends in one input datagram, at their largest.
+    fn fullest_input() -> Vec<InputRecord> {
+        let mut records = vec![
+            InputRecord::HeadPose(HeadPose {
+                time: 0,
+                flags: PoseFlags::all(),
+                pose: Pose::default(),
+                velocity: Velocity::default(),
+            }),
+            InputRecord::EyeGaze(EyeGaze {
+                time: 0,
+                flags: PoseFlags::all(),
+                direction: [0.0, 0.0, -1.0],
+            }),
+        ];
+        for hand in [Hand::Left, Hand::Right] {
+            records.extend([
+                InputRecord::ControllerPose(ControllerPose {
+                    time: 0,
+                    hand,
+                    flags: PoseFlags::all(),
+                    grip: Pose::default(),
+                    aim: Pose::default(),
+                    velocity: Velocity::default(),
+                }),
+                InputRecord::ControllerInput(ControllerInput {
+                    time: 0,
+                    hand,
+                    buttons: Buttons::all(),
+                    trigger: 0.0,
+                    squeeze: 0.0,
+                    thumbstick: [0.0; 2],
+                }),
+                InputRecord::HandJoints(HandJoints {
+                    time: 0,
+                    hand,
+                    flags: HandJointFlags::ACTIVE,
+                    joints: [HandJoint::default(); HAND_JOINT_COUNT],
+                }),
+            ]);
+        }
+        records
+    }
+
+    #[test]
+    fn the_fullest_input_datagram_fits_a_shard_payload() {
+        let receiver = bind("127.0.0.1:0".parse().expect("an address")).expect("socket binds");
+        let sender = bind("127.0.0.1:0".parse().expect("an address")).expect("socket binds");
+        let sealer = DatagramSealer::new(Direction::ClientToServer, Zeroizing::new([1; 32]));
+        let records = fullest_input();
+        send_message(
+            &sender,
+            receiver.local_addr().expect("bound"),
+            &sealer,
+            StreamId::INPUT,
+            |body| records.iter().try_for_each(|record| record.encode(body)),
+        )
+        .expect("datagram sent");
+        let mut buf = [0; MAX_SHARD_PAYLOAD + 1];
+        let (len, _) = receiver.recv_from(&mut buf).expect("datagram received");
+        // Header 11, records 1152, tag 16.
+        assert_eq!(len, 1179);
+        assert!(len <= MAX_SHARD_PAYLOAD);
+    }
+}

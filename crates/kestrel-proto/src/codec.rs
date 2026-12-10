@@ -41,6 +41,14 @@ impl<'a> Reader<'a> {
         self.array().map(u16::from_le_bytes)
     }
 
+    pub(crate) fn i16s<const N: usize>(&mut self) -> Result<[i16; N], DecodeError> {
+        let mut out = [0; N];
+        for value in &mut out {
+            *value = self.array().map(i16::from_le_bytes)?;
+        }
+        Ok(out)
+    }
+
     pub(crate) fn u32(&mut self) -> Result<u32, DecodeError> {
         self.array().map(u32::from_le_bytes)
     }
@@ -73,6 +81,7 @@ pub(crate) trait Put {
     fn put_u32(&mut self, value: u32);
     fn put_u64(&mut self, value: u64);
     fn put_i64(&mut self, value: i64);
+    fn put_i16s(&mut self, values: &[i16]);
     fn put_f32s(&mut self, values: &[f32]);
 }
 
@@ -95,6 +104,12 @@ impl Put for Vec<u8> {
 
     fn put_i64(&mut self, value: i64) {
         self.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_i16s(&mut self, values: &[i16]) {
+        for value in values {
+            self.extend_from_slice(&value.to_le_bytes());
+        }
     }
 
     fn put_f32s(&mut self, values: &[f32]) {
