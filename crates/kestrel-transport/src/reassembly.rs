@@ -2,15 +2,17 @@
 //! whose reference the decoder has, and decides when a stream needs a
 //! recovery frame (protocol.md sections 4.11 and 5.3).
 
+use std::mem;
 use std::num::NonZeroI64;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use kestrel_fec::{Config, DecodeError, Decoder, Shard};
+use kestrel_fec::{Config, DecodeError, Decoder, ShardMeta};
 use kestrel_proto::datagram::ShardHeader;
 use kestrel_proto::feedback::FrameTimes;
 use kestrel_proto::frame::{FrameMetadata, FramePayload};
 
-use crate::{Eye, MAX_BLOCK_SHARDS};
+use crate::{Eye, MAX_BLOCK_SHARDS, lock};
 
 /// Partial frames kept per stream. Older ones are given up first.
 const MAX_PENDING: usize = 16;
@@ -18,6 +20,15 @@ const MAX_PENDING: usize = 16;
 /// First FEC blocks stored inline in each `PendingFrame` (4 blocks cover up to
 /// ~1.1 MB frames with no per-frame block-table allocation).
 const INLINE_BLOCKS: usize = 4;
+
+/// Decoders kept per stream for the next frames, with their shard slabs.
+const MAX_POOLED_DECODERS: usize = 4;
+
+/// Delivered frame buffers kept for the next frames.
+const MAX_POOLED_FRAMES: usize = 8;
+
+/// Largest delivered frame buffer kept for reuse.
+const MAX_POOLED_FRAME_BYTES: usize = 2 << 20;
 
 /// How long a reordering the stream showed keeps counting towards the
 /// tolerance for shards that have not arrived yet.
@@ -33,7 +44,7 @@ pub struct ReceivedFrame {
     pub first_shard_received: i64,
     /// `XrTime` when every block was recovered.
     pub reassembled: i64,
-    payload: Vec<u8>,
+    payload: FrameBuffer,
     bitstream_start: usize,
 }
 
@@ -41,7 +52,7 @@ impl ReceivedFrame {
     /// The encoded video frame.
     #[must_use]
     pub fn bitstream(&self) -> &[u8] {
-        &self.payload[self.bitstream_start..]
+        &self.payload.bytes[self.bitstream_start..]
     }
 
     /// Feedback with the stages the transport has seen. Fill in the decode
@@ -58,6 +69,65 @@ impl ReceivedFrame {
             decode_end: None,
             composited: None,
             displayed: None,
+        }
+    }
+}
+
+/// The bytes of a delivered frame. Dropping it hands the buffer back to the
+/// reassembler for a later frame.
+#[derive(Debug)]
+struct FrameBuffer {
+    bytes: Vec<u8>,
+    pool: Option<FramePool>,
+}
+
+impl Clone for FrameBuffer {
+    fn clone(&self) -> Self {
+        Self {
+            bytes: self.bytes.clone(),
+            pool: None,
+        }
+    }
+}
+
+impl PartialEq for FrameBuffer {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl Drop for FrameBuffer {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            pool.give_back(mem::take(&mut self.bytes));
+        }
+    }
+}
+
+/// Buffers of delivered frames, shared with the frames the app still holds.
+#[derive(Debug, Clone)]
+struct FramePool(Arc<Mutex<Vec<Vec<u8>>>>);
+
+impl FramePool {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(Vec::with_capacity(MAX_POOLED_FRAMES))))
+    }
+
+    /// A buffer holding a copy of `bytes`.
+    fn frame_buffer(&self, bytes: &[u8]) -> FrameBuffer {
+        let mut buffer = lock(&self.0).pop().unwrap_or_default();
+        buffer.extend_from_slice(bytes);
+        FrameBuffer {
+            bytes: buffer,
+            pool: Some(self.clone()),
+        }
+    }
+
+    fn give_back(&self, mut buffer: Vec<u8>) {
+        let mut pooled = lock(&self.0);
+        if pooled.len() < MAX_POOLED_FRAMES && buffer.capacity() <= MAX_POOLED_FRAME_BYTES {
+            buffer.clear();
+            pooled.push(buffer);
         }
     }
 }
@@ -103,6 +173,7 @@ pub(crate) struct Reassembler {
     server_minor: u16,
     /// Last validated FEC config, keyed by shard payload length.
     cached_config: Option<(usize, Config)>,
+    frame_pool: FramePool,
     streams: [StreamState; 2],
 }
 
@@ -112,6 +183,7 @@ impl Reassembler {
             deadline,
             server_minor: 0,
             cached_config: None,
+            frame_pool: FramePool::new(),
             streams: [StreamState::new(), StreamState::new()],
         }
     }
@@ -122,13 +194,16 @@ impl Reassembler {
     pub(crate) fn reset(&mut self, server_minor: u16) {
         self.server_minor = server_minor;
         for stream in &mut self.streams {
-            let mut counter_pool = std::mem::take(&mut stream.counter_pool);
+            let mut counter_pool = mem::take(&mut stream.counter_pool);
+            let mut decoder_pool = mem::take(&mut stream.decoder_pool);
             for frame in stream.pending.drain(..) {
                 recycle_counters(&mut counter_pool, frame.counters);
+                recycle_decoder(&mut decoder_pool, frame.decoder);
             }
             *stream = StreamState {
                 stats: stream.stats,
                 counter_pool,
+                decoder_pool,
                 ..StreamState::new()
             };
         }
@@ -191,12 +266,19 @@ impl Reassembler {
                 stream.fail(eye, oldest, now, requests, out);
             }
             let counters = stream.counter_pool.pop().unwrap_or_default();
+            let decoder = match stream.decoder_pool.pop() {
+                Some(mut decoder) => {
+                    decoder.reset_with(config);
+                    decoder
+                }
+                None => Decoder::new(config),
+            };
             let xr = xr_now();
             first_xr = Some(xr);
             stream.pending.push(PendingFrame::new(
                 frame_index,
                 payload.len(),
-                Decoder::new(config),
+                decoder,
                 xr,
                 now,
                 counters,
@@ -206,8 +288,7 @@ impl Reassembler {
         let stream = &mut self.streams[eye.index()];
         let frame = &mut stream.pending[position];
         // A valid duplicate shard or trailing parity shard of an already
-        // recovered block has no effect on `Decoder`, so avoid allocating
-        // `payload.to_vec()` for it.
+        // recovered block has no effect on `Decoder`, so skip it.
         if frame.is_shard_redundant(header, payload.len()) {
             frame.note_arrival(header);
             let settled = stream.settled;
@@ -218,16 +299,16 @@ impl Reassembler {
             }
             return;
         }
-        let shard = Shard {
+        let meta = ShardMeta {
             block: header.block_index,
             index: header.shard_index,
             data_count: header.data_shards,
             parity_count: header.parity_shards,
-            payload: payload.to_vec(),
         };
         let decoder = &mut frame.decoder;
-        match decoder.push(shard) {
+        match decoder.push_slice(meta, payload) {
             Ok(Some(bytes)) => {
+                let bytes = self.frame_pool.frame_buffer(bytes);
                 if decoder.used_parity() {
                     stream.stats.recovered += 1;
                 } else {
@@ -335,6 +416,8 @@ struct StreamState {
     pending: Vec<PendingFrame>,
     /// Recycled `PendingFrame::counters` buffers to avoid per-frame allocations.
     counter_pool: Vec<Vec<(u64, u8, u16)>>,
+    /// Reset decoders that keep their slabs for the next frames.
+    decoder_pool: Vec<Decoder>,
     /// Newest frame delivered or given up on.
     last_finished: Option<u32>,
     /// The last frame delivered, if every frame its reference chain needs
@@ -441,6 +524,13 @@ fn recycle_counters(pool: &mut Vec<Vec<(u64, u8, u16)>>, mut counters: Vec<(u64,
     if pool.len() < MAX_PENDING {
         counters.clear();
         pool.push(counters);
+    }
+}
+
+fn recycle_decoder(pool: &mut Vec<Decoder>, mut decoder: Decoder) {
+    if pool.len() < MAX_POOLED_DECODERS {
+        decoder.reset();
+        pool.push(decoder);
     }
 }
 
@@ -581,6 +671,7 @@ impl StreamState {
         Self {
             pending: Vec::new(),
             counter_pool: Vec::new(),
+            decoder_pool: Vec::new(),
             last_finished: None,
             decodable: None,
             last_request: None,
@@ -656,6 +747,7 @@ impl StreamState {
                 let frame = self.pending.remove(i);
                 first_shard = Some(frame.first_shard_received);
                 recycle_counters(&mut self.counter_pool, frame.counters);
+                recycle_decoder(&mut self.decoder_pool, frame.decoder);
             } else if is_newer(frame_index, self.pending[i].index) {
                 let frame = self.pending.remove(i);
                 out.push(Outcome::Dropped {
@@ -665,6 +757,7 @@ impl StreamState {
                 });
                 dropped += 1;
                 recycle_counters(&mut self.counter_pool, frame.counters);
+                recycle_decoder(&mut self.decoder_pool, frame.decoder);
             } else {
                 i += 1;
             }
@@ -696,15 +789,15 @@ impl StreamState {
         &mut self,
         eye: Eye,
         frame_index: u32,
-        payload: Vec<u8>,
+        payload: FrameBuffer,
         (now, xr_now): (Instant, i64),
         requests: Requests,
         out: &mut Vec<Outcome>,
     ) {
         let (first_shard, first_missing) = self.finish(eye, frame_index, out);
         let first_shard_received = first_shard.unwrap_or(xr_now);
-        let decoded = FramePayload::decode(&payload)
-            .map(|frame| (frame.metadata, payload.len() - frame.bitstream.len()));
+        let decoded = FramePayload::decode(&payload.bytes)
+            .map(|frame| (frame.metadata, payload.bytes.len() - frame.bitstream.len()));
         match decoded {
             Ok((metadata, bitstream_start))
                 if metadata

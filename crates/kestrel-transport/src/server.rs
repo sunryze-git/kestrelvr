@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use kestrel_fec::Encoder;
+use kestrel_fec::ReusableEncoder;
 use kestrel_proto::clock::ClockSync;
 use kestrel_proto::control::{
     AudioSet, AuthMessage, BitrateMode, Capabilities, CloseReason, ControlMessage, FecSet,
@@ -570,19 +570,16 @@ impl ServerSession {
             scratch.frame_bytes.clear();
             scratch.frame_bytes.reserve(len);
             payload.encode(&mut scratch.frame_bytes)?;
-            let shards = Encoder::new(model.fec)
+            let shards = encoder_for(&mut scratch.encoder, model.fec)
                 .encode_with(&scratch.frame_bytes, |data| model.parity_count(data))
                 .map_err(|_| Error::FrameTooLarge { len })?;
-            if scratch.frame_bytes.capacity() > MAX_RETAINED_FRAME_BYTES {
-                scratch.frame_bytes.clear();
-                scratch.frame_bytes.shrink_to(MAX_RETAINED_FRAME_BYTES);
-            }
             // Keyframes and recovery frames are larger than the frames around
             // them, so the queue they build says nothing about the path.
             let burst = metadata.reference_of(frame_index) != Some(frame_index.wrapping_sub(1));
             let mut pacer = Pacer::new(model.spread(len), shards.len());
             let datagram_len = usize::from(ShardHeader::LEN) + server.fec.shard_payload() + TAG_LEN;
             let mut first_error = None;
+            let mut pending = shards.iter();
             let mut pos = 0usize;
             while pos < shards.len() {
                 let (end, now_ns) = pacer.wait_and_batch(pos);
@@ -598,7 +595,7 @@ impl ServerSession {
                 scratch.batch_ranges.clear();
                 scratch.sent_records.clear();
                 let send_time_us = time::monotonic_us_from_ns(now_ns);
-                for shard in &shards[pos..end] {
+                for shard in pending.by_ref().take(batch_len) {
                     let Some(slot) = reserved.next_slot() else {
                         return Err(Error::CountersExhausted);
                     };
@@ -608,14 +605,14 @@ impl ServerSession {
                         stream: eye.stream(),
                         counter,
                         frame_index,
-                        block_index: shard.block,
-                        shard_index: shard.index,
-                        data_shards: shard.data_count,
-                        parity_shards: shard.parity_count,
+                        block_index: shard.meta.block,
+                        shard_index: shard.meta.index,
+                        data_shards: shard.meta.data_count,
+                        parity_shards: shard.meta.parity_count,
                         send_time_us,
                     }
                     .encode(&mut scratch.batch_bytes);
-                    scratch.batch_bytes.extend_from_slice(&shard.payload);
+                    scratch.batch_bytes.extend_from_slice(shard.payload);
                     slot.seal_at(
                         &mut scratch.batch_bytes,
                         start,
@@ -634,6 +631,10 @@ impl ServerSession {
                     first_error.get_or_insert(error);
                 }
                 pos = end;
+            }
+            if scratch.frame_bytes.capacity() > MAX_RETAINED_FRAME_BYTES {
+                scratch.frame_bytes.clear();
+                scratch.frame_bytes.shrink_to(MAX_RETAINED_FRAME_BYTES);
             }
             match first_error {
                 Some(error) => Err(error.into()),
@@ -1416,6 +1417,7 @@ const MAX_PACED_BURST: usize = 16;
 
 #[derive(Default)]
 struct SendScratch {
+    encoder: Option<ReusableEncoder>,
     frame_bytes: Vec<u8>,
     batch_bytes: Vec<u8>,
     batch_ranges: Vec<(usize, usize)>,
@@ -1424,6 +1426,20 @@ struct SendScratch {
 
 thread_local! {
     static SEND_SCRATCH: RefCell<SendScratch> = RefCell::new(SendScratch::default());
+}
+
+/// The reusable encoder for `config`, replaced when the config changes.
+fn encoder_for(
+    slot: &mut Option<ReusableEncoder>,
+    config: kestrel_fec::Config,
+) -> &mut ReusableEncoder {
+    if slot
+        .as_ref()
+        .is_some_and(|encoder| encoder.config() != config)
+    {
+        *slot = None;
+    }
+    slot.get_or_insert_with(|| ReusableEncoder::new(config))
 }
 
 fn with_send_scratch<T>(f: impl FnOnce(&mut SendScratch) -> T) -> T {
