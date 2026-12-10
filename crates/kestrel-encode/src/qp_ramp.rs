@@ -56,21 +56,6 @@ impl QpRamp {
             && self.length > 0.0
     }
 
-    /// The offset of a block centered at `position`, fractions of the picture's width and
-    /// height, where the region's is `-most`.
-    fn offset_at(&self, position: [f32; 2], most: i16) -> i16 {
-        let past = (0..2)
-            .map(|axis| ((position[axis] - self.center[axis]).abs() - self.reach[axis]).max(0.0))
-            .fold(0.0, f32::max);
-        let share = 1.0 - (past / self.length).min(1.0);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "a share of an offset of at most 255"
-        )]
-        let offset = (share * f32::from(most)).round() as i16;
-        -offset
-    }
-
     /// The region's offset below rate control's, in the codec's steps: `steps_per_qp` for
     /// each QP step, held to the `largest` the driver takes.
     pub(crate) fn region_drop(&self, steps_per_qp: i16, largest: i16) -> i16 {
@@ -93,16 +78,93 @@ impl QpRamp {
         picture: (u32, u32),
         most: i16,
     ) {
-        let center = |index: u32, block: u32, picture: u32| {
-            (index as f32 + 0.5) * block as f32 / picture as f32
+        let y = (block_row as f32 + 0.5) * block.1 as f32 / picture.1 as f32;
+        if y >= 1.0 {
+            row.fill(-most);
+            return;
+        }
+        let past_y = ((y - self.center[1]).abs() - self.reach[1]).max(0.0);
+        if past_y >= self.length {
+            row.fill(0);
+            return;
+        }
+
+        let len = row.len();
+        if len == 0 {
+            return;
+        }
+        let block_w = block.0 as f32;
+        let pic_w = picture.0 as f32;
+        let blocks_per_pic = pic_w / block_w;
+        let center_x = self.center[0];
+        let reach_x = self.reach[0];
+        let length = self.length;
+        let most_f = f32::from(most);
+
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a share of an offset of at most 255"
+        )]
+        let offset_for_past = |past: f32| -> i16 {
+            let share = 1.0 - (past / length).min(1.0);
+            -((share * most_f).round() as i16)
         };
-        let y = center(block_row, block.1, picture.1);
-        for (column, offset) in (0..).zip(row) {
-            *offset = if y < 1.0 {
-                self.offset_at([center(column, block.0, picture.0), y], most)
-            } else {
-                -most
-            };
+        let row_offset = offset_for_past(past_y);
+
+        // Conservative column bounds (strictly inside each constant region, inset by 1 block
+        // for floating-point rounding) so boundary blocks still evaluate the exact formula.
+        let len_f = len as f32;
+        let outer_span = reach_x + length;
+        let inner_span = reach_x + past_y;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped to 0..=len"
+        )]
+        let col_floor = |x: f32| (x * blocks_per_pic - 0.5).floor().clamp(0.0, len_f) as usize;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped to 0..=len"
+        )]
+        let col_ceil = |x: f32| (x * blocks_per_pic - 0.5).ceil().clamp(0.0, len_f) as usize;
+
+        let zero_left_end = col_floor(center_x - outer_span).saturating_sub(1);
+        let mid_start = (col_ceil(center_x - inner_span) + 1).min(len);
+        let mid_end = col_floor(center_x + inner_span).saturating_sub(1);
+        let zero_right_start = (col_ceil(center_x + outer_span) + 1).min(len);
+
+        row[..zero_left_end].fill(0);
+        row[zero_right_start..].fill(0);
+
+        let eval_range = |slice: &mut [i16], start: usize| {
+            for (i, offset) in slice.iter_mut().enumerate() {
+                let col = (start + i) as f32;
+                let x = (col + 0.5) * block_w / pic_w;
+                let past = ((x - center_x).abs() - reach_x).max(past_y);
+                *offset = offset_for_past(past);
+            }
+        };
+
+        if mid_start < mid_end {
+            let left_ramp_end = mid_start.min(zero_right_start);
+            if zero_left_end < left_ramp_end {
+                eval_range(&mut row[zero_left_end..left_ramp_end], zero_left_end);
+            }
+            let flat_start = mid_start.max(zero_left_end);
+            let flat_end = mid_end.min(zero_right_start);
+            if flat_start < flat_end {
+                row[flat_start..flat_end].fill(row_offset);
+            }
+            let right_ramp_start = mid_end.max(zero_left_end);
+            if right_ramp_start < zero_right_start {
+                eval_range(
+                    &mut row[right_ramp_start..zero_right_start],
+                    right_ramp_start,
+                );
+            }
+        } else if zero_left_end < zero_right_start {
+            eval_range(&mut row[zero_left_end..zero_right_start], zero_left_end);
         }
     }
 }
@@ -202,5 +264,77 @@ mod tests {
             }
             .is_valid()
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "test sizes fit f32 and offsets fit i16"
+    )]
+    fn write_row_is_bit_exact_with_scalar_reference() {
+        let reference = |ramp: &QpRamp,
+                         cols: usize,
+                         block_row: u32,
+                         block: (u32, u32),
+                         picture: (u32, u32),
+                         most: i16| {
+            let y = (block_row as f32 + 0.5) * block.1 as f32 / picture.1 as f32;
+            (0..cols)
+                .map(|col| {
+                    if y >= 1.0 {
+                        return -most;
+                    }
+                    let x = (col as f32 + 0.5) * block.0 as f32 / picture.0 as f32;
+                    let past_x = ((x - ramp.center[0]).abs() - ramp.reach[0]).max(0.0);
+                    let past_y = ((y - ramp.center[1]).abs() - ramp.reach[1]).max(0.0);
+                    let share = 1.0 - (past_x.max(past_y) / ramp.length).min(1.0);
+                    -((share * f32::from(most)).round() as i16)
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let ramps = [
+            RAMP,
+            QpRamp {
+                center: [0.46, 0.52],
+                reach: [0.15, 0.15],
+                length: 0.25,
+                most: 10,
+            },
+            QpRamp {
+                center: [0.05, 0.95],
+                reach: [0.0, 0.0],
+                length: 0.05,
+                most: 48,
+            },
+            QpRamp {
+                center: [0.5, 0.5],
+                reach: [0.4, 0.4],
+                length: 0.5,
+                most: 255,
+            },
+        ];
+        for ramp in ramps {
+            for (block, picture) in [
+                ((16_u32, 16_u32), (2160_u32, 2160_u32)),
+                ((64, 64), (2160, 2160)),
+                ((32, 32), (1620, 1620)),
+                ((16, 16), (1832, 1920)),
+            ] {
+                let cols = picture.0.div_ceil(block.0) as usize;
+                let rows = picture.1.div_ceil(block.1) + 4;
+                let most = i16::from(ramp.most);
+                let mut got = vec![123_i16; cols];
+                for block_row in 0..rows {
+                    ramp.write_row(&mut got, block_row, block, picture, most);
+                    let expected = reference(&ramp, cols, block_row, block, picture, most);
+                    assert_eq!(
+                        got, expected,
+                        "ramp={ramp:?} block={block:?} row={block_row}"
+                    );
+                }
+            }
+        }
     }
 }
