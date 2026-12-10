@@ -140,10 +140,16 @@ impl Resampler {
     /// `rate`.
     #[must_use]
     pub fn needed(&self, count: usize, rate: f64) -> usize {
-        #[allow(clippy::cast_precision_loss)]
-        let last = self.position + (count.saturating_sub(1)) as f64 * rate;
+        const FRAC_BITS: u32 = 32;
+        const FRAC_SCALE: f64 = 4_294_967_296.0; // 2^32
+        // Match `produce`'s Q32.32 rounding so `needed(count, rate) <= len()`
+        // guarantees `produce` writes all `count` frames.
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let last = last.floor() as usize;
+        let pos_fp = (self.position * FRAC_SCALE).round() as u64;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let step_fp = (rate * FRAC_SCALE).round() as u64;
+        #[allow(clippy::cast_possible_truncation)]
+        let last = ((pos_fp + (count.saturating_sub(1)) as u64 * step_fp) >> FRAC_BITS) as usize;
         last + HALF_TAPS + 1
     }
 
@@ -448,5 +454,23 @@ mod tests {
         }
         assert!(saw_wrapped, "ring buffer never wrapped during test");
         assert!(worst < 2e-3, "worst wrapped error {worst}");
+    }
+
+    #[test]
+    fn needed_matches_q32_32_boundary_rounding() {
+        let mut resampler = Resampler::new();
+        resampler.push(0, &sine(440.0, 0, PACKET_FRAMES));
+        let rate = 1.0 - 1e-10;
+        let count = PACKET_FRAMES - HALF_TAPS + 1;
+        let mut out = vec![0.0; 2 * count];
+        if resampler.needed(count, rate) <= resampler.len() {
+            assert_eq!(resampler.produce(&mut out, rate), count);
+        } else {
+            assert_eq!(resampler.needed(count - 1, rate), resampler.len());
+            assert_eq!(
+                resampler.produce(&mut out[..2 * (count - 1)], rate),
+                count - 1
+            );
+        }
     }
 }
