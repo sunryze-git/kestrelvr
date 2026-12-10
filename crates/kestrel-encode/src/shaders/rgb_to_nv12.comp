@@ -1,11 +1,11 @@
 // Converts an RGB eye image to NV12, or to P010 with TEN_BIT defined, BT.709 full range, into
 // the planes of the encoder's input picture, resampling it through the foveation warp when the
-// picture is smaller. Below the picture it writes the alpha band of protocol.md section 5.3. Rebuild rgb_to_nv12.spv and rgb_to_p010.spv after editing; the commands
-// are in src/convert.rs.
+// picture is smaller. Below the picture it writes the alpha band of protocol.md section 5.3.
+// Rebuild rgb_to_nv12.spv and rgb_to_p010.spv after editing; the commands are in src/convert.rs.
 
 #version 460
 
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform sampler2D source;
 #ifdef TEN_BIT
@@ -46,13 +46,18 @@ layout(push_constant) uniform PushConstants {
 } pc;
 
 const vec3 BT709_LUMA = vec3(0.2126, 0.7152, 0.0722);
+const vec2 BT709_CHROMA_INV = vec2(1.0 / 1.8556, 1.0 / 1.5748);
+const float CHROMA_OFFSET = (CODE_MAX + 1.0) * 0.5;
 
 // The most samples per axis that average one picture texel's footprint.
 const int MAX_TAPS = 8;
 
-// The stored UNORM value of full range code `value * CODE_MAX + offset` (ITU-T H.273), rounded.
-vec2 quantize(vec2 value, float offset) {
-    return clamp(round(value * CODE_MAX + offset), 0.0, CODE_MAX) * CODE_TO_SAMPLE;
+float quantize_luma(float value) {
+    return clamp(round(value * CODE_MAX), 0.0, CODE_MAX) * CODE_TO_SAMPLE;
+}
+
+vec2 quantize_chroma(vec2 value) {
+    return clamp(round(value * CODE_MAX + CHROMA_OFFSET), 0.0, CODE_MAX) * CODE_TO_SAMPLE;
 }
 
 vec3 linear_to_srgb(vec3 linear) {
@@ -75,42 +80,178 @@ vec2 unwarp(float encoded, float center, float scale, vec4 sides) {
     return vec2(center + (after ? source_distance : -source_distance), scale / (denominator * denominator));
 }
 
-// The average of the source over a square of `size` picture texels centered at `encoded`, a
-// position in picture texels, under the warp.
-vec4 picture_area(vec2 encoded, float size) {
-    vec2 picture_size = vec2(pc.picture_max + 1);
-    encoded /= picture_size;
-    vec2 x = unwarp(encoded.x, pc.center.x, pc.scale.x, pc.sides[0]);
-    vec2 y = unwarp(encoded.y, pc.center.y, pc.scale.y, pc.sides[1]);
-    vec2 position = vec2(x.x, y.x) * pc.source_size;
-    vec2 footprint = vec2(x.y, y.y) * pc.source_size * size / picture_size;
+// Register-only storage for up to 5 bilinear-folded 1D taps (avoids dynamic local array spills).
+struct Folded1D {
+    int count;
+    vec4 u03;
+    float u4;
+    vec4 w03;
+    float w4;
+};
+
+void push_folded(inout Folded1D f, float u, float w) {
+    int idx = f.count;
+    if (idx == 0) {
+        f.u03.x = u;
+        f.w03.x = w;
+    } else if (idx == 1) {
+        f.u03.y = u;
+        f.w03.y = w;
+    } else if (idx == 2) {
+        f.u03.z = u;
+        f.w03.z = w;
+    } else if (idx == 3) {
+        f.u03.w = u;
+        f.w03.w = w;
+    } else {
+        f.u4 = u;
+        f.w4 = w;
+    }
+    f.count = idx + 1;
+}
+
+// Folds `n` evenly spaced interior 1D bilinear taps (step <= 1.0) into <= 5 exact weighted
+// bilinear taps. Returns count == 0 if the span touches an image border or exceeds MAX_TAPS.
+Folded1D fold_1d(float position, float footprint, float source_len, float inv_source_len) {
+    Folded1D out_f;
+    out_f.count = 0;
+    out_f.u03 = vec4(0.0);
+    out_f.u4 = 0.0;
+    out_f.w03 = vec4(0.0);
+    out_f.w4 = 0.0;
+
+    if (footprint <= 1.001) {
+        out_f.count = 1;
+        out_f.u03.x = position * inv_source_len;
+        out_f.w03.x = 1.0;
+        return out_f;
+    }
+    if (footprint > float(MAX_TAPS) + 1e-3) {
+        return out_f;
+    }
+    int n = clamp(int(ceil(footprint - 1e-3)), 1, MAX_TAPS);
+    float step = footprint / float(n);
+    float p0 = position - 0.5 * footprint + 0.5 * step - 0.5;
+    float p_last = p0 + float(n - 1) * step;
+    int i_first = int(floor(p0));
+    int i_last = int(floor(p_last));
+    if (i_first < 0 || i_last + 1 >= int(source_len)) {
+        return out_f;
+    }
+
+    float inv_n = 1.0 / float(n);
+    int pair_base = i_first;
+    float w0 = 0.0;
+    float w1 = 0.0;
+    float w_next = 0.0;
+
+    for (int k = 0; k < n; ++k) {
+        float p = p0 + float(k) * step;
+        int idx = int(floor(p));
+        float frac = p - float(idx);
+        if (idx >= pair_base + 2) {
+            float w = w0 + w1;
+            if (w > 0.0) {
+                push_folded(out_f, (float(pair_base) + 0.5 + w1 / w) * inv_source_len, w * inv_n);
+            }
+            pair_base += 2;
+            w0 = w_next;
+            w1 = 0.0;
+            w_next = 0.0;
+        }
+        if (idx == pair_base) {
+            w0 += 1.0 - frac;
+            w1 += frac;
+        } else {
+            w1 += 1.0 - frac;
+            w_next += frac;
+        }
+    }
+    float w = w0 + w1;
+    if (w > 0.0) {
+        push_folded(out_f, (float(pair_base) + 0.5 + w1 / w) * inv_source_len, w * inv_n);
+    }
+    if (w_next > 0.0) {
+        push_folded(out_f, (float(pair_base + 2) + 0.5) * inv_source_len, w_next * inv_n);
+    }
+    return out_f;
+}
+
+vec3 sample_rgb_row(Folded1D fx, float v) {
+    vec3 row = fx.w03.x * texture(source, vec2(fx.u03.x, v)).rgb;
+    if (fx.count > 1) row += fx.w03.y * texture(source, vec2(fx.u03.y, v)).rgb;
+    if (fx.count > 2) row += fx.w03.z * texture(source, vec2(fx.u03.z, v)).rgb;
+    if (fx.count > 3) row += fx.w03.w * texture(source, vec2(fx.u03.w, v)).rgb;
+    if (fx.count > 4) row += fx.w4 * texture(source, vec2(fx.u4, v)).rgb;
+    return row;
+}
+
+float sample_alpha_row(Folded1D fx, float v) {
+    float row = fx.w03.x * texture(source, vec2(fx.u03.x, v)).a;
+    if (fx.count > 1) row += fx.w03.y * texture(source, vec2(fx.u03.y, v)).a;
+    if (fx.count > 2) row += fx.w03.z * texture(source, vec2(fx.u03.z, v)).a;
+    if (fx.count > 3) row += fx.w03.w * texture(source, vec2(fx.u03.w, v)).a;
+    if (fx.count > 4) row += fx.w4 * texture(source, vec2(fx.u4, v)).a;
+    return row;
+}
+
+vec3 sample_rgb_area(vec2 position, vec2 footprint, vec2 inv_source_size) {
+    if (footprint.x <= 1.001 && footprint.y <= 1.001) {
+        return texture(source, position * inv_source_size).rgb;
+    }
+    if (footprint.x > 2.001 || footprint.y > 2.001) {
+        Folded1D fx = fold_1d(position.x, footprint.x, pc.source_size.x, inv_source_size.x);
+        Folded1D fy = fold_1d(position.y, footprint.y, pc.source_size.y, inv_source_size.y);
+        if (fx.count > 0 && fy.count > 0) {
+            vec3 sum = fy.w03.x * sample_rgb_row(fx, fy.u03.x);
+            if (fy.count > 1) sum += fy.w03.y * sample_rgb_row(fx, fy.u03.y);
+            if (fy.count > 2) sum += fy.w03.z * sample_rgb_row(fx, fy.u03.z);
+            if (fy.count > 3) sum += fy.w03.w * sample_rgb_row(fx, fy.u03.w);
+            if (fy.count > 4) sum += fy.w4 * sample_rgb_row(fx, fy.u4);
+            return sum;
+        }
+    }
+
     ivec2 taps = clamp(ivec2(ceil(footprint - 1e-3)), ivec2(1), ivec2(MAX_TAPS));
-    vec2 step = footprint / vec2(taps);
-    vec2 first = position - 0.5 * footprint + 0.5 * step;
-    vec4 sum = vec4(0.0);
+    vec2 uv_step = (footprint / vec2(taps)) * inv_source_size;
+    vec2 uv_first = (position - 0.5 * footprint) * inv_source_size + 0.5 * uv_step;
+    vec3 sum = vec3(0.0);
     for (int ty = 0; ty < taps.y; ++ty) {
         for (int tx = 0; tx < taps.x; ++tx) {
-            sum += texture(source, (first + vec2(tx, ty) * step) / pc.source_size);
+            sum += texture(source, uv_first + vec2(tx, ty) * uv_step).rgb;
         }
     }
     return sum / float(taps.x * taps.y);
 }
 
-// The picture texel at `luma_pos`: the source texel itself, or the average of the source over
-// the texel's footprint under the warp.
-vec3 picture_texel(ivec2 luma_pos) {
-    if (pc.resample == 0) {
-        return texelFetch(source, min(luma_pos, pc.source_max), 0).rgb;
+float sample_alpha_area(vec2 position, vec2 footprint, vec2 inv_source_size) {
+    if (footprint.x <= 1.001 && footprint.y <= 1.001) {
+        return texture(source, position * inv_source_size).a;
     }
-    return picture_area(vec2(min(luma_pos, pc.picture_max)) + 0.5, 1.0).rgb;
+    Folded1D fx = fold_1d(position.x, footprint.x, pc.source_size.x, inv_source_size.x);
+    Folded1D fy = fold_1d(position.y, footprint.y, pc.source_size.y, inv_source_size.y);
+    if (fx.count > 0 && fy.count > 0) {
+        float sum = fy.w03.x * sample_alpha_row(fx, fy.u03.x);
+        if (fy.count > 1) sum += fy.w03.y * sample_alpha_row(fx, fy.u03.y);
+        if (fy.count > 2) sum += fy.w03.z * sample_alpha_row(fx, fy.u03.z);
+        if (fy.count > 3) sum += fy.w03.w * sample_alpha_row(fx, fy.u03.w);
+        if (fy.count > 4) sum += fy.w4 * sample_alpha_row(fx, fy.u4);
+        return sum;
+    }
+
+    ivec2 taps = clamp(ivec2(ceil(footprint - 1e-3)), ivec2(1), ivec2(MAX_TAPS));
+    vec2 uv_step = (footprint / vec2(taps)) * inv_source_size;
+    vec2 uv_first = (position - 0.5 * footprint) * inv_source_size + 0.5 * uv_step;
+    float sum = 0.0;
+    for (int ty = 0; ty < taps.y; ++ty) {
+        for (int tx = 0; tx < taps.x; ++tx) {
+            sum += texture(source, uv_first + vec2(tx, ty) * uv_step).a;
+        }
+    }
+    return sum / float(taps.x * taps.y);
 }
 
-// The alpha band texel at `luma_pos`, a row at most two above the band's top: the mean alpha
-// of the picture block its alpha texel covers. The two rows above the band repeat its first.
-float band_texel(ivec2 luma_pos) {
-    if (pc.alpha_source == 0) {
-        return 1.0;
-    }
+float band_texel(ivec2 luma_pos, vec2 pic_size, vec2 inv_pic_size, vec2 inv_source_size) {
     int rows = pc.alpha_band.y;
     int strip_width = pc.alpha_band.z;
     int scale = pc.alpha_band.w;
@@ -118,40 +259,99 @@ float band_texel(ivec2 luma_pos) {
     ivec2 texel = ivec2(
         min(luma_pos.x - strip * strip_width, strip_width - 1),
         strip * rows + clamp(luma_pos.y - pc.alpha_band.x, 0, rows - 1));
-    vec2 block_center = min((vec2(texel) + 0.5) * float(scale), vec2(pc.picture_max + 1));
-    return picture_area(block_center, float(scale)).a;
+    float scale_f = float(scale);
+    vec2 block_center = min((vec2(texel) + 0.5) * scale_f, pic_size);
+    if (pc.resample == 0) {
+        if (scale == 2) {
+            return texture(source, block_center * inv_source_size).a;
+        }
+        vec2 step = 2.0 * inv_source_size;
+        vec2 first = (block_center - 1.0) * inv_source_size;
+        return 0.25 * (
+            texture(source, first).a
+            + texture(source, first + vec2(step.x, 0.0)).a
+            + texture(source, first + vec2(0.0, step.y)).a
+            + texture(source, first + step).a);
+    }
+    vec2 enc = block_center * inv_pic_size;
+    vec2 ux = unwarp(enc.x, pc.center.x, pc.scale.x, pc.sides[0]);
+    vec2 uy = unwarp(enc.y, pc.center.y, pc.scale.y, pc.sides[1]);
+    vec2 position = vec2(ux.x, uy.x) * pc.source_size;
+    vec2 footprint = vec2(ux.y, uy.y) * pc.source_size * scale_f * inv_pic_size;
+    return sample_alpha_area(position, footprint, inv_source_size);
 }
 
-// One invocation per 2x2 luma block, which shares one chroma sample.
 void main() {
     ivec2 chroma_pos = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(chroma_pos, imageSize(chroma)))) {
         return;
     }
+    ivec2 base = 2 * chroma_pos;
 
-    if (2 * chroma_pos.y + 2 >= pc.alpha_band.x) {
-        for (int dy = 0; dy < 2; ++dy) {
-            for (int dx = 0; dx < 2; ++dx) {
-                ivec2 luma_pos = 2 * chroma_pos + ivec2(dx, dy);
-                imageStore(luma, luma_pos, vec4(quantize(vec2(band_texel(luma_pos)), 0.0).x));
+    if (base.y + 2 >= pc.alpha_band.x) {
+        if (pc.alpha_source == 0) {
+            vec4 opaque = vec4(quantize_luma(1.0));
+            for (int dy = 0; dy < 2; ++dy) {
+                for (int dx = 0; dx < 2; ++dx) {
+                    imageStore(luma, base + ivec2(dx, dy), opaque);
+                }
+            }
+        } else {
+            vec2 pic_size = vec2(pc.picture_max + 1);
+            vec2 inv_pic_size = 1.0 / pic_size;
+            vec2 inv_source_size = 1.0 / pc.source_size;
+            for (int dy = 0; dy < 2; ++dy) {
+                for (int dx = 0; dx < 2; ++dx) {
+                    ivec2 luma_pos = base + ivec2(dx, dy);
+                    float a = band_texel(luma_pos, pic_size, inv_pic_size, inv_source_size);
+                    imageStore(luma, luma_pos, vec4(quantize_luma(a)));
+                }
             }
         }
-        imageStore(chroma, chroma_pos, vec4(quantize(vec2(0.0), (CODE_MAX + 1.0) / 2.0), 0.0, 0.0));
+        imageStore(chroma, chroma_pos, vec4(quantize_chroma(vec2(0.0)), 0.0, 0.0));
         return;
     }
 
     vec2 chroma_sum = vec2(0.0);
-    for (int dy = 0; dy < 2; ++dy) {
-        for (int dx = 0; dx < 2; ++dx) {
-            ivec2 luma_pos = 2 * chroma_pos + ivec2(dx, dy);
-            vec3 rgb = picture_texel(luma_pos);
-            if (pc.srgb_source != 0) {
-                rgb = linear_to_srgb(rgb);
+    if (pc.resample == 0) {
+        for (int dy = 0; dy < 2; ++dy) {
+            for (int dx = 0; dx < 2; ++dx) {
+                ivec2 luma_pos = base + ivec2(dx, dy);
+                vec3 rgb = texelFetch(source, min(luma_pos, pc.source_max), 0).rgb;
+                if (pc.srgb_source != 0) {
+                    rgb = linear_to_srgb(rgb);
+                }
+                float y = dot(rgb, BT709_LUMA);
+                imageStore(luma, luma_pos, vec4(quantize_luma(y)));
+                chroma_sum += vec2(rgb.b - y, rgb.r - y) * BT709_CHROMA_INV;
             }
-            float y = dot(rgb, BT709_LUMA);
-            imageStore(luma, luma_pos, vec4(quantize(vec2(y), 0.0).x));
-            chroma_sum += vec2((rgb.b - y) / 1.8556, (rgb.r - y) / 1.5748);
+        }
+    } else {
+        vec2 inv_pic_size = 1.0 / vec2(pc.picture_max + 1);
+        vec2 inv_source_size = 1.0 / pc.source_size;
+        vec2 ux[2];
+        vec2 uy[2];
+        for (int i = 0; i < 2; ++i) {
+            float ex = (float(min(base.x + i, pc.picture_max.x)) + 0.5) * inv_pic_size.x;
+            float ey = (float(min(base.y + i, pc.picture_max.y)) + 0.5) * inv_pic_size.y;
+            ux[i] = unwarp(ex, pc.center.x, pc.scale.x, pc.sides[0]);
+            uy[i] = unwarp(ey, pc.center.y, pc.scale.y, pc.sides[1]);
+        }
+        vec2 fp_scale = pc.source_size * inv_pic_size;
+        for (int dy = 0; dy < 2; ++dy) {
+            for (int dx = 0; dx < 2; ++dx) {
+                ivec2 luma_pos = base + ivec2(dx, dy);
+                vec2 pos = vec2(ux[dx].x, uy[dy].x) * pc.source_size;
+                vec2 fp = vec2(ux[dx].y, uy[dy].y) * fp_scale;
+                vec3 rgb = sample_rgb_area(pos, fp, inv_source_size);
+                if (pc.srgb_source != 0) {
+                    rgb = linear_to_srgb(rgb);
+                }
+                float y = dot(rgb, BT709_LUMA);
+                imageStore(luma, luma_pos, vec4(quantize_luma(y)));
+                chroma_sum += vec2(rgb.b - y, rgb.r - y) * BT709_CHROMA_INV;
+            }
         }
     }
-    imageStore(chroma, chroma_pos, vec4(quantize(chroma_sum / 4.0, (CODE_MAX + 1.0) / 2.0), 0.0, 0.0));
+    imageStore(chroma, chroma_pos, vec4(quantize_chroma(chroma_sum * 0.25), 0.0, 0.0));
 }

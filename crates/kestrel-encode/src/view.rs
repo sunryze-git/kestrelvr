@@ -16,8 +16,9 @@ use crate::error::{Error, VkResultExt as _};
 /// the `spirv_matches_source` test fails until it is.
 const VIEW_SHADER: &[u8] = include_bytes!("shaders/view_bgrx.spv");
 
-/// Workgroup size in each dimension, `local_size_x` and `local_size_y` in the shader.
-const WORKGROUP_SIZE: u32 = 8;
+/// Workgroup dimensions, `local_size_x` and `local_size_y` in the shader.
+const WORKGROUP_X: u32 = 16;
+const WORKGROUP_Y: u32 = 8;
 
 /// How long dropping a [`ViewScaler`] waits for a pass still on the GPU.
 const DROP_TIMEOUT: Duration = Duration::from_secs(1);
@@ -580,8 +581,8 @@ impl ViewScaler {
             );
             vk_device.cmd_dispatch(
                 cmd,
-                output.width.div_ceil(WORKGROUP_SIZE),
-                output.height.div_ceil(WORKGROUP_SIZE),
+                output.width.div_ceil(WORKGROUP_X),
+                output.height.div_ceil(WORKGROUP_Y),
                 1,
             );
             let after = vk::MemoryBarrier2::default()

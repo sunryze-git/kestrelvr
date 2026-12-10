@@ -21,7 +21,7 @@ const NV12_SHADER: &[u8] = include_bytes!("shaders/rgb_to_nv12.spv");
 const P010_SHADER: &[u8] = include_bytes!("shaders/rgb_to_p010.spv");
 
 /// Workgroup size in each dimension, `local_size_x` and `local_size_y` in the shader.
-const WORKGROUP_SIZE: u32 = 8;
+const WORKGROUP_SIZE: u32 = 16;
 
 /// Input formats the shader reads. The sRGB ones are re-encoded after sampling.
 pub(crate) fn is_srgb(format: vk::Format) -> Option<bool> {
