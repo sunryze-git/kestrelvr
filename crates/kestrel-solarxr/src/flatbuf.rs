@@ -241,8 +241,12 @@ pub enum Value {
     U32(u32),
     #[cfg(test)]
     F32(f32),
-    /// A struct of `f32`s, such as `Vec3f` or `Quat`.
-    F32Struct(Vec<f32>),
+    /// A SolarXR `Quat { x, y, z, w }` struct stored inline.
+    #[cfg(test)]
+    Quat([f32; 4]),
+    /// A SolarXR `Vec3f { x, y, z }` struct stored inline.
+    #[cfg(test)]
+    Vec3([f32; 3]),
     Table(TableValue),
     Tables(Vec<TableValue>),
     /// A vector of bytes or `u8` enums.
@@ -252,12 +256,14 @@ pub enum Value {
 }
 
 impl Value {
+    #[cfg(test)]
     pub fn quat(q: Quat) -> Self {
-        Self::F32Struct(vec![q.x, q.y, q.z, q.w])
+        Self::Quat([q.x, q.y, q.z, q.w])
     }
 
+    #[cfg(test)]
     pub fn vec3(v: Vec3) -> Self {
-        Self::F32Struct(vec![v.x, v.y, v.z])
+        Self::Vec3([v.x, v.y, v.z])
     }
 
     /// The size and alignment of the value inside its table.
@@ -265,7 +271,10 @@ impl Value {
         match self {
             Self::Bool(_) | Self::U8(_) => (1, 1),
             Self::U16(_) => (2, 2),
-            Self::F32Struct(values) => (4 * values.len(), 4),
+            #[cfg(test)]
+            Self::Quat(_) => (16, 4),
+            #[cfg(test)]
+            Self::Vec3(_) => (12, 4),
             #[cfg(test)]
             Self::F32(_) | Self::U8s(_) => (4, 4),
             Self::U32(_) | Self::Table(_) | Self::Tables(_) | Self::String(_) => (4, 4),
@@ -299,7 +308,9 @@ impl TableValue {
 
     /// Writes the table as the root of a message.
     pub fn finish(&self) -> Vec<u8> {
-        let mut writer = Writer { buf: vec![0; 4] };
+        let mut buf = Vec::with_capacity(128);
+        buf.resize(4, 0);
+        let mut writer = Writer { buf };
         let root = writer.table(self);
         writer.patch(0, root);
         writer.buf
@@ -373,7 +384,14 @@ impl Writer {
                 Value::U32(v) => inline[..4].copy_from_slice(&v.to_le_bytes()),
                 #[cfg(test)]
                 Value::F32(v) => inline[..4].copy_from_slice(&v.to_le_bytes()),
-                Value::F32Struct(values) => {
+                #[cfg(test)]
+                Value::Quat(values) => {
+                    for (i, v) in values.iter().enumerate() {
+                        inline[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+                    }
+                }
+                #[cfg(test)]
+                Value::Vec3(values) => {
                     for (i, v) in values.iter().enumerate() {
                         inline[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
                     }
@@ -438,7 +456,7 @@ mod tests {
     fn sample() -> Vec<u8> {
         TableValue::new()
             .with(0, Value::U8(7))
-            .with(2, Value::F32Struct(vec![1.0, 2.0, 3.0]))
+            .with(2, Value::Vec3([1.0, 2.0, 3.0]))
             .with(3, Value::String("knee".into()))
             .with(
                 4,

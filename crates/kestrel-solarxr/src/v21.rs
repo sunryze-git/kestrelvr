@@ -290,10 +290,6 @@ pub mod server {
             .expect("every body part has a schema 21 value")
     }
 
-    fn f32s(values: &[f32]) -> Value {
-        Value::F32Struct(values.to_vec())
-    }
-
     pub fn data_feed_update(trackers: &[TrackerUpdate], bones: &[Bone]) -> Vec<u8> {
         let trackers = trackers
             .iter()
@@ -309,13 +305,13 @@ pub mod server {
                     table = table.with(1, Value::Table(info_table));
                 }
                 if let Some(q) = tracker.rotation {
-                    table = table.with(3, f32s(&[q.x, q.y, q.z, q.w]));
+                    table = table.with(3, Value::quat(q));
                 }
                 if let Some(p) = tracker.position {
-                    table = table.with(4, f32s(&[p.x, p.y, p.z]));
+                    table = table.with(4, Value::vec3(p));
                 }
                 if let Some(v) = tracker.angular_velocity {
-                    table = table.with(5, f32s(&[v.x, v.y, v.z]));
+                    table = table.with(5, Value::vec3(v));
                 }
                 table
             })
@@ -323,12 +319,11 @@ pub mod server {
         let bones = bones
             .iter()
             .map(|bone| {
-                let (q, p) = (bone.rotation, bone.head_position);
                 TableValue::new()
                     .with(0, Value::U8(body_part_v21(bone.body_part)))
-                    .with(1, f32s(&[q.x, q.y, q.z, q.w]))
+                    .with(1, Value::quat(bone.rotation))
                     .with(2, Value::F32(bone.length))
-                    .with(3, f32s(&[p.x, p.y, p.z]))
+                    .with(3, Value::vec3(bone.head_position))
             })
             .collect();
         let update = TableValue::new()

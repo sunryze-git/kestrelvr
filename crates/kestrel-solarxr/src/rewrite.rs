@@ -184,32 +184,264 @@ pub fn add_tracker_request(tx_id: u32, device: FedDevice) -> Vec<u8> {
     )
 }
 
+/// Fixed wire length of an `UpdateTrackerPosition` bundle.
+pub const UPDATE_TRACKER_POSITION_LEN: usize = 104;
+
+/// Fixed wire length of an `UpdateTrackerStatus` bundle.
+pub const UPDATE_TRACKER_STATUS_LEN: usize = 72;
+
+/// Pre-encoded FlatBuffers layout for `MessageBundle { driver_msgs: [DriverMessageHeader {
+/// message: UpdateTrackerPosition { tracker_id, rotation, position } }] }`.
+/// Dynamic fields sit at bytes 72..74 (`tracker_id`), 76..92 (`rotation`) and 92..104 (`position`).
+const UPDATE_TRACKER_POSITION_TEMPLATE: [u8; UPDATE_TRACKER_POSITION_LEN] = [
+    // Root table offset (16).
+    16,
+    0,
+    0,
+    0,
+    // MessageBundle vtable: len=10, size=8, fields=[0, 0, 4], 2 bytes pad.
+    10,
+    0,
+    8,
+    0,
+    0,
+    0,
+    0,
+    0,
+    4,
+    0,
+    0,
+    0,
+    // MessageBundle table at 16: soffset=12, driver_msgs uoffset=4 -> 24.
+    12,
+    0,
+    0,
+    0,
+    4,
+    0,
+    0,
+    0,
+    // driver_msgs vector at 24: len=1, elem[0] uoffset=16 -> 44.
+    1,
+    0,
+    0,
+    0,
+    16,
+    0,
+    0,
+    0,
+    // DriverMessageHeader vtable at 32: len=12, size=12, fields=[0, 0, 4, 8].
+    12,
+    0,
+    12,
+    0,
+    0,
+    0,
+    0,
+    0,
+    4,
+    0,
+    8,
+    0,
+    // DriverMessageHeader table at 44: soffset=12, type=UPDATE_TRACKER_POSITION(8), pad, uoffset=16 -> 68.
+    12,
+    0,
+    0,
+    0,
+    driver_message::UPDATE_TRACKER_POSITION,
+    0,
+    0,
+    0,
+    16,
+    0,
+    0,
+    0,
+    // UpdateTrackerPosition vtable at 56: len=10, size=36, fields=[4, 8, 24], 2 bytes pad.
+    10,
+    0,
+    36,
+    0,
+    4,
+    0,
+    8,
+    0,
+    24,
+    0,
+    0,
+    0,
+    // UpdateTrackerPosition table at 68: soffset=12, tracker_id (72..74), pad, quat (76..92), vec3 (92..104).
+    12,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+];
+
+/// Pre-encoded FlatBuffers layout for `MessageBundle { driver_msgs: [DriverMessageHeader {
+/// message: UpdateTrackerStatus { tracker_id, status } }] }`.
+/// Dynamic fields sit at bytes 68..70 (`tracker_id`) and byte 70 (`status`).
+const UPDATE_TRACKER_STATUS_TEMPLATE: [u8; UPDATE_TRACKER_STATUS_LEN] = [
+    // Root table offset (16).
+    16,
+    0,
+    0,
+    0,
+    // MessageBundle vtable: len=10, size=8, fields=[0, 0, 4], 2 bytes pad.
+    10,
+    0,
+    8,
+    0,
+    0,
+    0,
+    0,
+    0,
+    4,
+    0,
+    0,
+    0,
+    // MessageBundle table at 16: soffset=12, driver_msgs uoffset=4 -> 24.
+    12,
+    0,
+    0,
+    0,
+    4,
+    0,
+    0,
+    0,
+    // driver_msgs vector at 24: len=1, elem[0] uoffset=16 -> 44.
+    1,
+    0,
+    0,
+    0,
+    16,
+    0,
+    0,
+    0,
+    // DriverMessageHeader vtable at 32: len=12, size=12, fields=[0, 0, 4, 8].
+    12,
+    0,
+    12,
+    0,
+    0,
+    0,
+    0,
+    0,
+    4,
+    0,
+    8,
+    0,
+    // DriverMessageHeader table at 44: soffset=12, type=UPDATE_TRACKER_STATUS(6), pad, uoffset=12 -> 64.
+    12,
+    0,
+    0,
+    0,
+    driver_message::UPDATE_TRACKER_STATUS,
+    0,
+    0,
+    0,
+    12,
+    0,
+    0,
+    0,
+    // UpdateTrackerStatus vtable at 56: len=8, size=8, fields=[4, 6].
+    8,
+    0,
+    8,
+    0,
+    4,
+    0,
+    6,
+    0,
+    // UpdateTrackerStatus table at 64: soffset=8, tracker_id (68..70), status (70), pad.
+    8,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+];
+
+/// Encodes `UpdateTrackerPosition { tracker_id, rotation, position, .. }` into
+/// a fixed stack buffer without heap allocation. Bit-exact with the
+/// [`TableValue`] builder.
+#[must_use]
+pub fn encode_update_tracker_position(
+    tracker_id: u16,
+    pose: Pose,
+) -> [u8; UPDATE_TRACKER_POSITION_LEN] {
+    let mut buf = UPDATE_TRACKER_POSITION_TEMPLATE;
+    buf[72..74].copy_from_slice(&tracker_id.to_le_bytes());
+    let q = pose.orientation;
+    buf[76..80].copy_from_slice(&q.x.to_le_bytes());
+    buf[80..84].copy_from_slice(&q.y.to_le_bytes());
+    buf[84..88].copy_from_slice(&q.z.to_le_bytes());
+    buf[88..92].copy_from_slice(&q.w.to_le_bytes());
+    let p = pose.position;
+    buf[92..96].copy_from_slice(&p.x.to_le_bytes());
+    buf[96..100].copy_from_slice(&p.y.to_le_bytes());
+    buf[100..104].copy_from_slice(&p.z.to_le_bytes());
+    buf
+}
+
+/// Encodes `UpdateTrackerStatus { tracker_id, status }` into a fixed stack
+/// buffer without heap allocation. Bit-exact with the [`TableValue`] builder.
+#[must_use]
+pub fn encode_update_tracker_status(
+    tracker_id: u16,
+    status: TrackerStatus,
+) -> [u8; UPDATE_TRACKER_STATUS_LEN] {
+    let mut buf = UPDATE_TRACKER_STATUS_TEMPLATE;
+    buf[68..70].copy_from_slice(&tracker_id.to_le_bytes());
+    buf[70] = status as u8;
+    buf
+}
+
 /// `UpdateTrackerPosition { tracker_id, rotation, position, .. }`. The
 /// velocities are left out: the rewrite ignores the angular velocity and
 /// turns the linear velocity into an acceleration with its axes swapped
 /// (`solarxr/driver/incoming.kt`).
 #[must_use]
 pub fn update_tracker_position(tracker_id: u16, pose: Pose) -> Vec<u8> {
-    driver(
-        None,
-        driver_message::UPDATE_TRACKER_POSITION,
-        TableValue::new()
-            .with(0, Value::U16(tracker_id))
-            .with(1, Value::quat(pose.orientation))
-            .with(2, Value::vec3(pose.position)),
-    )
+    encode_update_tracker_position(tracker_id, pose).to_vec()
 }
 
 /// `UpdateTrackerStatus { tracker_id, status }`.
 #[must_use]
 pub fn update_tracker_status(tracker_id: u16, status: TrackerStatus) -> Vec<u8> {
-    driver(
-        None,
-        driver_message::UPDATE_TRACKER_STATUS,
-        TableValue::new()
-            .with(0, Value::U16(tracker_id))
-            .with(1, Value::U8(status as u8)),
-    )
+    encode_update_tracker_status(tracker_id, status).to_vec()
 }
 
 /// How the rewrite answered a handshake. It also sends `Disabled` unasked
@@ -972,6 +1204,62 @@ mod tests {
             }]
         );
         Ok(())
+    }
+
+    #[test]
+    fn fast_tracker_encoders_are_bit_exact_with_table_builder() {
+        for (id, pose) in [
+            (
+                0u16,
+                Pose {
+                    orientation: quat(0.0, 0.0, 0.0, 1.0),
+                    position: vec3(0.0, 0.0, 0.0),
+                },
+            ),
+            (
+                7,
+                Pose {
+                    orientation: quat(0.1, -0.2, 0.3, 0.927_361_85),
+                    position: vec3(-1.25, 1.75, 0.5),
+                },
+            ),
+            (
+                u16::MAX,
+                Pose {
+                    orientation: quat(-0.5, 0.5, -0.5, 0.5),
+                    position: vec3(12.345, -6.789, 0.125),
+                },
+            ),
+        ] {
+            let expected_pos = driver(
+                None,
+                driver_message::UPDATE_TRACKER_POSITION,
+                TableValue::new()
+                    .with(0, Value::U16(id))
+                    .with(1, Value::quat(pose.orientation))
+                    .with(2, Value::vec3(pose.position)),
+            );
+            assert_eq!(
+                encode_update_tracker_position(id, pose).as_slice(),
+                expected_pos
+            );
+            assert_eq!(update_tracker_position(id, pose), expected_pos);
+
+            for status in [TrackerStatus::Disconnected, TrackerStatus::Ok] {
+                let expected_status = driver(
+                    None,
+                    driver_message::UPDATE_TRACKER_STATUS,
+                    TableValue::new()
+                        .with(0, Value::U16(id))
+                        .with(1, Value::U8(status as u8)),
+                );
+                assert_eq!(
+                    encode_update_tracker_status(id, status).as_slice(),
+                    expected_status
+                );
+                assert_eq!(update_tracker_status(id, status), expected_status);
+            }
+        }
     }
 
     #[test]

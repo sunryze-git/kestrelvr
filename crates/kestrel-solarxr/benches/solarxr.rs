@@ -62,6 +62,14 @@ fn solarxr_benches(c: &mut Criterion) {
         });
     });
 
+    group.bench_function("frame_encode_update_tracker_position_zero_alloc", |b| {
+        let mut sink = Sink;
+        b.iter(|| {
+            let bytes = rewrite::encode_update_tracker_position(black_box(3), black_box(pose));
+            write_frame(&mut sink, &bytes, REWRITE_SEND_LIMIT).expect("frame fits");
+        });
+    });
+
     group.bench_function("decode_skeleton_update", |b| {
         b.iter(|| black_box(rewrite::decode(black_box(SKELETON_UPDATE)).expect("valid fixture")));
     });
