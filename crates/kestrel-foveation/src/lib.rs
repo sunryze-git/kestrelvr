@@ -194,7 +194,7 @@ impl Axis {
         }
         let fovea = self.fovea.min(0.5 * self.scale * length);
         let band = fovea / self.scale;
-        if distance <= band {
+        if distance <= band || distance.is_nan() {
             return self.scale;
         }
         let falloff = Side::falloff(self.scale, fovea, length);
@@ -214,6 +214,18 @@ impl Axis {
         #[expect(clippy::cast_precision_loss, reason = "image sizes are far below 2^24")]
         let (source_len_f, encoded_len_f) = (source_len as f32, encoded_len as f32);
         let [before, after] = self.sides();
+        if !self.is_valid() || before.fovea < 0.0 || after.fovea < 0.0 {
+            return (0..source_len)
+                .map(|pixel| {
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "image sizes are far below 2^24"
+                    )]
+                    let source = (pixel as f32 + 0.5) / source_len_f;
+                    self.encoded_of(source) * encoded_len_f
+                })
+                .collect();
+        }
         let center = self.center;
         let scale = self.scale;
         let inv_scale = 1.0 / scale;
@@ -644,5 +656,18 @@ mod tests {
                 "span {pos}"
             );
         }
+    }
+
+    #[test]
+    fn handles_negative_fovea_and_nan_without_panicking() {
+        let negative = Axis {
+            center: 0.5,
+            scale: 0.5,
+            fovea: -0.1,
+        };
+        let positions = negative.encoded_positions(16, 16);
+        assert_eq!(positions.len(), 16);
+        let valid = Axis::aligned(2160, 1512, 0.5, 0.15);
+        assert_eq!(valid.source_span(f32::NAN), valid.scale);
     }
 }

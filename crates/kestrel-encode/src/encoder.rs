@@ -521,9 +521,6 @@ impl Encoder {
     ///
     /// - `input.image` is a live 2D image of `input.format` and `input.extent`, created with
     ///   `SAMPLED` usage, with a layer `input.array_layer`, and in layout `input.layout`;
-    /// - an image handle previously passed to this encoder is not destroyed and recreated with
-    ///   the same raw handle while the encoder is alive, because input image views are cached
-    ///   by `(image, format, extent, array_layer)`;
     /// - the compute queue's family owns the image, and the writes that produced its contents
     ///   have been submitted to the compute queue or are covered by `input.wait`;
     /// - `input.wait` names a live timeline semaphore of this device whose value will be
@@ -640,12 +637,18 @@ impl Encoder {
         slot: usize,
         reference: Option<Reference>,
     ) -> Result<(u64, u64), Error> {
-        let (cache_slot, input_view, replaced) = self.resources.input_view(input)?;
-        if replaced {
-            self.converter.invalidate_slot(cache_slot);
-        }
+        let vk_device = self.resources.device.device();
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(input.image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(input.format)
+            .subresource_range(color_range(input.array_layer, 1));
+        // SAFETY: the caller of `encode` guarantees `input.image` is a valid image of
+        // `input.format` with layer `input.array_layer`.
+        self.resources.input_view =
+            unsafe { vk_device.create_image_view(&view_info, None) }.call("vkCreateImageView")?;
 
-        self.record_convert(input, cache_slot, input_view, srgb)?;
+        self.record_convert(input, srgb)?;
         if let Some(map) = &mut self.resources.qp_offsets {
             map.write(input.qp_ramp, (self.config.width, self.config.height));
         }
@@ -667,13 +670,7 @@ impl Encoder {
         self.feedback()
     }
 
-    fn record_convert(
-        &mut self,
-        input: &InputImage,
-        cache_slot: usize,
-        input_view: vk::ImageView,
-        srgb: bool,
-    ) -> Result<(), Error> {
+    fn record_convert(&self, input: &InputImage, srgb: bool) -> Result<(), Error> {
         let resources = &self.resources;
         let device = resources.device.device();
         let cmd = resources.compute_command_buffer;
@@ -727,9 +724,8 @@ impl Encoder {
             self.converter.record(
                 device,
                 cmd,
-                cache_slot,
                 &convert::Source {
-                    view: input_view,
+                    view: resources.input_view,
                     layout: input.layout,
                     extent: input.extent,
                     srgb,
@@ -1546,126 +1542,6 @@ struct Bitstream {
     coherent: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct InputViewKey {
-    image: vk::Image,
-    format: vk::Format,
-    extent: vk::Extent2D,
-    array_layer: u32,
-}
-
-#[derive(Clone, Copy)]
-struct InputViewEntry {
-    key: InputViewKey,
-    view: vk::ImageView,
-    last_used: u64,
-}
-
-/// Bounded LRU cache of input `VkImageView`s, sized to hold Monado swapchain images without
-/// per-frame `vkCreateImageView`/`vkDestroyImageView` churn.
-struct InputViewCache {
-    entries: [Option<InputViewEntry>; convert::INPUT_CACHE_SLOTS],
-    tick: u64,
-}
-
-impl InputViewCache {
-    const fn new() -> Self {
-        Self {
-            entries: [None; convert::INPUT_CACHE_SLOTS],
-            tick: 0,
-        }
-    }
-
-    /// Looks up `key` in the cache, updating its recency tick on hit. On miss, returns the
-    /// index of the free slot or least recently used slot to overwrite.
-    fn lookup_or_evict_slot(&mut self, key: InputViewKey) -> Result<(usize, vk::ImageView), usize> {
-        self.tick += 1;
-        let tick = self.tick;
-        for (slot, entry) in self.entries.iter_mut().enumerate() {
-            if let Some(entry) = entry
-                && entry.key == key
-            {
-                entry.last_used = tick;
-                return Ok((slot, entry.view));
-            }
-        }
-        let slot = self
-            .entries
-            .iter()
-            .position(Option::is_none)
-            .unwrap_or_else(|| {
-                self.entries
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, entry)| entry.map_or(0, |e| e.last_used))
-                    .map_or(0, |(idx, _)| idx)
-            });
-        Err(slot)
-    }
-
-    fn insert(
-        &mut self,
-        slot: usize,
-        key: InputViewKey,
-        view: vk::ImageView,
-    ) -> Option<vk::ImageView> {
-        self.entries[slot]
-            .replace(InputViewEntry {
-                key,
-                view,
-                last_used: self.tick,
-            })
-            .map(|evicted| evicted.view)
-    }
-
-    /// Returns `(slot, view, replaced)` for `key`, creating a new view and evicting the least
-    /// recently used slot if full.
-    ///
-    /// # Safety
-    ///
-    /// No submitted command buffer may reference any cached view, and `key.image` must be a
-    /// live 2D image of `key.format` with layer `key.array_layer`.
-    unsafe fn get_or_create(
-        &mut self,
-        device: &ash::Device,
-        key: InputViewKey,
-    ) -> Result<(usize, vk::ImageView, bool), Error> {
-        let slot = match self.lookup_or_evict_slot(key) {
-            Ok((slot, view)) => return Ok((slot, view, false)),
-            Err(slot) => slot,
-        };
-
-        let view_info = vk::ImageViewCreateInfo::default()
-            .image(key.image)
-            .view_type(vk::ImageViewType::TYPE_2D)
-            .format(key.format)
-            .subresource_range(color_range(key.array_layer, 1));
-        // SAFETY: the caller guarantees `key.image` is a live 2D image matching `key.format` and
-        // `key.array_layer`.
-        let view =
-            unsafe { device.create_image_view(&view_info, None) }.call("vkCreateImageView")?;
-        if let Some(evicted) = self.insert(slot, key, view) {
-            // SAFETY: the caller guarantees no submitted command buffer uses cached views.
-            unsafe { device.destroy_image_view(evicted, None) };
-        }
-        Ok((slot, view, true))
-    }
-
-    /// Destroys all cached views.
-    ///
-    /// # Safety
-    ///
-    /// No submitted command buffer may reference any cached view.
-    unsafe fn destroy(&mut self, device: &ash::Device) {
-        for entry in &mut self.entries {
-            if let Some(entry) = entry.take() {
-                // SAFETY: the caller guarantees cached views are idle.
-                unsafe { device.destroy_image_view(entry.view, None) };
-            }
-        }
-    }
-}
-
 /// Vulkan objects of an encoder. Handles start null and are filled in as they are created, so
 /// a partly created set can be dropped.
 struct Resources {
@@ -1695,8 +1571,8 @@ struct Resources {
     /// Timeline: the conversion signals odd values, the encode the even value after it.
     progress: vk::Semaphore,
     submitted: u64,
-    /// Cached 2D views of recent input images, destroyed on LRU eviction or drop.
-    input_views: InputViewCache,
+    /// View of the current input image, destroyed once its frame completes.
+    input_view: vk::ImageView,
     /// Set when the GPU may still use the objects, which are then leaked instead of destroyed.
     leak: bool,
 }
@@ -1735,7 +1611,7 @@ impl Resources {
             encode_command_buffer: vk::CommandBuffer::null(),
             progress: vk::Semaphore::null(),
             submitted: 0,
-            input_views: InputViewCache::new(),
+            input_view: vk::ImageView::null(),
             leak: false,
         }
     }
@@ -2356,7 +2232,7 @@ impl Resources {
         let convert_signal = [vk::SemaphoreSubmitInfo::default()
             .semaphore(self.progress)
             .value(convert_done)
-            .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)];
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
         let convert_commands =
             [vk::CommandBufferSubmitInfo::default().command_buffer(self.compute_command_buffer)];
         let convert = vk::SubmitInfo2::default()
@@ -2388,21 +2264,7 @@ impl Resources {
         Ok(())
     }
 
-    /// Looks up or creates a cached `VkImageView` for `input`.
-    fn input_view(&mut self, input: &InputImage) -> Result<(usize, vk::ImageView, bool), Error> {
-        let key = InputViewKey {
-            image: input.image,
-            format: input.format,
-            extent: input.extent,
-            array_layer: input.array_layer,
-        };
-        // SAFETY: `wait_idle` completed before recording this frame, and the caller of `encode`
-        // guarantees `input.image` is a live 2D image matching `input.format` and
-        // `input.array_layer`.
-        unsafe { self.input_views.get_or_create(self.device.device(), key) }
-    }
-
-    /// Waits for everything submitted so far.
+    /// Waits for everything submitted so far, and releases the previous input view.
     fn wait_idle(&mut self, timeout: Duration) -> Result<(), Error> {
         if self.progress != vk::Semaphore::null() && self.submitted > 0 {
             let semaphores = [self.progress];
@@ -2422,6 +2284,15 @@ impl Resources {
                     });
                 }
             }
+        }
+        if self.input_view != vk::ImageView::null() {
+            // SAFETY: the previous submission has completed, so nothing uses this view.
+            unsafe {
+                self.device
+                    .device()
+                    .destroy_image_view(self.input_view, None);
+            }
+            self.input_view = vk::ImageView::null();
         }
         Ok(())
     }
@@ -2471,7 +2342,7 @@ impl Drop for Resources {
         // SAFETY: the owning encoder waited for its submissions, or none were made. Null
         // handles are ignored.
         unsafe {
-            self.input_views.destroy(vk_device);
+            vk_device.destroy_image_view(self.input_view, None);
             vk_device.destroy_semaphore(self.progress, None);
             vk_device.destroy_command_pool(self.encode_pool, None);
             vk_device.destroy_command_pool(self.compute_pool, None);
@@ -2633,55 +2504,5 @@ mod tests {
             Err(Error::Unsupported(_))
         ));
         check_driver_support(&CONFIG, &cbr_only).unwrap();
-    }
-
-    #[test]
-    fn input_view_cache_hits_and_evicts_lru() {
-        use ash::vk::Handle as _;
-
-        let key = |id: u64, layer: u32| InputViewKey {
-            image: vk::Image::from_raw(id),
-            format: vk::Format::R8G8B8A8_UNORM,
-            extent: vk::Extent2D {
-                width: 2160,
-                height: 2160,
-            },
-            array_layer: layer,
-        };
-
-        let mut cache = InputViewCache::new();
-        for i in 0..convert::INPUT_CACHE_SLOTS {
-            let id = i as u64 + 1;
-            let slot = cache.lookup_or_evict_slot(key(id, 0)).unwrap_err();
-            assert_eq!(slot, i);
-            assert!(
-                cache
-                    .insert(slot, key(id, 0), vk::ImageView::from_raw(100 + id))
-                    .is_none()
-            );
-        }
-
-        // Touch slot 0 so slot 1 becomes the least recently used entry.
-        assert_eq!(
-            cache.lookup_or_evict_slot(key(1, 0)),
-            Ok((0, vk::ImageView::from_raw(101)))
-        );
-
-        // Same image with a different array layer misses and evicts slot 1.
-        let evicted_slot = cache.lookup_or_evict_slot(key(1, 1)).unwrap_err();
-        assert_eq!(evicted_slot, 1);
-        let evicted_view = cache.insert(evicted_slot, key(1, 1), vk::ImageView::from_raw(999));
-        assert_eq!(evicted_view, Some(vk::ImageView::from_raw(102)));
-
-        // Slot 0 and the newly inserted key hit; the evicted key misses and evicts slot 2.
-        assert_eq!(
-            cache.lookup_or_evict_slot(key(1, 0)),
-            Ok((0, vk::ImageView::from_raw(101)))
-        );
-        assert_eq!(
-            cache.lookup_or_evict_slot(key(1, 1)),
-            Ok((1, vk::ImageView::from_raw(999)))
-        );
-        assert_eq!(cache.lookup_or_evict_slot(key(2, 0)), Err(2));
     }
 }
