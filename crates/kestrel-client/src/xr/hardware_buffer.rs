@@ -27,7 +27,7 @@ use kestrel_decode::{DecodedFrame, HardwareBuffer};
 use super::external_format::{self, Sampling};
 use super::foreign::{self, FOREIGN_LAYOUT};
 use super::gpu::Gpu;
-use super::renderer::{Binding, PicturePipeline, color_range};
+use super::renderer::{Binding, PicturePipeline, PipelineVariant, color_range};
 use super::{Call as _, Error};
 
 /// Descriptors one combined image sampler of an external format may take.
@@ -64,6 +64,8 @@ struct Imported {
     image: vk::Image,
     memory: vk::DeviceMemory,
     view: vk::ImageView,
+    /// Cached descriptor set pointing at `view`, owned for this import's lifetime.
+    descriptor_set: Option<vk::DescriptorSet>,
     /// `UNDEFINED` until the image has been released to the decoder once.
     foreign_layout: vk::ImageLayout,
     last_used: u64,
@@ -90,9 +92,10 @@ impl HardwareBufferImports {
     }
 
     /// Imports `buffer`, which holds `frame`, if it has not been seen, and
-    /// points `eye`'s descriptor set in its format's pipeline at it. Returns
-    /// the image's index for [`record_acquire`](Self::record_acquire) and
-    /// [`record_release`](Self::record_release), valid until
+    /// prepares a binding using its cached descriptor set (or `eye`'s fallback
+    /// set). Returns the image's index for
+    /// [`acquire_barrier`](Self::acquire_barrier) and
+    /// [`release_barrier`](Self::release_barrier), valid until
     /// [`finish_draw`](Self::finish_draw), and what the eye's draw binds.
     ///
     /// No submitted work may use the images or pipelines.
@@ -101,6 +104,7 @@ impl HardwareBufferImports {
         eye: usize,
         frame: &DecodedFrame,
         buffer: &HardwareBuffer,
+        variant: PipelineVariant,
     ) -> Result<(usize, Binding), Error> {
         let address = buffer.as_ptr().addr();
         let index =
@@ -127,49 +131,27 @@ impl HardwareBufferImports {
             .find(|pipeline| pipeline.sampling == image.sampling)
             .expect("a pipeline outlives the images it samples");
         pipeline.last_used = self.draws;
-        pipeline
-            .pipeline
-            .write_descriptor(&self.device, eye, image.view);
-        Ok((index, pipeline.pipeline.binding(eye, image_size)))
+        let set = if let Some(set) = image.descriptor_set {
+            set
+        } else {
+            pipeline
+                .pipeline
+                .write_descriptor_uncached(&self.device, eye, image.view);
+            pipeline.pipeline.eye_set(eye)
+        };
+        Ok((index, pipeline.pipeline.binding(set, image_size, variant)))
     }
 
-    /// Records taking image `index` over from the decoder.
-    ///
-    /// # Safety
-    ///
-    /// `command_buffer` must be recording on the renderer's queue.
-    pub unsafe fn record_acquire(&self, command_buffer: vk::CommandBuffer, index: usize) {
+    /// Barrier taking image `index` over from the decoder.
+    pub fn acquire_barrier(&self, index: usize) -> vk::ImageMemoryBarrier2<'static> {
         let image = &self.images[index];
-        // SAFETY: the caller guarantees the command buffer is recording on the renderer's queue.
-        unsafe {
-            foreign::record_acquire(
-                &self.device,
-                command_buffer,
-                image.image,
-                image.foreign_layout,
-                self.queue_family,
-            );
-        }
+        foreign::acquire_barrier(image.image, image.foreign_layout, self.queue_family)
     }
 
-    /// Records handing image `index` back to the decoder after the draws
-    /// that sample it.
-    ///
-    /// # Safety
-    ///
-    /// `command_buffer` must be recording on the renderer's queue, after
-    /// [`record_acquire`](Self::record_acquire) for the same image.
-    pub unsafe fn record_release(&self, command_buffer: vk::CommandBuffer, index: usize) {
-        // SAFETY: the caller guarantees the command buffer is recording on the renderer's queue,
-        // after the acquire.
-        unsafe {
-            foreign::record_release(
-                &self.device,
-                command_buffer,
-                self.images[index].image,
-                self.queue_family,
-            );
-        }
+    /// Barrier handing image `index` back to the decoder after the draws that
+    /// sample it.
+    pub fn release_barrier(&self, index: usize) -> vk::ImageMemoryBarrier2<'static> {
+        foreign::release_barrier(self.images[index].image, self.queue_family)
     }
 
     /// Called once the GPU has finished a draw that sampled `sampled`: notes
@@ -188,16 +170,24 @@ impl HardwareBufferImports {
         let now = self.draws;
         let device = &self.device;
         let sampled = &self.sampled;
+        let pipelines = &mut self.pipelines;
         // Images go first: their views use their pipeline's conversion.
         self.images.retain(|image| {
             let keep = external_format::is_kept(image.last_used, now, &image.sampling, sampled);
             if !keep {
+                if let Some(set) = image.descriptor_set
+                    && let Some(pipeline) = pipelines
+                        .iter_mut()
+                        .find(|pipeline| pipeline.sampling == image.sampling)
+                {
+                    pipeline.pipeline.release_import_set(set);
+                }
                 // SAFETY: the GPU has finished every draw that used the image.
                 unsafe { image.destroy(device) };
             }
             keep
         });
-        self.pipelines.retain(|pipeline| {
+        pipelines.retain(|pipeline| {
             let keep =
                 external_format::is_kept(pipeline.last_used, now, &pipeline.sampling, sampled);
             if !keep {
@@ -243,6 +233,7 @@ impl HardwareBufferImports {
             image: vk::Image::null(),
             memory: vk::DeviceMemory::null(),
             view: vk::ImageView::null(),
+            descriptor_set: None,
             foreign_layout: vk::ImageLayout::UNDEFINED,
             last_used: self.draws,
         };
@@ -252,7 +243,18 @@ impl HardwareBufferImports {
             type_index: memory_type_bits.trailing_zeros(),
         };
         match self.create_objects(&mut imported, &memory, conversion) {
-            Ok(()) => Ok(imported),
+            Ok(()) => {
+                if let Some(pipeline) = self
+                    .pipelines
+                    .iter_mut()
+                    .find(|pipeline| pipeline.sampling == sampling)
+                {
+                    imported.descriptor_set = pipeline
+                        .pipeline
+                        .acquire_import_set(&self.device, imported.view);
+                }
+                Ok(imported)
+            }
             Err(error) => {
                 // SAFETY: no work was submitted with the objects.
                 unsafe { imported.destroy(&self.device) };

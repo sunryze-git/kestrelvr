@@ -25,7 +25,7 @@ const POLL: Duration = Duration::from_millis(20);
 
 /// How often a worker with frames in the decoder checks for finished pictures
 /// while waiting for the next network frame.
-const DRAIN_POLL: Duration = Duration::from_millis(1);
+const DRAIN_POLL: Duration = Duration::from_micros(200);
 
 /// A jump in frame index larger than this is a new stream, not lost frames.
 const MAX_GAP: u32 = 100_000;
@@ -41,7 +41,7 @@ pub(crate) type Slot = Arc<Mutex<VecDeque<EyeFrame>>>;
 
 /// Frames a slot holds. A frame decoded into a full slot replaces the
 /// oldest, which counts as superseded.
-const SLOT_FRAMES: usize = 4;
+pub(crate) const SLOT_FRAMES: usize = 4;
 
 /// What workers tell the render loop.
 #[derive(Debug)]
@@ -115,14 +115,14 @@ impl Worker {
                         generation,
                         shared,
                         slot,
-                        pending: VecDeque::new(),
+                        pending: VecDeque::with_capacity(MAX_PENDING),
                         next_index: None,
                         last_passed: None,
                         first_frame: true,
                         first_picture_within,
                         first_frame_at: None,
                         last_frame_at: None,
-                        output: Vec::new(),
+                        output: Vec::with_capacity(4),
                     };
                     // Held until the thread ends; the next worker waits for it.
                     let frames = frames.lock().unwrap_or_else(PoisonError::into_inner);
@@ -238,6 +238,9 @@ impl DecodeLoop {
                 Err(RecvTimeoutError::Disconnected) => return,
             };
             self.last_frame_at = Some(Instant::now());
+            for recycled_frame in recycled.try_iter() {
+                decoder.recycle(recycled_frame);
+            }
             if let Err(error) = self.decode(decoder.as_mut(), &frame) {
                 self.fail(error);
                 return;
@@ -355,11 +358,13 @@ impl DecodeLoop {
         if !self.output.is_empty() {
             self.first_picture_within = None;
         }
-        for decoded in mem::take(&mut self.output) {
-            for superseded in self.deliver(decoded) {
+        let mut output = mem::take(&mut self.output);
+        for decoded in output.drain(..) {
+            if let Some(superseded) = self.deliver(decoded) {
                 decoder.recycle(superseded);
             }
         }
+        self.output = output;
     }
 
     fn request_keyframe(&self, frame_index: u32) {
@@ -433,14 +438,14 @@ impl DecodeLoop {
         }
     }
 
-    /// Queues a decoded frame in the slot and returns the unpresented frames
-    /// it replaced, for recycling.
+    /// Queues a decoded frame in the slot and returns any unpresented frame it
+    /// replaced, for recycling.
     ///
     /// A full slot drops its oldest frame. Earlier due frames stay until the
     /// render loop pairs or supersedes them.
-    fn deliver(&mut self, decoded: DecodedFrame) -> Vec<DecodedFrame> {
+    fn deliver(&mut self, decoded: DecodedFrame) -> Option<DecodedFrame> {
         let Ok(frame_index) = u32::try_from(decoded.frame_id) else {
-            return vec![decoded];
+            return Some(decoded);
         };
         self.skip_pending_before(Some(frame_index));
         let Some(mut info) = self.pending.pop_front() else {
@@ -448,7 +453,7 @@ impl DecodeLoop {
                 "{:?} decoder returned unknown frame {frame_index}",
                 self.eye
             );
-            return vec![decoded];
+            return Some(decoded);
         };
         // Both from one reading of the clocks, so that a preemption between
         // two readings cannot put the end before the start.
@@ -463,26 +468,27 @@ impl DecodeLoop {
             times: info.times,
             generation: self.generation,
         };
-        let replaced: Vec<EyeFrame> = {
+        let replaced = {
             let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
-            let replaced_count = slot.len().saturating_sub(SLOT_FRAMES - 1);
+            let evicted = if slot.len() >= SLOT_FRAMES {
+                slot.pop_front()
+            } else {
+                None
+            };
             slot.push_back(frame);
-            slot.drain(..replaced_count).collect()
+            evicted
         };
-        replaced
-            .into_iter()
-            .filter_map(|frame| {
-                self.finish(
-                    FrameInfo {
-                        frame_index: frame.frame_index,
-                        metadata: frame.metadata,
-                        times: frame.times,
-                    },
-                    FrameOutcome::Superseded,
-                );
-                (frame.generation == self.generation).then_some(frame.decoded)
-            })
-            .collect()
+        replaced.and_then(|frame| {
+            self.finish(
+                FrameInfo {
+                    frame_index: frame.frame_index,
+                    metadata: frame.metadata,
+                    times: frame.times,
+                },
+                FrameOutcome::Superseded,
+            );
+            (frame.generation == self.generation).then_some(frame.decoded)
+        })
     }
 
     /// Reports a frame that will not be presented to the server and the

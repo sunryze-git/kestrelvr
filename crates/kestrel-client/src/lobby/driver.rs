@@ -138,13 +138,14 @@ struct Session<A: StreamAudio> {
     _playing: Option<A::Playing>,
     _microphone: Option<A::Microphone>,
     latencies: VecDeque<(Instant, Duration)>,
+    latency_scratch: Vec<Duration>,
 }
 
 impl<A: StreamAudio> Session<A> {
     /// Notes the time from first shard to display of each frame presented
     /// since the last call, and returns the median over the last second.
     fn stats(&mut self, now: Instant) -> StreamStats {
-        for record in self.client.take_records() {
+        for record in self.client.drain_records() {
             if record.outcome == FrameOutcome::Presented
                 && let Some(latency) = record.client_time()
             {
@@ -158,12 +159,17 @@ impl<A: StreamAudio> Session<A> {
         {
             self.latencies.pop_front();
         }
-        let mut latencies: Vec<Duration> =
-            self.latencies.iter().map(|(_, latency)| *latency).collect();
-        latencies.sort_unstable();
-        StreamStats {
-            latency: latencies.get(latencies.len() / 2).copied(),
-        }
+        self.latency_scratch.clear();
+        self.latency_scratch
+            .extend(self.latencies.iter().map(|(_, latency)| *latency));
+        let latency = if self.latency_scratch.is_empty() {
+            None
+        } else {
+            let mid = self.latency_scratch.len() / 2;
+            let (_, median, _) = self.latency_scratch.select_nth_unstable(mid);
+            Some(*median)
+        };
+        StreamStats { latency }
     }
 }
 
@@ -545,7 +551,8 @@ impl<A: StreamAudio> Connector<A> {
             client,
             _playing: playing,
             _microphone: microphone,
-            latencies: VecDeque::new(),
+            latencies: VecDeque::with_capacity(256),
+            latency_scratch: Vec::with_capacity(256),
         })
     }
 }

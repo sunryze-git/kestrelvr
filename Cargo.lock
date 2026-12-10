@@ -1860,6 +1860,7 @@ name = "kestrel-client"
 version = "26.11.0"
 dependencies = [
  "ash",
+ "criterion",
  "egui",
  "kestrel-decode",
  "kestrel-foveation",
@@ -1946,6 +1947,7 @@ dependencies = [
 name = "kestrel-decode"
 version = "26.11.0"
 dependencies = [
+ "criterion",
  "ffmpeg-next",
  "ndk",
  "nix 0.32.0",
@@ -1975,6 +1977,7 @@ dependencies = [
  "anyhow",
  "ash",
  "clap",
+ "criterion",
  "kestrel-foveation",
  "serde_json",
  "thiserror 2.0.21",
@@ -1996,6 +1999,7 @@ dependencies = [
 name = "kestrel-foveation"
 version = "26.11.0"
 dependencies = [
+ "criterion",
  "proptest",
 ]
 
@@ -2029,6 +2033,7 @@ name = "kestrel-proto"
 version = "26.11.0"
 dependencies = [
  "bitflags 2.13.2",
+ "criterion",
  "kestrel-foveation",
  "proptest",
  "thiserror 2.0.21",
@@ -2144,6 +2149,7 @@ name = "kestrel-transport"
 version = "26.11.0"
 dependencies = [
  "chacha20poly1305",
+ "criterion",
  "curve25519-dalek",
  "getrandom 0.4.3",
  "hkdf",

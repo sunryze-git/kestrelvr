@@ -25,7 +25,12 @@ ndk = { workspace = true, optional = true, features = ["api-level-28", "media", 
 
 # The `mediacodec` state machine's tests build on every platform.
 [dev-dependencies]
+criterion.workspace = true
 tracing.workspace = true
+
+[[bench]]
+name = "decode"
+harness = false
 
 [lints]
 workspace = true

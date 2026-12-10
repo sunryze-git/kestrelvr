@@ -74,10 +74,131 @@ pub(crate) struct Picture<'a> {
     pub alpha_blended: bool,
 }
 
-/// Bytes of `eye.frag`'s push constants: the warp, whether to apply it,
-/// show its band and draw alpha, the alpha band's layout, the picture's
-/// sizes and the size of the image it is sampled from.
-const PUSH_CONSTANTS_SIZE: u32 = 104;
+/// Bytes of `eye.frag`'s push constants: the warp with inverse scale, the
+/// alpha band's layout with inverse scale, the picture's sizes and the
+/// inverse size of the image it is sampled from.
+const PUSH_CONSTANTS_SIZE: u32 = 88;
+
+/// Valid specialization combinations of `(warped, show_band, alpha, cubic)`.
+/// `show_band` only applies when `warped` is set, so 3 * 2 * 2 = 12 variants.
+const PIPELINE_VARIANTS: usize = 12;
+
+/// Descriptor sets reserved per [`PicturePipeline`] for imported dmabufs and
+/// hardware buffers so steady-state draws avoid `vkUpdateDescriptorSets`.
+const CACHED_IMPORT_SETS: u32 = 32;
+
+/// Foveation warp specialization of `eye.frag`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum WarpMode {
+    #[default]
+    None,
+    Warp,
+    WarpWithBand,
+}
+
+/// Flags selecting one specialized variant of `eye.frag`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PipelineVariant {
+    pub warp: WarpMode,
+    pub alpha: bool,
+    pub cubic: bool,
+}
+
+impl PipelineVariant {
+    const fn index(self) -> usize {
+        let warp_mode = match self.warp {
+            WarpMode::None => 0,
+            WarpMode::Warp => 1,
+            WarpMode::WarpWithBand => 2,
+        };
+        warp_mode + (self.alpha as usize) * 3 + (self.cubic as usize) * 6
+    }
+
+    const fn spec_bytes(self) -> [u8; 16] {
+        let warped = !matches!(self.warp, WarpMode::None);
+        let show_band = matches!(self.warp, WarpMode::WarpWithBand);
+        let values = [
+            if warped { vk::TRUE } else { vk::FALSE },
+            if show_band { vk::TRUE } else { vk::FALSE },
+            if self.alpha { vk::TRUE } else { vk::FALSE },
+            if self.cubic { vk::TRUE } else { vk::FALSE },
+        ];
+        let mut bytes = [0u8; 16];
+        let mut i = 0;
+        while i < 4 {
+            let word = values[i].to_ne_bytes();
+            bytes[i * 4] = word[0];
+            bytes[i * 4 + 1] = word[1];
+            bytes[i * 4 + 2] = word[2];
+            bytes[i * 4 + 3] = word[3];
+            i += 1;
+        }
+        bytes
+    }
+}
+
+const ALL_VARIANTS: [PipelineVariant; PIPELINE_VARIANTS] = [
+    PipelineVariant {
+        warp: WarpMode::None,
+        alpha: false,
+        cubic: false,
+    },
+    PipelineVariant {
+        warp: WarpMode::Warp,
+        alpha: false,
+        cubic: false,
+    },
+    PipelineVariant {
+        warp: WarpMode::WarpWithBand,
+        alpha: false,
+        cubic: false,
+    },
+    PipelineVariant {
+        warp: WarpMode::None,
+        alpha: true,
+        cubic: false,
+    },
+    PipelineVariant {
+        warp: WarpMode::Warp,
+        alpha: true,
+        cubic: false,
+    },
+    PipelineVariant {
+        warp: WarpMode::WarpWithBand,
+        alpha: true,
+        cubic: false,
+    },
+    PipelineVariant {
+        warp: WarpMode::None,
+        alpha: false,
+        cubic: true,
+    },
+    PipelineVariant {
+        warp: WarpMode::Warp,
+        alpha: false,
+        cubic: true,
+    },
+    PipelineVariant {
+        warp: WarpMode::WarpWithBand,
+        alpha: false,
+        cubic: true,
+    },
+    PipelineVariant {
+        warp: WarpMode::None,
+        alpha: true,
+        cubic: true,
+    },
+    PipelineVariant {
+        warp: WarpMode::Warp,
+        alpha: true,
+        cubic: true,
+    },
+    PipelineVariant {
+        warp: WarpMode::WarpWithBand,
+        alpha: true,
+        cubic: true,
+    },
+];
 
 #[cfg(target_os = "linux")]
 const SHOWN_STORAGE: &str = "the OpenXR renderer shows frames in system memory or dmabufs";
@@ -103,9 +224,6 @@ pub(crate) struct Renderer {
     /// the GPU samples P010.
     pipelines: [Option<PicturePipeline>; 2],
     textures: [Option<Texture>; 2],
-    /// Whether an eye's descriptor set of its texture's format points at the
-    /// texture's view.
-    texture_bound: [bool; 2],
     /// `None` where the GPU cannot import dmabufs.
     #[cfg(target_os = "linux")]
     imports: Option<Imports>,
@@ -186,7 +304,7 @@ impl FilterBudget {
 }
 
 /// Where an eye's picture is sampled from in a draw.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Source {
     /// The eye's texture, after copying the staged picture into it if
     /// `copy` is set.
@@ -216,13 +334,11 @@ pub(crate) struct Binding {
     /// The size of the image the picture is sampled from, in texels. A
     /// decoder's buffer can be larger than its picture.
     image_size: [u32; 2],
-    /// Whether the sampler filters linearly, which the Catmull-Rom filter
-    /// needs.
-    filters_linearly: bool,
 }
 
 /// What draws pictures of one format: the `Y'CbCr` conversion and sampler
-/// they are sampled through, a descriptor set per eye and the pipeline.
+/// they are sampled through, per-eye and cached import descriptor sets, and
+/// the specialized pipeline variants.
 pub(crate) struct PicturePipeline {
     pub conversion: Conversion,
     /// The largest picture the GPU copies into an image of this format.
@@ -233,8 +349,15 @@ pub(crate) struct PicturePipeline {
     set_layout: vk::DescriptorSetLayout,
     descriptor_pool: vk::DescriptorPool,
     sets: [vk::DescriptorSet; 2],
+    /// The image view currently written to `sets[eye]`, to skip redundant
+    /// `vkUpdateDescriptorSets` calls.
+    bound_views: [vk::ImageView; 2],
+    /// Descriptor sets returned by evicted imports, ready for reuse.
+    free_import_sets: Vec<vk::DescriptorSet>,
+    /// Number of import descriptor sets allocated from `descriptor_pool`.
+    allocated_import_sets: u32,
     pipeline_layout: vk::PipelineLayout,
-    pipeline: vk::Pipeline,
+    pipelines: [vk::Pipeline; PIPELINE_VARIANTS],
 }
 
 /// Decoded planes in system memory, of either format.
@@ -310,7 +433,6 @@ impl Renderer {
             in_flight: None,
             pipelines: [None, None],
             textures: [None, None],
-            texture_bound: [false; 2],
             #[cfg(target_os = "linux")]
             imports: None,
             #[cfg(target_os = "android")]
@@ -432,6 +554,15 @@ impl Renderer {
         })
     }
 
+    fn pipeline_mut(&mut self, format: PictureFormat) -> Result<&mut PicturePipeline, Error> {
+        self.pipelines[format.index()].as_mut().ok_or_else(|| {
+            Error::Unsupported(format!(
+                "the headset GPU cannot sample {} pictures through a Y'CbCr conversion",
+                format.name()
+            ))
+        })
+    }
+
     /// Tints the full-resolution band of each warped picture drawn from now
     /// on, with a dot at its center, or stops.
     pub fn show_band(&mut self, on: bool) {
@@ -530,11 +661,23 @@ impl Renderer {
 
         // Everything that can fail on the host happens before recording, so a
         // failure never leaves the command buffer recording.
+        let layouts = pictures.map(|picture| picture.map(PictureLayout::of));
         let mut prepared = [None; 2];
         for (eye, picture) in pictures.iter().enumerate() {
             if let Some(picture) = picture {
+                let layout = layouts[eye].expect("layout exists for picture");
+                let warp = match (layout.warp.is_some(), self.show_band) {
+                    (false, _) => WarpMode::None,
+                    (true, false) => WarpMode::Warp,
+                    (true, true) => WarpMode::WarpWithBand,
+                };
+                let variant = PipelineVariant {
+                    warp,
+                    alpha: layout.alpha_blended && layout.band.is_some(),
+                    cubic: self.filter_budget.sharp,
+                };
                 prepared[eye] = Some(
-                    self.prepare(eye, *picture)
+                    self.prepare(eye, *picture, variant)
                         .map_err(|error| Error::Picture(Box::new(error)))?,
                 );
             }
@@ -545,7 +688,6 @@ impl Renderer {
             None
         };
 
-        let layouts = pictures.map(|picture| picture.map(PictureLayout::of));
         let sources = prepared.map(|prepared| prepared.map(|prepared| prepared.source));
         let submitted = self
             .record(prepared, layouts, targets, read_backs.as_ref())
@@ -580,10 +722,13 @@ impl Renderer {
     fn finish_imports(&mut self, sources: [Option<Source>; 2]) {
         #[cfg(target_os = "linux")]
         if let Some(imports) = &mut self.imports {
-            imports.finish_draw(sources.into_iter().filter_map(|source| match source {
-                Some(Source::Dmabuf(index)) => Some(index),
-                _ => None,
-            }));
+            imports.finish_draw(
+                sources.into_iter().filter_map(|source| match source {
+                    Some(Source::Dmabuf(index)) => Some(index),
+                    _ => None,
+                }),
+                &mut self.pipelines,
+            );
         }
         #[cfg(target_os = "android")]
         if let Some(imports) = &mut self.hardware_buffers {
@@ -631,16 +776,65 @@ impl Renderer {
                 // SAFETY: the command buffer is recording and the GPU is idle.
                 unsafe { texture.record_copy(device, command_buffer) };
             }
-            // SAFETY: the command buffer is recording on the renderer's queue.
-            unsafe { self.record_acquire(source) };
+        }
+        // Batch both target transitions and any foreign acquires into a single
+        // pipeline barrier before the eye draws.
+        let range = color_range();
+        let mut pre_barriers = [vk::ImageMemoryBarrier2::default(); 4];
+        let mut pre_count = 0;
+        for target in &targets {
+            // Every pixel is either overwritten by the full-screen triangle or cleared.
+            pre_barriers[pre_count] = vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .image(target.image)
+                .subresource_range(range);
+            pre_count += 1;
+        }
+        let same_foreign = sources[0].is_some() && sources[0] == sources[1];
+        for (eye, source) in sources.into_iter().enumerate() {
+            if eye == 1 && same_foreign {
+                continue;
+            }
+            if let Some(barrier) = self.acquire_barrier(source) {
+                pre_barriers[pre_count] = barrier;
+                pre_count += 1;
+            }
+        }
+        // SAFETY: the command buffer is recording on the renderer's queue.
+        unsafe {
+            device.cmd_pipeline_barrier2(
+                command_buffer,
+                &vk::DependencyInfo::default().image_memory_barriers(&pre_barriers[..pre_count]),
+            );
         }
         for (eye, target) in targets.iter().enumerate() {
             let binding = prepared[eye].map(|prepared| prepared.binding);
             self.record_draw(*target, binding, layouts[eye]);
         }
-        for source in sources {
-            // SAFETY: the command buffer is recording, after the acquire and the draws.
-            unsafe { self.record_release(source) };
+        let mut post_barriers = [vk::ImageMemoryBarrier2::default(); 2];
+        let mut post_count = 0;
+        for (eye, source) in sources.into_iter().enumerate() {
+            if eye == 1 && same_foreign {
+                continue;
+            }
+            if let Some(barrier) = self.release_barrier(source) {
+                post_barriers[post_count] = barrier;
+                post_count += 1;
+            }
+        }
+        if post_count > 0 {
+            // SAFETY: the command buffer is recording, after the acquires and draws.
+            unsafe {
+                device.cmd_pipeline_barrier2(
+                    command_buffer,
+                    &vk::DependencyInfo::default()
+                        .image_memory_barriers(&post_barriers[..post_count]),
+                );
+            }
         }
         if let Some(timestamps) = &self.timestamps {
             // SAFETY: the command buffer is recording, outside rendering, after the draws and
@@ -662,54 +856,35 @@ impl Renderer {
         unsafe { device.end_command_buffer(command_buffer) }.call("vkEndCommandBuffer")
     }
 
-    /// Records taking an imported picture over from its decoder.
-    ///
-    /// # Safety
-    ///
-    /// The command buffer must be recording on the renderer's queue.
-    unsafe fn record_acquire(&self, source: Option<Source>) {
+    fn acquire_barrier(&self, source: Option<Source>) -> Option<vk::ImageMemoryBarrier2<'static>> {
         match source {
             #[cfg(target_os = "linux")]
-            Some(Source::Dmabuf(index)) => {
-                if let Some(imports) = &self.imports {
-                    // SAFETY: the caller guarantees the command buffer is recording.
-                    unsafe { imports.record_acquire(self.command_buffer, index) };
-                }
-            }
+            Some(Source::Dmabuf(index)) => self
+                .imports
+                .as_ref()
+                .map(|imports| imports.acquire_barrier(index)),
             #[cfg(target_os = "android")]
-            Some(Source::HardwareBuffer(index)) => {
-                if let Some(imports) = &self.hardware_buffers {
-                    // SAFETY: the caller guarantees the command buffer is recording.
-                    unsafe { imports.record_acquire(self.command_buffer, index) };
-                }
-            }
-            _ => {}
+            Some(Source::HardwareBuffer(index)) => self
+                .hardware_buffers
+                .as_ref()
+                .map(|imports| imports.acquire_barrier(index)),
+            _ => None,
         }
     }
 
-    /// Records handing an imported picture back to its decoder.
-    ///
-    /// # Safety
-    ///
-    /// The command buffer must be recording on the renderer's queue, after
-    /// [`record_acquire`](Self::record_acquire) for the same source.
-    unsafe fn record_release(&self, source: Option<Source>) {
+    fn release_barrier(&self, source: Option<Source>) -> Option<vk::ImageMemoryBarrier2<'static>> {
         match source {
             #[cfg(target_os = "linux")]
-            Some(Source::Dmabuf(index)) => {
-                if let Some(imports) = &self.imports {
-                    // SAFETY: the caller guarantees the order and that the buffer is recording.
-                    unsafe { imports.record_release(self.command_buffer, index) };
-                }
-            }
+            Some(Source::Dmabuf(index)) => self
+                .imports
+                .as_ref()
+                .map(|imports| imports.release_barrier(index)),
             #[cfg(target_os = "android")]
-            Some(Source::HardwareBuffer(index)) => {
-                if let Some(imports) = &self.hardware_buffers {
-                    // SAFETY: the caller guarantees the order and that the buffer is recording.
-                    unsafe { imports.record_release(self.command_buffer, index) };
-                }
-            }
-            _ => {}
+            Some(Source::HardwareBuffer(index)) => self
+                .hardware_buffers
+                .as_ref()
+                .map(|imports| imports.release_barrier(index)),
+            _ => None,
         }
     }
 
@@ -739,9 +914,14 @@ impl Renderer {
         }
     }
 
-    /// Makes `picture` ready to sample for `eye` and points the eye's
-    /// descriptor set of the picture's pipeline at it.
-    fn prepare(&mut self, eye: usize, picture: Picture<'_>) -> Result<Prepared, Error> {
+    /// Makes `picture` ready to sample for `eye` and selects its descriptor set
+    /// and specialized pipeline variant.
+    fn prepare(
+        &mut self,
+        eye: usize,
+        picture: Picture<'_>,
+        variant: PipelineVariant,
+    ) -> Result<Prepared, Error> {
         let frame = picture.frame;
         let picture_size = [frame.width, frame.height];
         #[cfg(target_os = "android")]
@@ -753,7 +933,7 @@ impl Renderer {
                         .to_owned(),
                 )
             })?;
-            let (index, binding) = imports.prepare(eye, frame, buffer)?;
+            let (index, binding) = imports.prepare(eye, frame, buffer, variant)?;
             return Ok(Prepared {
                 source: Source::HardwareBuffer(index),
                 binding,
@@ -769,41 +949,38 @@ impl Renderer {
                         .to_owned(),
                 )
             })?;
-            let (index, format) = imports.import(frame, dmabuf)?;
-            let view = imports.view(index);
-            self.write_descriptor(eye, format, view)?;
-            self.texture_bound[eye] = false;
+            let (index, format, cached_set) = imports.import(frame, dmabuf, &mut self.pipelines)?;
+            let set = if let Some(set) = cached_set {
+                set
+            } else {
+                let view = imports.view(index);
+                let device = self.device.clone();
+                let pipeline = self.pipeline_mut(format)?;
+                pipeline.write_descriptor_uncached(&device, eye, view);
+                pipeline.eye_set(eye)
+            };
+            let binding = self.pipeline(format)?.binding(set, picture_size, variant);
             return Ok(Prepared {
                 source: Source::Dmabuf(index),
-                binding: self.pipeline(format)?.binding(eye, picture_size),
+                binding,
             });
         }
         let planes = Planes::of(&frame.storage)
             .ok_or_else(|| Error::Unsupported(SHOWN_STORAGE.to_owned()))?;
         let copy = self.stage(eye, picture, &planes)?;
-        if !self.texture_bound[eye] {
-            let view = self.textures[eye]
-                .as_ref()
-                .expect("staging creates the texture")
-                .view;
-            self.write_descriptor(eye, planes.format, view)?;
-            self.texture_bound[eye] = true;
-        }
+        let view = self.textures[eye]
+            .as_ref()
+            .expect("staging creates the texture")
+            .view;
+        let device = self.device.clone();
+        let pipeline = self.pipeline_mut(planes.format)?;
+        pipeline.write_descriptor(&device, eye, view);
+        let set = pipeline.eye_set(eye);
+        let binding = pipeline.binding(set, picture_size, variant);
         Ok(Prepared {
             source: Source::Texture { copy },
-            binding: self.pipeline(planes.format)?.binding(eye, picture_size),
+            binding,
         })
-    }
-
-    fn write_descriptor(
-        &self,
-        eye: usize,
-        format: PictureFormat,
-        view: vk::ImageView,
-    ) -> Result<(), Error> {
-        self.pipeline(format)?
-            .write_descriptor(&self.device, eye, view);
-        Ok(())
     }
 
     /// Copies `planes` into the eye's staging buffer if they differ from the
@@ -838,10 +1015,12 @@ impl Renderer {
         let staging_len = staging_layout(planes).1;
         if current.is_none_or(|(_, kind, len)| kind != (extent, format) || len < staging_len) {
             if let Some(old) = self.textures[eye].take() {
+                if let Some(pipeline) = &mut self.pipelines[old.format.index()] {
+                    pipeline.invalidate_bound_view(eye);
+                }
                 old.destroy(&self.device);
             }
             self.textures[eye] = Some(Texture::new(self, format, extent, staging_len)?);
-            self.texture_bound[eye] = false;
         }
         let texture = self.textures[eye]
             .as_mut()
@@ -855,20 +1034,17 @@ impl Renderer {
     fn record_draw(&self, target: Target, binding: Option<Binding>, layout: Option<PictureLayout>) {
         let device = &self.device;
         let command_buffer = self.command_buffer;
-        let range = color_range();
-        // The previous contents are cleared, so the old layout can be UNDEFINED.
-        let to_attachment = vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-            .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-            .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
-            .old_layout(vk::ImageLayout::UNDEFINED)
-            .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-            .image(target.image)
-            .subresource_range(range);
+        // Full-screen draws overwrite every pixel of the target, avoiding a
+        // redundant tile clear on mobile GPUs.
+        let load_op = if binding.is_some() {
+            vk::AttachmentLoadOp::DONT_CARE
+        } else {
+            vk::AttachmentLoadOp::CLEAR
+        };
         let attachments = [vk::RenderingAttachmentInfo::default()
             .image_view(target.view)
             .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .load_op(load_op)
             .store_op(vk::AttachmentStoreOp::STORE)
             .clear_value(vk::ClearValue {
                 color: vk::ClearColorValue {
@@ -898,10 +1074,6 @@ impl Renderer {
         // SAFETY: the command buffer is recording on a graphics queue; the target, pipeline and
         // descriptor set are valid, and the set points at the picture `prepare` made ready.
         unsafe {
-            device.cmd_pipeline_barrier2(
-                command_buffer,
-                &vk::DependencyInfo::default().image_memory_barriers(&[to_attachment]),
-            );
             device.cmd_begin_rendering(command_buffer, &rendering);
             if let Some(binding) = binding {
                 device.cmd_push_constants(
@@ -909,12 +1081,7 @@ impl Renderer {
                     binding.layout,
                     vk::ShaderStageFlags::FRAGMENT,
                     0,
-                    &push_constants(
-                        layout.unwrap_or_default(),
-                        self.show_band,
-                        binding.filters_linearly && self.filter_budget.sharp,
-                        binding.image_size,
-                    ),
+                    &push_constants(layout.unwrap_or_default(), binding.image_size),
                 );
                 device.cmd_bind_pipeline(
                     command_buffer,
@@ -1046,8 +1213,11 @@ impl PicturePipeline {
             set_layout: vk::DescriptorSetLayout::null(),
             descriptor_pool: vk::DescriptorPool::null(),
             sets: [vk::DescriptorSet::null(); 2],
+            bound_views: [vk::ImageView::null(); 2],
+            free_import_sets: Vec::new(),
+            allocated_import_sets: 0,
             pipeline_layout: vk::PipelineLayout::null(),
-            pipeline: vk::Pipeline::null(),
+            pipelines: [vk::Pipeline::null(); PIPELINE_VARIANTS],
         };
         if let Err(error) =
             pipeline.create(device, target_format, conversion_info, descriptor_count)
@@ -1099,12 +1269,13 @@ impl PicturePipeline {
         self.set_layout = unsafe { device.create_descriptor_set_layout(&layout_info, None) }
             .call("vkCreateDescriptorSetLayout")?;
 
+        let total_sets = 2 + CACHED_IMPORT_SETS;
         let pool_sizes = [vk::DescriptorPoolSize {
             ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            descriptor_count: 2 * descriptor_count,
+            descriptor_count: total_sets * descriptor_count,
         }];
         let pool_info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(2)
+            .max_sets(total_sets)
             .pool_sizes(&pool_sizes);
         // SAFETY: `pool_info` is valid.
         self.descriptor_pool = unsafe { device.create_descriptor_pool(&pool_info, None) }
@@ -1130,35 +1301,104 @@ impl PicturePipeline {
         // SAFETY: `layout_info` and what it points to are valid.
         self.pipeline_layout = unsafe { device.create_pipeline_layout(&layout_info, None) }
             .call("vkCreatePipelineLayout")?;
-        self.pipeline = create_pipeline(device, self.pipeline_layout, target_format)?;
+        self.pipelines = create_pipelines(
+            device,
+            self.pipeline_layout,
+            target_format,
+            self.filters_linearly,
+        )?;
         Ok(())
     }
 
-    /// What `eye`'s draw binds, for a picture sampled from an image of
+    /// What an eye's draw binds for `set` and `variant`, sampling an image of
     /// `image_size` texels.
-    pub(crate) fn binding(&self, eye: usize, image_size: [u32; 2]) -> Binding {
+    pub(crate) fn binding(
+        &self,
+        set: vk::DescriptorSet,
+        image_size: [u32; 2],
+        variant: PipelineVariant,
+    ) -> Binding {
+        let effective = PipelineVariant {
+            cubic: variant.cubic && self.filters_linearly,
+            ..variant
+        };
         Binding {
-            pipeline: self.pipeline,
+            pipeline: self.pipelines[effective.index()],
             layout: self.pipeline_layout,
-            set: self.sets[eye],
+            set,
             image_size,
-            filters_linearly: self.filters_linearly,
         }
     }
 
-    /// Points `eye`'s descriptor set at `view`, which must have been created
-    /// with this pipeline's conversion.
-    pub(crate) fn write_descriptor(&self, device: &ash::Device, eye: usize, view: vk::ImageView) {
-        let image_info = [vk::DescriptorImageInfo::default()
-            .image_view(view)
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-        let write = vk::WriteDescriptorSet::default()
-            .dst_set(self.sets[eye])
-            .dst_binding(0)
-            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .image_info(&image_info);
-        // SAFETY: no submitted command buffer uses the set; each draw waits for the GPU.
-        unsafe { device.update_descriptor_sets(&[write], &[]) };
+    pub(crate) fn eye_set(&self, eye: usize) -> vk::DescriptorSet {
+        self.sets[eye]
+    }
+
+    /// Points `eye`'s descriptor set at `view` if it does not already point
+    /// there. `view` must have been created with this pipeline's conversion.
+    pub(crate) fn write_descriptor(
+        &mut self,
+        device: &ash::Device,
+        eye: usize,
+        view: vk::ImageView,
+    ) {
+        if self.bound_views[eye] == view {
+            return;
+        }
+        write_image_descriptor(device, self.sets[eye], view);
+        self.bound_views[eye] = view;
+    }
+
+    /// Points `eye`'s descriptor set at `view` without caching `view` in
+    /// `bound_views`, for transient fallback imports whose `VkImageView` can
+    /// be destroyed and its raw handle reused without notifying this pipeline.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn write_descriptor_uncached(
+        &mut self,
+        device: &ash::Device,
+        eye: usize,
+        view: vk::ImageView,
+    ) {
+        write_image_descriptor(device, self.sets[eye], view);
+        self.bound_views[eye] = vk::ImageView::null();
+    }
+
+    /// Clears the cached view for `eye` when the previously bound texture is
+    /// destroyed, so a reused `VkImageView` handle cannot skip an update.
+    fn invalidate_bound_view(&mut self, eye: usize) {
+        self.bound_views[eye] = vk::ImageView::null();
+    }
+
+    /// Allocates or reuses a descriptor set bound once to an imported `view`.
+    /// Returns `None` if all [`CACHED_IMPORT_SETS`] are currently in use.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn acquire_import_set(
+        &mut self,
+        device: &ash::Device,
+        view: vk::ImageView,
+    ) -> Option<vk::DescriptorSet> {
+        let set = if let Some(reused) = self.free_import_sets.pop() {
+            reused
+        } else if self.allocated_import_sets < CACHED_IMPORT_SETS {
+            let set_layouts = [self.set_layout];
+            let allocate_info = vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(self.descriptor_pool)
+                .set_layouts(&set_layouts);
+            // SAFETY: the pool was sized for `2 + CACHED_IMPORT_SETS` sets.
+            let allocated = unsafe { device.allocate_descriptor_sets(&allocate_info) }.ok()?;
+            self.allocated_import_sets += 1;
+            allocated[0]
+        } else {
+            return None;
+        };
+        write_image_descriptor(device, set, view);
+        Some(set)
+    }
+
+    /// Returns a descriptor set from an evicted import to the free list.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn release_import_set(&mut self, set: vk::DescriptorSet) {
+        self.free_import_sets.push(set);
     }
 
     /// Destroys the objects, which no submitted work may use. Views created
@@ -1166,7 +1406,9 @@ impl PicturePipeline {
     pub(crate) fn destroy(&self, device: &ash::Device) {
         // SAFETY: no submitted work uses the objects; null handles are ignored.
         unsafe {
-            device.destroy_pipeline(self.pipeline, None);
+            for pipeline in self.pipelines {
+                device.destroy_pipeline(pipeline, None);
+            }
             device.destroy_pipeline_layout(self.pipeline_layout, None);
             device.destroy_descriptor_pool(self.descriptor_pool, None);
             device.destroy_descriptor_set_layout(self.set_layout, None);
@@ -1176,11 +1418,25 @@ impl PicturePipeline {
     }
 }
 
-fn create_pipeline(
+fn write_image_descriptor(device: &ash::Device, set: vk::DescriptorSet, view: vk::ImageView) {
+    let image_info = [vk::DescriptorImageInfo::default()
+        .image_view(view)
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+    let write = vk::WriteDescriptorSet::default()
+        .dst_set(set)
+        .dst_binding(0)
+        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+        .image_info(&image_info);
+    // SAFETY: no submitted command buffer uses the set; each draw waits for the GPU.
+    unsafe { device.update_descriptor_sets(&[write], &[]) };
+}
+
+fn create_pipelines(
     device: &ash::Device,
     layout: vk::PipelineLayout,
     target_format: vk::Format,
-) -> Result<vk::Pipeline, Error> {
+    filters_linearly: bool,
+) -> Result<[vk::Pipeline; PIPELINE_VARIANTS], Error> {
     let vertex = shader_module(device, VERTEX_SHADER)?;
     let fragment = match shader_module(device, FRAGMENT_SHADER) {
         Ok(module) => module,
@@ -1190,16 +1446,36 @@ fn create_pipeline(
             return Err(error);
         }
     };
-    let stages = [
-        vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::VERTEX)
-            .module(vertex)
-            .name(c"main"),
-        vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::FRAGMENT)
-            .module(fragment)
-            .name(c"main"),
-    ];
+    let count = if filters_linearly {
+        PIPELINE_VARIANTS
+    } else {
+        6
+    };
+    let spec_entries = [0u32, 1, 2, 3].map(|constant_id| vk::SpecializationMapEntry {
+        constant_id,
+        offset: constant_id * 4,
+        size: 4,
+    });
+    let spec_data = ALL_VARIANTS.map(PipelineVariant::spec_bytes);
+    let spec_infos: [vk::SpecializationInfo<'_>; PIPELINE_VARIANTS] = std::array::from_fn(|i| {
+        vk::SpecializationInfo::default()
+            .map_entries(&spec_entries)
+            .data(&spec_data[i])
+    });
+    let stage_arrays: [[vk::PipelineShaderStageCreateInfo<'_>; 2]; PIPELINE_VARIANTS] =
+        std::array::from_fn(|i| {
+            [
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::VERTEX)
+                    .module(vertex)
+                    .name(c"main"),
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::FRAGMENT)
+                    .module(fragment)
+                    .name(c"main")
+                    .specialization_info(&spec_infos[i]),
+            ]
+        });
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
     let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
         .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
@@ -1218,35 +1494,53 @@ fn create_pipeline(
     let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
     let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
     let formats = [target_format];
-    let mut rendering =
-        vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
-    let info = vk::GraphicsPipelineCreateInfo::default()
-        .stages(&stages)
-        .vertex_input_state(&vertex_input)
-        .input_assembly_state(&input_assembly)
-        .viewport_state(&viewport)
-        .rasterization_state(&rasterization)
-        .multisample_state(&multisample)
-        .color_blend_state(&blend)
-        .dynamic_state(&dynamic)
-        .layout(layout)
-        .push(&mut rendering);
-    // SAFETY: `info` and everything it points to are valid.
-    let pipelines = unsafe {
-        device.create_graphics_pipelines(
-            vk::PipelineCache::null(),
-            std::slice::from_ref(&info),
-            None,
-        )
-    };
-    // SAFETY: the modules are only needed while the pipeline is created.
+    let mut renderings = [vk::PipelineRenderingCreateInfo::default()
+        .color_attachment_formats(&formats); PIPELINE_VARIANTS];
+    let create_infos: Vec<vk::GraphicsPipelineCreateInfo<'_>> = renderings[..count]
+        .iter_mut()
+        .enumerate()
+        .map(|(i, rendering)| {
+            vk::GraphicsPipelineCreateInfo::default()
+                .stages(&stage_arrays[i])
+                .vertex_input_state(&vertex_input)
+                .input_assembly_state(&input_assembly)
+                .viewport_state(&viewport)
+                .rasterization_state(&rasterization)
+                .multisample_state(&multisample)
+                .color_blend_state(&blend)
+                .dynamic_state(&dynamic)
+                .layout(layout)
+                .push(rendering)
+        })
+        .collect();
+    // SAFETY: default create info is valid; failure falls back to null cache.
+    let cache =
+        unsafe { device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) }
+            .unwrap_or(vk::PipelineCache::null());
+    // SAFETY: `create_infos` and everything they point to are valid.
+    let created = unsafe { device.create_graphics_pipelines(cache, &create_infos, None) };
+    // SAFETY: the cache and modules are only needed during pipeline creation.
     unsafe {
+        device.destroy_pipeline_cache(cache, None);
         device.destroy_shader_module(vertex, None);
         device.destroy_shader_module(fragment, None);
     }
-    Ok(pipelines
-        .map_err(|(_, result)| result)
-        .call("vkCreateGraphicsPipelines")?[0])
+    let built = match created {
+        Ok(built) => built,
+        Err((partial, result)) => {
+            for pipeline in partial {
+                // SAFETY: no work was submitted with the partially built pipelines.
+                unsafe { device.destroy_pipeline(pipeline, None) };
+            }
+            return Err(Error::Vulkan {
+                call: "vkCreateGraphicsPipelines",
+                result,
+            });
+        }
+    };
+    let mut pipelines = [vk::Pipeline::null(); PIPELINE_VARIANTS];
+    pipelines[..count].copy_from_slice(&built);
+    Ok(pipelines)
 }
 
 impl Texture {
@@ -1378,13 +1672,16 @@ impl Texture {
             .image(self.image)
             .subresource_range(range);
         // Luma at full size, then interleaved chroma at half size in both directions.
-        let regions = [
-            (vk::ImageAspectFlags::PLANE_0, 0, 1),
-            (vk::ImageAspectFlags::PLANE_1, self.chroma_offset, 2),
-        ]
-        .into_iter()
-        .zip(self.row_lengths)
-        .map(|((aspect, offset, divisor), row_length)| {
+        let plane_specs = [
+            (vk::ImageAspectFlags::PLANE_0, 0, 1, self.row_lengths[0]),
+            (
+                vk::ImageAspectFlags::PLANE_1,
+                self.chroma_offset,
+                2,
+                self.row_lengths[1],
+            ),
+        ];
+        let regions = plane_specs.map(|(aspect, offset, divisor, row_length)| {
             vk::BufferImageCopy::default()
                 .buffer_offset(offset)
                 .buffer_row_length(row_length)
@@ -1399,8 +1696,7 @@ impl Texture {
                     height: self.extent.height / divisor,
                     depth: 1,
                 })
-        })
-        .collect::<Vec<_>>();
+        });
         // SAFETY: the caller guarantees the command buffer is recording and the resources are
         // idle; `Renderer::stage` checked that the regions lie within the staging buffer.
         unsafe {
@@ -1434,42 +1730,16 @@ impl Texture {
 }
 
 /// `eye.frag`'s push constants for a picture laid out as `layout` says, in
-/// an image of `image_size` texels, with the warp's band shown if
-/// `show_band` is set. A picture without a warp has no band. `cubic`
-/// enlarges it with the shader's Catmull-Rom filter, which needs a sampler
-/// that filters linearly.
+/// an image of `image_size` texels. Reciprocal scale and image size are
+/// precomputed on the CPU so the fragment shader multiplies instead of dividing.
 fn push_constants(
     layout: PictureLayout,
-    show_band: bool,
-    cubic: bool,
     image_size: [u32; 2],
 ) -> [u8; PUSH_CONSTANTS_SIZE as usize] {
-    const WARPED: u32 = 1;
-    const SHOW_BAND: u32 = 2;
-    const ALPHA: u32 = 4;
-    const CUBIC: u32 = 8;
     let mut bytes = [0; PUSH_CONSTANTS_SIZE as usize];
-    bytes[..ShaderWarp::SIZE].copy_from_slice(
-        &layout
-            .warp
-            .unwrap_or(Foveation::IDENTITY)
-            .shader_warp()
-            .to_bytes(),
-    );
-    let mut flags = 0;
-    if layout.warp.is_some() {
-        flags |= WARPED;
-        if show_band {
-            flags |= SHOW_BAND;
-        }
-    }
-    if layout.alpha_blended && layout.band.is_some() {
-        flags |= ALPHA;
-    }
-    if cubic {
-        flags |= CUBIC;
-    }
-    bytes[ShaderWarp::SIZE..ShaderWarp::SIZE + 4].copy_from_slice(&flags.to_ne_bytes());
+    let mut warp = layout.warp.unwrap_or(Foveation::IDENTITY).shader_warp();
+    warp.scale = warp.scale.map(|scale| 1.0 / scale);
+    bytes[..ShaderWarp::SIZE].copy_from_slice(&warp.to_bytes());
     let band = layout.band.unwrap_or(AlphaBand {
         scale: 1,
         top: layout.height,
@@ -1477,24 +1747,36 @@ fn push_constants(
         strip_width: layout.width,
         alpha_height: 1,
     });
+    let inv_u32 = |value: u32| {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "picture sizes are far below f32's integer precision"
+        )]
+        let value = value as f32;
+        if value > 0.0 { 1.0 / value } else { 0.0 }
+    };
     #[expect(
         clippy::cast_precision_loss,
         reason = "picture sizes are far below f32's integer precision"
     )]
     let floats = [
-        band.top,
-        band.rows,
-        band.strip_width,
-        band.scale,
-        layout.width,
-        layout.colour_height,
-        layout.height,
-        band.alpha_height,
-        image_size[0],
-        image_size[1],
-    ]
-    .map(|value| value as f32);
-    for (chunk, value) in bytes[64..].as_chunks_mut::<4>().0.iter_mut().zip(floats) {
+        band.top as f32,
+        band.rows as f32,
+        band.strip_width as f32,
+        inv_u32(band.scale),
+        layout.width as f32,
+        layout.colour_height as f32,
+        layout.height as f32,
+        band.alpha_height as f32,
+        inv_u32(image_size[0]),
+        inv_u32(image_size[1]),
+    ];
+    for (chunk, value) in bytes[ShaderWarp::SIZE..]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(floats)
+    {
         *chunk = value.to_ne_bytes();
     }
     bytes
@@ -2973,6 +3255,854 @@ pub(crate) mod tests {
 
         drop(renderer);
         for target in test_targets {
+            target.destroy(&gpu.device);
+        }
+    }
+
+    struct DrawCase {
+        name: &'static str,
+        foveation: Option<Foveation>,
+        sharp: bool,
+        alpha: Option<AlphaFormat>,
+        alpha_blended: bool,
+    }
+
+    fn time_draw_case(
+        renderer: &mut Renderer,
+        frame: &DecodedFrame,
+        targets: [Target; 2],
+        case: &DrawCase,
+    ) {
+        renderer.filter_budget.sharp = case.sharp;
+        let picture = Picture {
+            frame,
+            is_new: false,
+            foveation: case.foveation,
+            alpha: case.alpha,
+            alpha_blended: case.alpha_blended,
+        };
+        let initial = Picture {
+            is_new: true,
+            ..picture
+        };
+        renderer
+            .draw([Some(initial), Some(initial)], targets, false)
+            .expect("initial draw");
+        renderer.finish_pending().expect("initial finish");
+        for _ in 0..10 {
+            renderer
+                .draw([Some(picture), Some(picture)], targets, false)
+                .expect("warmup");
+            renderer.finish_pending().expect("warmup finish");
+        }
+        let mut gpu_us = Vec::with_capacity(100);
+        let mut submit_us = Vec::with_capacity(100);
+        for _ in 0..100 {
+            let start = Instant::now();
+            renderer
+                .draw([Some(picture), Some(picture)], targets, false)
+                .expect("draw");
+            submit_us.push(start.elapsed().as_secs_f64() * 1e6);
+            renderer.finish_pending().expect("finish");
+            if let Some(gpu_time) = renderer.read_gpu_time() {
+                gpu_us.push(gpu_time.as_secs_f64() * 1e6);
+            }
+        }
+        gpu_us.sort_by(f64::total_cmp);
+        submit_us.sort_by(f64::total_cmp);
+        let gpu_median = gpu_us.get(gpu_us.len() / 2).copied().unwrap_or(0.0);
+        let gpu_p95 = gpu_us.get(gpu_us.len() * 95 / 100).copied().unwrap_or(0.0);
+        let submit_median = submit_us[submit_us.len() / 2];
+        println!(
+            "{}: GPU median {gpu_median:.1} us, p95 {gpu_p95:.1} us; CPU submit median {submit_median:.1} us",
+            case.name
+        );
+    }
+
+    #[test]
+    #[ignore = "needs a GPU with Vulkan 1.3; run with --no-capture to see timings"]
+    fn gpu_draw_timing_at_headset_resolution() {
+        let gpu = Gpu::standalone().expect("a Vulkan 1.3 GPU");
+        let format = vk::Format::R8G8B8A8_SRGB;
+        let target_extent = vk::Extent2D {
+            width: 2704,
+            height: 2704,
+        };
+        let encoded_width = 2028u32;
+        let encoded_height = 2028u32;
+        let axis = kestrel_foveation::Axis::aligned(target_extent.width, encoded_width, 0.5, 0.15);
+        let foveation = Foveation { x: axis, y: axis };
+
+        let mut renderer = Renderer::new(&gpu, format).expect("renderer");
+        let test_targets = [0, 1].map(|_| TestTarget::new(&renderer, format, target_extent));
+        let targets = test_targets.each_ref().map(TestTarget::target);
+        let frame = quadrant_frame(encoded_width, encoded_height);
+        let alpha_format = AlphaFormat {
+            picture_height: 1920,
+            scale: 4,
+        };
+        let cases = [
+            DrawCase {
+                name: "foveated_cubic_2704",
+                foveation: Some(foveation),
+                sharp: true,
+                alpha: None,
+                alpha_blended: false,
+            },
+            DrawCase {
+                name: "foveated_bilinear_2704",
+                foveation: Some(foveation),
+                sharp: false,
+                alpha: None,
+                alpha_blended: false,
+            },
+            DrawCase {
+                name: "foveated_cubic_alpha_2704",
+                foveation: Some(foveation),
+                sharp: true,
+                alpha: Some(alpha_format),
+                alpha_blended: true,
+            },
+            DrawCase {
+                name: "unfoveated_cubic_2704",
+                foveation: None,
+                sharp: true,
+                alpha: None,
+                alpha_blended: false,
+            },
+        ];
+        for case in &cases {
+            time_draw_case(&mut renderer, &frame, targets, case);
+        }
+        drop(renderer);
+        for target in test_targets {
+            target.destroy(&gpu.device);
+        }
+    }
+
+    #[test]
+    fn push_constants_and_pipeline_variants_layout() {
+        for (expected, variant) in ALL_VARIANTS.into_iter().enumerate() {
+            assert_eq!(variant.index(), expected);
+            let spec = variant.spec_bytes();
+            let words: [u32; 4] = std::array::from_fn(|i| {
+                u32::from_ne_bytes([
+                    spec[i * 4],
+                    spec[i * 4 + 1],
+                    spec[i * 4 + 2],
+                    spec[i * 4 + 3],
+                ])
+            });
+            assert_eq!(words[0] != 0, !matches!(variant.warp, WarpMode::None));
+            assert_eq!(
+                words[1] != 0,
+                matches!(variant.warp, WarpMode::WarpWithBand)
+            );
+            assert_eq!(words[2] != 0, variant.alpha);
+            assert_eq!(words[3] != 0, variant.cubic);
+        }
+        let axis = kestrel_foveation::Axis {
+            center: 0.4,
+            scale: 0.5,
+            fovea: 0.2,
+        };
+        let foveation = Foveation { x: axis, y: axis };
+        let band = AlphaFormat {
+            picture_height: 160,
+            scale: 4,
+        }
+        .band(160)
+        .expect("valid alpha band");
+        let layout = PictureLayout {
+            warp: Some(foveation),
+            band: Some(band),
+            alpha_blended: true,
+            width: 160,
+            colour_height: 160,
+            height: 176,
+        };
+        let bytes = push_constants(layout, [192, 200]);
+        let f32_at = |offset: usize| {
+            f32::from_ne_bytes(bytes[offset..offset + 4].try_into().expect("4 bytes"))
+        };
+        let expected_warp = foveation.shader_warp();
+        assert!((f32_at(40) - 1.0 / expected_warp.scale[0]).abs() < 1e-6);
+        assert!((f32_at(44) - 1.0 / expected_warp.scale[1]).abs() < 1e-6);
+        assert!((f32_at(60) - 0.25).abs() < 1e-6);
+        assert!((f32_at(80) - 1.0 / 192.0).abs() < 1e-6);
+        assert!((f32_at(84) - 1.0 / 200.0).abs() < 1e-6);
+    }
+
+    /// Pre-optimization `eye.frag` from base commit `a49ef6c`, kept verbatim in
+    /// tests to verify <= 1 LSB pixel parity against the specialized shader.
+    const REFERENCE_EYE_FRAG: &str = r"#version 460
+layout(set = 0, binding = 0) uniform sampler2D picture;
+layout(push_constant) uniform PushConstants {
+    vec4 sides[2];
+    vec2 center;
+    vec2 scale;
+    uint flags;
+    vec4 alpha_band;
+    vec4 sizes;
+    vec2 image_size;
+} pc;
+const uint WARPED = 1u;
+const uint SHOW_BAND = 2u;
+const uint ALPHA = 4u;
+const uint CUBIC = 8u;
+const float ENLARGED = 0.999;
+const vec3 BT709_LUMA = vec3(0.2126, 0.7152, 0.0722);
+const vec3 TINT = vec3(0.0, 0.62, 0.36);
+const float TINT_SHARE = 0.3;
+const float DOT_RADIUS = 7.0;
+const float RING_RADIUS = 10.0;
+layout(location = 0) in vec2 uv;
+layout(location = 0) out vec4 color;
+vec3 srgb_to_linear(vec3 srgb) {
+    return mix(
+        srgb / 12.92,
+        pow((srgb + 0.055) / 1.055, vec3(2.4)),
+        greaterThan(srgb, vec3(0.04045)));
+}
+float warp(float source, float center, float scale, vec4 sides) {
+    bool after = source >= center;
+    vec2 side = after ? sides.zw : sides.xy;
+    float distance = abs(source - center);
+    float beyond = max(distance - side.x, 0.0);
+    float encoded = distance <= side.x
+        ? distance / scale
+        : side.x / scale + beyond / (scale * (1.0 + side.y * beyond));
+    return center + (after ? encoded : -encoded);
+}
+vec3 colour_at(vec2 at) {
+    vec2 size = pc.image_size;
+    vec2 position = at * pc.sizes.xy;
+    vec2 covered = max(abs(dFdx(position)), abs(dFdy(position)));
+    if ((pc.flags & CUBIC) == 0u || all(greaterThanEqual(covered, vec2(ENLARGED)))) {
+        return textureLod(picture, position / size, 0.0).rgb;
+    }
+    vec2 first = floor(position - 0.5) + 0.5;
+    vec2 t = position - first;
+    vec2 before = t * (-0.5 + t * (1.0 - 0.5 * t));
+    vec2 middle = 1.0 + t * t * (-2.5 + 1.5 * t) + t * (0.5 + t * (2.0 - 1.5 * t));
+    vec2 after = t * t * (-0.5 + 0.5 * t);
+    vec2 middle_at = first + t * (0.5 + t * (2.0 - 1.5 * t)) / middle;
+    vec2 last = pc.sizes.xy - 0.5;
+    vec2 xs[3] = vec2[](
+        vec2(first.x - 1.0, before.x), vec2(middle_at.x, middle.x), vec2(first.x + 2.0, after.x));
+    vec2 ys[3] = vec2[](
+        vec2(first.y - 1.0, before.y), vec2(middle_at.y, middle.y), vec2(first.y + 2.0, after.y));
+    vec3 sum = vec3(0.0);
+    for (int row = 0; row < 3; ++row) {
+        for (int column = 0; column < 3; ++column) {
+            vec2 texel = clamp(vec2(xs[column].x, ys[row].x), vec2(0.5), last);
+            sum += xs[column].y * ys[row].y * textureLod(picture, texel / size, 0.0).rgb;
+        }
+    }
+    return clamp(sum, 0.0, 1.0);
+}
+vec3 show_band(vec3 shown) {
+    vec2 low = pc.center - vec2(pc.sides[0].x, pc.sides[1].x);
+    vec2 high = pc.center + vec2(pc.sides[0].z, pc.sides[1].z);
+    if (all(greaterThanEqual(uv, low)) && all(lessThanEqual(uv, high))) {
+        shown = mix(shown, TINT, TINT_SHARE);
+    }
+    float distance = length((uv - pc.center) / fwidth(uv));
+    if (distance <= DOT_RADIUS) {
+        return vec3(1.0);
+    }
+    if (distance <= RING_RADIUS) {
+        return vec3(0.0);
+    }
+    return shown;
+}
+float alpha_texel(ivec2 texel) {
+    int rows = int(pc.alpha_band.y);
+    int strip_width = int(pc.alpha_band.z);
+    texel = clamp(texel, ivec2(0), ivec2(strip_width - 1, int(pc.sizes.w) - 1));
+    int strip = texel.y / rows;
+    vec2 at = vec2(strip * strip_width + texel.x, pc.alpha_band.x + float(texel.y - strip * rows));
+    return dot(texture(picture, (at + 0.5) / pc.image_size).rgb, BT709_LUMA);
+}
+float alpha_at(vec2 at) {
+    vec2 texel = at * pc.sizes.xy / pc.alpha_band.w - 0.5;
+    ivec2 low = ivec2(floor(texel));
+    vec2 weight = texel - vec2(low);
+    float top = mix(alpha_texel(low), alpha_texel(low + ivec2(1, 0)), weight.x);
+    float bottom = mix(alpha_texel(low + ivec2(0, 1)), alpha_texel(low + ivec2(1, 1)), weight.x);
+    return clamp(mix(top, bottom, weight.y), 0.0, 1.0);
+}
+void main() {
+    vec2 at = uv;
+    if ((pc.flags & WARPED) != 0u) {
+        at = vec2(
+            warp(uv.x, pc.center.x, pc.scale.x, pc.sides[0]),
+            warp(uv.y, pc.center.y, pc.scale.y, pc.sides[1]));
+    }
+    vec3 shown = srgb_to_linear(colour_at(at));
+    if ((pc.flags & SHOW_BAND) != 0u) {
+        shown = show_band(shown);
+    }
+    color = vec4(shown, (pc.flags & ALPHA) != 0u ? alpha_at(at) : 1.0);
+}
+";
+
+    fn reference_push_constants(
+        layout: PictureLayout,
+        show_band: bool,
+        cubic: bool,
+        image_size: [u32; 2],
+    ) -> [u8; 104] {
+        let mut bytes = [0u8; 104];
+        bytes[..ShaderWarp::SIZE].copy_from_slice(
+            &layout
+                .warp
+                .unwrap_or(Foveation::IDENTITY)
+                .shader_warp()
+                .to_bytes(),
+        );
+        let mut flags = 0u32;
+        if layout.warp.is_some() {
+            flags |= 1;
+            if show_band {
+                flags |= 2;
+            }
+        }
+        if layout.alpha_blended && layout.band.is_some() {
+            flags |= 4;
+        }
+        if cubic {
+            flags |= 8;
+        }
+        bytes[ShaderWarp::SIZE..ShaderWarp::SIZE + 4].copy_from_slice(&flags.to_ne_bytes());
+        let band = layout.band.unwrap_or(AlphaBand {
+            scale: 1,
+            top: layout.height,
+            rows: 1,
+            strip_width: layout.width,
+            alpha_height: 1,
+        });
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "picture sizes are far below f32's integer precision"
+        )]
+        let floats = [
+            band.top,
+            band.rows,
+            band.strip_width,
+            band.scale,
+            layout.width,
+            layout.colour_height,
+            layout.height,
+            band.alpha_height,
+            image_size[0],
+            image_size[1],
+        ]
+        .map(|value| value as f32);
+        for (chunk, value) in bytes[64..].as_chunks_mut::<4>().0.iter_mut().zip(floats) {
+            *chunk = value.to_ne_bytes();
+        }
+        bytes
+    }
+
+    fn compile_reference_fragment_spirv() -> Vec<u8> {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let src = dir.join(format!("kestrel-ref-eye-{pid}.frag"));
+        let spv = dir.join(format!("kestrel-ref-eye-{pid}.spv"));
+        std::fs::write(&src, REFERENCE_EYE_FRAG).expect("write reference glsl");
+        let status = Command::new("glslangValidator")
+            .args(["--target-env", "vulkan1.3", "-o"])
+            .arg(&spv)
+            .arg(&src)
+            .status()
+            .expect("glslangValidator must run inside nix develop");
+        let _ = std::fs::remove_file(&src);
+        assert!(status.success(), "reference shader failed to compile");
+        let compiled = std::fs::read(&spv).expect("read compiled reference spirv");
+        let _ = std::fs::remove_file(&spv);
+        compiled
+    }
+
+    fn pattern_frame(
+        format: PictureFormat,
+        width: u32,
+        height: u32,
+        frame_id: u64,
+    ) -> DecodedFrame {
+        let (w, h) = (width as usize, height as usize);
+        let mut y = vec![0u8; w * h];
+        for row in 0..h {
+            for col in 0..w {
+                // High-contrast checkerboard steps plus smooth gradient so
+                // Catmull-Rom overshoot, clamping and alpha strips all activate.
+                let step = if ((col / 16) + (row / 16)) % 2 == 0 {
+                    48u8
+                } else {
+                    208u8
+                };
+                let grad = u8::try_from((col * 3 + row * 5) % 40).expect("mod 40 fits u8");
+                y[row * w + col] = step.saturating_add(grad);
+            }
+        }
+        let mut uv = vec![128u8; w * (h / 2)];
+        for row in 0..(h / 2) {
+            for col in 0..(w / 2) {
+                let idx = row * w + col * 2;
+                uv[idx] = u8::try_from(96 + (col * 64) / (w / 2).max(1)).expect("fits u8");
+                uv[idx + 1] = u8::try_from(160 - (row * 64) / (h / 2).max(1)).expect("fits u8");
+            }
+        }
+        let storage = match format {
+            PictureFormat::Nv12 => FrameStorage::Cpu(Nv12Planes {
+                y,
+                uv,
+                y_stride: w,
+                uv_stride: w,
+            }),
+            PictureFormat::P010 => {
+                let to_p010 = |bytes: &[u8]| -> Vec<u8> {
+                    let mut out = Vec::with_capacity(bytes.len() * 2);
+                    for &sample in bytes {
+                        let v10 = u16::from(sample) << 2;
+                        out.extend_from_slice(&(v10 << 6).to_le_bytes());
+                    }
+                    out
+                };
+                FrameStorage::CpuP010(P010Planes {
+                    y: to_p010(&y),
+                    uv: to_p010(&uv),
+                    y_stride: w * 2,
+                    uv_stride: w * 2,
+                })
+            }
+        };
+        DecodedFrame {
+            frame_id,
+            timestamp_us: 0,
+            width,
+            height,
+            decode_start: Instant::now(),
+            decode_end: Instant::now(),
+            storage,
+        }
+    }
+
+    fn read_target_rgba(renderer: &Renderer, target: Target, format: vk::Format) -> Vec<u8> {
+        let device = &renderer.device;
+        let buffer = ReadBack::new(device, &renderer.memory_properties, target.extent)
+            .expect("read back buffer");
+        let cmd = renderer.command_buffer;
+        // SAFETY: the renderer has waited for any previous submission.
+        unsafe {
+            device
+                .begin_command_buffer(
+                    cmd,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .expect("begin");
+            buffer.record_copy(device, cmd, target);
+            device.end_command_buffer(cmd).expect("end");
+        }
+        renderer.submit().expect("submit readback");
+        renderer.wait_fence().expect("wait readback");
+        // SAFETY: the copy has completed.
+        let rgba = unsafe { buffer.srgb_rgba(format) };
+        buffer.destroy(device);
+        rgba
+    }
+
+    fn create_reference_pipeline(
+        device: &ash::Device,
+        set_layout: vk::DescriptorSetLayout,
+        ref_spirv: &[u8],
+        target_format: vk::Format,
+    ) -> (vk::PipelineLayout, vk::Pipeline) {
+        let set_layouts = [set_layout];
+        let ranges = [vk::PushConstantRange {
+            stage_flags: vk::ShaderStageFlags::FRAGMENT,
+            offset: 0,
+            size: 104,
+        }];
+        let layout_info = vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(&set_layouts)
+            .push_constant_ranges(&ranges);
+        // SAFETY: valid create info for test pipeline layout.
+        let layout = unsafe { device.create_pipeline_layout(&layout_info, None) }
+            .expect("reference pipeline layout");
+        let vertex = shader_module(device, VERTEX_SHADER).expect("vertex module");
+        let fragment = shader_module(device, ref_spirv).expect("reference fragment module");
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(vertex)
+                .name(c"main"),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(fragment)
+                .name(c"main"),
+        ];
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let rasterization = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .line_width(1.0);
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let attachments = [vk::PipelineColorBlendAttachmentState::default()
+            .color_write_mask(vk::ColorComponentFlags::RGBA)];
+        let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
+        let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+        let formats = [target_format];
+        let mut rendering_info =
+            vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
+        let create_info = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .viewport_state(&viewport_state)
+            .rasterization_state(&rasterization)
+            .multisample_state(&multisample)
+            .color_blend_state(&blend)
+            .dynamic_state(&dynamic)
+            .layout(layout)
+            .push(&mut rendering_info);
+        // SAFETY: valid test pipeline create info.
+        let pipeline = unsafe {
+            device.create_graphics_pipelines(
+                vk::PipelineCache::null(),
+                std::slice::from_ref(&create_info),
+                None,
+            )
+        }
+        .expect("reference pipeline")[0];
+        // SAFETY: modules are no longer needed after pipeline creation.
+        unsafe {
+            device.destroy_shader_module(vertex, None);
+            device.destroy_shader_module(fragment, None);
+        }
+        (layout, pipeline)
+    }
+
+    fn draw_reference_rgba(
+        renderer: &Renderer,
+        ref_spirv: &[u8],
+        picture_format: PictureFormat,
+        target: Target,
+        target_format: vk::Format,
+        push: &[u8; 104],
+    ) -> Vec<u8> {
+        let device = &renderer.device;
+        let pipeline_group = renderer.pipeline(picture_format).expect("pipeline");
+        let (layout, pipeline) =
+            create_reference_pipeline(device, pipeline_group.set_layout, ref_spirv, target_format);
+        let cmd = renderer.command_buffer;
+        let area = vk::Rect2D {
+            offset: vk::Offset2D::default(),
+            extent: target.extent,
+        };
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "test target extents fit f32 exactly"
+        )]
+        let viewport = vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: target.extent.width as f32,
+            height: target.extent.height as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let to_attachment = vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+            .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+            .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .image(target.image)
+            .subresource_range(color_range());
+        let color_attachments = [vk::RenderingAttachmentInfo::default()
+            .image_view(target.view)
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .clear_value(vk::ClearValue {
+                color: vk::ClearColorValue {
+                    float32: [0.0, 0.0, 0.0, 1.0],
+                },
+            })];
+        let rendering = vk::RenderingInfo::default()
+            .render_area(area)
+            .layer_count(1)
+            .color_attachments(&color_attachments);
+        // SAFETY: GPU is idle and eye 0's texture + descriptor set were prepared by `Renderer::draw`.
+        unsafe {
+            device
+                .begin_command_buffer(
+                    cmd,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .expect("begin ref");
+            device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().image_memory_barriers(&[to_attachment]),
+            );
+            device.cmd_begin_rendering(cmd, &rendering);
+            device.cmd_push_constants(cmd, layout, vk::ShaderStageFlags::FRAGMENT, 0, push);
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            device.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                layout,
+                0,
+                &[pipeline_group.eye_set(0)],
+                &[],
+            );
+            device.cmd_set_viewport(cmd, 0, &[viewport]);
+            device.cmd_set_scissor(cmd, 0, &[area]);
+            device.cmd_draw(cmd, 3, 1, 0, 0);
+            device.cmd_end_rendering(cmd);
+            device.end_command_buffer(cmd).expect("end ref");
+        }
+        renderer.submit().expect("submit ref");
+        renderer.wait_fence().expect("wait ref");
+        let rgba = read_target_rgba(renderer, target, target_format);
+        // SAFETY: wait_fence finished all GPU use of the test pipeline.
+        unsafe {
+            device.destroy_pipeline(pipeline, None);
+            device.destroy_pipeline_layout(layout, None);
+        }
+        rgba
+    }
+
+    struct ParityCase<'a> {
+        name: &'static str,
+        frame: &'a DecodedFrame,
+        picture_format: PictureFormat,
+        foveation: Option<Foveation>,
+        show_band: bool,
+        sharp: bool,
+        alpha: Option<AlphaFormat>,
+        alpha_blended: bool,
+    }
+
+    impl<'a> ParityCase<'a> {
+        fn new(
+            name: &'static str,
+            frame: &'a DecodedFrame,
+            picture_format: PictureFormat,
+            foveation: Option<Foveation>,
+            sharp: bool,
+        ) -> Self {
+            Self {
+                name,
+                frame,
+                picture_format,
+                foveation,
+                show_band: false,
+                sharp,
+                alpha: None,
+                alpha_blended: false,
+            }
+        }
+    }
+
+    fn verify_parity_case(
+        renderer: &mut Renderer,
+        ref_spirv: &[u8],
+        opt_targets: [Target; 2],
+        ref_target: Target,
+        format: vk::Format,
+        case: &ParityCase<'_>,
+    ) {
+        renderer.show_band(case.show_band);
+        renderer.filter_budget.sharp = case.sharp;
+        let picture = Picture {
+            frame: case.frame,
+            is_new: true,
+            foveation: case.foveation,
+            alpha: case.alpha,
+            alpha_blended: case.alpha_blended,
+        };
+        renderer
+            .draw([Some(picture), None], opt_targets, false)
+            .expect("optimized draw");
+        renderer.finish_pending().expect("optimized finish");
+        let opt_rgba = read_target_rgba(renderer, opt_targets[0], format);
+
+        let layout = PictureLayout::of(picture);
+        let linear = renderer
+            .pipeline(case.picture_format)
+            .expect("pipeline")
+            .filters_linearly;
+        let ref_push = reference_push_constants(
+            layout,
+            case.show_band,
+            linear && case.sharp,
+            [case.frame.width, case.frame.height],
+        );
+        let ref_rgba = draw_reference_rgba(
+            renderer,
+            ref_spirv,
+            case.picture_format,
+            ref_target,
+            format,
+            &ref_push,
+        );
+        assert_eq!(opt_rgba.len(), ref_rgba.len());
+        let mut max_diff = 0u8;
+        let mut differing_channels = 0usize;
+        for (&opt, &reference) in opt_rgba.iter().zip(&ref_rgba) {
+            let diff = opt.abs_diff(reference);
+            if diff > 0 {
+                differing_channels += 1;
+                max_diff = max_diff.max(diff);
+            }
+        }
+        println!(
+            "pixel_parity/{}: max_diff={max_diff} LSB, differing_channels={differing_channels}/{}",
+            case.name,
+            opt_rgba.len()
+        );
+        assert!(
+            max_diff <= 1,
+            "{} exceeded 1 LSB parity: max_diff={max_diff}, differing_channels={differing_channels}",
+            case.name
+        );
+        if case.alpha_blended {
+            let min_a = opt_rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|px| px[3])
+                .min()
+                .unwrap_or(255);
+            let max_a = opt_rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|px| px[3])
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_a.saturating_sub(min_a) > 32,
+                "alpha band must vary across pixels: min={min_a}, max={max_a}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU with Vulkan 1.3"]
+    fn optimized_shader_matches_reference_pixel_parity() {
+        let gpu = Gpu::standalone().expect("a Vulkan 1.3 GPU");
+        let ref_spirv = compile_reference_fragment_spirv();
+        let format = vk::Format::R8G8B8A8_SRGB;
+        let extent = vk::Extent2D {
+            width: 256,
+            height: 256,
+        };
+        let mut renderer = Renderer::new(&gpu, format).expect("renderer");
+        let opt_targets = [0, 1].map(|_| TestTarget::new(&renderer, format, extent));
+        let ref_target = TestTarget::new(&renderer, format, extent);
+
+        let warp = Foveation {
+            x: kestrel_foveation::Axis::aligned(256, 160, 0.42, 0.25),
+            y: kestrel_foveation::Axis::aligned(256, 160, 0.58, 0.25),
+        };
+        let nv12_small = pattern_frame(PictureFormat::Nv12, 128, 128, 1);
+        let nv12_warped = pattern_frame(PictureFormat::Nv12, 160, 160, 2);
+        let alpha_format = AlphaFormat {
+            picture_height: 160,
+            scale: 4,
+        };
+        let alpha_band = alpha_format.band(160).expect("valid alpha band");
+        let nv12_alpha = pattern_frame(PictureFormat::Nv12, 160, alpha_band.picture_height(), 3);
+        let p010_warped = pattern_frame(PictureFormat::P010, 160, 160, 4);
+
+        let mut cases = vec![
+            ParityCase::new(
+                "unfoveated_bilinear",
+                &nv12_small,
+                PictureFormat::Nv12,
+                None,
+                false,
+            ),
+            ParityCase::new(
+                "unfoveated_cubic",
+                &nv12_small,
+                PictureFormat::Nv12,
+                None,
+                true,
+            ),
+            ParityCase::new(
+                "foveated_bilinear",
+                &nv12_warped,
+                PictureFormat::Nv12,
+                Some(warp),
+                false,
+            ),
+            ParityCase::new(
+                "foveated_cubic",
+                &nv12_warped,
+                PictureFormat::Nv12,
+                Some(warp),
+                true,
+            ),
+            ParityCase {
+                show_band: true,
+                ..ParityCase::new(
+                    "foveated_cubic_show_band",
+                    &nv12_warped,
+                    PictureFormat::Nv12,
+                    Some(warp),
+                    true,
+                )
+            },
+            ParityCase {
+                alpha: Some(alpha_format),
+                alpha_blended: true,
+                ..ParityCase::new(
+                    "foveated_cubic_alpha",
+                    &nv12_alpha,
+                    PictureFormat::Nv12,
+                    Some(warp),
+                    true,
+                )
+            },
+        ];
+        if renderer.samples(PictureFormat::P010, PictureMemory::System) {
+            cases.push(ParityCase::new(
+                "p010_foveated_cubic",
+                &p010_warped,
+                PictureFormat::P010,
+                Some(warp),
+                true,
+            ));
+        }
+
+        let opt_handles = opt_targets.each_ref().map(TestTarget::target);
+        for case in &cases {
+            verify_parity_case(
+                &mut renderer,
+                &ref_spirv,
+                opt_handles,
+                ref_target.target(),
+                format,
+                case,
+            );
+        }
+
+        drop(renderer);
+        ref_target.destroy(&gpu.device);
+        for target in opt_targets {
             target.destroy(&gpu.device);
         }
     }

@@ -228,7 +228,7 @@ fn render(
         if running {
             match client.run_frame(&mut sink, &mut poses) {
                 Ok(()) => {
-                    telemetry.add(&client.take_records())?;
+                    telemetry.add(client.drain_records())?;
                     if let Some(interval) = telemetry.summary_due(Counts::of(&client))? {
                         sink.hud.summary = Some(interval.frames);
                     }
