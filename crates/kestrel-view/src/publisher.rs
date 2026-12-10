@@ -4,8 +4,8 @@
 //! thread then triggers a graph cycle, since the node drives its own
 //! graph, and copies the newest published slot into a PipeWire buffer. The
 //! two threads share the slots, the newest frame's mark and the negotiated
-//! format. Both take a slot's lock before the mark's lock, never the other
-//! way round.
+//! format. Neither thread ever holds the mark's lock while acquiring a
+//! slot's lock.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -33,6 +33,7 @@ pub struct PublisherConfig {
 /// node goes away when this drops.
 pub struct Publisher<S> {
     shared: Arc<Shared<S>>,
+    producer: Mutex<Producer>,
     thread: LoopThread,
 }
 
@@ -63,12 +64,12 @@ impl<S: AsRef<[u8]> + Send + 'static> Publisher<S> {
             width: config.max_size.width.max(MIN_SIZE.width),
             height: config.max_size.height.max(MIN_SIZE.height),
         };
+        let producer = Mutex::new(Producer {
+            last_slot: slots.len() - 1,
+            sequence: 0,
+            pacer: Pacer::default(),
+        });
         let shared = Arc::new(Shared {
-            producer: Mutex::new(Producer {
-                last_slot: slots.len() - 1,
-                sequence: 0,
-                pacer: Pacer::default(),
-            }),
             slots: slots.into_iter().map(Mutex::new).collect(),
             ready: Mutex::new(None),
             format: Mutex::new(None),
@@ -86,7 +87,11 @@ impl<S: AsRef<[u8]> + Send + 'static> Publisher<S> {
                 }
             },
         )?;
-        Ok(Self { shared, thread })
+        Ok(Self {
+            shared,
+            producer,
+            thread,
+        })
     }
 
     /// A slot to write the next frame into, while a consumer streams, the
@@ -99,7 +104,7 @@ impl<S: AsRef<[u8]> + Send + 'static> Publisher<S> {
             return None;
         }
         let negotiated = (*self.shared.format.try_lock().ok()?)?;
-        let producer = self.shared.producer.try_lock().ok()?;
+        let producer = self.producer.try_lock().ok()?;
         let interval = frame_interval(negotiated.max_framerate);
         if !producer.pacer.is_due(Instant::now(), interval) {
             return None;
@@ -180,12 +185,16 @@ impl<S> Request<'_, S> {
         producer.sequence += 1;
         producer.last_slot = index;
         producer.pacer.published(Instant::now(), interval);
+        // Release the slot before exposing it in `ready` so the PipeWire loop
+        // thread never hits `try_lock` contention on a newly published frame.
+        // Holding `producer` until `ready` is written prevents another producer
+        // request from reusing the slot in between.
+        drop(slot);
         *lock(ready) = Some(ReadyFrame {
             slot: index,
             size,
             sequence: producer.sequence,
         });
-        drop(slot);
         drop(producer);
         thread.wake();
     }
@@ -200,7 +209,6 @@ struct Shared<S> {
     /// The format a consumer negotiated, `None` while there is none.
     format: Mutex<Option<Negotiated>>,
     streaming: AtomicBool,
-    producer: Mutex<Producer>,
 }
 
 /// A published frame.
@@ -223,6 +231,9 @@ struct Producer {
 /// The loop thread's side.
 struct Sender<S> {
     shared: Arc<Shared<S>>,
+    /// Thread-local mirror of the negotiated size so `send_ready_frame` does
+    /// not contend on `shared.format`.
+    format_size: Option<Size>,
     last_sent: u64,
 }
 
@@ -243,6 +254,7 @@ fn build_stream<S: AsRef<[u8]> + Send + 'static>(
     let listener = stream
         .add_local_listener_with_user_data(Sender {
             shared,
+            format_size: None,
             last_sent: 0,
         })
         .state_changed(|_, sender, old, new| {
@@ -257,7 +269,7 @@ fn build_stream<S: AsRef<[u8]> + Send + 'static>(
         })
         .param_changed(|stream, sender, id, param| {
             if id == ParamType::Format.as_raw() {
-                format_changed(stream, &sender.shared, param);
+                format_changed(stream, sender, param);
             }
         })
         .process(|stream, sender| send_ready_frame(stream, sender))
@@ -275,7 +287,7 @@ fn build_stream<S: AsRef<[u8]> + Send + 'static>(
     Ok((stream, listener))
 }
 
-fn format_changed<S>(stream: &Stream, shared: &Shared<S>, param: Option<&pw::spa::pod::Pod>) {
+fn format_changed<S>(stream: &Stream, sender: &mut Sender<S>, param: Option<&pw::spa::pod::Pod>) {
     let negotiated = match param.map(Negotiated::parse) {
         None => None,
         Some(Ok(negotiated)) => Some(negotiated),
@@ -284,7 +296,8 @@ fn format_changed<S>(stream: &Stream, shared: &Shared<S>, param: Option<&pw::spa
             None
         }
     };
-    *lock(&shared.format) = negotiated;
+    sender.format_size = negotiated.map(|format| format.size);
+    *lock(&sender.shared.format) = negotiated;
     let Some(negotiated) = negotiated else {
         return;
     };
@@ -311,9 +324,7 @@ fn send_ready_frame<S: AsRef<[u8]>>(stream: &Stream, sender: &mut Sender<S>) {
     let Some(frame) = *lock(&shared.ready) else {
         return;
     };
-    if frame.sequence <= sender.last_sent
-        || lock(&shared.format).is_none_or(|format| format.size != frame.size)
-    {
+    if frame.sequence <= sender.last_sent || sender.format_size != Some(frame.size) {
         return;
     }
     let Ok(slot) = shared.slots[frame.slot].try_lock() else {
