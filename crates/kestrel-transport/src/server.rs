@@ -965,7 +965,7 @@ impl SessionCore {
         }
         *lock(&self.opener) = Some((
             generation,
-            DatagramOpener::new(Direction::ClientToServer, keys.datagram_c2s.clone()),
+            DatagramOpener::new(Direction::ClientToServer, &keys.datagram_c2s),
         ));
         self.last_datagram_ns
             .store(monotonic_ns(), Ordering::Relaxed);
@@ -984,7 +984,7 @@ impl SessionCore {
             client_udp,
             sealer: Arc::new(DatagramSealer::new(
                 Direction::ServerToClient,
-                keys.datagram_s2c.clone(),
+                &keys.datagram_s2c,
             )),
             generation,
         };

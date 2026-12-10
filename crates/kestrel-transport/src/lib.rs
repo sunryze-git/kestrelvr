@@ -154,7 +154,7 @@ pub mod bench_support {
         pub fn new(key: [u8; 32]) -> Self {
             Self(DatagramSealer::new(
                 Direction::ServerToClient,
-                Zeroizing::new(key),
+                &Zeroizing::new(key),
             ))
         }
 
@@ -162,7 +162,7 @@ pub mod bench_support {
         pub fn with_start_counter(key: [u8; 32], start: u64) -> Self {
             Self(DatagramSealer::with_start_counter(
                 Direction::ServerToClient,
-                Zeroizing::new(key),
+                &Zeroizing::new(key),
                 start,
             ))
         }
@@ -191,9 +191,13 @@ pub mod bench_support {
             buf: &mut Vec<u8>,
             mut on_datagram: impl FnMut(u64, &[u8]),
         ) {
+            let mut batch = self
+                .0
+                .reserve_batch(shards.len())
+                .expect("counters available");
             for &(block_index, shard_index, data_shards, parity_shards, payload) in shards {
-                let reserved = self.0.reserve().expect("counters available");
-                let counter = reserved.counter;
+                let slot = batch.next_slot().expect("reserved exact shard count");
+                let counter = slot.counter;
                 buf.clear();
                 ShardHeader {
                     stream,
@@ -207,7 +211,7 @@ pub mod bench_support {
                 }
                 .encode(buf);
                 buf.extend_from_slice(payload);
-                reserved.seal(buf, usize::from(ShardHeader::LEN));
+                slot.seal(buf, usize::from(ShardHeader::LEN));
                 on_datagram(counter, buf);
             }
         }
@@ -221,7 +225,7 @@ pub mod bench_support {
         pub fn new(key: [u8; 32]) -> Self {
             Self(DatagramOpener::new(
                 Direction::ServerToClient,
-                Zeroizing::new(key),
+                &Zeroizing::new(key),
             ))
         }
 

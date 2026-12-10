@@ -959,7 +959,7 @@ impl ClientCore {
             epoch,
             sealer: Arc::new(DatagramSealer::new(
                 Direction::ClientToServer,
-                keys.datagram_c2s.clone(),
+                &keys.datagram_c2s,
             )),
             datagram_s2c: keys.datagram_s2c.clone(),
             minor: welcome.version.minor.min(self.minor()),
@@ -1128,7 +1128,7 @@ impl DatagramReceiver<'_> {
         };
         if let Some((key, minor)) = new_link {
             self.epoch = epoch;
-            self.opener = Some(DatagramOpener::new(Direction::ServerToClient, key));
+            self.opener = Some(DatagramOpener::new(Direction::ServerToClient, &key));
             self.reassembler.reset(minor);
             self.loss = LossTracker::new();
             self.samples.clear();
