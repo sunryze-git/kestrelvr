@@ -41,7 +41,7 @@ const BODY_TRACKING: [Switch; 1] = [(
 const CONTROLLERS: [Switch; 1] = [(
     "finger-tracking",
     "Finger Tracking",
-    "Gives apps hand tracking from how far each finger curls around a Steam Frame controller",
+    "Gives apps hand tracking from Steam Frame controllers",
 )];
 const PRIVACY: [Switch; 2] = [
     (

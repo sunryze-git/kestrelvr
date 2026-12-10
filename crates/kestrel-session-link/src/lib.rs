@@ -61,7 +61,8 @@ pub enum ToSession {
     /// Show `eye` in the VR View from the next frame on. The session starts
     /// with the setting from its environment.
     ViewEye { eye: ViewEye },
-    /// Give apps the finger curls of the headset's controllers, or stop.
+    /// Give apps the hand joints the headset sends with its controllers, or
+    /// stop.
     /// The session starts with the setting from its environment.
     FingerTracking { on: bool },
     /// The settings the next headset streams with. The session starts with

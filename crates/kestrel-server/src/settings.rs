@@ -183,7 +183,7 @@ impl Settings {
         self.view_eye.unwrap_or_default()
     }
 
-    /// Whether apps get hand tracking from the finger curls the headset's
+    /// Whether apps get hand tracking from the hand joints the headset's
     /// controllers send (docs/session.md). Off unless set.
     pub fn finger_tracking(&self) -> bool {
         self.finger_tracking.unwrap_or(false)
