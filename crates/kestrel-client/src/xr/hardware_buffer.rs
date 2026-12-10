@@ -136,7 +136,7 @@ impl HardwareBufferImports {
         } else {
             pipeline
                 .pipeline
-                .write_descriptor(&self.device, eye, image.view);
+                .write_descriptor_uncached(&self.device, eye, image.view);
             pipeline.pipeline.eye_set(eye)
         };
         Ok((index, pipeline.pipeline.binding(set, image_size, variant)))

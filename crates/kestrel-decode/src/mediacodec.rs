@@ -76,6 +76,9 @@ struct InFlight {
     pending: VecDeque<Pending>,
     /// Number of leading entries in `pending` with `rendered == true`.
     rendered_count: usize,
+    /// Rendered pictures discarded by `recover()` or a timed-out `drain()` that
+    /// may still be crossing `BufferQueue` into `AImageReader`.
+    stale_rendered: usize,
     /// Newer access units queued when the last picture came out. A decoder
     /// that holds pictures back is not waited for.
     output_delay: usize,
@@ -130,7 +133,10 @@ impl<D: Device> Machine<D> {
     ) -> Result<(), DecodeError> {
         let started = Instant::now();
         let deadline = started + FRAME_WAIT;
-        if !self.flight.pending.is_empty() || self.awaiting_keyframe {
+        if !self.flight.pending.is_empty()
+            || self.flight.stale_rendered > 0
+            || self.awaiting_keyframe
+        {
             self.service(output)?;
             self.report_failure()?;
         }
@@ -165,7 +171,7 @@ impl<D: Device> Machine<D> {
         });
 
         loop {
-            if self.flight.rendered_count > 0 {
+            if self.flight.has_reader_pictures() {
                 self.take_pictures(output)?;
             }
             let flight = &self.flight;
@@ -178,7 +184,7 @@ impl<D: Device> Machine<D> {
             // While no picture is crossing BufferQueue into AImageReader, let
             // dequeueOutputBuffer block for the full budget instead of waking
             // periodically to poll an empty reader.
-            let wait = if flight.rendered_count > 0 {
+            let wait = if flight.has_reader_pictures() {
                 remaining.min(READER_POLL_INTERVAL)
             } else {
                 remaining
@@ -197,7 +203,11 @@ impl<D: Device> Machine<D> {
             self.drain(output)?;
         }
         self.device.flush()?;
-        self.flight = InFlight::default();
+        let stale_rendered = self.flight.stale_rendered + self.flight.rendered_count;
+        self.flight = InFlight {
+            stale_rendered,
+            ..InFlight::default()
+        };
         self.awaiting_keyframe = true;
         Ok(())
     }
@@ -224,7 +234,7 @@ impl<D: Device> Machine<D> {
         self.flight.drained = false;
         self.queue(Input::EndOfStream, deadline, DRAIN_WAIT, output)?;
         loop {
-            if self.flight.rendered_count > 0 {
+            if self.flight.has_reader_pictures() {
                 self.take_pictures(output)?;
             }
             let awaiting_pictures = self.flight.rendered_count > 0;
@@ -278,7 +288,7 @@ impl<D: Device> Machine<D> {
                 )));
             };
             self.take_outputs(remaining.min(POLL_INTERVAL), false)?;
-            if self.flight.rendered_count > 0 {
+            if self.flight.has_reader_pictures() {
                 self.take_pictures(output)?;
             }
         }
@@ -287,7 +297,7 @@ impl<D: Device> Machine<D> {
     /// Takes everything the decoder and reader have ready without blocking.
     fn service(&mut self, output: &mut Vec<DecodedFrame>) -> Result<(), DecodeError> {
         self.take_outputs(Duration::ZERO, true)?;
-        if self.awaiting_keyframe || self.flight.rendered_count > 0 {
+        if self.awaiting_keyframe || self.flight.has_reader_pictures() {
             self.take_pictures(output)?;
         }
         Ok(())
@@ -346,6 +356,7 @@ impl<D: Device> Machine<D> {
     /// of that input still coming out of the decoder go back unseen.
     fn recover(&mut self, frame_id: u64, reason: String) -> DecodeError {
         self.flight.pending.clear();
+        self.flight.stale_rendered += self.flight.rendered_count;
         self.flight.rendered_count = 0;
         self.awaiting_keyframe = true;
         DecodeError::NeedKeyframe { frame_id, reason }
@@ -353,6 +364,9 @@ impl<D: Device> Machine<D> {
 }
 
 impl InFlight {
+    fn has_reader_pictures(&self) -> bool {
+        self.rendered_count > 0 || self.stale_rendered > 0
+    }
     /// Whether an output buffer holds the picture of a pending access unit,
     /// and so goes to the reader.
     fn render(&mut self, buffer: &OutputBuffer) -> bool {
@@ -398,6 +412,7 @@ impl InFlight {
             .take(self.rendered_count)
             .position(|pending| Some(pending.pts_us) == pts_us)
         else {
+            self.stale_rendered = self.stale_rendered.saturating_sub(1);
             return;
         };
         // The reader hands out pictures in the order they were rendered, so

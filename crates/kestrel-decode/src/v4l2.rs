@@ -372,7 +372,7 @@ impl<D: Device> Machine<D> {
             ReadyFlags {
                 event: self.capture.is_none() || active,
                 output: self.free_output.len() < self.output_count,
-                capture: self.capture.is_some() && active,
+                capture: self.capture.is_some(),
             },
             output,
         )?;

@@ -956,7 +956,7 @@ impl Renderer {
                 let view = imports.view(index);
                 let device = self.device.clone();
                 let pipeline = self.pipeline_mut(format)?;
-                pipeline.write_descriptor(&device, eye, view);
+                pipeline.write_descriptor_uncached(&device, eye, view);
                 pipeline.eye_set(eye)
             };
             let binding = self.pipeline(format)?.binding(set, picture_size, variant);
@@ -1347,6 +1347,20 @@ impl PicturePipeline {
         }
         write_image_descriptor(device, self.sets[eye], view);
         self.bound_views[eye] = view;
+    }
+
+    /// Points `eye`'s descriptor set at `view` without caching `view` in
+    /// `bound_views`, for transient fallback imports whose `VkImageView` can
+    /// be destroyed and its raw handle reused without notifying this pipeline.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn write_descriptor_uncached(
+        &mut self,
+        device: &ash::Device,
+        eye: usize,
+        view: vk::ImageView,
+    ) {
+        write_image_descriptor(device, self.sets[eye], view);
+        self.bound_views[eye] = vk::ImageView::null();
     }
 
     /// Clears the cached view for `eye` when the previously bound texture is
