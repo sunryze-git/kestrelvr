@@ -28,7 +28,7 @@ const MAX_POOLED_DECODERS: usize = 4;
 const MAX_POOLED_FRAMES: usize = 8;
 
 /// Largest delivered frame buffer kept for reuse.
-const MAX_POOLED_FRAME_BYTES: usize = 8 << 20;
+const MAX_POOLED_FRAME_BYTES: usize = 2 << 20;
 
 /// How long a reordering the stream showed keeps counting towards the
 /// tolerance for shards that have not arrived yet.
