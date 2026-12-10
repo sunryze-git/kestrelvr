@@ -2768,6 +2768,10 @@ mod tests {
                 && controllers.predict(Hand::Right, 0).flags == flags
                 && controllers.joints(Hand::Right, monotonic_ns().cast_signed()) == Some(joints)
         });
+        let hand = crate::hand_joints(crate::ffi::ControllerHand::Right);
+        assert!(hand.active);
+        assert_eq!(hand.joints[25].pose.position, [0.012, -0.0045, -0.08]);
+        assert_eq!(hand.joints[25].radius_m, 0.005);
         let grip = crate::predicted_controller_poses(crate::ffi::ControllerHand::Right, 0).grip;
         assert!(grip.linear_velocity_valid && !grip.angular_velocity_valid);
         assert_eq!(grip.linear_velocity, [0.0, 0.0, -1.5]);
