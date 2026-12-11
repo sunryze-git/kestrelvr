@@ -1,6 +1,8 @@
 //! OpenXR instance, Vulkan session, swapchains and actions.
 
 use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use ash::vk;
 use kestrel_proto::ViewSize;
@@ -78,6 +80,7 @@ pub struct Headset {
     eye_base: EyeBase,
     refresh_rates_millihertz: Vec<u32>,
     eye_gaze: bool,
+    hand_joints: bool,
     /// Where the renderer reads 10-bit pictures from.
     ten_bit_memory: Vec<PictureMemory>,
     /// Declared last: the session and everything drawn with the device must
@@ -130,6 +133,7 @@ impl Headset {
         );
         let blend_modes = blend_modes(&instance, system)?;
         let eye_gaze = tracks_eye_gaze(&instance, system);
+        let hand_tracking = tracks_hands(&instance, system);
 
         let gpu = Gpu::through_openxr(&instance, system)?;
         // SAFETY: the handles are valid, and `Headset` keeps `gpu` until the session and
@@ -159,8 +163,17 @@ impl Headset {
                 .create_reference_space(space_type, xr::Posef::IDENTITY)
                 .call("xrCreateReferenceSpace")
         };
-        let poses = XrPoses::new(&instance, &session, space()?, eye_gaze)?;
+        let focused = Arc::new(AtomicBool::new(false));
+        let poses = XrPoses::new(
+            &instance,
+            &session,
+            space()?,
+            eye_gaze,
+            hand_tracking,
+            Arc::clone(&focused),
+        )?;
         let eye_gaze = poses.has_eye_gaze();
+        let hand_joints = poses.has_hand_joints();
         let sink_space = space()?;
         let ten_bit_memory = ten_bit_memory(&renderer);
         let sink = XrSink::new(SinkParts {
@@ -173,6 +186,7 @@ impl Headset {
             swapchains,
             eye_images,
             renderer,
+            focused,
         });
         Ok(Self {
             sink,
@@ -184,6 +198,7 @@ impl Headset {
             eye_base,
             refresh_rates_millihertz,
             eye_gaze,
+            hand_joints,
             ten_bit_memory,
             _gpu: gpu,
         })
@@ -246,13 +261,11 @@ impl Headset {
     /// haptics.
     #[must_use]
     pub fn tracking(&self) -> TrackingSet {
-        let tracking =
+        let mut tracking =
             TrackingSet::CONTROLLER_POSE | TrackingSet::CONTROLLER_INPUT | TrackingSet::HAPTICS;
-        if self.eye_gaze {
-            tracking | TrackingSet::EYE_GAZE
-        } else {
-            tracking
-        }
+        tracking.set(TrackingSet::EYE_GAZE, self.eye_gaze);
+        tracking.set(TrackingSet::HAND_JOINTS, self.hand_joints);
+        tracking
     }
 }
 
@@ -353,6 +366,8 @@ fn create_instance(platform: &impl xr::PlatformInfo) -> Result<xr::Instance, Err
     enabled.fb_display_refresh_rate = available.fb_display_refresh_rate;
     enabled.ext_eye_gaze_interaction = available.ext_eye_gaze_interaction;
     enabled.ext_performance_settings = available.ext_performance_settings;
+    enabled.ext_hand_tracking = available.ext_hand_tracking;
+    enabled.ext_hand_tracking_data_source = available.ext_hand_tracking_data_source;
     let app_info = xr::ApplicationInfo {
         application_name: "KestrelVR",
         engine_name: "kestrel-client",
@@ -394,6 +409,35 @@ fn tracks_eye_gaze(instance: &xr::Instance, system: xr::SystemId) -> bool {
     }
     let supported = eye_gaze.supports_eye_gaze_interaction.into();
     tracing::info!("the OpenXR system tracks the eyes: {supported}");
+    supported
+}
+
+/// Whether the runtime has `XR_EXT_hand_tracking` and
+/// `XR_EXT_hand_tracking_data_source`, the second to tell hands tracked
+/// from controllers from others, and says `system` supports hand tracking
+/// in `XrSystemHandTrackingPropertiesEXT`.
+fn tracks_hands(instance: &xr::Instance, system: xr::SystemId) -> bool {
+    let exts = instance.exts();
+    if exts.ext_hand_tracking.is_none() || exts.ext_hand_tracking_data_source.is_none() {
+        return false;
+    }
+    let mut hands = xr::sys::SystemHandTrackingPropertiesEXT {
+        ty: xr::sys::SystemHandTrackingPropertiesEXT::TYPE,
+        next: ptr::null_mut(),
+        supports_hand_tracking: false.into(),
+    };
+    let mut properties = xr::sys::SystemProperties::out(ptr::from_mut(&mut hands).cast());
+    // SAFETY: the instance has the extension, `system` is its system, and `properties` is an
+    // `XrSystemProperties` whose next chain holds `hands`, both alive for the call.
+    let result = unsafe {
+        (instance.fp().get_system_properties)(instance.as_raw(), system, properties.as_mut_ptr())
+    };
+    if result.into_raw() < 0 {
+        tracing::warn!("xrGetSystemProperties for hand tracking failed: {result:?}");
+        return false;
+    }
+    let supported = hands.supports_hand_tracking.into();
+    tracing::info!("the OpenXR system tracks hands: {supported}");
     supported
 }
 

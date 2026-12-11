@@ -35,7 +35,6 @@ use kestrel_transport::{
 };
 use tracing::{debug, info, warn};
 
-use crate::controller::Controllers;
 use crate::display::{Display, DisplayFile, EyeFov};
 use crate::ffi::{self, HeadsetIdentity, HeadsetViews, StreamConfig};
 use crate::gaze::{self, GazeFilter};
@@ -67,6 +66,11 @@ const REFRESH_RANGE_MILLIHERTZ: RangeInclusive<u32> = 10_000..=1_000_000;
 /// Longest headset name Monado's system and device names hold, in bytes,
 /// leaving room for the terminating NUL.
 const MAX_HEADSET_NAME_BYTES: usize = 255;
+
+/// The vendor id SteamVR reports. The Steam Frame is the only headset the
+/// client runs on with SteamVR as its runtime, so its controllers are
+/// taken to be Frame controllers.
+const VALVE_VENDOR_ID: u32 = 0x28de;
 
 /// GPU time of one eye's encode at quality level 1, in picoseconds per
 /// pixel: on an RX 9070 XT at p50, 2.25 to 2.27 ms in most runs at
@@ -182,6 +186,16 @@ struct Args {
     /// changes it during the session as its view-eye setting changes.
     #[arg(long, env = "KESTREL_VIEW_EYE", value_enum, default_value_t = ViewEyeArg::Left)]
     view_eye: ViewEyeArg,
+    /// Give apps hand tracking from the hand joints the headset sends with
+    /// its controllers. kestrel-server turns it on and off during the
+    /// session as its finger-tracking setting changes.
+    #[arg(
+        long,
+        env = "KESTREL_FINGER_TRACKING",
+        action = ArgAction::SetTrue,
+        value_parser = BoolishValueParser::new()
+    )]
+    finger_tracking: bool,
     /// The encoder's quality level, from 0 to the driver's most less one.
     /// Higher levels may take more GPU time per frame. Without it, level 1
     /// where both eyes' encode fits in half the frame interval, else 0.
@@ -313,6 +327,8 @@ pub struct StreamOptions {
     pub slimevr: bool,
     /// See `--view-eye`.
     pub view_eye: ViewEye,
+    /// See `--finger-tracking`.
+    pub finger_tracking: bool,
     /// See `--rate-control`, `--vbr-peak` and `--rate-buffer`.
     pub rate_control: RateControl,
     /// See `--quality-level`. `None` takes [`default_quality_level`], held
@@ -398,6 +414,7 @@ impl Default for StreamOptions {
             microphone: false,
             slimevr: false,
             view_eye: ViewEye::Left,
+            finger_tracking: false,
             rate_control: RateControl {
                 mode: RateControlMode::Cbr,
                 buffer_frames: RATE_BUFFER_FRAMES,
@@ -451,6 +468,7 @@ pub fn bind(audio: AudioSet, encoder_limits: Limits) -> Result<(Listening, Strea
                 ViewEyeArg::Left => ViewEye::Left,
                 ViewEyeArg::Right => ViewEye::Right,
             },
+            finger_tracking: args.finger_tracking,
             rate_control: args.rate_control(),
             quality_level: args.quality_level,
             encoder_limits: Some(encoder_limits),
@@ -725,6 +743,7 @@ impl Stream {
             slimevr: Mutex::new(StateReport::default()),
         });
         state.report_slimevr();
+        state.follow_finger_tracking();
         thread::Builder::new()
             .name("kestrel-events".into())
             .spawn({
@@ -858,6 +877,7 @@ impl StreamState {
             link.take_disconnect();
         }
         frame_pacer().set_stream_rate(refresh_millihertz);
+        controllers().set_steam_frame(display.vendor_id == Some(VALVE_VENDOR_ID));
         let (session, events) = start_streaming(
             incoming,
             &config,
@@ -930,7 +950,7 @@ impl StreamState {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        *controllers() = Controllers::new();
+        controllers().forget_hands();
         slimevr::feed_untracked();
         info!("waiting for the next headset");
         report(self.link.as_deref(), &FromSession::Waiting);
@@ -945,6 +965,17 @@ impl StreamState {
             .due(Instant::now());
         if let Some(message) = due {
             report(self.link.as_deref(), &message);
+        }
+    }
+
+    /// Gives apps the hand joints or stops, when kestrel-server has changed
+    /// the setting.
+    fn follow_finger_tracking(&self) {
+        let wanted = wants_finger_tracking(self.link.as_deref(), self.options);
+        let mut controllers = controllers();
+        if controllers.finger_tracking() != wanted {
+            controllers.set_finger_tracking(wanted);
+            info!("finger tracking is {}", if wanted { "on" } else { "off" });
         }
     }
 }
@@ -1215,6 +1246,13 @@ fn wants_microphone(link: Option<&SessionLink>, options: StreamOptions) -> bool 
         .unwrap_or(options.microphone)
 }
 
+/// Whether apps get the hand joints: as kestrel-server last said, or as the
+/// command line says.
+fn wants_finger_tracking(link: Option<&SessionLink>, options: StreamOptions) -> bool {
+    link.and_then(SessionLink::finger_tracking)
+        .unwrap_or(options.finger_tracking)
+}
+
 /// The eye the VR View shows: as kestrel-server last said, or as the
 /// command line says.
 fn view_eye(link: Option<&SessionLink>, options: StreamOptions) -> ViewEye {
@@ -1313,6 +1351,7 @@ fn next_headset(state: &Weak<StreamState>) -> Result<Option<(Incoming, Codec)>> 
             return Ok(None);
         }
         state.report_slimevr();
+        state.follow_finger_tracking();
         let accepted = state
             .server
             .lock()
@@ -1631,6 +1670,7 @@ fn handle_events(events: &Receiver<ServerEvent>, state: &Weak<StreamState>) {
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
+        state.follow_finger_tracking();
         if state
             .link
             .as_deref()
@@ -1712,6 +1752,11 @@ fn handle_input(
                     "{:?} controller: buttons {:?}, trigger {}, squeeze {}, thumbstick {:?}",
                     input.hand, input.buttons, input.trigger, input.squeeze, input.thumbstick
                 );
+            }
+        }
+        InputRecord::HandJoints(hand) => {
+            if let Some(at_ns) = server_ns(hand.time) {
+                controllers().push_joints(at_ns, hand);
             }
         }
         InputRecord::Haptics(_) => {}
@@ -1852,7 +1897,10 @@ mod tests {
     use kestrel_proto::control::{ProtocolVersion, Thousandths};
     use kestrel_proto::feedback::DisplayTiming;
     use kestrel_proto::frame::{FrameFlags, FrameMetadata};
-    use kestrel_proto::input::{Buttons, ControllerInput, ControllerPose};
+    use kestrel_proto::input::{
+        Buttons, ControllerInput, ControllerPose, HAND_JOINT_COUNT, HandJoint, HandJointFlags,
+        HandJoints,
+    };
     use kestrel_proto::{Fov, Hand, Pose, PoseFlags, Velocity};
     use kestrel_session_link::{SlimeVrState, StreamDefaults, ToSession};
     use kestrel_transport::{
@@ -2468,6 +2516,38 @@ mod tests {
     }
 
     #[test]
+    fn kestrel_server_turns_finger_tracking_on_and_off() {
+        let args = Args::try_parse_from(["kestrel-session"]).expect("arguments parse");
+        assert!(!args.finger_tracking);
+        let args = Args::try_parse_from(["kestrel-session", "--finger-tracking"])
+            .expect("arguments parse");
+        assert!(args.finger_tracking);
+
+        let (mut daemon, session_end) = UnixStream::pair().expect("socket pair");
+        let mut send = |message| {
+            daemon
+                .write_all(&kestrel_session_link::encode(&message))
+                .expect("the session reads the link");
+        };
+        send(ToSession::Pairing { on: false });
+        let link = SessionLink::new(session_end);
+        let server = Arc::new(Mutex::new(
+            Server::bind(server_config(loopback(), paired_keys().server)).expect("server binds"),
+        ));
+        link.serve_pairing(server).expect("the link thread starts");
+        let options = StreamOptions {
+            finger_tracking: true,
+            ..StreamOptions::default()
+        };
+        assert!(wants_finger_tracking(Some(&link), options));
+        assert!(!wants_finger_tracking(None, StreamOptions::default()));
+        send(ToSession::FingerTracking { on: false });
+        wait_until("the daemon's setting to apply", || {
+            !wants_finger_tracking(Some(&link), options)
+        });
+    }
+
+    #[test]
     fn kestrel_server_turns_the_headsets_microphone_on_and_off() {
         let keys = paired_keys();
         let mut config = server_config(loopback(), keys.server.clone());
@@ -2716,7 +2796,11 @@ mod tests {
         let mut config = client_config(server.local_addr(), &keys);
         config.capabilities.tracking = TrackingSet::all();
         let (client, receivers) = Client::connect(config).expect("client starts");
-        let stream = start(unlinked(server), StreamOptions::default());
+        let options = StreamOptions {
+            finger_tracking: true,
+            ..StreamOptions::default()
+        };
+        let stream = start(unlinked(server), options);
         wait_for_connected(&receivers);
         let connection = connected(&stream);
         wait_until("a clock sync", || {
@@ -2735,6 +2819,12 @@ mod tests {
             squeeze: 1.0,
             thumbstick: [0.0, -1.0],
         };
+        let mut joints = [HandJoint::default(); HAND_JOINT_COUNT];
+        joints[25] = HandJoint {
+            position: [120, -45, -800],
+            orientation: [0, 0, 0, 32_767],
+            radius: 50,
+        };
         let flags = PoseFlags::POSITION_VALID | PoseFlags::LINEAR_VELOCITY_VALID;
         wait_until("the controller in Monado's state", || {
             let time = XrClock::monotonic().now();
@@ -2751,12 +2841,23 @@ mod tests {
                     },
                 }),
                 InputRecord::ControllerInput(ControllerInput { time, ..input }),
+                InputRecord::HandJoints(HandJoints {
+                    time,
+                    hand: Hand::Right,
+                    flags: HandJointFlags::ACTIVE,
+                    joints,
+                }),
             ];
             client.send_input(&records).expect("input sent");
             let controllers = controllers();
             controllers.input(Hand::Right).is_some()
                 && controllers.predict(Hand::Right, 0).flags == flags
+                && controllers.joints(Hand::Right, monotonic_ns().cast_signed()) == Some(joints)
         });
+        let hand = crate::hand_joints(crate::ffi::ControllerHand::Right);
+        assert!(hand.active);
+        assert_eq!(hand.joints[25].pose.position, [0.012, -0.0045, -0.08]);
+        assert_eq!(hand.joints[25].radius_m, 0.005);
         let grip = crate::predicted_controller_poses(crate::ffi::ControllerHand::Right, 0).grip;
         assert!(grip.linear_velocity_valid && !grip.angular_velocity_valid);
         assert_eq!(grip.linear_velocity, [0.0, 0.0, -1.5]);

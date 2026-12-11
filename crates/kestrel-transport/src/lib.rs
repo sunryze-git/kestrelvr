@@ -79,6 +79,11 @@ const MAX_BLOCK_SHARDS: u16 = 255;
 /// Largest UDP payload.
 const MAX_DATAGRAM: usize = 65_507;
 
+/// Most bytes of frame payload per media datagram, so that the datagram
+/// with its header and tag fits a 1500-byte MTU. Input datagrams stay
+/// within it whole.
+const MAX_SHARD_PAYLOAD: usize = 1400;
+
 /// The video stream of one eye.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Eye {

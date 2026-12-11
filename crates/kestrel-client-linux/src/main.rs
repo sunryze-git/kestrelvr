@@ -7,6 +7,7 @@ mod audio;
 mod console;
 mod controls;
 mod discover;
+mod hand;
 mod headless;
 mod lobby;
 mod microphone;
@@ -42,7 +43,7 @@ use tracing_subscriber::EnvFilter;
 use crate::audio::{Audio, Playing};
 use crate::discover::Target;
 use crate::microphone::Microphone;
-use crate::poses::DesktopPoses;
+use crate::poses::{DesktopPoses, Scripts};
 use crate::telemetry::Telemetry;
 
 #[derive(Debug, Parser)]
@@ -101,6 +102,11 @@ struct Args {
     /// follows it.
     #[arg(long, conflicts_with = "openxr")]
     gaze: bool,
+    /// Send active joints for both hands, posed in each controller's grip
+    /// space, that close each hand from the thumb to the little finger and
+    /// open it again every 2 seconds, as controller hand tracking would.
+    #[arg(long, conflicts_with = "openxr")]
+    hand_joints: bool,
     /// Eye size in pixels to ask the server for, such as 2160x2160. The
     /// default is the size in the saved stream settings, else the Quest 2's,
     /// 1832x1920.
@@ -211,6 +217,12 @@ fn main() -> anyhow::Result<()> {
     // draws nothing.
     let codecs = decoders.codecs(|memory| args.headless || memory == PictureMemory::System);
 
+    let scripts = Scripts {
+        motion: args.motion,
+        press_buttons: args.press_buttons,
+        gaze: args.gaze,
+        hand_joints: args.hand_joints,
+    };
     let clock = XrClock::monotonic();
     let audio = args.audio();
     let mut config = client_config(
@@ -220,7 +232,7 @@ fn main() -> anyhow::Result<()> {
         Capabilities {
             codecs,
             fec: FecSet::REED_SOLOMON_GF16,
-            tracking: desktop_tracking(args.gaze),
+            tracking: desktop_tracking(scripts),
             audio: args.audio_set(audio.as_ref()),
         },
         &choices,
@@ -244,34 +256,21 @@ fn main() -> anyhow::Result<()> {
     let _playing = play(audio, &mut client, clock.clone());
     let _microphone = args.microphone(&client, clock.clone());
     if args.headless {
-        let poses = DesktopPoses::new(
-            args.motion,
-            Arc::default(),
-            Arc::default(),
-            args.press_buttons,
-            args.gaze,
-        );
+        let poses = DesktopPoses::new(Arc::default(), Arc::default(), scripts);
         headless::run(client, clock, poses, telemetry, args.snapshot)
     } else {
-        let scripts = window::Scripts {
-            motion: args.motion,
-            press_buttons: args.press_buttons,
-            gaze: args.gaze,
-        };
         window::run(client, clock, scripts, telemetry, target.entered)
     }
 }
 
-/// The tracking the desktop modes send: controllers and haptics, and the
-/// eye gaze with `--gaze`.
-fn desktop_tracking(gaze: bool) -> TrackingSet {
-    let tracking =
+/// The tracking the desktop modes send: controllers and haptics, the eye
+/// gaze with `--gaze` and hand joints with `--hand-joints`.
+fn desktop_tracking(scripts: Scripts) -> TrackingSet {
+    let mut tracking =
         TrackingSet::CONTROLLER_POSE | TrackingSet::CONTROLLER_INPUT | TrackingSet::HAPTICS;
-    if gaze {
-        tracking | TrackingSet::EYE_GAZE
-    } else {
-        tracking
-    }
+    tracking.set(TrackingSet::EYE_GAZE, scripts.gaze);
+    tracking.set(TrackingSet::HAND_JOINTS, scripts.hand_joints);
+    tracking
 }
 
 /// The stream settings saved on this headset, or none if they cannot be

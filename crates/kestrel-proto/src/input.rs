@@ -90,6 +90,124 @@ impl EyeGaze {
     }
 }
 
+/// Joints per hand, `XR_HAND_JOINT_COUNT_EXT`.
+pub const HAND_JOINT_COUNT: usize = 26;
+
+/// Tenths of a millimeter per meter, the unit of joint positions and radii.
+const TENTHS_MM_PER_METER: f32 = 10_000.0;
+
+/// What a quaternion component of 1 becomes.
+const QUATERNION_SCALE: f32 = 32_767.0;
+
+bitflags! {
+    /// State of a [`HandJoints`] record.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct HandJointFlags: u8 {
+        /// The joints hold the hand's current pose.
+        const ACTIVE = 1 << 0;
+    }
+}
+
+/// One joint of a [`HandJoints`] record, in the units it is sent in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HandJoint {
+    /// x, y and z in tenths of a millimeter.
+    pub position: [i16; 3],
+    /// Quaternion x, y, z and w, each scaled by 32 767.
+    pub orientation: [i16; 4],
+    /// Tenths of a millimeter.
+    pub radius: u8,
+}
+
+impl HandJoint {
+    /// A joint at `pose`, in meters, with `radius_m` in meters. Values the
+    /// record cannot hold saturate, and NaN becomes 0.
+    #[must_use]
+    pub fn new(pose: &Pose, radius_m: f32) -> Self {
+        // Float to integer casts saturate and turn NaN into 0.
+        #[expect(clippy::cast_possible_truncation, reason = "the cast saturates")]
+        let to_i16 = |value: f32| value.round() as i16;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "the cast saturates"
+        )]
+        let to_u8 = |value: f32| value.round() as u8;
+        Self {
+            position: pose
+                .position
+                .map(|meters| to_i16(meters * TENTHS_MM_PER_METER)),
+            orientation: pose
+                .orientation
+                .map(|component| to_i16(component * QUATERNION_SCALE)),
+            radius: to_u8(radius_m * TENTHS_MM_PER_METER),
+        }
+    }
+
+    /// The joint's pose with the position in meters and a unit quaternion.
+    /// An all-zero quaternion is the identity.
+    #[must_use]
+    pub fn pose(&self) -> Pose {
+        let orientation = self.orientation.map(f32::from);
+        let norm = orientation.iter().map(|c| c * c).sum::<f32>().sqrt();
+        Pose {
+            orientation: if norm == 0.0 {
+                [0.0, 0.0, 0.0, 1.0]
+            } else {
+                orientation.map(|c| c / norm)
+            },
+            position: self
+                .position
+                .map(|tenths| f32::from(tenths) / TENTHS_MM_PER_METER),
+        }
+    }
+
+    /// The joint's radius in meters.
+    #[must_use]
+    pub fn radius_m(&self) -> f32 {
+        f32::from(self.radius) / TENTHS_MM_PER_METER
+    }
+
+    const LEN: usize = 15;
+
+    fn from_bytes(b: &[u8; Self::LEN]) -> Self {
+        let i16_at = |at: usize| i16::from_le_bytes([b[at], b[at + 1]]);
+        Self {
+            position: [i16_at(0), i16_at(2), i16_at(4)],
+            orientation: [i16_at(6), i16_at(8), i16_at(10), i16_at(12)],
+            radius: b[14],
+        }
+    }
+
+    fn write_bytes(&self, out: &mut [u8]) {
+        let (values, _) = out[..14].as_chunks_mut::<2>();
+        for (dst, value) in values
+            .iter_mut()
+            .zip(self.position.iter().chain(&self.orientation))
+        {
+            *dst = value.to_le_bytes();
+        }
+        out[14] = self.radius;
+    }
+}
+
+/// Value length of a [`HandJoints`] record: time, hand, flags and 26 joints.
+const HAND_JOINTS_LEN: usize = 10 + HAND_JOINT_COUNT * HandJoint::LEN;
+
+/// The joints of the hand holding one controller, sampled on the headset,
+/// from protocol minor version 10.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HandJoints {
+    /// Sample time as headset `XrTime`, the time of the controller pose
+    /// sampled with it.
+    pub time: i64,
+    pub hand: Hand,
+    pub flags: HandJointFlags,
+    /// In `XrHandJointEXT` order, located in the controller's grip space.
+    /// All zero while [`HandJointFlags::ACTIVE`] is clear.
+    pub joints: [HandJoint; HAND_JOINT_COUNT],
+}
+
 /// Server to client: start a vibration, after `XrHapticVibration`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Haptics {
@@ -103,12 +221,17 @@ pub struct Haptics {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a datagram holds at most eight records, and boxing would lose Copy"
+)]
 pub enum InputRecord {
     HeadPose(HeadPose),
     ControllerPose(ControllerPose),
     ControllerInput(ControllerInput),
     Haptics(Haptics),
     EyeGaze(EyeGaze),
+    HandJoints(HandJoints),
 }
 
 impl InputRecord {
@@ -117,6 +240,7 @@ impl InputRecord {
     const CONTROLLER_INPUT: u16 = 3;
     const HAPTICS: u16 = 4;
     const EYE_GAZE: u16 = 5;
+    const HAND_JOINTS: u16 = 6;
 
     /// Appends the record.
     ///
@@ -176,6 +300,19 @@ impl InputRecord {
                 buf[4..12].copy_from_slice(&gaze.time.to_le_bytes());
                 buf[12] = gaze.flags.bits();
                 write_f32s(&mut buf[13..25], gaze.direction);
+                out.extend_from_slice(&buf);
+            }
+            Self::HandJoints(hand) => {
+                let mut buf = [0u8; 4 + HAND_JOINTS_LEN];
+                #[expect(clippy::cast_possible_truncation, reason = "400 fits in u16")]
+                put_record_header(&mut buf, 0, Self::HAND_JOINTS, HAND_JOINTS_LEN as u16);
+                buf[4..12].copy_from_slice(&hand.time.to_le_bytes());
+                buf[12] = hand.hand as u8;
+                buf[13] = hand.flags.bits();
+                let (joints, _) = buf[14..].as_chunks_mut::<{ HandJoint::LEN }>();
+                for (dst, joint) in joints.iter_mut().zip(&hand.joints) {
+                    joint.write_bytes(dst);
+                }
                 out.extend_from_slice(&buf);
             }
         }
@@ -242,6 +379,18 @@ impl InputRecord {
                     direction: f32s_le(&b[9..21]),
                 })
             }
+            Self::HAND_JOINTS => {
+                let b = value
+                    .first_chunk::<HAND_JOINTS_LEN>()
+                    .ok_or(DecodeError::Truncated)?;
+                let (joints, _) = b[10..].as_chunks::<{ HandJoint::LEN }>();
+                Self::HandJoints(HandJoints {
+                    time: i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+                    hand: Hand::from_byte(b[8])?,
+                    flags: HandJointFlags::from_bits_retain(b[9]),
+                    joints: std::array::from_fn(|i| HandJoint::from_bytes(&joints[i])),
+                })
+            }
             _ => return Ok(None),
         }))
     }
@@ -255,6 +404,8 @@ pub fn decode(body: &[u8]) -> impl Iterator<Item = Result<InputRecord, DecodeErr
 
 #[cfg(test)]
 mod tests {
+    use std::f32::consts::FRAC_1_SQRT_2;
+
     use proptest::prelude::*;
 
     use super::*;
@@ -340,7 +491,40 @@ mod tests {
                         direction,
                     })
                 }),
+            (
+                time(),
+                strategy::hand(),
+                any::<u8>(),
+                proptest::array::uniform26(joint()),
+            )
+                .prop_map(|(time, hand, flags, joints)| {
+                    InputRecord::HandJoints(HandJoints {
+                        time,
+                        hand,
+                        flags: HandJointFlags::from_bits_retain(flags),
+                        joints,
+                    })
+                }),
         ]
+    }
+
+    fn joint() -> impl Strategy<Value = HandJoint> {
+        (any::<[i16; 3]>(), any::<[i16; 4]>(), any::<u8>()).prop_map(
+            |(position, orientation, radius)| HandJoint {
+                position,
+                orientation,
+                radius,
+            },
+        )
+    }
+
+    fn inactive_hand(hand: Hand) -> HandJoints {
+        HandJoints {
+            time: 0,
+            hand,
+            flags: HandJointFlags::empty(),
+            joints: [HandJoint::default(); HAND_JOINT_COUNT],
+        }
     }
 
     fn encode_all(records: &[InputRecord]) -> Vec<u8> {
@@ -387,11 +571,12 @@ mod tests {
                 flags: PoseFlags::empty(),
                 direction: [0.0, 0.0, -1.0],
             }),
+            InputRecord::HandJoints(inactive_hand(Hand::Left)),
         ]
         .iter()
         .map(|record| encode_all(&[*record]).len() - 4)
         .collect();
-        assert_eq!(lengths, [61, 90, 29, 17, 21]);
+        assert_eq!(lengths, [61, 90, 29, 17, 21, 400]);
     }
 
     #[test]
@@ -406,6 +591,91 @@ mod tests {
         assert!(!gaze(PoseFlags::ORIENTATION_VALID, [0.0, 0.0, -1.0]).is_tracked());
         assert!(!gaze(tracked, [0.0, f32::NAN, -1.0]).is_tracked());
         assert!(!gaze(tracked, [0.0; 3]).is_tracked());
+    }
+
+    #[test]
+    fn hand_joints_are_little_endian_in_joint_order() {
+        let mut joints = [HandJoint::default(); HAND_JOINT_COUNT];
+        joints[0] = HandJoint {
+            position: [1, -2, 300],
+            orientation: [0, 0, -32_767, 1],
+            radius: 85,
+        };
+        joints[25].radius = 7;
+        let out = encode_all(&[InputRecord::HandJoints(HandJoints {
+            time: 1,
+            hand: Hand::Right,
+            flags: HandJointFlags::ACTIVE,
+            joints,
+        })]);
+        #[rustfmt::skip]
+        let head = [
+            6, 0, 0x90, 0x01,
+            1, 0, 0, 0, 0, 0, 0, 0,
+            1,
+            1,
+            0x01, 0x00, 0xfe, 0xff, 0x2c, 0x01,
+            0x00, 0x00, 0x00, 0x00, 0x01, 0x80, 0x01, 0x00,
+            85,
+        ];
+        assert_eq!(out.len(), 404);
+        assert_eq!(out[..head.len()], head);
+        assert_eq!(out[head.len()..403], [0; 403 - 29]);
+        assert_eq!(out[403], 7);
+    }
+
+    #[test]
+    fn joints_quantize_to_tenths_of_a_millimeter() {
+        let pose = Pose {
+            orientation: [0.0, 0.0, FRAC_1_SQRT_2, FRAC_1_SQRT_2],
+            position: [0.012_34, -0.1, 0.000_04],
+        };
+        let joint = HandJoint::new(&pose, 0.008_5);
+        assert_eq!(
+            joint,
+            HandJoint {
+                position: [123, -1000, 0],
+                orientation: [0, 0, 23_170, 23_170],
+                radius: 85,
+            }
+        );
+        let back = joint.pose();
+        assert!((back.position[0] - 0.0123).abs() < 1e-7);
+        assert!((back.orientation[2] - FRAC_1_SQRT_2).abs() < 1e-6);
+        assert!((joint.radius_m() - 0.0085).abs() < 1e-7);
+    }
+
+    #[test]
+    fn out_of_range_joints_saturate() {
+        let pose = Pose {
+            orientation: [2.0, -2.0, f32::NAN, f32::INFINITY],
+            position: [4.0, -4.0, f32::NAN],
+        };
+        assert_eq!(
+            HandJoint::new(&pose, 0.1),
+            HandJoint {
+                position: [i16::MAX, i16::MIN, 0],
+                orientation: [i16::MAX, i16::MIN, 0, i16::MAX],
+                radius: u8::MAX,
+            }
+        );
+        assert_eq!(HandJoint::new(&Pose::default(), -1.0).radius, 0);
+    }
+
+    #[test]
+    fn decoded_orientations_are_unit_quaternions() {
+        let joint = HandJoint {
+            position: [0; 3],
+            orientation: [100, 0, 0, 100],
+            radius: 0,
+        };
+        let [x, y, z, w] = joint.pose().orientation;
+        assert!((x - FRAC_1_SQRT_2).abs() < 1e-6);
+        assert!((w - x).abs() < 1e-6 && y == 0.0 && z == 0.0);
+        assert_eq!(
+            HandJoint::default().pose().orientation,
+            [0.0, 0.0, 0.0, 1.0]
+        );
     }
 
     #[test]
@@ -436,7 +706,7 @@ mod tests {
         #[test]
         fn unknown_tags_are_skipped(
             records in proptest::collection::vec(record(), 1..4),
-            tag in 6u16..,
+            tag in 7u16..,
             value in proptest::collection::vec(any::<u8>(), 0..32),
         ) {
             let mut out = Vec::new();

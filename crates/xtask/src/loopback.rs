@@ -89,6 +89,10 @@ struct Args {
     /// Make the client send a scripted eye gaze (`kestrel-client --gaze`).
     #[arg(long)]
     gaze: bool,
+    /// Make the client send scripted hand joints
+    /// (`kestrel-client --hand-joints`).
+    #[arg(long)]
+    hand_joints: bool,
     /// Directory for the summaries and each run's logs and statistics.
     #[arg(long, default_value = "target/loopback")]
     out: PathBuf,
@@ -329,6 +333,9 @@ impl Run<'_> {
                 "--advertise-udp-port",
                 &udp.server_side().port().to_string(),
             ]);
+        if self.args.hand_joints {
+            client.arg("--hand-joints");
+        }
         if self.args.gaze {
             client.arg("--gaze");
         }

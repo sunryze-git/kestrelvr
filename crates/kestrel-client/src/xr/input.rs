@@ -1,6 +1,8 @@
-//! Head, controller and eye tracking from OpenXR.
+//! Head, controller, hand and eye tracking from OpenXR.
 
 use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use kestrel_proto::input::{
     Buttons, ControllerInput, ControllerPose, EyeGaze, Haptics, HeadPose, InputRecord,
@@ -8,6 +10,7 @@ use kestrel_proto::input::{
 use kestrel_proto::{Hand, Pose, PoseFlags, Velocity};
 use openxr as xr;
 
+use super::hands::HandTrackers;
 use super::{Call as _, Error};
 use crate::PoseSource;
 
@@ -73,8 +76,9 @@ const BUTTONS: [(&str, &str, Buttons, [Option<&str>; 2]); 9] = [
 
 const HAND_PATHS: [&str; 2] = ["/user/hand/left", "/user/hand/right"];
 
-/// Locates the head and controllers in the session's reference space, and
-/// the gaze in the head's view space.
+/// Locates the head and controllers in the session's reference space, the
+/// gaze in the head's view space and the hand joints in each controller's grip
+/// space.
 pub struct XrPoses {
     session: xr::Session<xr::Vulkan>,
     space: xr::Space,
@@ -82,6 +86,11 @@ pub struct XrPoses {
     set: xr::ActionSet,
     controllers: Controllers,
     eyes: Option<Eyes>,
+    hands: Option<HandTrackers>,
+    /// Whether the session has input focus, which the sink follows. SteamVR
+    /// 2.19.5 returns hand joints far out of place before focus while
+    /// flagging them valid (results/frame-hand-tracking.md).
+    focused: Arc<AtomicBool>,
 }
 
 /// The gaze pose of `XR_EXT_eye_gaze_interaction`.
@@ -110,13 +119,17 @@ struct HandSpaces {
 impl XrPoses {
     /// Creates the controller actions, suggests bindings for the Oculus
     /// Touch and Khronos simple controller profiles and, with `eye_gaze`,
-    /// for the eye gaze profile, and attaches them to `session`. `space` is
-    /// the reference space poses are located in.
+    /// for the eye gaze profile, and attaches them to `session`. With
+    /// `hand_tracking` it also creates a hand tracker per controller, which
+    /// it reads while `focused` holds. `space` is the reference space poses
+    /// are located in.
     pub(crate) fn new(
         instance: &xr::Instance,
         session: &xr::Session<xr::Vulkan>,
         space: xr::Space,
         eye_gaze: bool,
+        hand_tracking: bool,
+        focused: Arc<AtomicBool>,
     ) -> Result<Self, Error> {
         let view = session
             .create_reference_space(xr::ReferenceSpaceType::VIEW, xr::Posef::IDENTITY)
@@ -132,6 +145,17 @@ impl XrPoses {
         } else {
             None
         };
+        let hands = if hand_tracking {
+            HandTrackers::new(session)
+                .inspect_err(|result| {
+                    tracing::warn!(
+                        "finger tracking is off: xrCreateHandTrackerEXT failed: XR_{result:?}"
+                    );
+                })
+                .ok()
+        } else {
+            None
+        };
         session
             .attach_action_sets(&[&set])
             .call("xrAttachSessionActionSets")?;
@@ -142,6 +166,8 @@ impl XrPoses {
             set,
             controllers,
             eyes,
+            hands,
+            focused,
         })
     }
 
@@ -150,7 +176,12 @@ impl XrPoses {
         self.eyes.is_some()
     }
 
-    fn try_sample(&self, time: i64, records: &mut Vec<InputRecord>) -> Result<(), Error> {
+    /// Whether the hand joints are asked of the runtime.
+    pub(crate) fn has_hand_joints(&self) -> bool {
+        self.hands.is_some()
+    }
+
+    fn try_sample(&mut self, time: i64, records: &mut Vec<InputRecord>) -> Result<(), Error> {
         let at = xr::Time::from_nanos(time);
         let (location, flags, velocity) = locate_moving(&self.view, &self.space, at)?;
         records.push(InputRecord::HeadPose(HeadPose {
@@ -169,12 +200,26 @@ impl XrPoses {
         {
             records.push(InputRecord::EyeGaze(gaze));
         }
+        let focused = self.focused.load(Ordering::Relaxed);
         for hand in &controllers.hands {
-            if !controllers
+            let grip_active = controllers
                 .grip
                 .is_active(&self.session, hand.path)
-                .call("xrGetActionStatePose")?
-            {
+                .call("xrGetActionStatePose")?;
+            if let Some(hands) = &mut self.hands {
+                records.extend(
+                    hands
+                        .record(
+                            self.session.instance(),
+                            hand.hand,
+                            &hand.grip,
+                            time,
+                            focused && grip_active,
+                        )
+                        .map(InputRecord::HandJoints),
+                );
+            }
+            if !grip_active {
                 continue;
             }
             let (grip, flags, velocity) = locate_moving(&hand.grip, &self.space, at)?;

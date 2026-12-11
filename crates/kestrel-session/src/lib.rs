@@ -18,6 +18,7 @@ use ash::vk;
 use kestrel_proto::input::{Buttons, Haptics};
 use kestrel_proto::{Hand, PoseFlags};
 use kestrel_solarxr::TrackerRole;
+use kestrel_transport::monotonic_ns;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use tracing::level_filters::LevelFilter;
@@ -131,6 +132,23 @@ mod ffi {
         trigger: f32,
         squeeze: f32,
         thumbstick: [f32; 2],
+    }
+
+    /// One joint of a hand, in its controller's grip space.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct HandJoint {
+        pose: Pose,
+        radius_m: f32,
+    }
+
+    /// The joints of the hand holding a controller, in `XrHandJointEXT`
+    /// order. `active` is false while finger tracking is off and while the
+    /// headset sends no current joints; every joint is then the identity
+    /// pose with radius 0.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct HandJoints {
+        active: bool,
+        joints: [HandJoint; 26],
     }
 
     /// A SlimeVR tracker apps get as a Monado device, one per SteamVR
@@ -320,6 +338,10 @@ mod ffi {
         /// The newest buttons and axes of `hand`'s controller. Safe to call
         /// from any thread.
         fn controller_input(hand: ControllerHand) -> ControllerInput;
+
+        /// The current joints of the hand holding `hand`'s controller. Safe
+        /// to call from any thread.
+        fn hand_joints(hand: ControllerHand) -> HandJoints;
 
         /// Sends a vibration an app started on `hand`'s controller to the
         /// headset, after `XrHapticVibration`. Monado stops one with every
@@ -647,6 +669,42 @@ fn controller_input(hand: ffi::ControllerHand) -> ffi::ControllerInput {
     }
 }
 
+fn hand_joints(hand: ffi::ControllerHand) -> ffi::HandJoints {
+    let joints = guarded(|| {
+        let hand = controller_hand(hand)?;
+        Ok(controllers().joints(hand, monotonic_ns().cast_signed()))
+    });
+    let joints = joints.unwrap_or_else(|error| {
+        error!("{error:#}");
+        None
+    });
+    match joints {
+        Some(joints) => ffi::HandJoints {
+            active: true,
+            joints: joints.map(|joint| {
+                let pose = joint.pose();
+                ffi::HandJoint {
+                    pose: ffi::Pose {
+                        orientation: pose.orientation,
+                        position: pose.position,
+                    },
+                    radius_m: joint.radius_m(),
+                }
+            }),
+        },
+        None => ffi::HandJoints {
+            active: false,
+            joints: [ffi::HandJoint {
+                pose: ffi::Pose {
+                    orientation: [0.0, 0.0, 0.0, 1.0],
+                    position: [0.0; 3],
+                },
+                radius_m: 0.0,
+            }; kestrel_proto::input::HAND_JOINT_COUNT],
+        },
+    }
+}
+
 fn send_haptics(hand: ffi::ControllerHand, duration_ns: i64, frequency_hz: f32, amplitude: f32) {
     let sent = guarded(|| {
         if let Some(stream) = stream() {
@@ -908,6 +966,14 @@ mod tests {
     fn without_slimevr_there_are_no_trackers() {
         assert_eq!(tracker_roles(), []);
         assert!(!tracker_pose(ffi::TrackerRole::Waist).valid);
+    }
+
+    #[test]
+    fn hands_are_inactive_before_the_headset_sends_joints() {
+        let hand = hand_joints(ffi::ControllerHand::Left);
+        assert!(!hand.active);
+        assert_eq!(hand.joints[0].pose.orientation, [0.0, 0.0, 0.0, 1.0]);
+        assert!(!hand_joints(ffi::ControllerHand { repr: 2 }).active);
     }
 
     #[test]

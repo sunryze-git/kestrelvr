@@ -534,6 +534,9 @@ impl Daemon {
                 settings::VIEW_EYE => state.send(ToSession::ViewEye {
                     eye: settings.view_eye(),
                 }),
+                settings::FINGER_TRACKING => state.send(ToSession::FingerTracking {
+                    on: settings.finger_tracking(),
+                }),
                 settings::BITRATE | settings::FOVEATION | settings::TEN_BIT => {
                     state.send(ToSession::Stream(settings.stream_defaults()));
                 }
@@ -630,6 +633,9 @@ impl Daemon {
             });
             let _ = to_session.send(ToSession::ViewEye {
                 eye: state.settings.view_eye(),
+            });
+            let _ = to_session.send(ToSession::FingerTracking {
+                on: state.settings.finger_tracking(),
             });
             state.to_session = Some(to_session);
             state.set_session(SessionState::Starting, None, &mut announcements);
@@ -1250,6 +1256,10 @@ mod tests {
             .set_setting(settings::VIEW_EYE, "right")
             .await
             .unwrap();
+        daemon
+            .set_setting(settings::FINGER_TRACKING, "on")
+            .await
+            .unwrap();
 
         let (to_session, mut messages) = mpsc::unbounded_channel();
         daemon.session_started(to_session).await;
@@ -1260,6 +1270,10 @@ mod tests {
             Ok(ToSession::ViewEye {
                 eye: ViewEye::Right
             })
+        );
+        assert_eq!(
+            messages.try_recv(),
+            Ok(ToSession::FingerTracking { on: true })
         );
     }
 }

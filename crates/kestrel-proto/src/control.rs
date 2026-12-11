@@ -74,6 +74,9 @@ bitflags! {
         /// The client sends where the eyes look, from protocol minor
         /// version 7.
         const EYE_GAZE = 1 << 3;
+        /// The client sends the joints of the hands holding the
+        /// controllers, from protocol minor version 10.
+        const HAND_JOINTS = 1 << 4;
     }
 
     /// Audio streams, from protocol minor version 1.

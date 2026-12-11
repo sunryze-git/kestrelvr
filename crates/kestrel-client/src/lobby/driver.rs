@@ -22,7 +22,10 @@ use std::time::{Duration, Instant};
 use kestrel_proto::control::{
     AudioSet, BlendSet, Capabilities, CodecSet, FecSet, Settings, TrackingSet,
 };
-use kestrel_proto::input::{Buttons, ControllerInput, Haptics, InputRecord};
+use kestrel_proto::input::{
+    Buttons, ControllerInput, HAND_JOINT_COUNT, HandJoint, HandJointFlags, HandJoints, Haptics,
+    InputRecord,
+};
 use kestrel_proto::{Hand, ViewSize};
 use kestrel_transport::{ClientConfig, ClientKeys, XrClock};
 
@@ -678,9 +681,10 @@ impl FrameSink for LobbyFrames<'_, '_> {
 
 /// The pose source in the lobby: the records [`LobbyFrames`] sampled for
 /// this frame. The left menu button belongs to the lobby, and while the
-/// menu is open the PC sees the controllers at rest. The PC gets the gaze
-/// only during a foveated stream, and not while the calibration shows the
-/// band, so the band holds the fixed gaze the user sets there.
+/// menu is open the PC sees the controllers at rest and the hands
+/// untracked. The PC gets the gaze only during a foveated stream, and not
+/// while the calibration shows the band, so the band holds the fixed gaze
+/// the user sets there.
 struct LobbyPoses<'a, 'p> {
     poses: &'a RefCell<&'p mut XrPoses>,
     records: &'a RefCell<Vec<InputRecord>>,
@@ -695,7 +699,7 @@ impl PoseSource for LobbyPoses<'_, '_> {
             self.records
                 .borrow()
                 .iter()
-                .filter_map(|record| record_for_the_pc(*record, menu_open, sends_gaze)),
+                .filter_map(|record| record_for_the_pc(record, menu_open, sends_gaze)),
         );
     }
 
@@ -706,15 +710,20 @@ impl PoseSource for LobbyPoses<'_, '_> {
 
 /// `record` as the PC gets it, if it does.
 fn record_for_the_pc(
-    record: InputRecord,
+    record: &InputRecord,
     menu_open: bool,
     sends_gaze: bool,
 ) -> Option<InputRecord> {
-    match record {
+    match *record {
         InputRecord::ControllerInput(input) => {
             Some(InputRecord::ControllerInput(for_the_pc(input, menu_open)))
         }
         InputRecord::EyeGaze(_) if !sends_gaze => None,
+        InputRecord::HandJoints(hand) if menu_open => Some(InputRecord::HandJoints(HandJoints {
+            flags: HandJointFlags::empty(),
+            joints: [HandJoint::default(); HAND_JOINT_COUNT],
+            ..hand
+        })),
         other => Some(other),
     }
 }
@@ -1063,11 +1072,11 @@ mod tests {
             flags: PoseFlags::ORIENTATION_VALID | PoseFlags::ORIENTATION_TRACKED,
             direction: [0.0, 0.0, -1.0],
         });
-        assert_eq!(record_for_the_pc(gaze, true, true), Some(gaze));
-        assert_eq!(record_for_the_pc(gaze, true, false), None);
+        assert_eq!(record_for_the_pc(&gaze, true, true), Some(gaze));
+        assert_eq!(record_for_the_pc(&gaze, true, false), None);
         assert_eq!(
             record_for_the_pc(
-                InputRecord::ControllerInput(input(Hand::Right)),
+                &InputRecord::ControllerInput(input(Hand::Right)),
                 true,
                 false
             ),
@@ -1075,6 +1084,28 @@ mod tests {
                 input(Hand::Right),
                 true
             )))
+        );
+    }
+
+    #[test]
+    fn an_open_menu_shows_the_pc_untracked_hands() {
+        let mut joints = [HandJoint::default(); HAND_JOINT_COUNT];
+        joints[9].position = [100, 200, 300];
+        let hand = InputRecord::HandJoints(HandJoints {
+            time: 1,
+            hand: Hand::Left,
+            flags: HandJointFlags::ACTIVE,
+            joints,
+        });
+        assert_eq!(record_for_the_pc(&hand, false, false), Some(hand));
+        assert_eq!(
+            record_for_the_pc(&hand, true, false),
+            Some(InputRecord::HandJoints(HandJoints {
+                time: 1,
+                hand: Hand::Left,
+                flags: HandJointFlags::empty(),
+                joints: [HandJoint::default(); HAND_JOINT_COUNT],
+            }))
         );
     }
 

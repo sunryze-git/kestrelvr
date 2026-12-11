@@ -1,6 +1,7 @@
 //! Head and controller poses for the desktop: a stationary or slowly turning
 //! head with mouse look on top, two controllers that follow the head with
-//! the buttons the keyboard or a script holds, and a scripted gaze.
+//! the buttons the keyboard or a script holds, and a scripted gaze and
+//! hands.
 
 use std::f32::consts::TAU;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -8,10 +9,13 @@ use std::time::{Duration, Instant};
 
 use glam::{Quat, Vec3};
 use kestrel_client::PoseSource;
-use kestrel_proto::input::{ControllerPose, EyeGaze, Haptics, HeadPose, InputRecord};
+use kestrel_proto::input::{
+    ControllerPose, EyeGaze, HandJointFlags, HandJoints, Haptics, HeadPose, InputRecord,
+};
 use kestrel_proto::{Hand, Pose, PoseFlags, Velocity};
 
 use crate::controls::{self, Held, Names};
+use crate::hand;
 
 /// Standing eye height in meters.
 const EYE_HEIGHT: f32 = 1.6;
@@ -28,6 +32,13 @@ const GAZE_RADIUS: f32 = 0.25;
 
 /// One circle of the scripted gaze takes this long, in seconds.
 const GAZE_PERIOD: f32 = 4.0;
+
+/// One close and open of the scripted fingers takes this long, in seconds.
+const FINGER_PERIOD: f32 = 2.0;
+
+/// How far each scripted finger runs behind the one before it, in radians
+/// of the phase, where one [`FINGER_PERIOD`] is a full turn.
+const FINGER_LAG: f32 = 0.4;
 
 /// Grip of the left controller relative to the head, in meters: in front of
 /// the body at waist height. The right one is mirrored.
@@ -47,16 +58,29 @@ pub struct Look {
     pub pitch: f32,
 }
 
+/// What the head, the controllers, the eyes and the hands do on their own.
+#[derive(Debug, Clone, Copy, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is an independent command-line flag"
+)]
+pub struct Scripts {
+    /// Turn the head from side to side.
+    pub motion: bool,
+    /// Press controls from [`controls::scripted`] on top of the keys.
+    pub press_buttons: bool,
+    /// Send a gaze that circles straight ahead.
+    pub gaze: bool,
+    /// Send hand joints that close and open each hand.
+    pub hand_joints: bool,
+}
+
 #[derive(Debug)]
 pub struct DesktopPoses {
-    motion: bool,
     look: Arc<Mutex<Look>>,
     /// Controls held on the keyboard.
     keys: Arc<Mutex<Held>>,
-    /// Press controls from [`controls::scripted`] as well.
-    script: bool,
-    /// Send a gaze that circles straight ahead.
-    gaze: bool,
+    scripts: Scripts,
     start: Option<i64>,
     /// Held controls at the last sample, to log changes.
     held: Held,
@@ -66,19 +90,11 @@ pub struct DesktopPoses {
 }
 
 impl DesktopPoses {
-    pub fn new(
-        motion: bool,
-        look: Arc<Mutex<Look>>,
-        keys: Arc<Mutex<Held>>,
-        script: bool,
-        gaze: bool,
-    ) -> Self {
+    pub fn new(look: Arc<Mutex<Look>>, keys: Arc<Mutex<Held>>, scripts: Scripts) -> Self {
         Self {
-            motion,
             look,
             keys,
-            script,
-            gaze,
+            scripts,
             start: None,
             held: Held::new(),
             vibrating_until: [None; 2],
@@ -88,13 +104,13 @@ impl DesktopPoses {
     fn head(&mut self, time: i64) -> HeadPose {
         let look = *self.look.lock().unwrap_or_else(PoisonError::into_inner);
         let (mut yaw, mut yaw_rate) = (look.yaw, 0.0);
-        if self.motion {
+        if self.scripts.motion {
             let phase = TAU * self.seconds(time) / MOTION_PERIOD;
             yaw += MOTION_AMPLITUDE * phase.sin();
             yaw_rate = MOTION_AMPLITUDE * TAU / MOTION_PERIOD * phase.cos();
         }
         let mut flags = tracked();
-        if self.motion {
+        if self.scripts.motion {
             flags |= PoseFlags::ANGULAR_VELOCITY_VALID;
         }
         HeadPose {
@@ -124,6 +140,24 @@ impl DesktopPoses {
         }
     }
 
+    /// Active joints of `hand` that close the hand from the thumb to the
+    /// little finger and open it again once every [`FINGER_PERIOD`],
+    /// starting open.
+    fn hand_joints(&mut self, hand: Hand, time: i64) -> HandJoints {
+        let phase = TAU * self.seconds(time) / FINGER_PERIOD;
+        let curls = std::array::from_fn(|finger| {
+            #[expect(clippy::cast_precision_loss, reason = "a finger index is tiny")]
+            let lag = FINGER_LAG * finger as f32;
+            (1.0 - (phase - lag).max(0.0).cos()) / 2.0
+        });
+        HandJoints {
+            time,
+            hand,
+            flags: HandJointFlags::ACTIVE,
+            joints: hand::joints(hand, curls),
+        }
+    }
+
     /// Seconds since the first sample.
     #[expect(
         clippy::cast_precision_loss,
@@ -140,7 +174,7 @@ impl DesktopPoses {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        if self.script {
+        if self.scripts.press_buttons {
             held.extend(controls::scripted(f64::from(self.seconds(time))));
         }
         if held != self.held {
@@ -156,7 +190,7 @@ impl PoseSource for DesktopPoses {
         let head = self.head(time);
         let controls = self.held(time);
         records.push(InputRecord::HeadPose(head));
-        if self.gaze {
+        if self.scripts.gaze {
             records.push(InputRecord::EyeGaze(self.gaze(time)));
         }
         for hand in [Hand::Left, Hand::Right] {
@@ -172,6 +206,9 @@ impl PoseSource for DesktopPoses {
             records.push(InputRecord::ControllerInput(controls::input(
                 &controls, hand, time,
             )));
+            if self.scripts.hand_joints {
+                records.push(InputRecord::HandJoints(self.hand_joints(hand, time)));
+            }
         }
     }
 
@@ -249,12 +286,17 @@ mod tests {
 
     fn poses(motion: bool, look: Look, keys: Held) -> DesktopPoses {
         DesktopPoses::new(
-            motion,
             Arc::new(Mutex::new(look)),
             Arc::new(Mutex::new(keys)),
-            false,
-            false,
+            Scripts {
+                motion,
+                ..Scripts::default()
+            },
         )
+    }
+
+    fn scripted(scripts: Scripts) -> DesktopPoses {
+        DesktopPoses::new(Arc::default(), Arc::default(), scripts)
     }
 
     fn sample(poses: &mut DesktopPoses, time: i64) -> Vec<InputRecord> {
@@ -265,7 +307,10 @@ mod tests {
 
     #[test]
     fn the_scripted_gaze_circles_straight_ahead() {
-        let mut poses = DesktopPoses::new(false, Arc::default(), Arc::default(), false, true);
+        let mut poses = scripted(Scripts {
+            gaze: true,
+            ..Scripts::default()
+        });
         let gazes: Vec<EyeGaze> = [0, 1_000_000_000, 2_000_000_000]
             .into_iter()
             .map(|time| {
@@ -294,6 +339,41 @@ mod tests {
 
     fn poses_without_gaze() -> DesktopPoses {
         poses(false, Look::default(), Held::new())
+    }
+
+    fn hands(poses: &mut DesktopPoses, time: i64) -> Vec<HandJoints> {
+        sample(poses, time)
+            .into_iter()
+            .filter_map(|record| match record {
+                InputRecord::HandJoints(hand) => Some(hand),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_scripted_hands_close_and_open() {
+        let mut poses = scripted(Scripts {
+            hand_joints: true,
+            ..Scripts::default()
+        });
+        let open = hands(&mut poses, 0);
+        assert_eq!(
+            open.iter().map(|hand| hand.hand).collect::<Vec<_>>(),
+            [Hand::Left, Hand::Right]
+        );
+        assert!(open.iter().all(|hand| hand.flags == HandJointFlags::ACTIVE));
+        assert_eq!(open[0].joints, hand::joints(Hand::Left, [0.0; 5]));
+        let tips = [5, 10, 15, 20, 25];
+        let moved = |hand: &HandJoints| tips.map(|tip| hand.joints[tip] != open[0].joints[tip]);
+        // A tenth of a period on, only the thumb and index have started to close.
+        let closing = hands(&mut poses, 200_000_000);
+        assert_eq!(moved(&closing[0]), [true, true, false, false, false]);
+        // A period on, the thumb is open again and the others are still opening.
+        let reopened = hands(&mut poses, 2_000_000_000);
+        assert_eq!(moved(&reopened[0]), [false, true, true, true, true]);
+        let mut without = scripted(Scripts::default());
+        assert_eq!(hands(&mut without, 0), []);
     }
 
     fn head(poses: &mut DesktopPoses, time: i64) -> HeadPose {
@@ -386,7 +466,14 @@ mod tests {
     #[test]
     fn script_presses_on_top_of_the_keys() {
         let keys = Arc::new(Mutex::new(Held::from([(Hand::Right, Control::Primary)])));
-        let mut poses = DesktopPoses::new(false, Arc::default(), keys, true, false);
+        let mut poses = DesktopPoses::new(
+            Arc::default(),
+            keys,
+            Scripts {
+                press_buttons: true,
+                ..Scripts::default()
+            },
+        );
         let buttons: Vec<_> = sample(&mut poses, 0)
             .into_iter()
             .filter_map(|record| match record {

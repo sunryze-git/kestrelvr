@@ -61,6 +61,10 @@ pub enum ToSession {
     /// Show `eye` in the VR View from the next frame on. The session starts
     /// with the setting from its environment.
     ViewEye { eye: ViewEye },
+    /// Give apps the hand joints the headset sends with its controllers, or
+    /// stop.
+    /// The session starts with the setting from its environment.
+    FingerTracking { on: bool },
     /// The settings the next headset streams with. The session starts with
     /// those from its environment.
     Stream(StreamDefaults),
@@ -427,6 +431,8 @@ pub struct SessionLink {
     /// [`LEFT_VIEW_EYE`] or [`RIGHT_VIEW_EYE`]. An atomic, since the
     /// session reads it for every frame.
     view_eye: AtomicU8,
+    /// The daemon's last word on finger tracking.
+    finger_tracking: Mutex<Option<bool>>,
     /// The daemon's last word on the stream's settings.
     stream: Mutex<Option<StreamDefaults>>,
     /// The daemon asked to end the headset's connection.
@@ -477,6 +483,7 @@ impl SessionLink {
             writing: Mutex::new(()),
             microphone: Mutex::new(None),
             view_eye: AtomicU8::new(NO_VIEW_EYE),
+            finger_tracking: Mutex::new(None),
             stream: Mutex::new(None),
             disconnect: AtomicBool::new(false),
         })
@@ -499,6 +506,13 @@ impl SessionLink {
             RIGHT_VIEW_EYE => Some(ViewEye::Right),
             _ => None,
         }
+    }
+
+    /// Whether the daemon last turned finger tracking on or off, or `None`
+    /// if it has not since the session started.
+    #[must_use]
+    pub fn finger_tracking(&self) -> Option<bool> {
+        *lock(&self.finger_tracking)
     }
 
     /// The settings the daemon last sent for the next headset, or `None` if
@@ -654,6 +668,7 @@ impl Pairing {
                 };
                 self.link.view_eye.store(stored, Ordering::Relaxed);
             }
+            ToSession::FingerTracking { on } => *lock(&self.link.finger_tracking) = Some(on),
             ToSession::Stream(defaults) => *lock(&self.link.stream) = Some(defaults),
             ToSession::Disconnect => self.link.disconnect.store(true, Ordering::Relaxed),
         }

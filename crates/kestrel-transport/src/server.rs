@@ -38,8 +38,8 @@ use crate::seal::{DatagramOpener, DatagramSealer, Direction, Dropped};
 use crate::time::{self, monotonic_ns};
 use crate::udp::{self, RecvBatch, SEND_BATCH_SIZE};
 use crate::{
-    CloseCause, Error, Eye, HANDSHAKE_TIMEOUT, LINK_TIMEOUT, MAX_BLOCK_SHARDS, PAIRING_TIMEOUT,
-    is_complete, lock, spawn,
+    CloseCause, Error, Eye, HANDSHAKE_TIMEOUT, LINK_TIMEOUT, MAX_BLOCK_SHARDS, MAX_SHARD_PAYLOAD,
+    PAIRING_TIMEOUT, is_complete, lock, spawn,
 };
 
 /// Events queued for the application before new ones are dropped.
@@ -154,7 +154,7 @@ impl ServerConfig {
         };
         // The first shard holds the frame prefix and metadata (protocol.md
         // section 5.3).
-        if !(smallest_frame.encoded_len()..=1400).contains(&self.shard_payload) {
+        if !(smallest_frame.encoded_len()..=MAX_SHARD_PAYLOAD).contains(&self.shard_payload) {
             return Err(Error::Config(
                 "shard payload must be within 112 and 1400 bytes",
             ));
@@ -473,6 +473,10 @@ impl Drop for Incoming {
 
 /// What a session reports to the server.
 #[derive(Debug, Clone, PartialEq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "events are few per frame, and hand joints are the only large input"
+)]
 pub enum ServerEvent {
     Input(InputRecord),
     Feedback(FeedbackRecord),

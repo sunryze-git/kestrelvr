@@ -4,6 +4,8 @@
 
 use std::f32::consts::FRAC_PI_2;
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -79,6 +81,8 @@ pub struct XrSink {
     events: xr::EventDataBuffer,
     running: bool,
     session_state: xr::SessionState,
+    /// Whether `session_state` is `FOCUSED`, for [`XrPoses`](super::XrPoses).
+    focused: Arc<AtomicBool>,
     should_render: bool,
     /// The display refresh rate the client asked for last, in Hz as the
     /// runtime lists it.
@@ -150,6 +154,7 @@ pub(crate) struct SinkParts {
     pub swapchains: [EyeSwapchain; 2],
     pub eye_images: EyeImages,
     pub renderer: Renderer,
+    pub focused: Arc<AtomicBool>,
 }
 
 impl XrSink {
@@ -170,6 +175,7 @@ impl XrSink {
             events: xr::EventDataBuffer::new(),
             running: false,
             session_state: xr::SessionState::UNKNOWN,
+            focused: parts.focused,
             should_render: false,
             requested_refresh_hz: None,
             performance_level: None,
@@ -333,6 +339,8 @@ impl XrSink {
                     let state = change.state();
                     tracing::info!("OpenXR session state {state:?}");
                     self.session_state = state;
+                    self.focused
+                        .store(state == xr::SessionState::FOCUSED, Ordering::Relaxed);
                     match state {
                         xr::SessionState::READY => {
                             self.session

@@ -160,7 +160,7 @@ Later connections need no code, since the headset keeps the PC's key in `servers
 
 - **Field of view and IPD.** The session's HMD takes each eye's field of view and the IPD from the headset's Hello (protocol 1.9, [session.md](session.md#views)). A turn of the Quest 3's IPD wheel during a session takes effect only in the next session.
 - **H.265 level at the panel size.** The session chooses the H.265 level for at least 144 fps ([session.md](session.md#eye-size)), so a stream at the panel size is level 5.2 even at 72 Hz. Whether the Quest's decoder accepts level 5.2 is not tested. At 1680x1760 the level is 5.1.
-- **Hand tracking.** No hand tracking reaches the PC.
+- **Hand tracking.** No hand tracking reaches the PC. The client sends hand joints only from controller hand tracking through `XR_EXT_hand_tracking_data_source` ([client.md](client.md#openxr)), and the manifest does not ask for hand tracking. Whether the Quest runtime offers controller hand tracking is not tested.
 
 ## Open questions
 

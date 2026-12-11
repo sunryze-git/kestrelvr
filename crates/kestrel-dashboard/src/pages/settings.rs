@@ -30,13 +30,20 @@ const FOVEATION: [(&str, &str); 4] = [
 ];
 /// The view-eye setting's values, with their titles.
 pub const VIEW_EYE: [(&str, &str); 2] = [("left", "Left"), ("right", "Right")];
-/// The on and off settings of each group, with their titles and subtitles.
-const BODY_TRACKING: [(&str, &str, &str); 1] = [(
+/// An on and off setting: its key, title and subtitle.
+type Switch = (&'static str, &'static str, &'static str);
+/// The on and off settings of each group.
+const BODY_TRACKING: [Switch; 1] = [(
     "slimevr",
     "SlimeVR Trackers",
     "Gives apps the trackers from the SlimeVR server on this PC",
 )];
-const PRIVACY: [(&str, &str, &str); 2] = [
+const CONTROLLERS: [Switch; 1] = [(
+    "finger-tracking",
+    "Finger Tracking",
+    "Gives apps hand tracking from Steam Frame controllers",
+)];
+const PRIVACY: [Switch; 2] = [
     (
         "microphone",
         "Headset Microphone",
@@ -129,6 +136,10 @@ impl SettingsPage {
                 "Changes apply when the session starts again, which waits until no app runs.",
             )
             .build();
+        let controllers = adw::PreferencesGroup::builder()
+            .title("Controllers")
+            .description("Off by default. Changes take effect at once.")
+            .build();
         let privacy = adw::PreferencesGroup::builder()
             .title("Privacy")
             .description("Both are off by default. Changes take effect at once.")
@@ -155,30 +166,21 @@ impl SettingsPage {
         page.add(&network);
         page.add(&stream);
         page.add(&body);
+        page.add(&controllers);
         page.add(&privacy);
         page.add(&view);
         page.add(&runtime_group);
         page.add(&other);
         let choices = choice_settings(context, &stream, &view);
-        let ten_bit = SwitchSetting::new(
+        let switches = switch_settings(
             context,
-            "ten-bit",
-            "10-bit Color",
-            "Streams 10 bits per color where this PC's GPU and the headset support it, which \
-             lowers banding in the video's gradients",
+            &stream,
+            [
+                (&body, &BODY_TRACKING[..]),
+                (&controllers, &CONTROLLERS[..]),
+                (&privacy, &PRIVACY[..]),
+            ],
         );
-        stream.add(&ten_bit.row);
-        let mut switches: BTreeMap<_, _> = [(&body, &BODY_TRACKING[..]), (&privacy, &PRIVACY[..])]
-            .into_iter()
-            .flat_map(|(group, known)| {
-                known.iter().map(move |(key, title, subtitle)| {
-                    let switch = SwitchSetting::new(context, key, title, subtitle);
-                    group.add(&switch.row);
-                    ((*key).to_owned(), switch)
-                })
-            })
-            .collect();
-        switches.insert("ten-bit".to_owned(), ten_bit);
         let settings = Rc::new(Self {
             context: context.clone(),
             page,
@@ -405,6 +407,35 @@ impl SwitchSetting {
         self.row.set_active(on);
         self.updating.set(false);
     }
+}
+
+/// The on and off settings, added to their groups and keyed by setting:
+/// `ten-bit` in `stream`, and those `groups` list.
+fn switch_settings(
+    context: &Context,
+    stream: &adw::PreferencesGroup,
+    groups: [(&adw::PreferencesGroup, &[Switch]); 3],
+) -> BTreeMap<String, SwitchSetting> {
+    let ten_bit = SwitchSetting::new(
+        context,
+        "ten-bit",
+        "10-bit Color",
+        "Streams 10 bits per color where this PC's GPU and the headset support it, which \
+         lowers banding in the video's gradients",
+    );
+    stream.add(&ten_bit.row);
+    let mut switches: BTreeMap<_, _> = groups
+        .into_iter()
+        .flat_map(|(group, known)| {
+            known.iter().map(move |(key, title, subtitle)| {
+                let switch = SwitchSetting::new(context, key, title, subtitle);
+                group.add(&switch.row);
+                ((*key).to_owned(), switch)
+            })
+        })
+        .collect();
+    switches.insert("ten-bit".to_owned(), ten_bit);
+    switches
 }
 
 /// The settings with a few named values, added to their groups and keyed
