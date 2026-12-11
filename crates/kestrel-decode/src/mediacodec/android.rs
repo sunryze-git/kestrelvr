@@ -117,6 +117,10 @@ impl Decoder for MediaCodecDecoder {
     fn flush(&mut self, output: &mut Vec<DecodedFrame>) -> Result<(), DecodeError> {
         self.machine.flush(output)
     }
+
+    fn poll(&mut self, output: &mut Vec<DecodedFrame>) -> Result<(), DecodeError> {
+        self.machine.poll(output)
+    }
 }
 
 impl fmt::Debug for MediaCodecDecoder {
@@ -269,9 +273,7 @@ impl Device for NdkDevice {
                         },
                     )
                 } else {
-                    for (slot, byte) in memory.iter_mut().zip(data) {
-                        slot.write(*byte);
-                    }
+                    memory[..data.len()].write_copy_of_slice(data);
                     (data.len(), pts_us, 0, Queued::Accepted)
                 }
             }

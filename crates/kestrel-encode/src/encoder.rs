@@ -274,7 +274,7 @@ struct References {
 impl References {
     fn new(slots: u32, limit_distance: bool) -> Self {
         Self {
-            held: VecDeque::new(),
+            held: VecDeque::with_capacity(slots as usize),
             slots: slots as usize,
             limit_distance,
             next_number: 0,
@@ -637,9 +637,7 @@ impl Encoder {
         slot: usize,
         reference: Option<Reference>,
     ) -> Result<(u64, u64), Error> {
-        let device = Arc::clone(&self.resources.device);
-        let vk_device = device.device();
-
+        let vk_device = self.resources.device.device();
         let view_info = vk::ImageViewCreateInfo::default()
             .image(input.image)
             .view_type(vk::ImageViewType::TYPE_2D)
@@ -655,12 +653,12 @@ impl Encoder {
             map.write(input.qp_ramp, (self.config.width, self.config.height));
         }
         let mut picture = match self.config.codec {
-            Codec::H265 => Picture::H265(Box::new(h265::Picture::new(
+            Codec::H265 => Picture::H265(h265::Picture::new(
                 frame_type,
                 poc,
                 reference.map(|reference| (slot_index(reference.slot), reference.poc)),
-            ))),
-            Codec::Av1 => Picture::Av1(Box::new(av1::Picture::new(frame_type, self.coded))),
+            )),
+            Codec::Av1 => Picture::Av1(av1::Picture::new(frame_type, self.coded)),
         };
         picture.link();
         self.record_encode(&picture, slot, reference)?;
@@ -695,8 +693,9 @@ impl Encoder {
                     0,
                 );
             }
-            // Covers writes to the input submitted earlier to this queue. The picture's previous
-            // frame has completed, so its old contents can be discarded without a source stage.
+            // Covers writes to the input submitted earlier to this queue, from any stage. The
+            // picture's previous frame has completed, so its old contents can be discarded
+            // without a source stage. A wait semaphore already covers the input.
             let memory_barrier = vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                 .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
@@ -711,10 +710,15 @@ impl Encoder {
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .image(resources.picture.image)
                 .subresource_range(color_range(0, 1));
+            let memory_barriers = [memory_barrier];
             device.cmd_pipeline_barrier2(
                 cmd,
                 &vk::DependencyInfo::default()
-                    .memory_barriers(slice::from_ref(&memory_barrier))
+                    .memory_barriers(if input.wait.is_some() {
+                        &[]
+                    } else {
+                        &memory_barriers
+                    })
                     .image_memory_barriers(slice::from_ref(&picture_barrier)),
             );
             self.converter.record(
@@ -753,14 +757,12 @@ impl Encoder {
         reference: Option<Reference>,
     ) -> Result<(), Error> {
         let resources = &self.resources;
-        let dpb: Vec<_> = resources
-            .dpb_views
-            .iter()
-            .map(|&view| self.picture_resource(view))
-            .collect();
+        let setup_picture = self.picture_resource(resources.dpb_views[slot]);
+        let reference_picture =
+            reference.map(|reference| self.picture_resource(resources.dpb_views[reference.slot]));
         let (h265_picture, av1_picture) = match picture {
-            Picture::H265(picture) => (Some(&**picture), None),
-            Picture::Av1(picture) => (None, Some(&**picture)),
+            Picture::H265(picture) => (Some(picture), None),
+            Picture::Av1(picture) => (None, Some(picture)),
         };
 
         let mut setup_h265 = h265_picture.map(|picture| {
@@ -771,7 +773,7 @@ impl Encoder {
         });
         let setup_slot = vk::VideoReferenceSlotInfoKHR::default()
             .slot_index(slot_index(slot).into())
-            .picture_resource(&dpb[slot]);
+            .picture_resource(&setup_picture);
         let setup_slot = match (setup_h265.as_mut(), setup_av1.as_mut()) {
             (Some(h265), _) => setup_slot.push(h265),
             (_, Some(av1)) => setup_slot.push(av1),
@@ -790,38 +792,32 @@ impl Encoder {
         let mut reference_av1 = reference_av1_std
             .as_ref()
             .map(|std| vk::VideoEncodeAV1DpbSlotInfoKHR::default().std_reference_info(std));
-        let reference_slot = reference.map(|reference| {
-            let slot = vk::VideoReferenceSlotInfoKHR::default()
-                .slot_index(slot_index(reference.slot).into())
-                .picture_resource(&dpb[reference.slot]);
-            match (reference_h265.as_mut(), reference_av1.as_mut()) {
-                (Some(h265), _) => slot.push(h265),
-                (_, Some(av1)) => slot.push(av1),
-                (None, None) => slot,
-            }
-        });
+        let reference_slot =
+            reference
+                .zip(reference_picture.as_ref())
+                .map(|(reference, reference_picture)| {
+                    let slot = vk::VideoReferenceSlotInfoKHR::default()
+                        .slot_index(slot_index(reference.slot).into())
+                        .picture_resource(reference_picture);
+                    match (reference_h265.as_mut(), reference_av1.as_mut()) {
+                        (Some(h265), _) => slot.push(h265),
+                        (_, Some(av1)) => slot.push(av1),
+                        (None, None) => slot,
+                    }
+                });
 
         // Begin binds the setup picture without a slot, as it is about to be written, plus the
         // reference picture.
-        let bound_slots: Vec<_> = std::iter::once((-1, slot))
-            .chain(reference.map(|reference| (slot_index(reference.slot).into(), reference.slot)))
-            .map(|(index, slot)| {
-                vk::VideoReferenceSlotInfoKHR::default()
-                    .slot_index(index)
-                    .picture_resource(&dpb[slot])
-            })
-            .collect();
+        let (bound_slots, bound_len) =
+            bound_reference_slots(&setup_picture, reference, reference_picture.as_ref());
 
-        let slice_segments: Vec<_> = h265_picture
-            .map(|picture| {
-                vk::VideoEncodeH265NaluSliceSegmentInfoKHR::default()
-                    .std_slice_segment_header(&picture.slice_header)
-            })
-            .into_iter()
-            .collect();
+        let slice_segment = h265_picture.map(|picture| {
+            vk::VideoEncodeH265NaluSliceSegmentInfoKHR::default()
+                .std_slice_segment_header(&picture.slice_header)
+        });
         let mut picture_h265 = h265_picture.map(|picture| {
             vk::VideoEncodeH265PictureInfoKHR::default()
-                .nalu_slice_segment_entries(&slice_segments)
+                .nalu_slice_segment_entries(slice_segment.as_slice())
                 .std_picture_info(&picture.info)
         });
         let mut picture_av1 = av1_picture.map(|picture| {
@@ -859,7 +855,7 @@ impl Encoder {
             None => encode_info,
         };
 
-        self.record_coding(&bound_slots, &encode_info)
+        self.record_coding(&bound_slots[..bound_len], &encode_info)
     }
 
     /// Records the encode command buffer around one encode command.
@@ -1009,51 +1005,50 @@ impl Encoder {
             }
 
             // The source stage matches the stage the submission waits for the conversion at.
-            let mut image_barriers = vec![
-                vk::ImageMemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            let mut image_barriers = [vk::ImageMemoryBarrier2::default(); 3];
+            image_barriers[0] = vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_stage_mask(vk::PipelineStageFlags2::VIDEO_ENCODE_KHR)
+                .dst_access_mask(vk::AccessFlags2::VIDEO_ENCODE_READ_KHR)
+                .old_layout(vk::ImageLayout::GENERAL)
+                .new_layout(vk::ImageLayout::VIDEO_ENCODE_SRC_KHR)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(resources.picture.image)
+                .subresource_range(color_range(0, 1));
+            let mut barrier_count = 1;
+            if self.session_rate.is_none() {
+                image_barriers[barrier_count] = vk::ImageMemoryBarrier2::default()
                     .dst_stage_mask(vk::PipelineStageFlags2::VIDEO_ENCODE_KHR)
-                    .dst_access_mask(vk::AccessFlags2::VIDEO_ENCODE_READ_KHR)
-                    .old_layout(vk::ImageLayout::GENERAL)
-                    .new_layout(vk::ImageLayout::VIDEO_ENCODE_SRC_KHR)
+                    .dst_access_mask(
+                        vk::AccessFlags2::VIDEO_ENCODE_READ_KHR
+                            | vk::AccessFlags2::VIDEO_ENCODE_WRITE_KHR,
+                    )
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::VIDEO_ENCODE_DPB_KHR)
                     .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .image(resources.picture.image)
-                    .subresource_range(color_range(0, 1)),
-            ];
-            if self.session_rate.is_none() {
-                image_barriers.push(
-                    vk::ImageMemoryBarrier2::default()
-                        .dst_stage_mask(vk::PipelineStageFlags2::VIDEO_ENCODE_KHR)
-                        .dst_access_mask(
-                            vk::AccessFlags2::VIDEO_ENCODE_READ_KHR
-                                | vk::AccessFlags2::VIDEO_ENCODE_WRITE_KHR,
-                        )
-                        .old_layout(vk::ImageLayout::UNDEFINED)
-                        .new_layout(vk::ImageLayout::VIDEO_ENCODE_DPB_KHR)
-                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .image(resources.dpb.image)
-                        .subresource_range(color_range(0, resources.dpb_slots)),
-                );
+                    .image(resources.dpb.image)
+                    .subresource_range(color_range(0, resources.dpb_slots));
+                barrier_count += 1;
                 if let Some(map) = &resources.qp_offsets {
                     // The host wrote the map, and keeps writing it between frames.
-                    image_barriers.push(
-                        vk::ImageMemoryBarrier2::default()
-                            .dst_stage_mask(vk::PipelineStageFlags2::VIDEO_ENCODE_KHR)
-                            .dst_access_mask(vk::AccessFlags2::VIDEO_ENCODE_READ_KHR)
-                            .old_layout(vk::ImageLayout::PREINITIALIZED)
-                            .new_layout(vk::ImageLayout::VIDEO_ENCODE_QUANTIZATION_MAP_KHR)
-                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .image(map.image.image)
-                            .subresource_range(color_range(0, 1)),
-                    );
+                    image_barriers[barrier_count] = vk::ImageMemoryBarrier2::default()
+                        .dst_stage_mask(vk::PipelineStageFlags2::VIDEO_ENCODE_KHR)
+                        .dst_access_mask(vk::AccessFlags2::VIDEO_ENCODE_READ_KHR)
+                        .old_layout(vk::ImageLayout::PREINITIALIZED)
+                        .new_layout(vk::ImageLayout::VIDEO_ENCODE_QUANTIZATION_MAP_KHR)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(map.image.image)
+                        .subresource_range(color_range(0, 1));
+                    barrier_count += 1;
                 }
             }
             vk_device.cmd_pipeline_barrier2(
                 cmd,
-                &vk::DependencyInfo::default().image_memory_barriers(&image_barriers),
+                &vk::DependencyInfo::default()
+                    .image_memory_barriers(&image_barriers[..barrier_count]),
             );
         }
         Ok(())
@@ -1276,10 +1271,14 @@ enum Sequence {
     Av1(av1::Sequence),
 }
 
-/// Per-frame syntax of one frame.
+/// Per-frame syntax of one frame, kept on the stack for the duration of recording.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "stack-allocated once per frame to avoid per-frame heap allocation"
+)]
 enum Picture {
-    H265(Box<h265::Picture>),
-    Av1(Box<av1::Picture>),
+    H265(h265::Picture),
+    Av1(av1::Picture),
 }
 
 impl Picture {
@@ -1434,6 +1433,29 @@ fn check_driver_support(
     Ok(())
 }
 
+fn bound_reference_slots<'a>(
+    setup_picture: &'a vk::VideoPictureResourceInfoKHR<'static>,
+    reference: Option<Reference>,
+    reference_picture: Option<&'a vk::VideoPictureResourceInfoKHR<'static>>,
+) -> ([vk::VideoReferenceSlotInfoKHR<'a>; 2], usize) {
+    let mut slots = [
+        vk::VideoReferenceSlotInfoKHR::default()
+            .slot_index(-1)
+            .picture_resource(setup_picture),
+        vk::VideoReferenceSlotInfoKHR::default(),
+    ];
+    let len = match (reference, reference_picture) {
+        (Some(reference), Some(reference_picture)) => {
+            slots[1] = vk::VideoReferenceSlotInfoKHR::default()
+                .slot_index(slot_index(reference.slot).into())
+                .picture_resource(reference_picture);
+            2
+        }
+        _ => 1,
+    };
+    (slots, len)
+}
+
 fn slot_index(slot: usize) -> u8 {
     u8::try_from(slot).expect("there are at most 16 DPB slots")
 }
@@ -1517,6 +1539,7 @@ struct Bitstream {
     memory: vk::DeviceMemory,
     size: u64,
     mapping: Option<NonNull<u8>>,
+    coherent: bool,
 }
 
 /// Vulkan objects of an encoder. Handles start null and are filled in as they are created, so
@@ -1578,6 +1601,7 @@ impl Resources {
                 memory: vk::DeviceMemory::null(),
                 size: 0,
                 mapping: None,
+                coherent: true,
             },
             feedback_pool: vk::QueryPool::null(),
             timestamp_pool: vk::QueryPool::null(),
@@ -2055,11 +2079,31 @@ impl Resources {
                 .device()
                 .get_buffer_memory_requirements(self.bitstream.buffer)
         };
-        self.bitstream.memory = self.allocate(
-            requirements,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            vk::MemoryPropertyFlags::HOST_CACHED,
-        )?;
+        // Prefer host-cached memory over uncached write-combined memory because the CPU scans
+        // and copies the entire encoded bitstream (100-500 KB) every frame.
+        let visible = vk::MemoryPropertyFlags::HOST_VISIBLE;
+        let cached = visible | vk::MemoryPropertyFlags::HOST_CACHED;
+        let coherent = vk::MemoryPropertyFlags::HOST_COHERENT;
+        let memory_type = device
+            .memory_type(requirements.memory_type_bits, cached, coherent)
+            .or_else(|| device.memory_type(requirements.memory_type_bits, visible, coherent))
+            .ok_or_else(|| {
+                Error::Unsupported("no host-visible memory type for the encoder's bitstream".into())
+            })?;
+        let flags = device.memory_type_flags(memory_type);
+        self.bitstream.coherent = flags.contains(coherent);
+        debug!(
+            memory_type,
+            cached = flags.contains(vk::MemoryPropertyFlags::HOST_CACHED),
+            coherent = self.bitstream.coherent,
+            "allocated bitstream buffer"
+        );
+        let allocate_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(requirements.size)
+            .memory_type_index(memory_type);
+        // SAFETY: `allocate_info` names a memory type of this device.
+        self.bitstream.memory = unsafe { device.device().allocate_memory(&allocate_info, None) }
+            .call("vkAllocateMemory")?;
         // SAFETY: the memory fits the buffer and is host visible.
         unsafe {
             device
@@ -2179,15 +2223,12 @@ impl Resources {
         let convert_done = self.submitted + 1;
         let encode_done = self.submitted + 2;
 
-        let waits: Vec<_> = wait
-            .iter()
-            .map(|wait| {
-                vk::SemaphoreSubmitInfo::default()
-                    .semaphore(wait.semaphore)
-                    .value(wait.value)
-                    .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-            })
-            .collect();
+        let wait_info = wait.map(|wait| {
+            vk::SemaphoreSubmitInfo::default()
+                .semaphore(wait.semaphore)
+                .value(wait.value)
+                .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+        });
         let convert_signal = [vk::SemaphoreSubmitInfo::default()
             .semaphore(self.progress)
             .value(convert_done)
@@ -2195,7 +2236,7 @@ impl Resources {
         let convert_commands =
             [vk::CommandBufferSubmitInfo::default().command_buffer(self.compute_command_buffer)];
         let convert = vk::SubmitInfo2::default()
-            .wait_semaphore_infos(&waits)
+            .wait_semaphore_infos(wait_info.as_slice())
             .command_buffer_infos(&convert_commands)
             .signal_semaphore_infos(&convert_signal);
         device
@@ -2223,7 +2264,7 @@ impl Resources {
         Ok(())
     }
 
-    /// Waits for everything submitted so far, then destroys the frame's input view.
+    /// Waits for everything submitted so far, and releases the previous input view.
     fn wait_idle(&mut self, timeout: Duration) -> Result<(), Error> {
         if self.progress != vk::Semaphore::null() && self.submitted > 0 {
             let semaphores = [self.progress];
@@ -2244,13 +2285,15 @@ impl Resources {
                 }
             }
         }
-        // SAFETY: the frame that used the view has completed; a null view is ignored.
-        unsafe {
-            self.device
-                .device()
-                .destroy_image_view(self.input_view, None);
+        if self.input_view != vk::ImageView::null() {
+            // SAFETY: the previous submission has completed, so nothing uses this view.
+            unsafe {
+                self.device
+                    .device()
+                    .destroy_image_view(self.input_view, None);
+            }
+            self.input_view = vk::ImageView::null();
         }
-        self.input_view = vk::ImageView::null();
         Ok(())
     }
 
@@ -2269,6 +2312,20 @@ impl Resources {
                 vk::QueryResultStatusKHR::INSUFFICIENTSTREAM_BUFFER_RANGE,
             ));
         };
+        if !self.bitstream.coherent {
+            let range = vk::MappedMemoryRange::default()
+                .memory(self.bitstream.memory)
+                .offset(0)
+                .size(vk::WHOLE_SIZE);
+            // SAFETY: the bitstream memory is mapped from offset 0, and the encode that wrote it
+            // has completed.
+            unsafe {
+                self.device
+                    .device()
+                    .invalidate_mapped_memory_ranges(slice::from_ref(&range))
+            }
+            .call("vkInvalidateMappedMemoryRanges")?;
+        }
         // SAFETY: the range lies within the mapped buffer, and the completed frame's writes
         // were made visible to the host.
         Ok(unsafe { slice::from_raw_parts(mapping.as_ptr().add(offset), size) })

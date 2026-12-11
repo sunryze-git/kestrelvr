@@ -141,13 +141,14 @@ struct Session<A: StreamAudio> {
     _playing: Option<A::Playing>,
     _microphone: Option<A::Microphone>,
     latencies: VecDeque<(Instant, Duration)>,
+    latency_scratch: Vec<Duration>,
 }
 
 impl<A: StreamAudio> Session<A> {
     /// Notes the time from first shard to display of each frame presented
     /// since the last call, and returns the median over the last second.
     fn stats(&mut self, now: Instant) -> StreamStats {
-        for record in self.client.take_records() {
+        for record in self.client.drain_records() {
             if record.outcome == FrameOutcome::Presented
                 && let Some(latency) = record.client_time()
             {
@@ -161,12 +162,17 @@ impl<A: StreamAudio> Session<A> {
         {
             self.latencies.pop_front();
         }
-        let mut latencies: Vec<Duration> =
-            self.latencies.iter().map(|(_, latency)| *latency).collect();
-        latencies.sort_unstable();
-        StreamStats {
-            latency: latencies.get(latencies.len() / 2).copied(),
-        }
+        self.latency_scratch.clear();
+        self.latency_scratch
+            .extend(self.latencies.iter().map(|(_, latency)| *latency));
+        let latency = if self.latency_scratch.is_empty() {
+            None
+        } else {
+            let mid = self.latency_scratch.len() / 2;
+            let (_, median, _) = self.latency_scratch.select_nth_unstable(mid);
+            Some(*median)
+        };
+        StreamStats { latency }
     }
 }
 
@@ -280,11 +286,14 @@ pub fn run<A: StreamAudio>(
         };
         follow_ten_bit_failure(session.as_ref(), &mut lobby);
         if let Some(error) = stopped
-            && stream_stopped(error, &mut session, &mut lobby).is_break()
+            && stream_stopped(error, &mut session, &mut lobby, &mut headset.sink).is_break()
         {
             break Ok(());
         }
     };
+    if session.is_some() {
+        headset.sink.wait_idle();
+    }
     drop(session);
     tracing::info!("OpenXR frames: {}", headset.sink.counts());
     result
@@ -296,6 +305,7 @@ fn stream_stopped<A: StreamAudio>(
     error: crate::Error,
     session: &mut Option<Session<A>>,
     lobby: &mut Lobby,
+    sink: &mut dyn FrameSink,
 ) -> ControlFlow<()> {
     match error {
         crate::Error::Sink(sink) if stops_the_lobby(&*sink) => return ControlFlow::Break(()),
@@ -307,7 +317,10 @@ fn stream_stopped<A: StreamAudio>(
             lobby.connection_failed(&error.to_string());
         }
     }
-    *session = None;
+    if session.is_some() {
+        sink.wait_idle();
+        *session = None;
+    }
     ControlFlow::Continue(())
 }
 
@@ -425,7 +438,10 @@ impl<A: StreamAudio> Connector<A> {
         match command {
             Command::Connect { pc, pair } => {
                 // The old connection goes before the new one binds its socket.
-                *session = None;
+                if session.is_some() {
+                    sink.wait_idle();
+                    *session = None;
+                }
                 match self.connect(&pc, pair, lobby, sink) {
                     Ok(new) => *session = Some(new),
                     Err(error) => lobby.connection_failed(&format!(
@@ -435,7 +451,12 @@ impl<A: StreamAudio> Connector<A> {
                     )),
                 }
             }
-            Command::Disconnect => *session = None,
+            Command::Disconnect => {
+                if session.is_some() {
+                    sink.wait_idle();
+                    *session = None;
+                }
+            }
             Command::RequestSettings(settings) => {
                 if let Some(session) = session
                     && let Err(error) = session.client.request_settings(settings)
@@ -533,7 +554,8 @@ impl<A: StreamAudio> Connector<A> {
             client,
             _playing: playing,
             _microphone: microphone,
-            latencies: VecDeque::new(),
+            latencies: VecDeque::with_capacity(256),
+            latency_scratch: Vec::with_capacity(256),
         })
     }
 }
@@ -651,6 +673,10 @@ impl FrameSink for LobbyFrames<'_, '_> {
     ) -> Result<i64, SinkError> {
         self.sink.present(timing, eyes)
     }
+
+    fn wait_idle(&mut self) {
+        self.sink.wait_idle();
+    }
 }
 
 /// The pose source in the lobby: the records [`LobbyFrames`] sampled for
@@ -759,6 +785,17 @@ mod tests {
     struct StillSink {
         clock: XrClock,
         settled: Option<u32>,
+        wait_idle_calls: usize,
+    }
+
+    impl StillSink {
+        fn new(settled: Option<u32>) -> Self {
+            Self {
+                clock: XrClock::monotonic(),
+                settled,
+                wait_idle_calls: 0,
+            }
+        }
     }
 
     impl FrameSink for StillSink {
@@ -780,6 +817,10 @@ mod tests {
             _eyes: [Option<EyeView<'_>>; 2],
         ) -> Result<i64, SinkError> {
             Ok(self.clock.now())
+        }
+
+        fn wait_idle(&mut self) {
+            self.wait_idle_calls += 1;
         }
     }
 
@@ -891,10 +932,7 @@ mod tests {
 
         let mut session = None;
         let mut stream = None;
-        let mut sink = StillSink {
-            clock: XrClock::monotonic(),
-            settled: Some(72_000),
-        };
+        let mut sink = StillSink::new(Some(72_000));
         let deadline = Instant::now() + TIMEOUT;
         while !lobby.is_streaming() {
             assert!(Instant::now() < deadline, "{:?}", lobby.connection());
@@ -942,6 +980,7 @@ mod tests {
             connector.execute(command, &mut session, &mut lobby, &mut sink);
         }
         assert!(session.is_none());
+        assert_eq!(sink.wait_idle_calls, 1);
         assert_eq!(lobby.screen(), Screen::Pcs);
         // The headset ended the session, and the PC saw it.
         let closed =
@@ -999,10 +1038,7 @@ mod tests {
         let keys = ClientKeys::open(dir.path()).unwrap();
         let mut lobby = Lobby::new(keys, info, Settings::default(), Prefs::default());
         lobby.display_period(13_888_889);
-        let mut sink = StillSink {
-            clock: XrClock::monotonic(),
-            settled: None,
-        };
+        let mut sink = StillSink::new(None);
         let measured = lobby.display_refresh_millihertz();
         assert!(measured.is_some_and(|rate| rate.abs_diff(72_000) < 10));
         assert_eq!(hello_refresh_millihertz(&sink, &lobby), measured);

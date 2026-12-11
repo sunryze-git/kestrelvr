@@ -2,6 +2,7 @@
 //! the statistics the session sends kestrel-server about once a second.
 
 use std::fmt;
+use std::mem;
 use std::time::Duration;
 
 use kestrel_session_link::{Stage, StageLatency};
@@ -12,10 +13,10 @@ use crate::microphone;
 use crate::pacing::SentFrame;
 
 /// How often the summary is logged.
-const REPORT_INTERVAL_NS: u64 = 5_000_000_000;
+pub(crate) const REPORT_INTERVAL_NS: u64 = 5_000_000_000;
 
 /// How often statistics go to kestrel-server.
-const LIVE_INTERVAL_NS: u64 = 1_000_000_000;
+pub(crate) const LIVE_INTERVAL_NS: u64 = 1_000_000_000;
 
 /// Sent frames remembered per eye, to match client feedback by frame index.
 /// Feedback arrives within a few frames, so this covers well over a second.
@@ -119,6 +120,69 @@ struct Window {
     microphone_latency: Vec<u64>,
 }
 
+/// Reusable buffers owned by the event thread so periodic sorting, formatting
+/// and logging run outside the [`Telemetry`] mutex.
+#[derive(Debug)]
+pub(crate) struct FlushBuffers {
+    log: Window,
+    live: Window,
+}
+
+impl FlushBuffers {
+    pub(crate) fn new(now_ns: u64) -> Self {
+        Self {
+            log: Window::new(now_ns, SAMPLES_PER_SECOND * 5),
+            live: Window::new(now_ns, SAMPLES_PER_SECOND),
+        }
+    }
+}
+
+/// Snapshot of a due telemetry flush taken under the [`Telemetry`] mutex so
+/// percentiles, congestion queries and logging run without holding the lock.
+pub(crate) struct DueFlush<'a> {
+    log_elapsed_ns: Option<u64>,
+    live_elapsed_ns: Option<u64>,
+    recovery_requests: u64,
+    recovery_frames: u64,
+    keyframes: u64,
+    buffers: &'a mut FlushBuffers,
+}
+
+impl DueFlush<'_> {
+    pub(crate) fn finish(
+        self,
+        log_rate: impl FnOnce(Option<u64>),
+        link: impl FnOnce() -> LinkState,
+    ) -> Option<kestrel_session_link::Telemetry> {
+        if let Some(elapsed_ns) = self.log_elapsed_ns {
+            let log = &mut self.buffers.log;
+            if log.frames > 0 || log.audio_packets > 0 || log.microphone_packets > 0 {
+                log.log(elapsed_ns);
+                log_rate(log.mean_bitrate_bps());
+            }
+        }
+        let elapsed_ns = self.live_elapsed_ns?;
+        let link = link();
+        let window = &mut self.buffers.live;
+        let (frame_rate, video_mbps) = window.rates(elapsed_ns);
+        let congestion = link.congestion;
+        Some(kestrel_session_link::Telemetry {
+            frame_rate,
+            video_mbps,
+            encoder_mbps: window.mean_bitrate_bps().map(mbit),
+            send_rate_mbps: congestion.map(|state| mbit(state.target_bps)),
+            received_mbps: congestion.and_then(|state| state.received_bps.map(mbit)),
+            loss_percent: congestion.map(|state| state.loss * 100.0),
+            parity: f64::from(link.parity),
+            rate_decreases: congestion.map_or(0, |state| state.decreases),
+            recovery_requests: self.recovery_requests,
+            recovery_frames: self.recovery_frames,
+            keyframes: self.keyframes,
+            latency: window.latency(),
+        })
+    }
+}
+
 impl Telemetry {
     #[must_use]
     pub fn new(now_ns: u64) -> Self {
@@ -196,6 +260,45 @@ impl Telemetry {
     fn commit_ns(&self, eye: Eye, frame_index: u32) -> Option<u64> {
         self.sent_frame(eye, frame_index)
             .map(|frame| frame.commit_ns.cast_unsigned())
+    }
+
+    /// Swaps out whichever periodic windows are due at `now_ns` into `buffers`,
+    /// returning a flush handle to process after releasing the mutex.
+    pub(crate) fn take_due<'a>(
+        &mut self,
+        now_ns: u64,
+        buffers: &'a mut FlushBuffers,
+    ) -> Option<DueFlush<'a>> {
+        let log_elapsed = now_ns.saturating_sub(self.log.start_ns);
+        let log_elapsed_ns = (log_elapsed >= REPORT_INTERVAL_NS).then(|| {
+            buffers.log.clear(now_ns);
+            mem::swap(&mut self.log, &mut buffers.log);
+            log_elapsed
+        });
+        let live_elapsed = now_ns.saturating_sub(self.live.start_ns);
+        let live_elapsed_ns = (live_elapsed >= LIVE_INTERVAL_NS).then(|| {
+            buffers.live.clear(now_ns);
+            mem::swap(&mut self.live, &mut buffers.live);
+            live_elapsed
+        });
+        if log_elapsed_ns.is_none() && live_elapsed_ns.is_none() {
+            return None;
+        }
+        Some(DueFlush {
+            log_elapsed_ns,
+            live_elapsed_ns,
+            recovery_requests: self.recovery_requests,
+            recovery_frames: self.recovery_frames,
+            keyframes: self.keyframes,
+            buffers,
+        })
+    }
+
+    pub(crate) fn next_due_ns(&self) -> u64 {
+        self.log
+            .start_ns
+            .saturating_add(REPORT_INTERVAL_NS)
+            .min(self.live.start_ns.saturating_add(LIVE_INTERVAL_NS))
     }
 
     /// Logs the summary and starts a new window once five seconds have
@@ -682,5 +785,50 @@ mod tests {
             }]
         );
         assert_eq!(telemetry.log.microphone_latency, [42_500_000]);
+    }
+
+    #[test]
+    fn take_due_flushes_outside_the_lock_with_the_same_statistics() {
+        let mut telemetry = Telemetry::new(0);
+        let mut buffers = FlushBuffers::new(0);
+        assert_eq!(telemetry.next_due_ns(), LIVE_INTERVAL_NS);
+
+        for index in 0..90 {
+            let commit_ns = u64::from(index) * 11_000_000;
+            for eye in [Eye::Left, Eye::Right] {
+                telemetry.record(&frame(eye, index, commit_ns));
+            }
+        }
+        assert!(
+            telemetry
+                .take_due(LIVE_INTERVAL_NS - 1, &mut buffers)
+                .is_none()
+        );
+
+        let due = telemetry
+            .take_due(LIVE_INTERVAL_NS, &mut buffers)
+            .expect("live window due");
+        assert_eq!(telemetry.next_due_ns(), 2 * LIVE_INTERVAL_NS);
+        // The live window was swapped out; the 5-second log window is untouched.
+        assert_eq!(telemetry.live.frames, 0);
+        assert_eq!(telemetry.log.frames, 90);
+
+        let mut rate_logged = false;
+        let live = due
+            .finish(|_| rate_logged = true, link_state)
+            .expect("live statistics");
+        assert!(!rate_logged);
+        assert!((live.frame_rate - 90.0).abs() < 1e-9);
+        assert_eq!(live.encoder_mbps, Some(50.0));
+
+        // At 5 seconds, both the log and live windows flush.
+        let due = telemetry
+            .take_due(REPORT_INTERVAL_NS, &mut buffers)
+            .expect("report and live windows due");
+        let mut logged_bitrate = None;
+        let live = due.finish(|bitrate| logged_bitrate = bitrate, link_state);
+        assert_eq!(logged_bitrate, Some(50_000_000));
+        assert!(live.is_some());
+        assert_eq!(telemetry.log.frames, 0);
     }
 }

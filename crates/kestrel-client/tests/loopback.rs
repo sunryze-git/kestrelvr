@@ -94,6 +94,7 @@ struct RecordingSink {
     refresh_millihertz: Option<u32>,
     eye_size: Option<ViewSize>,
     fails_pictures: bool,
+    wait_idle_calls: usize,
 }
 
 impl FrameSink for RecordingSink {
@@ -103,6 +104,10 @@ impl FrameSink for RecordingSink {
 
     fn set_eye_size(&mut self, size: ViewSize) {
         self.eye_size = Some(size);
+    }
+
+    fn wait_idle(&mut self) {
+        self.wait_idle_calls += 1;
     }
 
     fn wait_frame(&mut self) -> Result<FrameTiming, SinkError> {
@@ -603,23 +608,34 @@ fn a_frame_referencing_an_older_one_recovers_the_stream() {
 #[test]
 fn frames_wait_for_their_display_time() {
     let mut harness = Harness::new();
-    let first = harness.send(Eye::Left, b'K');
-    harness.run_until("the keyframe", |harness| {
-        harness.outcome(Eye::Left, first).is_some()
+    let first_time = XrClock::monotonic().now();
+    let first_left = harness.send_for(Eye::Left, b'K', first_time);
+    let first_right = harness.send_for(Eye::Right, b'K', first_time);
+    harness.run_until("the keyframes", |harness| {
+        harness.outcome(Eye::Left, first_left).is_some()
+            && harness.outcome(Eye::Right, first_right).is_some()
     });
 
     let display_time = XrClock::monotonic().now() + 60_000_000;
-    let held = harness.send_for(Eye::Left, b'P', display_time);
-    harness.run_until("the held frame", |harness| {
-        harness.outcome(Eye::Left, held).is_some()
+    let held_left = harness.send_for(Eye::Left, b'P', display_time);
+    let held_right = harness.send_for(Eye::Right, b'P', display_time);
+    harness.run_until("the held frames", |harness| {
+        harness.outcome(Eye::Left, held_left).is_some()
+            && harness.outcome(Eye::Right, held_right).is_some()
     });
-    let record = harness.records.last().expect("a record");
-    assert_eq!(record.outcome, FrameOutcome::Presented);
-    let displayed = record.times.displayed.expect("a display time").get();
-    // The sink's display times are about 2 ms apart, and the client treats
-    // its period as 11.1 ms.
-    assert!(displayed >= display_time - 5_600_000);
-    assert!(displayed < display_time);
+    for (eye, index) in [(Eye::Left, held_left), (Eye::Right, held_right)] {
+        let record = harness
+            .records
+            .iter()
+            .find(|record| record.eye == eye && record.frame_index == index)
+            .expect("a record");
+        assert_eq!(record.outcome, FrameOutcome::Presented);
+        let displayed = record.times.displayed.expect("a display time").get();
+        // The sink's display times are about 2 ms apart, and the client treats
+        // its period as 11.1 ms.
+        assert!(displayed >= display_time - 5_600_000);
+        assert!(displayed < display_time);
+    }
 
     // A display time that cannot be right does not hold the frame back.
     let far = XrClock::monotonic().now() + 10_000_000_000;
@@ -693,7 +709,12 @@ fn decodes_after_a_resume_whose_keyframe_beat_the_resume_event() {
     harness.wait_for_datagrams();
     harness.send(Eye::Right, b'K');
     let delta = harness.send(Eye::Right, b'P');
-    let last = harness.send(Eye::Right, b'P');
+    // Overflow the 4-frame slot so `delta` is superseded and reported while
+    // the render loop is still paused.
+    let mut last = delta;
+    for _ in 0..4 {
+        last = harness.send(Eye::Right, b'P');
+    }
     harness.wait_for_decode(Eye::Right, delta);
 
     // The decoders that took the keyframe keep decoding, so the next delta
@@ -719,7 +740,10 @@ fn restarted_decoders_ask_for_a_keyframe() {
         })
         .expect("settings sent");
     let delta = harness.send(Eye::Left, b'P');
-    let last = harness.send(Eye::Left, b'P');
+    let mut last = delta;
+    for _ in 0..4 {
+        last = harness.send(Eye::Left, b'P');
+    }
     harness.wait_for_decode(Eye::Left, delta);
     harness.run_until("the new decoders", |harness| {
         matches!(
@@ -957,4 +981,201 @@ fn an_eight_bit_picture_the_sink_cannot_draw_ends_the_render_loop() {
     };
     assert!(error.to_string().contains("test import failure"), "{error}");
     assert!(harness.client.ten_bit_failure().is_none());
+}
+
+/// A decoder that finishes each frame shortly after `decode` returns, so the
+/// picture only becomes ready when `poll` is called.
+struct DelayedDecoder {
+    ready: Vec<(Instant, DecodedFrame)>,
+}
+
+impl Decoder for DelayedDecoder {
+    fn decode(
+        &mut self,
+        unit: &AccessUnit<'_>,
+        _output: &mut Vec<DecodedFrame>,
+    ) -> Result<(), DecodeError> {
+        let now = Instant::now();
+        self.ready.push((
+            now + Duration::from_millis(5),
+            DecodedFrame {
+                frame_id: unit.frame_id,
+                timestamp_us: unit.timestamp_us,
+                width: 2,
+                height: 2,
+                decode_start: now,
+                decode_end: now,
+                storage: FrameStorage::Cpu(Nv12Planes {
+                    y: vec![0; 4],
+                    uv: vec![128; 2],
+                    y_stride: 2,
+                    uv_stride: 2,
+                }),
+            },
+        ));
+        Ok(())
+    }
+
+    fn flush(&mut self, output: &mut Vec<DecodedFrame>) -> Result<(), DecodeError> {
+        output.extend(self.ready.drain(..).map(|(_, frame)| frame));
+        Ok(())
+    }
+
+    fn poll(&mut self, output: &mut Vec<DecodedFrame>) -> Result<(), DecodeError> {
+        let now = Instant::now();
+        let mut remaining = Vec::new();
+        for (ready_at, mut frame) in self.ready.drain(..) {
+            if now >= ready_at {
+                frame.decode_end = now;
+                output.push(frame);
+            } else {
+                remaining.push((ready_at, frame));
+            }
+        }
+        self.ready = remaining;
+        Ok(())
+    }
+}
+
+#[test]
+fn delayed_decoder_output_drains_without_another_network_frame() {
+    let decoders: DecoderFactory =
+        Arc::new(|_| Ok(Box::new(DelayedDecoder { ready: Vec::new() }) as Box<dyn Decoder>));
+    let mut harness = Harness::build(
+        TrackingSet::empty(),
+        Codec::H265,
+        RecordingSink::default(),
+        decoders,
+    );
+    harness.wait_for_datagrams();
+    let display_time = XrClock::monotonic().now();
+    let left = harness.send_for(Eye::Left, b'K', display_time);
+    let right = harness.send_for(Eye::Right, b'K', display_time);
+    let deadline = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < deadline {
+        harness
+            .client
+            .run_frame(&mut harness.sink, &mut harness.poses)
+            .expect("the render loop runs");
+        harness.records.extend(harness.client.take_records());
+        if harness.outcome(Eye::Left, left).is_some()
+            && harness.outcome(Eye::Right, right).is_some()
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        harness.outcome(Eye::Left, left),
+        Some(FrameOutcome::Presented),
+        "left eye frame stayed stuck in the decoder without a second network frame"
+    );
+    assert_eq!(
+        harness.outcome(Eye::Right, right),
+        Some(FrameOutcome::Presented),
+        "right eye frame stayed stuck in the decoder without a second network frame"
+    );
+}
+
+#[test]
+fn eyes_wait_for_matching_display_time_before_presenting() {
+    let mut harness = Harness::new();
+    harness.wait_for_datagrams();
+    let display_time = XrClock::monotonic().now();
+    let left = harness.send_for(Eye::Left, b'K', display_time);
+    // Run several refreshes (under the 30 ms pair wait) with only the left eye sent.
+    for _ in 0..5 {
+        harness
+            .client
+            .run_frame(&mut harness.sink, &mut harness.poses)
+            .expect("the render loop runs");
+        harness.records.extend(harness.client.take_records());
+    }
+    assert_eq!(
+        harness.outcome(Eye::Left, left),
+        None,
+        "left eye presented before its right eye partner arrived"
+    );
+
+    let right = harness.send_for(Eye::Right, b'K', display_time);
+    harness.run_until("both eyes paired", |harness| {
+        harness.outcome(Eye::Left, left).is_some() && harness.outcome(Eye::Right, right).is_some()
+    });
+    let left_record = harness
+        .records
+        .iter()
+        .find(|record| record.eye == Eye::Left && record.frame_index == left)
+        .expect("left record");
+    let right_record = harness
+        .records
+        .iter()
+        .find(|record| record.eye == Eye::Right && record.frame_index == right)
+        .expect("right record");
+    assert_eq!(left_record.outcome, FrameOutcome::Presented);
+    assert_eq!(right_record.outcome, FrameOutcome::Presented);
+    assert_eq!(left_record.times.displayed, right_record.times.displayed);
+}
+
+#[test]
+fn wait_idle_runs_before_dropping_shown_frames() {
+    let mut harness = Harness::new();
+    let display_time = XrClock::monotonic().now();
+    let left = harness.send_for(Eye::Left, b'K', display_time);
+    let right = harness.send_for(Eye::Right, b'K', display_time);
+    harness.run_until("initial frames", |harness| {
+        harness.outcome(Eye::Left, left).is_some() && harness.outcome(Eye::Right, right).is_some()
+    });
+    assert_eq!(harness.sink.wait_idle_calls, 0);
+
+    // A codec change clears shown frames and must wait for the sink first.
+    harness
+        .session
+        .send_settings(Settings {
+            codec: Some(Codec::H264),
+            ..Settings::default()
+        })
+        .expect("settings sent");
+    harness.run_until("codec change", |harness| {
+        matches!(
+            harness.client.state(),
+            State::Streaming(info) if info.settings.codec == Some(Codec::H264)
+        )
+    });
+    assert_eq!(
+        harness.sink.wait_idle_calls, 1,
+        "codec change did not call sink.wait_idle()"
+    );
+
+    // Dropping the server session closes the client, which must wait for the sink.
+    drop(harness.session);
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        assert!(Instant::now() < deadline, "timed out waiting for close");
+        if harness
+            .client
+            .run_frame(&mut harness.sink, &mut harness.poses)
+            .is_err()
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        harness.sink.wait_idle_calls, 2,
+        "session close did not call sink.wait_idle()"
+    );
+
+    // A 10-bit fallback clears shown frames and must wait for the sink first.
+    let sink = RecordingSink {
+        fails_pictures: true,
+        ..RecordingSink::default()
+    };
+    let mut ten_bit = Harness::ten_bit(sink, fake_decoders());
+    ten_bit.wait_for_datagrams();
+    let t = XrClock::monotonic().now();
+    ten_bit.send_for(Eye::Left, b'K', t);
+    ten_bit.send_for(Eye::Right, b'K', t);
+    reconnects_for_eight_bit(&mut ten_bit);
+    assert!(
+        ten_bit.sink.wait_idle_calls >= 1,
+        "10-bit fallback did not call sink.wait_idle()"
+    );
 }

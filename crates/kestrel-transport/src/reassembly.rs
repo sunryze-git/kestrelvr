@@ -2,18 +2,33 @@
 //! whose reference the decoder has, and decides when a stream needs a
 //! recovery frame (protocol.md sections 4.11 and 5.3).
 
+use std::mem;
 use std::num::NonZeroI64;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use kestrel_fec::{Config, DecodeError, Decoder, Shard};
+use kestrel_fec::{Config, DecodeError, Decoder, ShardMeta};
 use kestrel_proto::datagram::ShardHeader;
 use kestrel_proto::feedback::FrameTimes;
 use kestrel_proto::frame::{FrameMetadata, FramePayload};
 
-use crate::{Eye, MAX_BLOCK_SHARDS};
+use crate::{Eye, MAX_BLOCK_SHARDS, lock};
 
 /// Partial frames kept per stream. Older ones are given up first.
 const MAX_PENDING: usize = 16;
+
+/// First FEC blocks stored inline in each `PendingFrame` (4 blocks cover up to
+/// ~1.1 MB frames with no per-frame block-table allocation).
+const INLINE_BLOCKS: usize = 4;
+
+/// Decoders kept per stream for the next frames, with their shard slabs.
+const MAX_POOLED_DECODERS: usize = 4;
+
+/// Delivered frame buffers kept for the next frames.
+const MAX_POOLED_FRAMES: usize = 8;
+
+/// Largest delivered frame buffer kept for reuse.
+const MAX_POOLED_FRAME_BYTES: usize = 2 << 20;
 
 /// How long a reordering the stream showed keeps counting towards the
 /// tolerance for shards that have not arrived yet.
@@ -29,7 +44,7 @@ pub struct ReceivedFrame {
     pub first_shard_received: i64,
     /// `XrTime` when every block was recovered.
     pub reassembled: i64,
-    payload: Vec<u8>,
+    payload: FrameBuffer,
     bitstream_start: usize,
 }
 
@@ -37,7 +52,7 @@ impl ReceivedFrame {
     /// The encoded video frame.
     #[must_use]
     pub fn bitstream(&self) -> &[u8] {
-        &self.payload[self.bitstream_start..]
+        &self.payload.bytes[self.bitstream_start..]
     }
 
     /// Feedback with the stages the transport has seen. Fill in the decode
@@ -54,6 +69,65 @@ impl ReceivedFrame {
             decode_end: None,
             composited: None,
             displayed: None,
+        }
+    }
+}
+
+/// The bytes of a delivered frame. Dropping it hands the buffer back to the
+/// reassembler for a later frame.
+#[derive(Debug)]
+struct FrameBuffer {
+    bytes: Vec<u8>,
+    pool: Option<FramePool>,
+}
+
+impl Clone for FrameBuffer {
+    fn clone(&self) -> Self {
+        Self {
+            bytes: self.bytes.clone(),
+            pool: None,
+        }
+    }
+}
+
+impl PartialEq for FrameBuffer {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl Drop for FrameBuffer {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            pool.give_back(mem::take(&mut self.bytes));
+        }
+    }
+}
+
+/// Buffers of delivered frames, shared with the frames the app still holds.
+#[derive(Debug, Clone)]
+struct FramePool(Arc<Mutex<Vec<Vec<u8>>>>);
+
+impl FramePool {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(Vec::with_capacity(MAX_POOLED_FRAMES))))
+    }
+
+    /// A buffer holding a copy of `bytes`.
+    fn frame_buffer(&self, bytes: &[u8]) -> FrameBuffer {
+        let mut buffer = lock(&self.0).pop().unwrap_or_default();
+        buffer.extend_from_slice(bytes);
+        FrameBuffer {
+            bytes: buffer,
+            pool: Some(self.clone()),
+        }
+    }
+
+    fn give_back(&self, mut buffer: Vec<u8>) {
+        let mut pooled = lock(&self.0);
+        if pooled.len() < MAX_POOLED_FRAMES && buffer.capacity() <= MAX_POOLED_FRAME_BYTES {
+            buffer.clear();
+            pooled.push(buffer);
         }
     }
 }
@@ -97,6 +171,9 @@ pub(crate) struct Reassembler {
     /// long an unanswered `RecoveryRequest` waits before it is repeated.
     deadline: Duration,
     server_minor: u16,
+    /// Last validated FEC config, keyed by shard payload length.
+    cached_config: Option<(usize, Config)>,
+    frame_pool: FramePool,
     streams: [StreamState; 2],
 }
 
@@ -105,6 +182,8 @@ impl Reassembler {
         Self {
             deadline,
             server_minor: 0,
+            cached_config: None,
+            frame_pool: FramePool::new(),
             streams: [StreamState::new(), StreamState::new()],
         }
     }
@@ -115,8 +194,16 @@ impl Reassembler {
     pub(crate) fn reset(&mut self, server_minor: u16) {
         self.server_minor = server_minor;
         for stream in &mut self.streams {
+            let mut counter_pool = mem::take(&mut stream.counter_pool);
+            let mut decoder_pool = mem::take(&mut stream.decoder_pool);
+            for frame in stream.pending.drain(..) {
+                recycle_counters(&mut counter_pool, frame.counters);
+                recycle_decoder(&mut decoder_pool, frame.decoder);
+            }
             *stream = StreamState {
                 stats: stream.stats,
+                counter_pool,
+                decoder_pool,
                 ..StreamState::new()
             };
         }
@@ -127,11 +214,23 @@ impl Reassembler {
         self.streams.each_ref().map(|stream| stream.stats)
     }
 
+    fn config_for(&mut self, shard_payload: usize) -> Option<Config> {
+        if let Some((len, config)) = self.cached_config
+            && len == shard_payload
+        {
+            return Some(config);
+        }
+        let config = Config::new(shard_payload, MAX_BLOCK_SHARDS).ok()?;
+        self.cached_config = Some((shard_payload, config));
+        Some(config)
+    }
+
     pub(crate) fn push(
         &mut self,
         header: &ShardHeader,
         payload: &[u8],
-        at: (Instant, i64),
+        now: Instant,
+        mut xr_now: impl FnMut() -> i64,
         out: &mut Vec<Outcome>,
     ) {
         let Some(eye) = Eye::from_stream(header.stream) else {
@@ -143,53 +242,80 @@ impl Reassembler {
             return;
         }
         let requests = self.requests();
-        let stream = &mut self.streams[eye.index()];
-        stream.observe_order(header.counter, at.0);
         let frame_index = header.frame_index;
+        let stream = &mut self.streams[eye.index()];
+        stream.observe_order(header.counter, now);
         if stream
             .last_finished
             .is_some_and(|last| !is_newer(frame_index, last))
         {
             return;
         }
-        let position = if let Some(position) = stream.position(frame_index) {
+        let mut first_xr = None;
+        let existing = stream.position(frame_index);
+        let position = if let Some(position) = existing {
             position
         } else {
-            let Ok(config) = Config::new(payload.len(), MAX_BLOCK_SHARDS) else {
+            let Some(config) = self.config_for(payload.len()) else {
                 return;
             };
+            let stream = &mut self.streams[eye.index()];
             if stream.pending.len() >= MAX_PENDING
                 && let Some(oldest) = stream.oldest(|_| true)
             {
-                stream.fail(eye, oldest, at.0, requests, out);
+                stream.fail(eye, oldest, now, requests, out);
             }
-            stream.pending.push(PendingFrame {
-                index: frame_index,
-                decoder: Decoder::new(config),
-                first_shard_received: at.1,
-                started: at.0,
-                arrived: Vec::new(),
-                blocks: Vec::new(),
-            });
+            let counters = stream.counter_pool.pop().unwrap_or_default();
+            let decoder = match stream.decoder_pool.pop() {
+                Some(mut decoder) => {
+                    decoder.reset_with(config);
+                    decoder
+                }
+                None => Decoder::new(config),
+            };
+            let xr = xr_now();
+            first_xr = Some(xr);
+            stream.pending.push(PendingFrame::new(
+                frame_index,
+                payload.len(),
+                decoder,
+                xr,
+                now,
+                counters,
+            ));
             stream.pending.len() - 1
         };
-        let shard = Shard {
+        let stream = &mut self.streams[eye.index()];
+        let frame = &mut stream.pending[position];
+        // A valid duplicate shard or trailing parity shard of an already
+        // recovered block has no effect on `Decoder`, so skip it.
+        if frame.is_shard_redundant(header, payload.len()) {
+            frame.note_arrival(header);
+            let settled = stream.settled;
+            if self.server_minor >= 1
+                && let Some(lost) = stream.oldest(|frame| frame.cannot_complete(settled))
+            {
+                stream.fail(eye, lost, now, requests, out);
+            }
+            return;
+        }
+        let meta = ShardMeta {
             block: header.block_index,
             index: header.shard_index,
             data_count: header.data_shards,
             parity_count: header.parity_shards,
-            payload: payload.to_vec(),
         };
-        let frame = &mut stream.pending[position];
         let decoder = &mut frame.decoder;
-        match decoder.push(shard) {
+        match decoder.push_slice(meta, payload) {
             Ok(Some(bytes)) => {
+                let bytes = self.frame_pool.frame_buffer(bytes);
                 if decoder.used_parity() {
                     stream.stats.recovered += 1;
                 } else {
                     stream.stats.complete += 1;
                 }
-                stream.complete(eye, frame_index, bytes, at, requests, out);
+                let done_xr = first_xr.unwrap_or_else(xr_now);
+                stream.complete(eye, frame_index, bytes, (now, done_xr), requests, out);
             }
             Ok(None) => {
                 frame.note_arrival(header);
@@ -200,14 +326,19 @@ impl Reassembler {
                 if self.server_minor >= 1
                     && let Some(lost) = stream.oldest(|frame| frame.cannot_complete(settled))
                 {
-                    stream.fail(eye, lost, at.0, requests, out);
+                    stream.fail(eye, lost, now, requests, out);
                 }
             }
             Err(DecodeError::Inconsistent(_)) => {
-                stream.fail(eye, frame_index, at.0, requests, out);
+                stream.fail(eye, frame_index, now, requests, out);
             }
             Err(error) => tracing::debug!("dropping a malformed shard: {error}"),
         }
+    }
+
+    /// Whether either eye has an incomplete frame awaiting more shards.
+    pub(crate) fn has_pending(&self) -> bool {
+        self.streams.iter().any(|stream| !stream.pending.is_empty())
     }
 
     /// Gives up on frames that passed their deadline.
@@ -283,6 +414,10 @@ enum Cause {
 #[derive(Debug)]
 struct StreamState {
     pending: Vec<PendingFrame>,
+    /// Recycled `PendingFrame::counters` buffers to avoid per-frame allocations.
+    counter_pool: Vec<Vec<(u64, u8, u16)>>,
+    /// Reset decoders that keep their slabs for the next frames.
+    decoder_pool: Vec<Decoder>,
     /// Newest frame delivered or given up on.
     last_finished: Option<u32>,
     /// The last frame delivered, if every frame its reference chain needs
@@ -311,61 +446,223 @@ struct Reordering {
     previous: u64,
 }
 
+/// Per-block arrival bitset and shape, supporting O(1) prefix arrival counts.
+#[derive(Debug, Clone, Copy)]
+struct BlockTrack {
+    data_shards: u16,
+    parity_shards: u16,
+    received_count: u16,
+    /// Bit `i` is set if shard `i` (`0..255`) arrived.
+    bits: [u64; 4],
+}
+
+impl BlockTrack {
+    fn new(data_shards: u16, parity_shards: u16) -> Self {
+        Self {
+            data_shards,
+            parity_shards,
+            received_count: 0,
+            bits: [0; 4],
+        }
+    }
+
+    fn has_shard(self, index: u16) -> bool {
+        let idx = usize::from(index);
+        let word = idx >> 6;
+        word < 4 && (self.bits[word] & (1u64 << (idx & 63)) != 0)
+    }
+
+    fn mark(&mut self, index: u16) {
+        let idx = usize::from(index);
+        let word = idx >> 6;
+        let bit = 1u64 << (idx & 63);
+        if self.bits[word] & bit == 0 {
+            self.bits[word] |= bit;
+            self.received_count += 1;
+        }
+    }
+
+    fn is_recovered(self) -> bool {
+        self.received_count >= self.data_shards
+    }
+
+    /// Number of distinct arrived shards in this block with index `< passed`.
+    fn received_before(self, passed: u16) -> u16 {
+        let passed = usize::from(passed);
+        let full_words = passed / 64;
+        let rem_bits = passed & 63;
+        let mut count = 0u32;
+        for word in &self.bits[..full_words] {
+            count += word.count_ones();
+        }
+        if rem_bits > 0 && full_words < 4 {
+            let mask = (1u64 << rem_bits) - 1;
+            count += (self.bits[full_words] & mask).count_ones();
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let total = count as u16;
+        total
+    }
+}
+
 #[derive(Debug)]
 struct PendingFrame {
     index: u32,
+    shard_payload: usize,
     decoder: Decoder,
     first_shard_received: i64,
     started: Instant,
-    /// Block, shard index and packet counter of each shard received.
-    arrived: Vec<(u8, u16, u64)>,
-    /// Shard and parity count of each block, once a shard of it arrived.
-    blocks: Vec<Option<(u16, u16)>>,
+    /// `(counter, block_index, shard_index)` of arrived shards, sorted by `counter`.
+    counters: Vec<(u64, u8, u16)>,
+    inline_blocks: [Option<BlockTrack>; INLINE_BLOCKS],
+    extra_blocks: Vec<Option<BlockTrack>>,
+    /// Smallest block index (`0..=256`) that has not yet reached `data_shards`.
+    first_unrecovered: u16,
+}
+
+fn recycle_counters(pool: &mut Vec<Vec<(u64, u8, u16)>>, mut counters: Vec<(u64, u8, u16)>) {
+    if pool.len() < MAX_PENDING {
+        counters.clear();
+        pool.push(counters);
+    }
+}
+
+fn recycle_decoder(pool: &mut Vec<Decoder>, mut decoder: Decoder) {
+    if pool.len() < MAX_POOLED_DECODERS {
+        decoder.reset();
+        pool.push(decoder);
+    }
 }
 
 impl PendingFrame {
-    fn note_arrival(&mut self, header: &ShardHeader) {
-        let block = usize::from(header.block_index);
-        if self.blocks.len() <= block {
-            self.blocks.resize(block + 1, None);
+    fn new(
+        index: u32,
+        shard_payload: usize,
+        decoder: Decoder,
+        first_shard_received: i64,
+        started: Instant,
+        counters: Vec<(u64, u8, u16)>,
+    ) -> Self {
+        Self {
+            index,
+            shard_payload,
+            decoder,
+            first_shard_received,
+            started,
+            counters,
+            inline_blocks: [None; INLINE_BLOCKS],
+            extra_blocks: Vec::new(),
+            first_unrecovered: 0,
         }
-        self.blocks[block] = Some((
-            header.data_shards + header.parity_shards,
-            header.parity_shards,
-        ));
-        self.arrived
-            .push((header.block_index, header.shard_index, header.counter));
+    }
+
+    fn block(&self, block_index: u8) -> Option<BlockTrack> {
+        let idx = usize::from(block_index);
+        if idx < INLINE_BLOCKS {
+            self.inline_blocks[idx]
+        } else {
+            self.extra_blocks
+                .get(idx - INLINE_BLOCKS)
+                .copied()
+                .flatten()
+        }
+    }
+
+    fn block_mut(
+        &mut self,
+        block_index: u8,
+        data_shards: u16,
+        parity_shards: u16,
+    ) -> &mut BlockTrack {
+        let idx = usize::from(block_index);
+        let slot = if idx < INLINE_BLOCKS {
+            &mut self.inline_blocks[idx]
+        } else {
+            let extra = idx - INLINE_BLOCKS;
+            if self.extra_blocks.len() <= extra {
+                self.extra_blocks.resize(extra + 1, None);
+            }
+            &mut self.extra_blocks[extra]
+        };
+        slot.get_or_insert_with(|| BlockTrack::new(data_shards, parity_shards))
+    }
+
+    /// True if `Decoder::push` is guaranteed to accept this shard as a no-op
+    /// `Ok(None)`: valid payload size, matching already-validated block shape,
+    /// valid shard index, and either the block is already recovered or the
+    /// shard is a duplicate.
+    fn is_shard_redundant(&self, header: &ShardHeader, payload_len: usize) -> bool {
+        if payload_len != self.shard_payload {
+            return false;
+        }
+        let Some(block) = self.block(header.block_index) else {
+            return false;
+        };
+        if header.data_shards != block.data_shards || header.parity_shards != block.parity_shards {
+            return false;
+        }
+        if header.shard_index >= block.data_shards + block.parity_shards {
+            return false;
+        }
+        block.is_recovered() || block.has_shard(header.shard_index)
+    }
+
+    fn note_arrival(&mut self, header: &ShardHeader) {
+        let block = self.block_mut(header.block_index, header.data_shards, header.parity_shards);
+        block.mark(header.shard_index);
+        if block.is_recovered() && u16::from(header.block_index) == self.first_unrecovered {
+            while let Ok(idx) = u8::try_from(self.first_unrecovered) {
+                if self.block(idx).is_some_and(BlockTrack::is_recovered) {
+                    self.first_unrecovered += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        let entry = (header.counter, header.block_index, header.shard_index);
+        if self
+            .counters
+            .last()
+            .is_none_or(|&(last_counter, ..)| header.counter >= last_counter)
+        {
+            self.counters.push(entry);
+        } else {
+            let pos = self
+                .counters
+                .iter()
+                .rposition(|&(c, ..)| c <= header.counter)
+                .map_or(0, |i| i + 1);
+            self.counters.insert(pos, entry);
+        }
     }
 
     /// Whether a block has lost more shards than parity can replace,
     /// counting a shard as lost once a later shard of the frame has arrived
     /// with a counter up to `settled`.
     fn cannot_complete(&self, settled: u64) -> bool {
-        let Some(&(last_block, last_index, _)) = self
-            .arrived
-            .iter()
-            .filter(|(.., counter)| *counter <= settled)
-            .max_by_key(|(.., counter)| *counter)
-        else {
+        let Some(&(last_counter, last_block, last_index)) = self.counters.last() else {
             return false;
         };
-        (0..=last_block).any(|block| {
-            let Some(Some((shards, parity))) = self.blocks.get(usize::from(block)) else {
-                // No shard of a block before the last one arrived.
-                return true;
+        let (last_block, last_index) = if last_counter <= settled {
+            (last_block, last_index)
+        } else {
+            let idx = self.counters.partition_point(|&(c, ..)| c <= settled);
+            let Some(&(_, b, s)) = idx.checked_sub(1).and_then(|i| self.counters.get(i)) else {
+                return false;
             };
-            let passed = if block == last_block {
-                last_index + 1
-            } else {
-                *shards
-            };
-            let received = self
-                .arrived
-                .iter()
-                .filter(|(arrived_block, index, _)| *arrived_block == block && *index < passed)
-                .count();
-            usize::from(passed).saturating_sub(received) > usize::from(*parity)
-        })
+            (b, s)
+        };
+        // Every block before `last_block` has all `data + parity` shards passed,
+        // so missing > parity is equivalent to received < data (not recovered).
+        if self.first_unrecovered < u16::from(last_block) {
+            return true;
+        }
+        let Some(block) = self.block(last_block) else {
+            return true;
+        };
+        let passed = last_index + 1;
+        let received = block.received_before(passed);
+        passed.saturating_sub(received) > block.parity_shards
     }
 }
 
@@ -373,6 +670,8 @@ impl StreamState {
     fn new() -> Self {
         Self {
             pending: Vec::new(),
+            counter_pool: Vec::new(),
+            decoder_pool: Vec::new(),
             last_finished: None,
             decodable: None,
             last_request: None,
@@ -442,22 +741,27 @@ impl StreamState {
     ) -> (Option<i64>, Option<u32>) {
         let mut first_shard = None;
         let mut dropped = 0;
-        self.pending.retain(|frame| {
-            if frame.index == frame_index {
+        let mut i = 0;
+        while i < self.pending.len() {
+            if self.pending[i].index == frame_index {
+                let frame = self.pending.remove(i);
                 first_shard = Some(frame.first_shard_received);
-                false
-            } else if is_newer(frame_index, frame.index) {
+                recycle_counters(&mut self.counter_pool, frame.counters);
+                recycle_decoder(&mut self.decoder_pool, frame.decoder);
+            } else if is_newer(frame_index, self.pending[i].index) {
+                let frame = self.pending.remove(i);
                 out.push(Outcome::Dropped {
                     eye,
                     frame_index: frame.index,
                     first_shard_received: frame.first_shard_received,
                 });
                 dropped += 1;
-                false
+                recycle_counters(&mut self.counter_pool, frame.counters);
+                recycle_decoder(&mut self.decoder_pool, frame.decoder);
             } else {
-                true
+                i += 1;
             }
-        });
+        }
         // Every frame between the previous finished one and this one was
         // lost, whether shards of it arrived or not. Before the first
         // finished frame only the dropped ones are known.
@@ -485,15 +789,15 @@ impl StreamState {
         &mut self,
         eye: Eye,
         frame_index: u32,
-        payload: Vec<u8>,
+        payload: FrameBuffer,
         (now, xr_now): (Instant, i64),
         requests: Requests,
         out: &mut Vec<Outcome>,
     ) {
         let (first_shard, first_missing) = self.finish(eye, frame_index, out);
         let first_shard_received = first_shard.unwrap_or(xr_now);
-        let decoded = FramePayload::decode(&payload)
-            .map(|frame| (frame.metadata, payload.len() - frame.bitstream.len()));
+        let decoded = FramePayload::decode(&payload.bytes)
+            .map(|frame| (frame.metadata, payload.bytes.len() - frame.bitstream.len()));
         match decoded {
             Ok((metadata, bitstream_start))
                 if metadata
@@ -720,7 +1024,7 @@ mod tests {
             let xr = i64::try_from(at_ms).expect("small") + 1;
             for (header, payload) in shards {
                 self.reassembler
-                    .push(&header, &payload, (now, xr), &mut self.out);
+                    .push(&header, &payload, now, || xr, &mut self.out);
             }
             std::mem::take(&mut self.out)
         }
@@ -1055,5 +1359,128 @@ mod tests {
             }),
             ["delivered 3"]
         );
+    }
+
+    /// Reference O(N) scan of `cannot_complete` matching the original specification.
+    fn reference_cannot_complete(
+        arrived: &[(u8, u16, u64)],
+        blocks: &[Option<(u16, u16)>],
+        settled: u64,
+    ) -> bool {
+        let Some(&(last_block, last_index, _)) = arrived
+            .iter()
+            .filter(|(.., counter)| *counter <= settled)
+            .max_by_key(|(.., counter)| *counter)
+        else {
+            return false;
+        };
+        (0..=last_block).any(|block| {
+            let Some(Some((shards, parity))) = blocks.get(usize::from(block)) else {
+                return true;
+            };
+            let passed = if block == last_block {
+                last_index + 1
+            } else {
+                *shards
+            };
+            let received = arrived
+                .iter()
+                .filter(|(arrived_block, index, _)| *arrived_block == block && *index < passed)
+                .count();
+            usize::from(passed).saturating_sub(received) > usize::from(*parity)
+        })
+    }
+
+    #[test]
+    fn incremental_cannot_complete_matches_reference_across_reordering_and_many_blocks() {
+        let config = Config::new(200, MAX_BLOCK_SHARDS).expect("valid");
+        let now = Instant::now();
+        // 6 blocks (exceeding INLINE_BLOCKS = 4), each 20 data + 4 parity.
+        let mut frame = PendingFrame::new(1, 200, Decoder::new(config), 1, now, Vec::new());
+        let mut arrived: Vec<(u8, u16, u64)> = Vec::new();
+        let mut blocks: Vec<Option<(u16, u16)>> = Vec::new();
+
+        // Build shards with deterministic reordering, drops, and block-order gaps.
+        let mut events: Vec<ShardHeader> = Vec::new();
+        let mut counter = 10u64;
+        for block in 0..6u8 {
+            for idx in 0..24u16 {
+                counter += 1;
+                // Drop 3 shards in block 0 (recoverable, parity=4), 5 in block 4 (unrecoverable),
+                // and skip all of block 3 temporarily to test missing earlier block.
+                if (block == 0 && matches!(idx, 2 | 7 | 15))
+                    || (block == 3)
+                    || (block == 4 && matches!(idx, 1 | 3 | 5 | 7 | 9))
+                {
+                    continue;
+                }
+                events.push(ShardHeader {
+                    stream: Eye::Left.stream(),
+                    counter,
+                    frame_index: 1,
+                    block_index: block,
+                    shard_index: idx,
+                    data_shards: 20,
+                    parity_shards: 4,
+                    send_time_us: 0,
+                });
+            }
+        }
+        // Reorder every 7-element window.
+        for chunk in events.chunks_mut(7) {
+            chunk.reverse();
+        }
+        for header in &events {
+            frame.note_arrival(header);
+            let b = usize::from(header.block_index);
+            if blocks.len() <= b {
+                blocks.resize(b + 1, None);
+            }
+            blocks[b] = Some((
+                header.data_shards + header.parity_shards,
+                header.parity_shards,
+            ));
+            arrived.push((header.block_index, header.shard_index, header.counter));
+            // Check across a sweep of settled watermarks (below, inside, above).
+            for settled in [
+                0,
+                header.counter.saturating_sub(25),
+                header.counter.saturating_sub(7),
+                header.counter.saturating_sub(1),
+                header.counter,
+                header.counter + 10,
+            ] {
+                assert_eq!(
+                    frame.cannot_complete(settled),
+                    reference_cannot_complete(&arrived, &blocks, settled),
+                    "mismatch at block={} idx={} counter={} settled={}",
+                    header.block_index,
+                    header.shard_index,
+                    header.counter,
+                    settled
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn multiblock_trailing_parity_and_duplicates_deliver_cleanly() {
+        let mut harness = Harness::recovering();
+        // 15_000 bytes at 200-byte shards with max 50 shards/block produces 2 blocks.
+        let frame = harness.send(shards(0, true, 15_000));
+        let max_block = frame.iter().map(|(h, _)| h.block_index).max().unwrap_or(0);
+        assert!(max_block >= 1, "test requires multiple blocks");
+        let mut with_dups = Vec::new();
+        for (i, (h, p)) in frame.into_iter().enumerate() {
+            with_dups.push((h, p.clone()));
+            if i == 0 || (h.block_index == 0 && h.shard_index == h.data_shards) {
+                let mut dup = h;
+                dup.counter = harness.sent + 1;
+                harness.sent += 1;
+                with_dups.push((dup, p));
+            }
+        }
+        let outcomes = harness.push_all(0, with_dups);
+        assert_eq!(summary(&outcomes), ["delivered 0"]);
     }
 }

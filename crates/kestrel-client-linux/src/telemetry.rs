@@ -21,6 +21,8 @@ const SUMMARY_INTERVAL: Duration = Duration::from_secs(1);
 pub struct Telemetry {
     /// Line buffered, so a client that is killed leaves only whole lines.
     json: Option<LineWriter<File>>,
+    /// Reusable buffer for JSON-lines formatting.
+    line_buf: Vec<u8>,
     stats: Stats,
     since: Instant,
     /// Counts at the start of the current interval.
@@ -106,8 +108,14 @@ impl Telemetry {
                     .with_context(|| format!("cannot create {}", path.display()))
             })
             .transpose()?;
+        let line_buf = if json.is_some() {
+            Vec::with_capacity(256)
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             json,
+            line_buf,
             stats: Stats::default(),
             since: Instant::now(),
             counts_since: Counts::default(),
@@ -115,15 +123,18 @@ impl Telemetry {
         })
     }
 
-    pub fn add(&mut self, records: &[FrameRecord]) -> anyhow::Result<()> {
+    /// Incorporates finished `records` and returns whether any record arrived.
+    pub fn add(&mut self, records: impl IntoIterator<Item = FrameRecord>) -> anyhow::Result<bool> {
+        let mut any = false;
         for record in records {
-            self.stats.add(record);
+            any = true;
+            self.stats.add(&record);
             if let Some(check) = &mut self.check {
-                check.add(record);
+                check.add(&record);
             }
-            self.write_json(&JsonRecord::from(record))?;
+            self.write_json(&JsonRecord::from(&record))?;
         }
-        Ok(())
+        Ok(any)
     }
 
     /// The summary of the last second, once a second has passed. Then also
@@ -155,9 +166,10 @@ impl Telemetry {
 
     fn write_json(&mut self, value: &impl Serialize) -> anyhow::Result<()> {
         if let Some(json) = &mut self.json {
-            let mut line = serde_json::to_vec(value)?;
-            line.push(b'\n');
-            json.write_all(&line)?;
+            self.line_buf.clear();
+            serde_json::to_writer(&mut self.line_buf, value)?;
+            self.line_buf.push(b'\n');
+            json.write_all(&self.line_buf)?;
         }
         Ok(())
     }

@@ -97,8 +97,9 @@ pub trait FrameSink {
 
     /// Composes the eye images and submits them for display. An eye is
     /// `None` until its first frame is decoded. A frame stays valid until a
-    /// newer frame of the same eye has been presented, so the sink may keep
-    /// reading it, for example on the GPU, until then.
+    /// newer frame of the same eye has been presented, or until
+    /// [`wait_idle`](Self::wait_idle) returns, so the sink may keep reading it
+    /// on the GPU until then.
     ///
     /// Returns the `XrTime` at which composition finished.
     ///
@@ -110,4 +111,9 @@ pub trait FrameSink {
         timing: &FrameTiming,
         eyes: [Option<EyeView<'_>>; 2],
     ) -> Result<i64, SinkError>;
+
+    /// Waits for any asynchronous presentation work that still reads previously
+    /// presented frames to finish. The client calls this before dropping shown
+    /// frames outside the normal presentation cycle.
+    fn wait_idle(&mut self) {}
 }

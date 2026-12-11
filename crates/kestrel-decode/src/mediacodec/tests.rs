@@ -251,3 +251,164 @@ fn flush_with_nothing_pending_only_flushes_the_codec() {
     assert!(machine.device.input.is_empty());
     assert_eq!(decode(&mut machine, 1, &IDR), [1]);
 }
+
+#[test]
+fn poll_returns_pictures_that_finished_after_decode_returned() {
+    let mut machine = machine(FakeDevice {
+        hold: 1,
+        ..FakeDevice::default()
+    });
+    assert_eq!(decode(&mut machine, 1, &IDR), NOTHING);
+    assert_eq!(decode(&mut machine, 2, &TRAIL), [1]);
+    assert_eq!(machine.flight.pending.len(), 1);
+
+    // Frame 2 finishes asynchronously with no further input.
+    machine.device.hold = 0;
+    let mut output = Vec::new();
+    machine.poll(&mut output).unwrap();
+    assert_eq!(ids(&output), [2]);
+    assert!(machine.flight.pending.is_empty());
+
+    output.clear();
+    machine.poll(&mut output).unwrap();
+    assert!(output.is_empty());
+}
+
+#[test]
+fn poll_reports_a_delayed_failure_as_need_keyframe() {
+    let mut machine = machine(FakeDevice {
+        hold: 1,
+        ..FakeDevice::default()
+    });
+    assert_eq!(decode(&mut machine, 1, &IDR), NOTHING);
+    assert_eq!(decode(&mut machine, 2, &with_marker(EMPTY_PICTURE)), [1]);
+
+    machine.device.hold = 0;
+    let mut output = Vec::new();
+    let error = machine.poll(&mut output).unwrap_err();
+    assert!(matches!(
+        error,
+        DecodeError::NeedKeyframe { frame_id: 2, .. }
+    ));
+    assert!(output.is_empty());
+    assert!(machine.flight.pending.is_empty());
+}
+
+struct SpyDevice {
+    inner: FakeDevice,
+    waits: Vec<Duration>,
+}
+
+impl Device for SpyDevice {
+    fn queue_input(&mut self, input: Input<'_>) -> Result<Queued, DeviceError> {
+        self.inner.queue_input(input)
+    }
+
+    fn take_output(
+        &mut self,
+        timeout: Duration,
+        render: &mut dyn FnMut(&OutputBuffer) -> bool,
+    ) -> Result<Output, DeviceError> {
+        if !timeout.is_zero() {
+            self.waits.push(timeout);
+        }
+        self.inner.take_output(timeout, render)
+    }
+
+    fn flush(&mut self) -> Result<(), DeviceError> {
+        self.inner.flush()
+    }
+
+    fn acquire_picture(&mut self) -> Result<Acquired, DeviceError> {
+        self.inner.acquire_picture()
+    }
+}
+
+#[test]
+fn wait_interval_blocks_fully_before_render_and_polls_tightly_after() {
+    // No picture rendered: take_output receives the full remaining frame budget
+    // in one wait rather than waking every POLL_INTERVAL.
+    let mut unrendered = Machine::new(
+        SpyDevice {
+            inner: FakeDevice::default(),
+            waits: Vec::new(),
+        },
+        Codec::H265,
+    );
+    let mut output = Vec::new();
+    unrendered.decode(&unit(1, &IDR), &mut output).unwrap();
+    unrendered.device.waits.clear();
+    output.clear();
+    unrendered
+        .decode(&unit(2, &with_marker(NO_PICTURE)), &mut output)
+        .unwrap();
+    assert_eq!(unrendered.device.waits.len(), 1);
+    assert!(unrendered.device.waits[0] > POLL_INTERVAL);
+
+    // Picture rendered but waiting in BufferQueue: first wait uses the full
+    // budget to dequeue from MediaCodec, then every reader poll is capped at
+    // READER_POLL_INTERVAL.
+    let mut rendered = Machine::new(
+        SpyDevice {
+            inner: FakeDevice::default(),
+            waits: Vec::new(),
+        },
+        Codec::H265,
+    );
+    output.clear();
+    rendered.decode(&unit(1, &IDR), &mut output).unwrap();
+    rendered.device.waits.clear();
+    output.clear();
+    rendered
+        .decode(&unit(2, &with_marker(LOST_PICTURE)), &mut output)
+        .unwrap();
+    assert!(rendered.device.waits.len() > 2);
+    assert!(rendered.device.waits[0] > POLL_INTERVAL);
+    assert!(
+        rendered.device.waits[1..]
+            .iter()
+            .all(|&wait| wait <= READER_POLL_INTERVAL)
+    );
+    assert_eq!(rendered.flight.rendered_count, 1);
+}
+
+#[test]
+fn stale_picture_that_never_arrives_stops_the_tight_polling() {
+    let mut machine = Machine::new(
+        SpyDevice {
+            inner: FakeDevice::default(),
+            waits: Vec::new(),
+        },
+        Codec::H265,
+    );
+    let mut output = Vec::new();
+    machine.decode(&unit(1, &IDR), &mut output).unwrap();
+    machine
+        .decode(&unit(2, &with_marker(LOST_PICTURE)), &mut output)
+        .unwrap();
+    machine.decode(&unit(3, &[]), &mut output).unwrap_err();
+    machine.decode(&unit(4, &IDR), &mut output).unwrap();
+    std::thread::sleep(STALE_PICTURE_TTL);
+    machine.device.waits.clear();
+    machine
+        .decode(&unit(5, &with_marker(NO_PICTURE)), &mut output)
+        .unwrap();
+    assert_eq!(machine.device.waits.len(), 1);
+}
+
+#[test]
+fn stale_expectation_lapses_and_restarts_from_the_latest_discard() {
+    let start = Instant::now();
+    let mut stale = StalePictures::default();
+    assert!(!stale.is_expected(start));
+    stale.add(2, start);
+    stale.arrived();
+    assert!(stale.is_expected(start));
+    let lapsed = start + STALE_PICTURE_TTL;
+    assert!(!stale.is_expected(lapsed));
+    stale.add(1, lapsed);
+    assert!(stale.is_expected(lapsed));
+    assert_eq!(stale.count, 1);
+    stale.arrived();
+    assert!(!stale.is_expected(lapsed));
+}

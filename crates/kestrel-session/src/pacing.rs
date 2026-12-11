@@ -2,7 +2,6 @@
 //! display time to render it for, so that both eyes are decoded just before
 //! the headset takes them.
 
-use std::collections::VecDeque;
 use std::ops::RangeInclusive;
 
 use kestrel_proto::feedback;
@@ -66,10 +65,6 @@ const DEFAULT_REFRESH_MILLIHERTZ: u32 = 90_000;
 /// of later ones, and the latch, when the headset takes decoded frames for
 /// that display time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[expect(
-    clippy::struct_field_names,
-    reason = "every field is a time in nanoseconds"
-)]
 pub struct HeadsetTiming {
     pub display_ns: i64,
     pub period_ns: i64,
@@ -108,19 +103,17 @@ pub struct FramePacer {
     /// The display times frames are placed on, with the earliest recent
     /// latch.
     grid: Option<HeadsetTiming>,
-    /// Latch minus display time of recent records, newest last.
-    latch_offsets: VecDeque<i64>,
+    /// Sliding-window minimum of latch minus display time over recent records.
+    latch_offsets: LatchMinWindow,
     /// Commit to decode end of the later eye of recent frames without a
-    /// keyframe, newest last. Keyframes are larger and rare, so they would
-    /// raise the estimate for every other frame.
-    pipeline: VecDeque<i64>,
-    /// The same times in ascending order.
-    pipeline_sorted: Vec<i64>,
+    /// keyframe. Keyframes are larger and rare, so they would raise the
+    /// estimate for every other frame.
+    pipeline: PipelineWindow,
     /// Time kept between the estimated decode end and the latch.
     margin_ns: i64,
     /// Whether the last measured frame was decoded after its latch.
     last_was_late: bool,
-    pending: VecDeque<PendingFrame>,
+    pending: PendingQueue,
     last_display_ns: Option<i64>,
     next_frame_id: i64,
 }
@@ -131,6 +124,193 @@ struct PendingFrame {
     decode_end_ns: [Option<i64>; 2],
 }
 
+impl PendingFrame {
+    const EMPTY: Self = Self {
+        sent: SentFrame {
+            commit_ns: 0,
+            display_ns: 0,
+            keyframe: false,
+        },
+        decode_end_ns: [None; 2],
+    };
+}
+
+/// Sliding-window minimum over the last [`LATCH_SAMPLES`] latch offsets in
+/// O(1) amortized time without heap allocation.
+#[derive(Debug)]
+struct LatchMinWindow {
+    /// `(sequence, offset_ns)` pairs in strictly increasing order of both
+    /// sequence and offset, oldest at `head`.
+    deque: [(u64, i64); LATCH_SAMPLES],
+    head: usize,
+    len: usize,
+    next_seq: u64,
+}
+
+impl LatchMinWindow {
+    const fn new() -> Self {
+        Self {
+            deque: [(0, 0); LATCH_SAMPLES],
+            head: 0,
+            len: 0,
+            next_seq: 0,
+        }
+    }
+
+    #[inline]
+    fn wrap(index: usize) -> usize {
+        if index >= LATCH_SAMPLES {
+            index - LATCH_SAMPLES
+        } else {
+            index
+        }
+    }
+
+    fn push(&mut self, offset_ns: i64) -> i64 {
+        let seq = self.next_seq;
+        self.next_seq = seq.wrapping_add(1);
+        if self.len > 0 && seq.wrapping_sub(self.deque[self.head].0) >= LATCH_SAMPLES as u64 {
+            self.head = Self::wrap(self.head + 1);
+            self.len -= 1;
+        }
+        while self.len > 0 {
+            let tail = Self::wrap(self.head + self.len - 1);
+            if self.deque[tail].1 >= offset_ns {
+                self.len -= 1;
+            } else {
+                break;
+            }
+        }
+        let back = Self::wrap(self.head + self.len);
+        self.deque[back] = (seq, offset_ns);
+        self.len += 1;
+        self.deque[self.head].1
+    }
+}
+
+/// Fixed-capacity sliding window of recent pipeline durations with an inline
+/// sorted copy for O(1) percentile reads and a single narrow shift on updates.
+#[derive(Debug)]
+struct PipelineWindow {
+    ring: [i64; PIPELINE_SAMPLES],
+    cursor: usize,
+    sorted: [i64; PIPELINE_SAMPLES],
+    len: usize,
+}
+
+impl PipelineWindow {
+    const fn new() -> Self {
+        Self {
+            ring: [0; PIPELINE_SAMPLES],
+            cursor: 0,
+            sorted: [0; PIPELINE_SAMPLES],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, time_ns: i64) {
+        if self.len < PIPELINE_SAMPLES {
+            self.ring[self.len] = time_ns;
+            let at = self.sorted[..self.len].partition_point(|&time| time < time_ns);
+            if at < self.len {
+                self.sorted.copy_within(at..self.len, at + 1);
+            }
+            self.sorted[at] = time_ns;
+            self.len += 1;
+            return;
+        }
+        let oldest = self.ring[self.cursor];
+        self.ring[self.cursor] = time_ns;
+        self.cursor += 1;
+        if self.cursor == PIPELINE_SAMPLES {
+            self.cursor = 0;
+        }
+        if time_ns == oldest {
+            return;
+        }
+        let old_idx = self.sorted.partition_point(|&time| time < oldest);
+        if time_ns > oldest {
+            let rel = self.sorted[old_idx + 1..].partition_point(|&time| time < time_ns);
+            let new_idx = old_idx + rel;
+            if new_idx > old_idx {
+                self.sorted.copy_within(old_idx + 1..=new_idx, old_idx);
+            }
+            self.sorted[new_idx] = time_ns;
+        } else {
+            let new_idx = self.sorted[..old_idx].partition_point(|&time| time < time_ns);
+            if new_idx < old_idx {
+                self.sorted.copy_within(new_idx..old_idx, new_idx + 1);
+            }
+            self.sorted[new_idx] = time_ns;
+        }
+    }
+
+    #[inline]
+    fn percentile(&self) -> Option<i64> {
+        (self.len > 0).then(|| self.sorted[(self.len - 1) * PIPELINE_PERCENTILE / 100])
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[cfg(test)]
+    fn as_sorted(&self) -> &[i64] {
+        &self.sorted[..self.len]
+    }
+}
+
+/// Frames waiting for their second eye's decode feedback, oldest first.
+#[derive(Debug)]
+struct PendingQueue {
+    frames: [PendingFrame; PENDING_FRAMES],
+    len: usize,
+}
+
+impl PendingQueue {
+    const fn new() -> Self {
+        Self {
+            frames: [PendingFrame::EMPTY; PENDING_FRAMES],
+            len: 0,
+        }
+    }
+
+    /// Finds the entry for `commit_ns` (searching newest first, where the
+    /// pairing eye usually sits) or appends a new entry, evicting the oldest
+    /// when full.
+    fn find_or_insert(&mut self, sent: SentFrame) -> usize {
+        for index in (0..self.len).rev() {
+            if self.frames[index].sent.commit_ns == sent.commit_ns {
+                return index;
+            }
+        }
+        if self.len == PENDING_FRAMES {
+            self.frames.copy_within(1..PENDING_FRAMES, 0);
+            self.len -= 1;
+        }
+        let index = self.len;
+        self.frames[index] = PendingFrame {
+            sent,
+            decode_end_ns: [None; 2],
+        };
+        self.len += 1;
+        index
+    }
+
+    fn remove(&mut self, index: usize) {
+        if index + 1 < self.len {
+            self.frames.copy_within(index + 1..self.len, index);
+        }
+        self.len -= 1;
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.len
+    }
+}
+
 impl FramePacer {
     #[must_use]
     pub const fn new() -> Self {
@@ -138,12 +318,11 @@ impl FramePacer {
             stream_period_ns: DEFAULT_PERIOD_NS,
             display_rate: DisplayRate::new(DEFAULT_REFRESH_MILLIHERTZ),
             grid: None,
-            latch_offsets: VecDeque::new(),
-            pipeline: VecDeque::new(),
-            pipeline_sorted: Vec::new(),
+            latch_offsets: LatchMinWindow::new(),
+            pipeline: PipelineWindow::new(),
             margin_ns: MIN_MARGIN_NS,
             last_was_late: false,
-            pending: VecDeque::new(),
+            pending: PendingQueue::new(),
             last_display_ns: None,
             next_frame_id: 0,
         }
@@ -167,14 +346,9 @@ impl FramePacer {
         {
             return None;
         }
-        if self.latch_offsets.len() == LATCH_SAMPLES {
-            self.latch_offsets.pop_front();
-        }
-        self.latch_offsets
-            .push_back(timing.latch_ns - timing.display_ns);
         // The earliest latch seen recently, so that a late wake-up of the
         // headset's render loop does not move the deadline.
-        let latch_offset_ns = self.latch_offsets.iter().copied().min().unwrap_or(0);
+        let latch_offset_ns = self.latch_offsets.push(timing.latch_ns - timing.display_ns);
         self.grid = Some(HeadsetTiming {
             latch_ns: timing.display_ns + latch_offset_ns,
             ..timing
@@ -186,21 +360,8 @@ impl FramePacer {
     /// eyes are in, the later one gives the frame's pipeline time, and
     /// whether it was decoded before its latch adjusts the margin.
     pub fn record_decoded(&mut self, eye: Eye, sent: SentFrame, decode_end_ns: i64) {
-        let index = self
-            .pending
-            .iter()
-            .position(|frame| frame.sent.commit_ns == sent.commit_ns)
-            .unwrap_or_else(|| {
-                if self.pending.len() == PENDING_FRAMES {
-                    self.pending.pop_front();
-                }
-                self.pending.push_back(PendingFrame {
-                    sent,
-                    decode_end_ns: [None; 2],
-                });
-                self.pending.len() - 1
-            });
-        let frame = &mut self.pending[index];
+        let index = self.pending.find_or_insert(sent);
+        let frame = &mut self.pending.frames[index];
         frame.sent.keyframe |= sent.keyframe;
         frame.decode_end_ns[eye as usize] = Some(decode_end_ns);
         if let [Some(left), Some(right)] = frame.decode_end_ns {
@@ -208,25 +369,13 @@ impl FramePacer {
             self.pending.remove(index);
             if !sent.keyframe {
                 let decoded_ns = left.max(right);
-                self.measure(decoded_ns - sent.commit_ns);
+                self.pipeline.push(decoded_ns - sent.commit_ns);
                 if let Some(grid) = self.grid {
                     let latch_ns = sent.display_ns + grid.latch_ns - grid.display_ns;
                     self.adjust_margin(decoded_ns > latch_ns);
                 }
             }
         }
-    }
-
-    fn measure(&mut self, time_ns: i64) {
-        if self.pipeline.len() == PIPELINE_SAMPLES
-            && let Some(oldest) = self.pipeline.pop_front()
-        {
-            let at = self.pipeline_sorted.partition_point(|&time| time < oldest);
-            self.pipeline_sorted.remove(at);
-        }
-        self.pipeline.push_back(time_ns);
-        let at = self.pipeline_sorted.partition_point(|&time| time < time_ns);
-        self.pipeline_sorted.insert(at, time_ns);
     }
 
     /// Raises the margin when a frame misses its latch after one that did
@@ -244,11 +393,7 @@ impl FramePacer {
     /// Time from commit to the latch the frame is meant for. Frames that
     /// arrive earlier wait in the client until their display time.
     fn lead_ns(&self) -> i64 {
-        let sorted = &self.pipeline_sorted;
-        if sorted.is_empty() {
-            return DEFAULT_PIPELINE_NS + self.margin_ns;
-        }
-        sorted[(sorted.len() - 1) * PIPELINE_PERCENTILE / 100] + self.margin_ns
+        self.pipeline.percentile().unwrap_or(DEFAULT_PIPELINE_NS) + self.margin_ns
     }
 
     /// The next frame after `now_ns`: the first display time of the grid
@@ -655,7 +800,68 @@ mod tests {
             pacer.record_decoded(Eye::Left, sent(commit_ns), commit_ns + pipeline_ns * MS);
             pacer.record_decoded(Eye::Right, sent(commit_ns), commit_ns + pipeline_ns * MS);
         }
-        assert_eq!(pacer.pipeline_sorted, [MS, 3 * MS, 5 * MS, 9 * MS]);
+        assert_eq!(pacer.pipeline.as_sorted(), [MS, 3 * MS, 5 * MS, 9 * MS]);
         assert_eq!(pacer.lead_ns(), 5 * MS + MIN_MARGIN_NS);
+    }
+
+    #[test]
+    fn latch_min_window_matches_sliding_minimum() {
+        use std::collections::VecDeque;
+
+        let mut fast = LatchMinWindow::new();
+        let mut reference = VecDeque::new();
+        let mut state = 0x1234_5678_9abc_def0_u64;
+        for step in 0..2000 {
+            let value = match step {
+                0..200 => step,
+                200..400 => 400 - step,
+                400..550 => 42,
+                _ => {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    (state >> 48).cast_signed() - 32_768
+                }
+            };
+            if reference.len() == LATCH_SAMPLES {
+                reference.pop_front();
+            }
+            reference.push_back(value);
+            let expected = reference.iter().copied().min().expect("non-empty");
+            assert_eq!(fast.push(value), expected, "step {step}");
+        }
+    }
+
+    #[test]
+    fn pipeline_window_matches_sorted_sliding_window() {
+        use std::collections::VecDeque;
+
+        let mut fast = PipelineWindow::new();
+        let mut reference = VecDeque::new();
+        let mut state = 0xfedc_ba98_7654_3210_u64;
+        for step in 0..1000 {
+            let value = match step % 5 {
+                0 => 5 * MS,
+                1 => MS,
+                _ => {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    ((state >> 40) % 20).cast_signed() * MS
+                }
+            };
+            if reference.len() == PIPELINE_SAMPLES {
+                reference.pop_front();
+            }
+            reference.push_back(value);
+            fast.push(value);
+            let mut expected: Vec<i64> = reference.iter().copied().collect();
+            expected.sort_unstable();
+            assert_eq!(fast.as_sorted(), expected.as_slice(), "step {step}");
+            assert_eq!(
+                fast.percentile(),
+                Some(expected[(expected.len() - 1) * PIPELINE_PERCENTILE / 100])
+            );
+        }
     }
 }

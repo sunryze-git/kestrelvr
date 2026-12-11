@@ -20,8 +20,12 @@ use crate::client::DecoderFactory;
 use crate::sink::EyeFrame;
 use crate::stats::{FrameOutcome, FrameRecord};
 
-/// How often a waiting worker checks whether it should stop.
+/// How often an idle worker checks whether it should stop.
 const POLL: Duration = Duration::from_millis(20);
+
+/// How often a worker with frames in the decoder checks for finished pictures
+/// while waiting for the next network frame.
+const DRAIN_POLL: Duration = Duration::from_micros(200);
 
 /// A jump in frame index larger than this is a new stream, not lost frames.
 const MAX_GAP: u32 = 100_000;
@@ -37,7 +41,7 @@ pub(crate) type Slot = Arc<Mutex<VecDeque<EyeFrame>>>;
 
 /// Frames a slot holds. A frame decoded into a full slot replaces the
 /// oldest, which counts as superseded.
-const SLOT_FRAMES: usize = 4;
+pub(crate) const SLOT_FRAMES: usize = 4;
 
 /// What workers tell the render loop.
 #[derive(Debug)]
@@ -111,13 +115,14 @@ impl Worker {
                         generation,
                         shared,
                         slot,
-                        pending: VecDeque::new(),
+                        pending: VecDeque::with_capacity(MAX_PENDING),
                         next_index: None,
                         last_passed: None,
                         first_frame: true,
                         first_picture_within,
                         first_frame_at: None,
-                        output: Vec::new(),
+                        last_frame_at: None,
+                        output: Vec::with_capacity(4),
                     };
                     // Held until the thread ends; the next worker waits for it.
                     let frames = frames.lock().unwrap_or_else(PoisonError::into_inner);
@@ -177,6 +182,8 @@ struct DecodeLoop {
     /// When the first frame went to the decoder, moved later by each pause
     /// in the stream.
     first_frame_at: Option<Instant>,
+    /// When the latest frame arrived from the transport.
+    last_frame_at: Option<Instant>,
     output: Vec<DecodedFrame>,
 }
 
@@ -199,21 +206,41 @@ impl DecodeLoop {
             for frame in recycled.try_iter() {
                 decoder.recycle(frame);
             }
+            if !self.pending.is_empty()
+                && let Err(error) = self.poll_decoder(decoder.as_mut())
+            {
+                self.fail(error);
+                return;
+            }
             if let Some(error) = self.first_picture_overdue() {
                 self.fail(error);
                 return;
             }
-            let frame = match frames.recv_timeout(POLL) {
+            let wait = if self.pending.is_empty() {
+                POLL
+            } else {
+                DRAIN_POLL
+            };
+            let waited_from = Instant::now();
+            let frame = match frames.recv_timeout(wait) {
                 Ok(frame) => frame,
                 Err(RecvTimeoutError::Timeout) => {
-                    // A lost link is not the decoder's delay.
-                    if let Some(first_frame_at) = &mut self.first_frame_at {
-                        *first_frame_at += POLL;
+                    // A lost link is not the decoder's delay. Only count a
+                    // quiet interval after frames stop arriving, not the short
+                    // drain polls between active frames.
+                    if let Some(first_frame_at) = &mut self.first_frame_at
+                        && self.last_frame_at.is_some_and(|at| at.elapsed() >= POLL)
+                    {
+                        *first_frame_at += waited_from.elapsed();
                     }
                     continue;
                 }
                 Err(RecvTimeoutError::Disconnected) => return,
             };
+            self.last_frame_at = Some(Instant::now());
+            for recycled_frame in recycled.try_iter() {
+                decoder.recycle(recycled_frame);
+            }
             if let Err(error) = self.decode(decoder.as_mut(), &frame) {
                 self.fail(error);
                 return;
@@ -281,31 +308,63 @@ impl DecodeLoop {
         match decoder.decode(&unit, &mut self.output) {
             Ok(()) => {}
             Err(DecodeError::NeedKeyframe { reason, .. }) => {
-                tracing::info!(
-                    "{:?} eye frame {} cannot be decoded ({reason}); asking for a keyframe",
-                    self.eye,
-                    frame.frame_index
-                );
-                self.last_passed = None;
-                self.request_keyframe(frame.frame_index);
-                // The decoder has dropped every frame it held.
-                let failed = self.pending.pop_back();
-                self.skip_pending_before(None);
-                if let Some(failed) = failed {
-                    self.finish(failed, FrameOutcome::Undecodable);
-                }
+                self.handle_need_keyframe(frame.frame_index, &reason);
             }
             Err(error) => return Err(error),
         }
+        self.deliver_output(decoder);
+        Ok(())
+    }
+
+    fn poll_decoder(&mut self, decoder: &mut dyn Decoder) -> Result<(), DecodeError> {
+        match decoder.poll(&mut self.output) {
+            Ok(()) => {}
+            Err(DecodeError::NeedKeyframe { frame_id, reason }) => {
+                let frame_index = u32::try_from(frame_id)
+                    .ok()
+                    .or_else(|| self.pending.back().map(|info| info.frame_index))
+                    .unwrap_or(0);
+                self.handle_need_keyframe(frame_index, &reason);
+            }
+            Err(error) => return Err(error),
+        }
+        self.deliver_output(decoder);
+        Ok(())
+    }
+
+    fn handle_need_keyframe(&mut self, frame_index: u32, reason: &str) {
+        tracing::info!(
+            "{:?} eye frame {} cannot be decoded ({reason}); asking for a keyframe",
+            self.eye,
+            frame_index
+        );
+        self.output.clear();
+        self.last_passed = None;
+        self.request_keyframe(frame_index);
+        // The decoder has dropped every frame it held.
+        let failed = self
+            .pending
+            .iter()
+            .position(|info| info.frame_index == frame_index)
+            .and_then(|position| self.pending.remove(position))
+            .or_else(|| self.pending.pop_back());
+        self.skip_pending_before(None);
+        if let Some(failed) = failed {
+            self.finish(failed, FrameOutcome::Undecodable);
+        }
+    }
+
+    fn deliver_output(&mut self, decoder: &mut dyn Decoder) {
         if !self.output.is_empty() {
             self.first_picture_within = None;
         }
-        for decoded in mem::take(&mut self.output) {
-            for superseded in self.deliver(decoded) {
+        let mut output = mem::take(&mut self.output);
+        for decoded in output.drain(..) {
+            if let Some(superseded) = self.deliver(decoded) {
                 decoder.recycle(superseded);
             }
         }
-        Ok(())
+        self.output = output;
     }
 
     fn request_keyframe(&self, frame_index: u32) {
@@ -379,15 +438,14 @@ impl DecodeLoop {
         }
     }
 
-    /// Queues a decoded frame in the slot and returns the unpresented frames
-    /// it replaced, for recycling.
+    /// Queues a decoded frame in the slot and returns any unpresented frame it
+    /// replaced, for recycling.
     ///
-    /// A frame whose display time has passed is due at the next present, so
-    /// it replaces every frame queued before it. A full slot drops its
-    /// oldest frame.
-    fn deliver(&mut self, decoded: DecodedFrame) -> Vec<DecodedFrame> {
+    /// A full slot drops its oldest frame. Earlier due frames stay until the
+    /// render loop pairs or supersedes them.
+    fn deliver(&mut self, decoded: DecodedFrame) -> Option<DecodedFrame> {
         let Ok(frame_index) = u32::try_from(decoded.frame_id) else {
-            return vec![decoded];
+            return Some(decoded);
         };
         self.skip_pending_before(Some(frame_index));
         let Some(mut info) = self.pending.pop_front() else {
@@ -395,14 +453,13 @@ impl DecodeLoop {
                 "{:?} decoder returned unknown frame {frame_index}",
                 self.eye
             );
-            return vec![decoded];
+            return Some(decoded);
         };
         // Both from one reading of the clocks, so that a preemption between
         // two readings cannot put the end before the start.
         let (now, xr_now) = (Instant::now(), self.shared.clock.now());
         info.times.decode_start = NonZeroI64::new(xr_time_at(decoded.decode_start, now, xr_now));
         info.times.decode_end = NonZeroI64::new(xr_time_at(decoded.decode_end, now, xr_now));
-        let is_due = info.metadata.display_time <= self.shared.clock.now();
         let frame = EyeFrame {
             eye: self.eye,
             frame_index,
@@ -411,30 +468,27 @@ impl DecodeLoop {
             times: info.times,
             generation: self.generation,
         };
-        let replaced: Vec<EyeFrame> = {
+        let replaced = {
             let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
-            let replaced_count = if is_due {
-                slot.len()
+            let evicted = if slot.len() >= SLOT_FRAMES {
+                slot.pop_front()
             } else {
-                slot.len().saturating_sub(SLOT_FRAMES - 1)
+                None
             };
             slot.push_back(frame);
-            slot.drain(..replaced_count).collect()
+            evicted
         };
-        replaced
-            .into_iter()
-            .filter_map(|frame| {
-                self.finish(
-                    FrameInfo {
-                        frame_index: frame.frame_index,
-                        metadata: frame.metadata,
-                        times: frame.times,
-                    },
-                    FrameOutcome::Superseded,
-                );
-                (frame.generation == self.generation).then_some(frame.decoded)
-            })
-            .collect()
+        replaced.and_then(|frame| {
+            self.finish(
+                FrameInfo {
+                    frame_index: frame.frame_index,
+                    metadata: frame.metadata,
+                    times: frame.times,
+                },
+                FrameOutcome::Superseded,
+            );
+            (frame.generation == self.generation).then_some(frame.decoded)
+        })
     }
 
     /// Reports a frame that will not be presented to the server and the

@@ -326,42 +326,86 @@ impl Picture {
 /// NAL unit type of filler data.
 const FILLER_DATA_NAL: u8 = 38;
 
+/// Returns whether any of the 32 positions in `a`/`b`/`c` holds `[0, 0, 1]`.
+///
+/// `(a[i] | b[i] | (c[i] ^ 1)) == 0` holds iff `a[i] == 0 && b[i] == 0 && c[i] == 1`. A
+/// fixed-size 32-byte pass lets LLVM emit vector compares and branch once per 32 bytes.
+#[inline]
+fn has_start_code_32(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> bool {
+    let mut any = false;
+    for i in 0..32 {
+        any |= (a[i] | b[i] | (c[i] ^ 1)) == 0;
+    }
+    any
+}
+
+/// Returns the byte offset immediately after the first `00 00 01` start code at or after `from`.
+fn find_start_code(stream: &[u8], from: usize) -> Option<usize> {
+    if stream.len().saturating_sub(from) < 3 {
+        return None;
+    }
+
+    let mut pos = from;
+    while pos + 34 <= stream.len() {
+        let s = &stream[pos..pos + 34];
+        let a: &[u8; 32] = s[0..32].try_into().expect("34 bytes slice");
+        let b: &[u8; 32] = s[1..33].try_into().expect("34 bytes slice");
+        let c: &[u8; 32] = s[2..34].try_into().expect("34 bytes slice");
+        if has_start_code_32(a, b, c) {
+            for i in 0..32 {
+                if s[i] == 0 && s[i + 1] == 0 && s[i + 2] == 1 {
+                    return Some(pos + i + 3);
+                }
+            }
+        }
+        pos += 32;
+    }
+
+    while pos + 3 <= stream.len() {
+        if stream[pos] == 0 && stream[pos + 1] == 0 && stream[pos + 2] == 1 {
+            return Some(pos + 3);
+        }
+        pos += 1;
+    }
+    None
+}
+
+/// A unit starts at its start code, including the leading zero of a 4-byte one.
+#[inline]
+fn unit_start(stream: &[u8], header: usize) -> usize {
+    if header >= 4 && stream[header - 4] == 0 {
+        header - 4
+    } else {
+        header - 3
+    }
+}
+
 /// Appends an Annex B byte stream to `out` without its filler data NAL units.
 ///
 /// RADV's CBR rate control pads every picture up to the bitrate with filler data
 /// (`enabled_filler_data` in Mesa's `radv_video_enc.c`). Filler carries no picture data, so
 /// dropping it leaves a valid stream and keeps the padding off the network.
 pub(crate) fn append_without_filler(stream: &[u8], out: &mut Vec<u8>) {
-    // Offsets of NAL unit headers, each right after a 00 00 01 start code. Emulation
-    // prevention keeps that sequence out of NAL unit payloads.
-    let mut headers = stream
-        .windows(3)
-        .enumerate()
-        .filter(|(_, window)| *window == [0, 0, 1])
-        .map(|(offset, _)| offset + 3)
-        .peekable();
-    // A unit starts at its start code, including the leading zero of a 4-byte one.
-    let unit_start = |header: usize| {
-        if header >= 4 && stream[header - 4] == 0 {
-            header - 4
+    // Coalesce contiguous non-filler spans so streams without filler copy in one slice.
+    let mut copy_from = 0;
+    let mut next_header = find_start_code(stream, 0);
+    while let Some(header) = next_header {
+        let is_filler = stream
+            .get(header)
+            .is_some_and(|&byte| (byte >> 1) & 0x3f == FILLER_DATA_NAL);
+        if is_filler {
+            let start = unit_start(stream, header);
+            out.extend_from_slice(&stream[copy_from..start]);
+            next_header = find_start_code(stream, header + 1);
+            let Some(after) = next_header else {
+                return;
+            };
+            copy_from = unit_start(stream, after);
         } else {
-            header - 3
-        }
-    };
-    let Some(&first) = headers.peek() else {
-        out.extend_from_slice(stream);
-        return;
-    };
-    out.extend_from_slice(&stream[..unit_start(first)]);
-    while let Some(header) = headers.next() {
-        let end = headers
-            .peek()
-            .map_or(stream.len(), |&next| unit_start(next));
-        let nal_type = stream.get(header).map(|byte| (byte >> 1) & 0x3f);
-        if nal_type != Some(FILLER_DATA_NAL) {
-            out.extend_from_slice(&stream[unit_start(header)..end]);
+            next_header = find_start_code(stream, header);
         }
     }
+    out.extend_from_slice(&stream[copy_from..]);
 }
 
 /// Syntax of a reconstructed picture in a DPB slot.
@@ -453,6 +497,131 @@ mod tests {
         let mut out = Vec::new();
         append_without_filler(&[1, 2, 3], &mut out);
         assert_eq!(out, [1, 2, 3]);
+    }
+
+    fn reference_append_without_filler(stream: &[u8], out: &mut Vec<u8>) {
+        let mut headers = stream
+            .windows(3)
+            .enumerate()
+            .filter(|(_, window)| *window == [0, 0, 1])
+            .map(|(offset, _)| offset + 3)
+            .peekable();
+        let start_of = |header: usize| {
+            if header >= 4 && stream[header - 4] == 0 {
+                header - 4
+            } else {
+                header - 3
+            }
+        };
+        let Some(&first) = headers.peek() else {
+            out.extend_from_slice(stream);
+            return;
+        };
+        out.extend_from_slice(&stream[..start_of(first)]);
+        while let Some(header) = headers.next() {
+            let end = headers.peek().map_or(stream.len(), |&next| start_of(next));
+            let nal_type = stream.get(header).map(|byte| (byte >> 1) & 0x3f);
+            if nal_type != Some(FILLER_DATA_NAL) {
+                out.extend_from_slice(&stream[start_of(header)..end]);
+            }
+        }
+    }
+
+    #[test]
+    fn filler_stripping_matches_reference_across_alignments_and_edge_cases() {
+        let edge_cases: &[&[u8]] = &[
+            &[],
+            &[0],
+            &[0, 0],
+            &[0, 0, 1],
+            &[0, 0, 0, 1],
+            &[0, 0, 1, 38 << 1],
+            &[0, 0, 0, 1, 38 << 1],
+            &[0, 0, 0, 0, 1, 38 << 1, 1, 0xff],
+            &[0, 0, 1, 0, 0, 1, 38 << 1, 0, 0, 1],
+            &[0, 0, 1, 38 << 1, 0, 0, 0, 1, 38 << 1, 0, 0, 1, 2, 1],
+            &[0, 0, 1, 1, 0, 1, 1, 0, 0, 1, 38 << 1, 0, 1, 0, 0, 1, 2],
+            &[
+                0,
+                1,
+                0,
+                0,
+                0,
+                1,
+                2,
+                0,
+                0,
+                1,
+                38 << 1,
+                0xff,
+                0,
+                0,
+                1,
+                38 << 1,
+            ],
+        ];
+        for &case in edge_cases {
+            let mut got = Vec::new();
+            let mut expected = Vec::new();
+            append_without_filler(case, &mut got);
+            reference_append_without_filler(case, &mut expected);
+            assert_eq!(got, expected, "edge case {case:02x?}");
+        }
+
+        // Sweep start codes across every byte offset within a 64-byte window (both 3-byte and
+        // 4-byte start codes, filler and non-filler, surrounded by tricky 0x00/0x01 patterns).
+        for prefix_len in 0..64 {
+            for sc_len in [3_usize, 4] {
+                for filler_first in [false, true] {
+                    let mut stream = vec![0x01; prefix_len];
+                    if prefix_len >= 2 {
+                        stream[prefix_len - 1] = 0x00;
+                        stream[prefix_len - 2] = 0x01;
+                    }
+                    let sc: &[u8] = if sc_len == 4 {
+                        &[0, 0, 0, 1]
+                    } else {
+                        &[0, 0, 1]
+                    };
+                    let first_hdr = if filler_first { 38 << 1 } else { 19 << 1 };
+                    stream.extend_from_slice(sc);
+                    stream.push(first_hdr);
+                    stream.extend_from_slice(&[0x00, 0x01, 0x01, 0x00, 0x00, 0x03, 0xff]);
+                    stream.extend_from_slice(&[0, 0, 1, 38 << 1, 1, 0xff, 0x80]);
+                    stream.extend_from_slice(&[0, 0, 0, 1, 1 << 1, 1, 0xaa, 0x00, 0x01]);
+
+                    let mut got = vec![0x99];
+                    let mut expected = vec![0x99];
+                    append_without_filler(&stream, &mut got);
+                    reference_append_without_filler(&stream, &mut expected);
+                    assert_eq!(
+                        got, expected,
+                        "prefix={prefix_len} sc={sc_len} filler_first={filler_first}"
+                    );
+                }
+            }
+        }
+
+        // Pseudo-random fuzz with heavy 0x00 and 0x01 density.
+        let mut state = 0xdead_beef_u32;
+        let mut stream = Vec::with_capacity(4096);
+        for _ in 0..4096 {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let byte = match state & 7 {
+                0..=3 => 0x00,
+                4..=5 => 0x01,
+                6 => 38 << 1,
+                _ => state.to_le_bytes()[1],
+            };
+            stream.push(byte);
+        }
+        let mut got = Vec::new();
+        let mut expected = Vec::new();
+        append_without_filler(&stream, &mut got);
+        reference_append_without_filler(&stream, &mut expected);
+        assert_eq!(got, expected);
     }
 
     #[test]

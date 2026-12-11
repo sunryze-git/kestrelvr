@@ -2,6 +2,7 @@
 //! Monado's tracker devices, and the head and controller poses SlimeVR
 //! places its skeleton from.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,10 @@ const STALE_AFTER: Duration = Duration::from_millis(250);
 /// The client while `--slimevr` is on. Monado's threads read tracker poses
 /// from it and the event thread feeds it.
 static CLIENT: Mutex<Option<Feeding>> = Mutex::new(None);
+
+/// Fast-path flag so pose ingestion and queries skip locking `CLIENT` while
+/// `--slimevr` is off.
+static ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// The client, and when it was last given a tracked pose of each device.
 #[derive(Debug)]
@@ -72,6 +77,7 @@ impl Running {
         let started = Client::start(Config::new(SocketDirs::from_env()))
             .context("cannot start the SlimeVR client thread")?;
         *client() = Some(Feeding::new(started));
+        ENABLED.store(true, Ordering::Release);
         info!("SlimeVR trackers are on; looking for the SlimeVR server");
         Ok(Self(()))
     }
@@ -81,6 +87,7 @@ impl Drop for Running {
     fn drop(&mut self) {
         // Taken out of the lock first, so that Monado's threads do not wait
         // while the client's thread stops.
+        ENABLED.store(false, Ordering::Release);
         let client = client().take();
         drop(client);
     }
@@ -88,7 +95,7 @@ impl Drop for Running {
 
 /// Whether the client runs, so that the session has tracker devices.
 pub fn is_on() -> bool {
-    client().is_some()
+    ENABLED.load(Ordering::Acquire)
 }
 
 /// The name of the tracker device for `role`, which is also its serial.
@@ -112,6 +119,9 @@ pub fn tracker_name(role: TrackerRole) -> &'static str {
 
 /// The latest pose of the tracker with `role`, if SlimeVR gives apps one.
 pub fn pose(role: TrackerRole) -> Option<Pose> {
+    if !ENABLED.load(Ordering::Acquire) {
+        return None;
+    }
     client()
         .as_ref()
         .and_then(|feeding| feeding.client.pose(role))
@@ -122,6 +132,9 @@ pub fn pose(role: TrackerRole) -> Option<Pose> {
 /// orientation tracked, as Monado's SolarXR feeder does. Does nothing while
 /// the client is off.
 pub fn feed(device: FedDevice, pose: kestrel_proto::Pose, flags: PoseFlags) {
+    if !ENABLED.load(Ordering::Acquire) {
+        return;
+    }
     if let Some(feeding) = client().as_mut() {
         let tracked = flags.contains(
             PoseFlags::ORIENTATION_VALID
@@ -135,6 +148,9 @@ pub fn feed(device: FedDevice, pose: kestrel_proto::Pose, flags: PoseFlags) {
 /// Tells SlimeVR that each device the headset stopped reporting is not
 /// tracked.
 pub fn expire_stale_poses() {
+    if !ENABLED.load(Ordering::Acquire) {
+        return;
+    }
     if let Some(feeding) = client().as_mut() {
         feeding.expire(Instant::now());
     }
@@ -143,6 +159,9 @@ pub fn expire_stale_poses() {
 /// Tells SlimeVR that the head and controllers are not tracked, while no
 /// headset is reachable.
 pub fn feed_untracked() {
+    if !ENABLED.load(Ordering::Acquire) {
+        return;
+    }
     if let Some(feeding) = client().as_mut() {
         let now = Instant::now();
         for device in FedDevice::ALL {
@@ -206,6 +225,9 @@ impl StateReport {
 
 /// The client's state and how many trackers apps get a pose for.
 fn current_state() -> (SlimeVrState, u32) {
+    if !ENABLED.load(Ordering::Acquire) {
+        return (SlimeVrState::Off, 0);
+    }
     let feeding = client();
     let Some(Feeding { client, .. }) = feeding.as_ref() else {
         return (SlimeVrState::Off, 0);

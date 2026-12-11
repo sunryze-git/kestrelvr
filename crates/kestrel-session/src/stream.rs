@@ -41,7 +41,7 @@ use crate::gaze::{self, GazeFilter};
 use crate::pacing::HeadsetTiming;
 use crate::pose::Motion;
 use crate::slimevr::{self, StateReport};
-use crate::telemetry::{self, ClientTimes, LinkState, Telemetry};
+use crate::telemetry::{self, ClientTimes, FlushBuffers, LinkState, Telemetry};
 use crate::{HEAD_POSES, audio, controllers, foveation, frame_pacer, microphone, recovery};
 
 /// Eye size when the headset reports none: the Quest 2's.
@@ -606,10 +606,20 @@ struct StreamState {
     display_file: Option<DisplayFile>,
     /// The headset's connection, while one streams or its link is lost.
     connection: RwLock<Option<Arc<Connection>>>,
+    /// Whether the active connection's link is currently up.
+    link_up: AtomicBool,
+    /// Optional process-wide atomic mirror for `is_head_tracked`.
+    link_up_mirror: Option<&'static AtomicBool>,
     /// The process is ending on Monado's request.
     ending: AtomicBool,
     /// The SlimeVR client's state as kestrel-server last heard it.
     slimevr: Mutex<StateReport>,
+}
+
+impl Drop for StreamState {
+    fn drop(&mut self) {
+        self.set_link_up(false);
+    }
 }
 
 /// One headset's connection, and what the encoders and the event thread
@@ -659,12 +669,42 @@ impl Stream {
     /// # Errors
     ///
     /// Fails if the event thread cannot start.
+    #[cfg(test)]
     pub fn start(
         listening: Listening,
         options: StreamOptions,
         display: &Display,
         display_file: Option<DisplayFile>,
         stop: fn(),
+    ) -> Result<Self> {
+        Self::start_inner(listening, options, display, display_file, stop, None)
+    }
+
+    pub fn start_mirrored(
+        listening: Listening,
+        options: StreamOptions,
+        display: &Display,
+        display_file: Option<DisplayFile>,
+        stop: fn(),
+        link_up_mirror: &'static AtomicBool,
+    ) -> Result<Self> {
+        Self::start_inner(
+            listening,
+            options,
+            display,
+            display_file,
+            stop,
+            Some(link_up_mirror),
+        )
+    }
+
+    fn start_inner(
+        listening: Listening,
+        options: StreamOptions,
+        display: &Display,
+        display_file: Option<DisplayFile>,
+        stop: fn(),
+        link_up_mirror: Option<&'static AtomicBool>,
     ) -> Result<Self> {
         let Listening { server, link } = listening;
         let (config, identity) = monado_display(display, options);
@@ -685,6 +725,9 @@ impl Stream {
         }
         frame_pacer().set_stream_rate(config.refresh_millihertz);
         report(link.as_deref(), &FromSession::Waiting);
+        if let Some(mirror) = link_up_mirror {
+            mirror.store(false, Ordering::Relaxed);
+        }
         let state = Arc::new(StreamState {
             server,
             link,
@@ -694,6 +737,8 @@ impl Stream {
             options,
             display_file,
             connection: RwLock::new(None),
+            link_up: AtomicBool::new(false),
+            link_up_mirror,
             ending: AtomicBool::new(false),
             slimevr: Mutex::new(StateReport::default()),
         });
@@ -738,8 +783,7 @@ impl Stream {
 
     /// Whether a headset is connected and reachable.
     pub fn is_link_up(&self) -> bool {
-        self.connection()
-            .is_some_and(|connection| connection.is_link_up())
+        self.state.link_up.load(Ordering::Relaxed)
     }
 
     /// Sends a vibration to the headset, if one is reachable and takes
@@ -758,6 +802,7 @@ impl Stream {
     /// Marks the end as Monado's and closes the headset's connection.
     pub fn end(&self) {
         self.state.ending.store(true, Ordering::Relaxed);
+        self.state.set_link_up(false);
         self.state
             .connection
             .write()
@@ -767,6 +812,13 @@ impl Stream {
 }
 
 impl StreamState {
+    fn set_link_up(&self, up: bool) {
+        self.link_up.store(up, Ordering::Relaxed);
+        if let Some(mirror) = self.link_up_mirror {
+            mirror.store(up, Ordering::Relaxed);
+        }
+    }
+
     fn connection(&self) -> Option<Arc<Connection>> {
         self.connection
             .read()
@@ -858,6 +910,7 @@ impl StreamState {
             telemetry: Mutex::new(Telemetry::new(monotonic_ns())),
             gaze: Mutex::default(),
         }));
+        self.set_link_up(true);
         self.remember(&display);
         Ok(events)
     }
@@ -892,6 +945,7 @@ impl StreamState {
     /// Ends the headset's connection: Monado sees no headset until the next
     /// one connects.
     fn disconnected(&self) {
+        self.set_link_up(false);
         self.connection
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1017,8 +1071,19 @@ impl Connection {
             Thousandths::ratio,
         );
         let at_ns = display_time_ns.cast_signed();
-        let mut gaze = self.gaze();
-        let looked = gaze.filter.at(at_ns, fixed);
+        let (looked, should_log, follows_changed) = {
+            let mut gaze = self.gaze();
+            let looked = gaze.filter.at(at_ns, fixed);
+            let should_log = eye == Eye::Left && at_ns - gaze.logged_ns >= GAZE_LOG_INTERVAL_NS;
+            if should_log {
+                gaze.logged_ns = at_ns;
+            }
+            let follows_changed = gaze.follows_eyes != looked.follows_eyes;
+            if follows_changed {
+                gaze.follows_eyes = looked.follows_eyes;
+            }
+            (looked, should_log, follows_changed)
+        };
         let warp = foveation::warp(
             size,
             self.picture,
@@ -1026,8 +1091,7 @@ impl Connection {
             gaze::direction_of(looked.angles),
             fovea,
         );
-        if eye == Eye::Left && at_ns - gaze.logged_ns >= GAZE_LOG_INTERVAL_NS {
-            gaze.logged_ns = at_ns;
+        if should_log {
             debug!(
                 "the left eye's band is centered at ({:.3}, {:.3}), {}",
                 warp.x.center,
@@ -1039,9 +1103,7 @@ impl Connection {
                 }
             );
         }
-        if gaze.follows_eyes != looked.follows_eyes {
-            gaze.follows_eyes = looked.follows_eyes;
-            drop(gaze);
+        if follows_changed {
             if looked.follows_eyes {
                 info!("foveation follows the headset's gaze");
             } else {
@@ -1584,6 +1646,11 @@ fn settings(
 /// Applies the connection's events until it ends, the process ends or
 /// kestrel-server ends it.
 fn handle_events(events: &Receiver<ServerEvent>, state: &Weak<StreamState>) {
+    let mut flush_buffers = FlushBuffers::new(monotonic_ns());
+    let mut next_telemetry_ns = state
+        .upgrade()
+        .and_then(|state| state.connection())
+        .map_or(0, |connection| connection.telemetry().next_due_ns());
     loop {
         let received = events.recv_timeout(IDLE_POLL);
         let Some(state) = state.upgrade() else {
@@ -1595,10 +1662,11 @@ fn handle_events(events: &Receiver<ServerEvent>, state: &Weak<StreamState>) {
         match received {
             Ok(ServerEvent::Closed(cause)) => {
                 connection.link_up.store(false, Ordering::Relaxed);
+                state.set_link_up(false);
                 info!("the headset's connection ended ({cause:?})");
                 return;
             }
-            Ok(event) => handle_event(&event, &connection),
+            Ok(event) => handle_event(&event, &state, &connection),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -1615,18 +1683,27 @@ fn handle_events(events: &Receiver<ServerEvent>, state: &Weak<StreamState>) {
         slimevr::expire_stale_poses();
         state.report_slimevr();
         let now_ns = monotonic_ns();
-        let live = {
-            let mut telemetry = connection.telemetry();
-            telemetry.report_if_due(now_ns, |bitrate| {
-                telemetry::log_rate(connection.session(), bitrate);
-                if connection.microphone.load(Ordering::Relaxed) {
-                    telemetry::log_microphone();
+        if now_ns >= next_telemetry_ns {
+            let due = {
+                let mut telemetry = connection.telemetry();
+                let due = telemetry.take_due(now_ns, &mut flush_buffers);
+                next_telemetry_ns = telemetry.next_due_ns();
+                due
+            };
+            if let Some(due) = due {
+                let live = due.finish(
+                    |bitrate| {
+                        telemetry::log_rate(connection.session(), bitrate);
+                        if connection.microphone.load(Ordering::Relaxed) {
+                            telemetry::log_microphone();
+                        }
+                    },
+                    || LinkState::of(connection.session()),
+                );
+                if let Some(live) = live {
+                    report(state.link.as_deref(), &FromSession::Telemetry(live));
                 }
-            });
-            telemetry.live_if_due(now_ns, || LinkState::of(connection.session()))
-        };
-        if let Some(live) = live {
-            report(state.link.as_deref(), &FromSession::Telemetry(live));
+            }
         }
     }
 }
@@ -1642,7 +1719,7 @@ fn handle_input(
         InputRecord::HeadPose(head) => {
             if let Some(at_ns) = server_ns(head.time) {
                 let added = HEAD_POSES
-                    .lock()
+                    .write()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push(
                         at_ns,
@@ -1687,7 +1764,7 @@ fn handle_input(
 }
 
 /// Applies one event other than `Closed`.
-fn handle_event(event: &ServerEvent, connection: &Connection) {
+fn handle_event(event: &ServerEvent, state: &StreamState, connection: &Connection) {
     let clock = || connection.session.clock_offset();
     // Samples before the first clock sync cannot be placed in time.
     let server_ns = |xr_time| clock().map(|clock| clock.to_server_ns(xr_time).cast_signed());
@@ -1696,14 +1773,15 @@ fn handle_event(event: &ServerEvent, connection: &Connection) {
         ServerEvent::Feedback(FeedbackRecord::FrameTimes(times)) => {
             if let (Some(eye), Some(clock)) = (Eye::from_stream(times.stream), clock()) {
                 let client = client_times(times, clock);
-                let mut telemetry = connection.telemetry();
-                if let (Some(sent), Some(decoded_ns)) = (
-                    telemetry.sent_frame(eye, times.frame_index),
-                    client.decode_end_ns,
-                ) {
+                let sent = {
+                    let mut telemetry = connection.telemetry();
+                    let sent = telemetry.sent_frame(eye, times.frame_index);
+                    telemetry.record_client(eye, times.frame_index, client);
+                    sent
+                };
+                if let (Some(sent), Some(decoded_ns)) = (sent, client.decode_end_ns) {
                     frame_pacer().record_decoded(eye, sent, decoded_ns.cast_signed());
                 }
-                telemetry.record_client(eye, times.frame_index, client);
             }
         }
         ServerEvent::Feedback(FeedbackRecord::DisplayTiming(timing)) => {
@@ -1744,6 +1822,7 @@ fn handle_event(event: &ServerEvent, connection: &Connection) {
         ServerEvent::LinkLost => {
             info!("link lost; pausing encoding until the headset resumes");
             connection.link_up.store(false, Ordering::Relaxed);
+            state.set_link_up(false);
             slimevr::feed_untracked();
             report(connection.link.as_deref(), &FromSession::LinkLost);
         }
@@ -1755,6 +1834,7 @@ fn handle_event(event: &ServerEvent, connection: &Connection) {
                 wanted.requests.clear();
             }
             connection.link_up.store(true, Ordering::Relaxed);
+            state.set_link_up(true);
             report(connection.link.as_deref(), &FromSession::LinkUp);
         }
         ServerEvent::SettingsRequested(request) => connection.answer_settings_request(*request),

@@ -8,8 +8,10 @@
 use std::any::Any;
 use std::io::{self, IsTerminal};
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{
+    Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
+};
 
 use anyhow::{Context, Result, anyhow};
 use ash::vk;
@@ -30,7 +32,7 @@ mod encode;
 mod foveation;
 mod gaze;
 mod microphone;
-mod pacing;
+pub mod pacing;
 pub mod pose;
 mod recovery;
 mod slimevr;
@@ -368,14 +370,18 @@ mod ffi {
 }
 
 /// Head poses the headset reported, behind the lock Monado's threads share.
-static HEAD_POSES: Mutex<PoseHistory> = Mutex::new(PoseHistory::new());
+static HEAD_POSES: RwLock<PoseHistory> = RwLock::new(PoseHistory::new());
 
 /// Controller poses and buttons the headset reported.
-static CONTROLLERS: Mutex<Controllers> = Mutex::new(Controllers::new());
+static CONTROLLERS: RwLock<Controllers> = RwLock::new(Controllers::new());
 
 /// The session's stream, for haptics from Monado's IPC threads, which must
 /// not wait behind an encode holding the session lock.
-static STREAM: Mutex<Weak<Stream>> = Mutex::new(Weak::new());
+static STREAM: RwLock<Weak<Stream>> = RwLock::new(Weak::new());
+
+/// Mirrors the active session stream's link state so `is_head_tracked` is a
+/// single atomic load without locking `STREAM` or cloning `Arc<Connection>`.
+static HEAD_TRACKED: AtomicBool = AtomicBool::new(false);
 
 /// Places the compositor's frames on the headset's display timing. The event
 /// thread feeds it and Monado's compositor thread asks it.
@@ -435,10 +441,17 @@ fn start_session() -> Result<ffi::StreamConfig> {
             info!("no headset's display is saved; apps see the default one");
             Display::default()
         });
-        let stream = Stream::start(listening, options, &display, display_file, stop_monado)?;
+        let stream = Stream::start_mirrored(
+            listening,
+            options,
+            &display,
+            display_file,
+            stop_monado,
+            &HEAD_TRACKED,
+        )?;
         let config = stream.config();
         let stream = Arc::new(stream);
-        *STREAM.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&stream);
+        *STREAM.write().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&stream);
         *session() = Some(Session {
             encoders: None,
             view: None,
@@ -469,7 +482,7 @@ fn headset_views() -> Result<ffi::HeadsetViews> {
 }
 
 fn is_head_tracked() -> bool {
-    guarded(|| Ok(stream().is_some_and(|stream| stream.is_link_up()))).unwrap_or(false)
+    HEAD_TRACKED.load(Ordering::Relaxed)
 }
 
 fn app_connected() {
@@ -493,9 +506,9 @@ fn report_apps(count: u32) {
 }
 
 /// The session's stream, once `start_session` has returned.
-fn stream() -> Option<Arc<Stream>> {
+pub(crate) fn stream() -> Option<Arc<Stream>> {
     STREAM
-        .lock()
+        .read()
         .unwrap_or_else(PoisonError::into_inner)
         .upgrade()
 }
@@ -594,7 +607,7 @@ fn predict_frame(now_ns: i64) -> ffi::FramePrediction {
 fn predicted_head_motion(at_timestamp_ns: i64) -> ffi::Motion {
     let predicted = guarded(|| {
         Ok(HEAD_POSES
-            .lock()
+            .read()
             .unwrap_or_else(PoisonError::into_inner)
             .predict(at_timestamp_ns))
     });
@@ -610,7 +623,7 @@ fn predicted_controller_poses(
 ) -> ffi::ControllerPoses {
     let predicted = guarded(|| {
         let hand = controller_hand(hand)?;
-        Ok(controllers().predict(hand, at_timestamp_ns))
+        Ok(controllers_read().predict(hand, at_timestamp_ns))
     });
     let poses = predicted.unwrap_or_else(|error| {
         error!("{error:#}");
@@ -631,7 +644,7 @@ fn predicted_controller_poses(
 }
 
 fn controller_input(hand: ffi::ControllerHand) -> ffi::ControllerInput {
-    let input = guarded(|| Ok(controllers().input(controller_hand(hand)?)));
+    let input = guarded(|| Ok(controllers_read().input(controller_hand(hand)?)));
     let input = input.unwrap_or_else(|error| {
         error!("{error:#}");
         None
@@ -789,10 +802,19 @@ fn tracker_pose(role: ffi::TrackerRole) -> ffi::TrackerPose {
 }
 
 fn tracker_role(role: ffi::TrackerRole) -> Result<TrackerRole> {
-    TrackerRole::ALL
-        .into_iter()
-        .find(|&known| bridge_tracker_role(known) == role)
-        .ok_or_else(|| anyhow!("Monado named tracker role {}", role.repr))
+    match role {
+        ffi::TrackerRole::Waist => Ok(TrackerRole::Waist),
+        ffi::TrackerRole::Chest => Ok(TrackerRole::Chest),
+        ffi::TrackerRole::LeftKnee => Ok(TrackerRole::LeftKnee),
+        ffi::TrackerRole::RightKnee => Ok(TrackerRole::RightKnee),
+        ffi::TrackerRole::LeftFoot => Ok(TrackerRole::LeftFoot),
+        ffi::TrackerRole::RightFoot => Ok(TrackerRole::RightFoot),
+        ffi::TrackerRole::LeftElbow => Ok(TrackerRole::LeftElbow),
+        ffi::TrackerRole::RightElbow => Ok(TrackerRole::RightElbow),
+        ffi::TrackerRole::LeftHand => Ok(TrackerRole::LeftHand),
+        ffi::TrackerRole::RightHand => Ok(TrackerRole::RightHand),
+        _ => Err(anyhow!("Monado named tracker role {}", role.repr)),
+    }
 }
 
 fn bridge_tracker_role(role: TrackerRole) -> ffi::TrackerRole {
@@ -837,8 +859,12 @@ fn bridge_motion(motion: &Motion) -> ffi::Motion {
     }
 }
 
-pub(crate) fn controllers() -> MutexGuard<'static, Controllers> {
-    CONTROLLERS.lock().unwrap_or_else(PoisonError::into_inner)
+fn controllers_read() -> RwLockReadGuard<'static, Controllers> {
+    CONTROLLERS.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(crate) fn controllers() -> RwLockWriteGuard<'static, Controllers> {
+    CONTROLLERS.write().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn end_session() {

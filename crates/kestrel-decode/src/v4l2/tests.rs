@@ -611,3 +611,68 @@ fn capture_buffers_too_small_for_the_layout_are_rejected() {
     let error = machine.decode(&unit(1, &IDR), &mut Vec::new()).unwrap_err();
     assert!(matches!(error, DecodeError::Backend(_)), "{error}");
 }
+
+#[test]
+fn poll_returns_pictures_that_finished_after_decode_returned() {
+    let mut machine = machine(FakeDevice {
+        hold: 1,
+        ..FakeDevice::default()
+    });
+    assert_eq!(decode(&mut machine, 1, &IDR), NOTHING);
+    assert_eq!(decode(&mut machine, 2, &TRAIL), [1]);
+    assert_eq!(machine.pending.len(), 1);
+
+    // Frame 2 finishes asynchronously with no further input.
+    machine.device.release_held();
+    let mut output = Vec::new();
+    machine.poll(&mut output).unwrap();
+    assert_eq!(ids(&output), [2]);
+    assert!(machine.pending.is_empty());
+
+    output.clear();
+    machine.poll(&mut output).unwrap();
+    assert!(output.is_empty());
+}
+
+#[test]
+fn poll_reports_a_delayed_failure_as_need_keyframe() {
+    let mut machine = machine(FakeDevice {
+        hold: 1,
+        ..FakeDevice::default()
+    });
+    assert_eq!(decode(&mut machine, 1, &IDR), NOTHING);
+    assert_eq!(decode(&mut machine, 2, &with_marker(CORRUPT)), [1]);
+
+    machine.device.release_held();
+    let mut output = Vec::new();
+    let error = machine.poll(&mut output).unwrap_err();
+    assert!(matches!(
+        error,
+        DecodeError::NeedKeyframe { frame_id: 2, .. }
+    ));
+    assert!(output.is_empty());
+    assert!(machine.pending.is_empty());
+}
+
+#[test]
+fn out_of_order_frame_drops_requeue_every_capture_buffer() {
+    let mut machine = machine(FakeDevice::default());
+    let mut held = Vec::new();
+    for frame_id in 1..=6 {
+        let data = if frame_id == 1 { &IDR } else { &TRAIL };
+        machine.decode(&unit(frame_id, data), &mut held).unwrap();
+    }
+    let total = machine.device.capture_count.unwrap();
+    assert_eq!(machine.device.queued_capture(), total - 6);
+
+    // Drop even-indexed frames out of order, requeue, then drop the rest.
+    let _ = held.remove(4);
+    let _ = held.remove(2);
+    let _ = held.remove(0);
+    machine.requeue_released();
+    assert_eq!(machine.device.queued_capture(), total - 3);
+
+    held.clear();
+    machine.requeue_released();
+    assert_eq!(machine.device.queued_capture(), total);
+}

@@ -16,7 +16,7 @@ use kestrel_decode::{DRM_FORMAT_MOD_LINEAR, DecodedFrame, Dmabuf};
 use super::foreign::{self, FOREIGN_LAYOUT};
 use super::gpu::Gpu;
 use super::picture::{Conversion, PictureFormat};
-use super::renderer::color_range;
+use super::renderer::{PicturePipeline, color_range};
 use super::{Call as _, Error};
 
 pub(crate) struct Imports {
@@ -40,6 +40,8 @@ struct Imported {
     image: vk::Image,
     memory: vk::DeviceMemory,
     view: vk::ImageView,
+    /// Cached descriptor set pointing at `view`, owned for this import's lifetime.
+    descriptor_set: Option<vk::DescriptorSet>,
     /// `UNDEFINED` until the image has been released to the decoder once.
     foreign_layout: vk::ImageLayout,
     last_used: u64,
@@ -85,22 +87,24 @@ impl Imports {
 
     /// The image of `frame`'s dmabuf, imported now if its buffer has not
     /// been seen with this layout. Returns its index for
-    /// [`record_acquire`](Self::record_acquire),
-    /// [`record_release`](Self::record_release) and [`view`](Self::view),
-    /// valid until [`finish_draw`](Self::finish_draw), and its format.
+    /// [`acquire_barrier`](Self::acquire_barrier),
+    /// [`release_barrier`](Self::release_barrier) and [`view`](Self::view),
+    /// valid until [`finish_draw`](Self::finish_draw), its format, and its
+    /// cached descriptor set if one was allocated from `pipelines`.
     ///
     /// No submitted work may use the images.
     pub fn import(
         &mut self,
         frame: &DecodedFrame,
         dmabuf: &Dmabuf,
-    ) -> Result<(usize, PictureFormat), Error> {
+        pipelines: &mut [Option<PicturePipeline>; 2],
+    ) -> Result<(usize, PictureFormat, Option<vk::DescriptorSet>), Error> {
         let layout = picture_layout(frame, dmabuf)?;
         let buffer = buffer_id(&dmabuf.fd)?;
         let index = match self.images.iter().position(|image| image.buffer == buffer) {
             Some(index) if self.images[index].layout == layout => index,
             found => {
-                let imported = self.create(buffer, layout, &dmabuf.fd)?;
+                let mut imported = self.create(buffer, layout, &dmabuf.fd)?;
                 tracing::debug!(
                     "imported {} dmabuf {}:{} ({}x{}, modifier {:#x})",
                     layout.format.name(),
@@ -112,17 +116,31 @@ impl Imports {
                 );
                 if let Some(index) = found {
                     let old = std::mem::replace(&mut self.images[index], imported);
+                    if let Some(set) = old.descriptor_set
+                        && let Some(pipeline) = &mut pipelines[old.layout.format.index()]
+                    {
+                        pipeline.release_import_set(set);
+                    }
                     // SAFETY: the caller guarantees the GPU is done with the images.
                     unsafe { old.destroy(&self.device) };
+                    if let Some(pipeline) = &mut pipelines[layout.format.index()] {
+                        self.images[index].descriptor_set =
+                            pipeline.acquire_import_set(&self.device, self.images[index].view);
+                    }
                     index
                 } else {
+                    if let Some(pipeline) = &mut pipelines[layout.format.index()] {
+                        imported.descriptor_set =
+                            pipeline.acquire_import_set(&self.device, imported.view);
+                    }
                     self.images.push(imported);
                     self.images.len() - 1
                 }
             }
         };
-        self.images[index].last_used = self.draws;
-        Ok((index, layout.format))
+        let image = &mut self.images[index];
+        image.last_used = self.draws;
+        Ok((index, layout.format, image.descriptor_set))
     }
 
     /// Checks that the GPU imports linear dmabufs of `format` and samples
@@ -136,49 +154,26 @@ impl Imports {
         self.images[index].view
     }
 
-    /// Records taking image `index` over from the decoder, ready to be
-    /// sampled by the fragment shader.
-    ///
-    /// # Safety
-    ///
-    /// `command_buffer` must be recording on the renderer's queue.
-    pub unsafe fn record_acquire(&self, command_buffer: vk::CommandBuffer, index: usize) {
+    /// Barrier taking image `index` over from the decoder, ready to be sampled
+    /// by the fragment shader.
+    pub fn acquire_barrier(&self, index: usize) -> vk::ImageMemoryBarrier2<'static> {
         let image = &self.images[index];
-        // SAFETY: the caller guarantees the command buffer is recording on the renderer's queue.
-        unsafe {
-            foreign::record_acquire(
-                &self.device,
-                command_buffer,
-                image.image,
-                image.foreign_layout,
-                self.queue_family,
-            );
-        }
+        foreign::acquire_barrier(image.image, image.foreign_layout, self.queue_family)
     }
 
-    /// Records handing image `index` back to the decoder after the draws
-    /// that sample it.
-    ///
-    /// # Safety
-    ///
-    /// `command_buffer` must be recording on the renderer's queue, after
-    /// [`record_acquire`](Self::record_acquire) for the same image.
-    pub unsafe fn record_release(&self, command_buffer: vk::CommandBuffer, index: usize) {
-        // SAFETY: the caller guarantees the command buffer is recording on the renderer's queue,
-        // after the acquire.
-        unsafe {
-            foreign::record_release(
-                &self.device,
-                command_buffer,
-                self.images[index].image,
-                self.queue_family,
-            );
-        }
+    /// Barrier handing image `index` back to the decoder after the draws that
+    /// sample it.
+    pub fn release_barrier(&self, index: usize) -> vk::ImageMemoryBarrier2<'static> {
+        foreign::release_barrier(self.images[index].image, self.queue_family)
     }
 
     /// Called once the GPU has finished a draw that sampled `sampled`: notes the
     /// images' layout and destroys images no frame has used for a while.
-    pub fn finish_draw(&mut self, sampled: impl IntoIterator<Item = usize>) {
+    pub fn finish_draw(
+        &mut self,
+        sampled: impl IntoIterator<Item = usize>,
+        pipelines: &mut [Option<PicturePipeline>; 2],
+    ) {
         for index in sampled {
             self.images[index].foreign_layout = FOREIGN_LAYOUT;
         }
@@ -188,6 +183,11 @@ impl Imports {
         self.images.retain(|image| {
             let keep = !foreign::is_idle(image.last_used, now);
             if !keep {
+                if let Some(set) = image.descriptor_set
+                    && let Some(pipeline) = &mut pipelines[image.layout.format.index()]
+                {
+                    pipeline.release_import_set(set);
+                }
                 // SAFETY: the GPU has finished every draw that used the image.
                 unsafe { image.destroy(device) };
             }
@@ -209,6 +209,7 @@ impl Imports {
             image: vk::Image::null(),
             memory: vk::DeviceMemory::null(),
             view: vk::ImageView::null(),
+            descriptor_set: None,
             foreign_layout: vk::ImageLayout::UNDEFINED,
             last_used: self.draws,
         };

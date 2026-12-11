@@ -1,6 +1,7 @@
 //! The PC side: accepts headsets, keeps their sessions through link loss and
 //! sends them video.
 
+use std::cell::RefCell;
 use std::io::{self, ErrorKind};
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -12,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use kestrel_fec::Encoder;
+use kestrel_fec::ReusableEncoder;
 use kestrel_proto::clock::ClockSync;
 use kestrel_proto::control::{
     AudioSet, AuthMessage, BitrateMode, Capabilities, CloseReason, ControlMessage, FecSet,
@@ -34,11 +35,11 @@ use crate::noise::{self, ConnectionKeys, Responder, Transcript};
 use crate::pairing::{PairingCode, PairingError, PairingRequest, RunFailure, ServerRun};
 use crate::parity::ParityBounds;
 use crate::seal::{DatagramOpener, DatagramSealer, Direction, Dropped};
-use crate::time::{monotonic_ns, monotonic_us};
-use crate::udp;
+use crate::time::{self, monotonic_ns};
+use crate::udp::{self, RecvBatch, SEND_BATCH_SIZE};
 use crate::{
-    CloseCause, Error, Eye, HANDSHAKE_TIMEOUT, LINK_TIMEOUT, MAX_BLOCK_SHARDS, MAX_DATAGRAM,
-    MAX_SHARD_PAYLOAD, PAIRING_TIMEOUT, is_complete, lock, spawn,
+    CloseCause, Error, Eye, HANDSHAKE_TIMEOUT, LINK_TIMEOUT, MAX_BLOCK_SHARDS, MAX_SHARD_PAYLOAD,
+    PAIRING_TIMEOUT, is_complete, lock, spawn,
 };
 
 /// Events queued for the application before new ones are dropped.
@@ -569,47 +570,81 @@ impl ServerSession {
         let len = payload.encoded_len();
         payload.block_count =
             u8::try_from(model.fec.block_count(len)).map_err(|_| Error::FrameTooLarge { len })?;
-        let mut bytes = Vec::with_capacity(len);
-        payload.encode(&mut bytes)?;
-        let shards = Encoder::new(model.fec)
-            .encode_with(&bytes, |data| model.parity_count(data))
-            .map_err(|_| Error::FrameTooLarge { len })?;
-        // Keyframes and recovery frames are larger than the frames around
-        // them, so the queue they build says nothing about the path.
-        let burst = metadata.reference_of(frame_index) != Some(frame_index.wrapping_sub(1));
-        let pacer = Pacer::new(model.spread(len), shards.len());
-        let mut datagram = Vec::with_capacity(
-            usize::from(ShardHeader::LEN) + server.fec.shard_payload() + TAG_LEN,
-        );
-        let mut first_error = None;
-        for (position, shard) in shards.into_iter().enumerate() {
-            pacer.wait(position);
-            let reserved = sealer.reserve().map_err(|_| Error::CountersExhausted)?;
-            let counter = reserved.counter;
-            datagram.clear();
-            let send_time_us = monotonic_us();
-            ShardHeader {
-                stream: eye.stream(),
-                counter,
-                frame_index,
-                block_index: shard.block,
-                shard_index: shard.index,
-                data_shards: shard.data_count,
-                parity_shards: shard.parity_count,
-                send_time_us,
+        with_send_scratch(|scratch| {
+            scratch.frame_bytes.clear();
+            scratch.frame_bytes.reserve(len);
+            payload.encode(&mut scratch.frame_bytes)?;
+            let shards = encoder_for(&mut scratch.encoder, model.fec)
+                .encode_with(&scratch.frame_bytes, |data| model.parity_count(data))
+                .map_err(|_| Error::FrameTooLarge { len })?;
+            // Keyframes and recovery frames are larger than the frames around
+            // them, so the queue they build says nothing about the path.
+            let burst = metadata.reference_of(frame_index) != Some(frame_index.wrapping_sub(1));
+            let mut pacer = Pacer::new(model.spread(len), shards.len());
+            let datagram_len = usize::from(ShardHeader::LEN) + server.fec.shard_payload() + TAG_LEN;
+            let mut first_error = None;
+            let mut pending = shards.iter();
+            let mut pos = 0usize;
+            while pos < shards.len() {
+                let (end, now_ns) = pacer.wait_and_batch(pos);
+                let batch_len = end - pos;
+                // Reserve counters after pacing so concurrent senders (e.g.
+                // the other eye, audio, clock sync) do not get ahead of
+                // unsent shards and trigger phantom gaps in LossTracker.
+                let mut reserved = sealer
+                    .reserve_batch(batch_len)
+                    .map_err(|_| Error::CountersExhausted)?;
+                scratch.batch_bytes.clear();
+                scratch.batch_bytes.reserve(batch_len * datagram_len);
+                scratch.batch_ranges.clear();
+                scratch.sent_records.clear();
+                let send_time_us = time::monotonic_us_from_ns(now_ns);
+                for shard in pending.by_ref().take(batch_len) {
+                    let Some(slot) = reserved.next_slot() else {
+                        return Err(Error::CountersExhausted);
+                    };
+                    let counter = slot.counter;
+                    let start = scratch.batch_bytes.len();
+                    ShardHeader {
+                        stream: eye.stream(),
+                        counter,
+                        frame_index,
+                        block_index: shard.meta.block,
+                        shard_index: shard.meta.index,
+                        data_shards: shard.meta.data_count,
+                        parity_shards: shard.meta.parity_count,
+                        send_time_us,
+                    }
+                    .encode(&mut scratch.batch_bytes);
+                    scratch.batch_bytes.extend_from_slice(shard.payload);
+                    slot.seal_at(
+                        &mut scratch.batch_bytes,
+                        start,
+                        usize::from(ShardHeader::LEN),
+                    );
+                    let finish = scratch.batch_bytes.len();
+                    scratch.batch_ranges.push((start, finish));
+                    scratch
+                        .sent_records
+                        .push((counter, send_time_us, finish - start));
+                }
+                lock(&session.congestion).sent_batch(&scratch.sent_records, burst);
+                if let Err(error) =
+                    udp::send_batch(&server.udp, to, &scratch.batch_bytes, &scratch.batch_ranges)
+                {
+                    first_error.get_or_insert(error);
+                }
+                pos = end;
             }
-            .encode(&mut datagram);
-            datagram.extend_from_slice(&shard.payload);
-            reserved.seal(&mut datagram, usize::from(ShardHeader::LEN));
-            lock(&session.congestion).sent(counter, send_time_us, datagram.len(), burst);
-            if let Err(error) = server.udp.send_to(&datagram, to) {
-                first_error.get_or_insert(error);
+            if scratch.frame_bytes.capacity() > MAX_RETAINED_FRAME_BYTES {
+                scratch.frame_bytes.clear();
+                scratch.frame_bytes.shrink_to(MAX_RETAINED_FRAME_BYTES);
             }
-        }
-        match first_error {
-            Some(error) => Err(error.into()),
-            None => Ok(frame_index),
-        }
+            match first_error {
+                Some(error) => Err(error.into()),
+                None => Ok(frame_index),
+            }
+        })
     }
 
     /// The bitrate each eye's encoder should use now, in bit/s: the
@@ -969,7 +1004,7 @@ impl SessionCore {
         }
         *lock(&self.opener) = Some((
             generation,
-            DatagramOpener::new(Direction::ClientToServer, keys.datagram_c2s.clone()),
+            DatagramOpener::new(Direction::ClientToServer, &keys.datagram_c2s),
         ));
         self.last_datagram_ns
             .store(monotonic_ns(), Ordering::Relaxed);
@@ -988,7 +1023,7 @@ impl SessionCore {
             client_udp,
             sealer: Arc::new(DatagramSealer::new(
                 Direction::ServerToClient,
-                keys.datagram_s2c.clone(),
+                &keys.datagram_s2c,
             )),
             generation,
         };
@@ -1373,34 +1408,107 @@ impl RateModel {
     }
 }
 
-/// Spreads a frame's datagrams evenly over a time from the first one.
+/// Largest per-thread frame-encoding buffer kept across calls.
+const MAX_RETAINED_FRAME_BYTES: usize = 2 << 20;
+
+/// Pacing quantum in nanoseconds. Grouping shards whose due times fall within
+/// 200 us avoids per-shard sleep slack while keeping each paced burst small.
+const PACING_QUANTUM_NS: u64 = 200_000;
+
+/// Hard cap on shards per paced quantum (~20 KB at 1200-byte shards), well
+/// below a 50 KB shallow router queue even during a 500 KB keyframe.
+const MAX_PACED_BURST: usize = 16;
+
+#[derive(Default)]
+struct SendScratch {
+    encoder: Option<ReusableEncoder>,
+    frame_bytes: Vec<u8>,
+    batch_bytes: Vec<u8>,
+    batch_ranges: Vec<(usize, usize)>,
+    sent_records: Vec<(u64, u32, usize)>,
+}
+
+thread_local! {
+    static SEND_SCRATCH: RefCell<SendScratch> = RefCell::new(SendScratch::default());
+}
+
+/// The reusable encoder for `config`, replaced when the config changes.
+fn encoder_for(
+    slot: &mut Option<ReusableEncoder>,
+    config: kestrel_fec::Config,
+) -> &mut ReusableEncoder {
+    if slot
+        .as_ref()
+        .is_some_and(|encoder| encoder.config() != config)
+    {
+        *slot = None;
+    }
+    slot.get_or_insert_with(|| ReusableEncoder::new(config))
+}
+
+fn with_send_scratch<T>(f: impl FnOnce(&mut SendScratch) -> T) -> T {
+    SEND_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            f(&mut scratch)
+        } else {
+            let mut scratch = SendScratch::default();
+            f(&mut scratch)
+        }
+    })
+}
+
+/// Spreads a frame's datagrams evenly over a time from the first one,
+/// grouping shards within [`PACING_QUANTUM_NS`] into small `sendmmsg` batches.
 struct Pacer {
-    start: Instant,
-    spread: Duration,
+    start_ns: u64,
+    spread_ns: u64,
     count: usize,
 }
 
 impl Pacer {
     fn new(spread: Duration, count: usize) -> Self {
+        let spread_ns = u64::try_from(spread.as_nanos()).unwrap_or(u64::MAX);
         Self {
-            start: Instant::now(),
-            spread,
+            start_ns: if spread_ns == 0 { 0 } else { monotonic_ns() },
+            spread_ns,
             count: count.max(1),
         }
     }
 
-    /// Sleeps until datagram `position` is due. One that is late goes at
-    /// once, so oversleeping does not add up.
-    fn wait(&self, position: usize) {
-        if self.spread.is_zero() {
-            return;
+    fn due_ns(&self, position: usize) -> u64 {
+        let offset = u128::from(self.spread_ns) * (position as u128) / (self.count as u128);
+        self.start_ns
+            .saturating_add(u64::try_from(offset).unwrap_or(u64::MAX))
+    }
+
+    /// Waits until shard `position` is due, then returns `(end, now_ns)` where
+    /// `position..end` is the batch to send together. If the thread woke late
+    /// by at least half a pacing quantum (e.g., OS preemption), shifts
+    /// `start_ns` forward so remaining batches stay evenly paced instead of
+    /// catching up in one router-overflowing burst.
+    fn wait_and_batch(&mut self, position: usize) -> (usize, u64) {
+        if self.spread_ns == 0 {
+            return (self.count.min(position + SEND_BATCH_SIZE), monotonic_ns());
         }
-        #[allow(clippy::cast_precision_loss)]
-        let due = self.start + self.spread.mul_f64(position as f64 / self.count as f64);
-        let now = Instant::now();
-        if due > now {
-            thread::sleep(due - now);
+        let mut due_ns = self.due_ns(position);
+        let now_ns = if position > 0 {
+            let woke_ns = time::sleep_until_ns(due_ns);
+            let slip = woke_ns.saturating_sub(due_ns);
+            if slip >= PACING_QUANTUM_NS / 2 {
+                self.start_ns = self.start_ns.saturating_add(slip);
+                due_ns = woke_ns;
+            }
+            woke_ns
+        } else {
+            self.start_ns
+        };
+        let limit = self.count.min(position + MAX_PACED_BURST);
+        let horizon = due_ns.saturating_add(PACING_QUANTUM_NS);
+        let mut end = position + 1;
+        while end < limit && self.due_ns(end) < horizon {
+            end += 1;
         }
+        (end, now_ns)
     }
 }
 
@@ -1967,21 +2075,22 @@ fn reject(link: &ControlLink, received: Result<ControlMessage, Interrupted>) {
 }
 
 fn receive_loop(core: &ServerCore) {
-    let mut buf = vec![0; MAX_DATAGRAM];
+    let mut batch = RecvBatch::new(16);
     while !core.stopping() {
-        let (len, from) = match core.udp.recv_from(&mut buf) {
-            Ok(received) => received,
-            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                continue;
+        match batch.recv(&core.udp) {
+            Ok(count) if count > 0 => {
+                let received_ns = monotonic_ns();
+                if let Some(session) = core.active() {
+                    batch.for_each(|datagram, from| {
+                        session.receive(datagram, from, received_ns);
+                    });
+                } else {
+                    batch.for_each(|_, _| {});
+                }
             }
-            Err(error) => {
-                tracing::debug!("datagram receive failed: {error}");
-                continue;
-            }
-        };
-        let received_ns = monotonic_ns();
-        if let Some(session) = core.active() {
-            session.receive(&mut buf[..len], from, received_ns);
+            Ok(_) => {}
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(error) => tracing::debug!("datagram receive failed: {error}"),
         }
     }
 }
@@ -2219,5 +2328,53 @@ mod tests {
         assert!(full.abs_diff(interval / 4) < Duration::from_micros(1));
         assert!(model.spread(share / 2).abs_diff(interval / 8) < Duration::from_micros(1));
         assert!(model.spread(share * 5).abs_diff(interval / 4) < Duration::from_micros(1));
+    }
+
+    #[test]
+    fn pacer_batches_unpaced_and_bounds_paced_quanta() {
+        let mut unpaced = Pacer::new(Duration::ZERO, 150);
+        let mut pos = 0;
+        let mut sizes = Vec::new();
+        while pos < 150 {
+            let (end, _) = unpaced.wait_and_batch(pos);
+            sizes.push(end - pos);
+            pos = end;
+        }
+        assert_eq!(sizes, [64, 64, 22]);
+
+        let spread = Duration::from_micros(2_000);
+        let started = Instant::now();
+        let mut paced = Pacer::new(spread, 100);
+        let mut pos = 0;
+        let mut batches = 0usize;
+        while pos < 100 {
+            let (end, _) = paced.wait_and_batch(pos);
+            assert!((1..=MAX_PACED_BURST).contains(&(end - pos)));
+            batches += 1;
+            pos = end;
+        }
+        let elapsed = started.elapsed();
+        assert!((5..=20).contains(&batches), "batches={batches}");
+        assert!(
+            elapsed >= Duration::from_micros(1_600),
+            "elapsed={elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn pacer_reschedules_after_preemption_instead_of_bursting() {
+        let mut pacer = Pacer::new(Duration::from_micros(2_000), 100);
+        let (batch1_end, _) = pacer.wait_and_batch(0);
+        // Simulate a 3 ms OS preemption mid-frame (past the entire spread).
+        thread::sleep(Duration::from_millis(3));
+        let (batch2_end, t2) = pacer.wait_and_batch(batch1_end);
+        let (_, t3) = pacer.wait_and_batch(batch2_end);
+        // Without catch-up clamping, batch 3 would fire immediately (0 us gap).
+        // With clamping, it waits its full pacing quantum (~200 us).
+        let gap_ns = t3.saturating_sub(t2);
+        assert!(
+            gap_ns >= PACING_QUANTUM_NS / 2,
+            "expected paced gap after preemption, got {gap_ns} ns"
+        );
     }
 }

@@ -15,7 +15,7 @@ use nix::errno::Errno;
 
 use super::device::{
     CaptureFormat, Command, Dequeued, Device, DeviceError, DoneBuffer, Event, ExportedBuffer,
-    PIX_FMT_AV1, PIX_FMT_NV12, Queue, Wait,
+    PIX_FMT_AV1, PIX_FMT_NV12, Queue, ReadyFlags, Wait,
 };
 use crate::{Codec, contains_keyframe};
 
@@ -150,6 +150,13 @@ impl FakeDevice {
 
     pub fn queued_capture(&self) -> usize {
         self.capture_queued.len()
+    }
+
+    /// Releases any held pictures into the CAPTURE queue, as a decoder
+    /// finishing asynchronously would.
+    pub fn release_held(&mut self) {
+        self.hold = 0;
+        self.pump();
     }
 
     fn is_keyframe(&self, data: &[u8]) -> bool {
@@ -432,11 +439,16 @@ impl Device for FakeDevice {
     }
 
     fn wait(&mut self, _timeout: Duration) -> Result<Wait, DeviceError> {
-        if self.done_capture.is_empty() && self.done_output.is_empty() && self.events.is_empty() {
+        let flags = ReadyFlags {
+            event: !self.events.is_empty(),
+            output: !self.done_output.is_empty(),
+            capture: !self.done_capture.is_empty(),
+        };
+        if !flags.event && !flags.output && !flags.capture {
             self.idle_waits += 1;
             Ok(Wait::Idle)
         } else {
-            Ok(Wait::Ready)
+            Ok(Wait::Ready(flags))
         }
     }
 }
