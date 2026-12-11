@@ -67,6 +67,11 @@ const REFRESH_RANGE_MILLIHERTZ: RangeInclusive<u32> = 10_000..=1_000_000;
 /// leaving room for the terminating NUL.
 const MAX_HEADSET_NAME_BYTES: usize = 255;
 
+/// The vendor id SteamVR reports. The Steam Frame is the only headset the
+/// client runs on with SteamVR as its runtime, so its controllers are
+/// taken to be Frame controllers.
+const VALVE_VENDOR_ID: u32 = 0x28de;
+
 /// GPU time of one eye's encode at quality level 1, in picoseconds per
 /// pixel: on an RX 9070 XT at p50, 2.25 to 2.27 ms in most runs at
 /// 2160x2160 and 3.55 ms at 2704x2704 (results/encoder-quality.md). Level 0
@@ -820,6 +825,7 @@ impl StreamState {
             link.take_disconnect();
         }
         frame_pacer().set_stream_rate(refresh_millihertz);
+        controllers().set_steam_frame(display.vendor_id == Some(VALVE_VENDOR_ID));
         let (session, events) = start_streaming(
             incoming,
             &config,

@@ -1,12 +1,12 @@
 //! Controller poses and buttons, and the joints of the hands holding the
 //! controllers, that the headset reported, for Monado's controller devices.
 
-use glam::Vec3;
+use glam::{Quat, Vec3};
 use kestrel_proto::input::{
     Buttons, ControllerInput, ControllerPose, HAND_JOINT_COUNT, HandJoint, HandJointFlags,
     HandJoints,
 };
-use kestrel_proto::{Hand, PoseFlags};
+use kestrel_proto::{Hand, Pose, PoseFlags};
 
 use crate::pose::{Motion, PoseHistory};
 
@@ -39,6 +39,7 @@ pub const HAND_JOINTS_TIMEOUT_NS: i64 = 100_000_000;
 pub struct Controllers {
     hands: [HandState; 2],
     finger_tracking: bool,
+    steam_frame: bool,
 }
 
 #[derive(Debug)]
@@ -78,6 +79,7 @@ impl Controllers {
         Self {
             hands: [HandState::new(), HandState::new()],
             finger_tracking: false,
+            steam_frame: false,
         }
     }
 
@@ -85,6 +87,13 @@ impl Controllers {
     /// `finger-tracking` setting.
     pub fn set_finger_tracking(&mut self, on: bool) {
         self.finger_tracking = on;
+    }
+
+    /// Whether the controllers are a Steam Frame's. Their joints are then
+    /// moved onto the grip of the Oculus Touch controller apps see, by
+    /// [`touch_grip_from_frame_grip`].
+    pub fn set_steam_frame(&mut self, on: bool) {
+        self.steam_frame = on;
     }
 
     /// Whether finger tracking is on, as last set.
@@ -151,7 +160,8 @@ impl Controllers {
     /// The joints of `hand` at `now_ns` on the server's clock, in its
     /// controller's grip space. There are none while finger tracking is
     /// off, before the first sample, after the headset cleared ACTIVE and
-    /// once the newest sample is older than [`HAND_JOINTS_TIMEOUT_NS`].
+    /// once the newest sample is older than [`HAND_JOINTS_TIMEOUT_NS`]. A
+    /// Steam Frame's joints are moved onto the Touch grip apps see.
     #[must_use]
     pub fn joints(&self, hand: Hand, now_ns: i64) -> Option<[HandJoint; HAND_JOINT_COUNT]> {
         let sample = self.hands[hand as usize].joints?;
@@ -161,7 +171,18 @@ impl Controllers {
         {
             return None;
         }
-        Some(sample.joints)
+        if !self.steam_frame {
+            return Some(sample.joints);
+        }
+        let (rotation, translation) = touch_grip_from_frame_grip(hand);
+        Some(sample.joints.map(|joint| {
+            let pose = joint.pose();
+            let moved = Pose {
+                orientation: (rotation * Quat::from_array(pose.orientation)).to_array(),
+                position: (rotation * Vec3::from_array(pose.position) + translation).to_array(),
+            };
+            HandJoint::new(&moved, joint.radius_m())
+        }))
     }
 
     /// Grip and aim of `hand` at `at_ns`, extrapolated like the head pose.
@@ -199,6 +220,62 @@ fn aim_motion(grip: &Motion, aim: kestrel_proto::Pose) -> Motion {
         linear_velocity,
         angular_velocity: grip.angular_velocity,
     }
+}
+
+/// Where a right controller's `openxr_grip` sits on the controller in
+/// SteamVR's render models: the turn about x in degrees, then the position
+/// in meters. A left controller's is mirrored in x.
+struct GripOnController {
+    turn_x_deg: f32,
+    position: [f32; 3],
+}
+
+/// From `drivers/frame_controller/resources/rendermodels/frame_controller_right/frame_controller_right.json`
+/// in SteamVR.
+const FRAME_GRIP: GripOnController = GripOnController {
+    turn_x_deg: 2.8091,
+    position: [0.003_117, -0.004_277, 0.099_501],
+};
+
+/// From `resources/rendermodels/oculus_quest2_controller_right/oculus_quest2_controller_right.json`
+/// in SteamVR. xrizer uses the same offset to find the controller from the
+/// grip (`offset_grip_pose` in `src/input/profiles/oculus_touch.rs`).
+const TOUCH_GRIP: GripOnController = GripOnController {
+    turn_x_deg: 20.6,
+    position: [-0.007, -0.001_829_41, 0.101_948_2],
+};
+
+impl GripOnController {
+    fn on(&self, hand: Hand) -> (Quat, Vec3) {
+        let [x, y, z] = self.position;
+        let x = match hand {
+            Hand::Left => -x,
+            Hand::Right => x,
+        };
+        (
+            Quat::from_rotation_x(self.turn_x_deg.to_radians()),
+            Vec3::new(x, y, z),
+        )
+    }
+}
+
+/// The rotation and translation that take a pose in a Steam Frame
+/// controller's grip space to the grip space of the Oculus Touch controller
+/// apps see in its place, keeping it at the same spot on the controller.
+///
+/// The Frame reports its hand joints in its own grip space. xrizer, and
+/// with it every OpenVR app, finds the controller from the grip with the
+/// Touch's offset and places the hand on it, so joints left in the Frame's
+/// grip space sit 17.8 degrees and about 10 mm off the hand the app draws
+/// without finger tracking.
+fn touch_grip_from_frame_grip(hand: Hand) -> (Quat, Vec3) {
+    let (frame_turn, frame_position) = FRAME_GRIP.on(hand);
+    let (touch_turn, touch_position) = TOUCH_GRIP.on(hand);
+    let rotation = touch_turn.inverse() * frame_turn;
+    (
+        rotation,
+        touch_turn.inverse() * (frame_position - touch_position),
+    )
 }
 
 impl Default for Controllers {
@@ -419,6 +496,33 @@ mod tests {
         assert!(controllers.joints(Hand::Left, 10 * MS).is_some());
         controllers.set_finger_tracking(false);
         assert_eq!(controllers.joints(Hand::Left, 10 * MS), None);
+    }
+
+    #[test]
+    fn steam_frame_joints_move_to_the_touch_grip() {
+        let mut controllers = tracking_fingers();
+        controllers.set_steam_frame(true);
+        // A joint at each Frame grip's origin lands where that grip sits in
+        // the Touch's grip space: turned 17.79 degrees back about x, about
+        // 10 mm toward the outside of the hand.
+        for (hand, outward) in [(Hand::Left, -1.0), (Hand::Right, 1.0)] {
+            controllers.push_joints(10 * MS, &hand_joints(hand, HandJointFlags::ACTIVE, 0));
+            let wrist = controllers.joints(hand, 10 * MS).expect("joints")[1].pose();
+            let (axis, angle) = Quat::from_array(wrist.orientation).to_axis_angle();
+            assert!(axis.abs_diff_eq(Vec3::NEG_X, 1e-3), "{axis}");
+            assert!((angle.to_degrees() - 17.79).abs() < 0.01, "{angle}");
+            let position = Vec3::from_array(wrist.position);
+            let expected = Vec3::new(outward * 0.010_117, -0.003_15, -0.001_43);
+            assert!(position.abs_diff_eq(expected, 2e-4), "{position}");
+        }
+    }
+
+    #[test]
+    fn other_headsets_joints_stay_in_the_grip_they_came_in() {
+        let mut controllers = tracking_fingers();
+        let left = hand_joints(Hand::Left, HandJointFlags::ACTIVE, 100);
+        controllers.push_joints(10 * MS, &left);
+        assert_eq!(controllers.joints(Hand::Left, 10 * MS), Some(left.joints));
     }
 
     #[test]

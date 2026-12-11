@@ -40,3 +40,17 @@ The fingers move continuously, with many intermediate values between relaxed and
 ## Finger spread
 
 Spread at the base knuckle stayed within a few degrees for each finger. Larger changes appeared only together with large flexion: the right middle finger went from about -2° to -11° and the thumb from about 1° to 12° in fists. With the same flexion, the spread came back to the same value. Spread therefore looks like a consequence of SteamVR's curl-driven skeleton rather than a measured value, and five curls per hand carry all the information the runtime gives.
+
+## In VRChat
+
+On 2026-12-10, the `finger-tracking` branch streamed VRChat to a worn Frame with finger tracking on. VRChat ran through xrizer `a6c27cc` with a patch that reports controller joints as `Partial`. The client sent the 26 joints in grip space as SteamVR located them. With finger tracking off, VRChat's hand lined up with the controller and the real hand. With it on and the joints passed through unchanged, the palm tilted up and to the side of that hand.
+
+The session then applied two fixed corrections, chosen while worn by switching between them and toggling finger tracking:
+
+| Correction | Hand with finger tracking on |
+|---|---|
+| None | Tilted |
+| Wrist joint turned 24.8 degrees about its own y | Shifted from the hand without finger tracking |
+| The wrist turn, and every joint moved from the Frame's grip to the Touch's | Matched the hand without finger tracking |
+
+The grips are the `openxr_grip` components of SteamVR's `frame_controller` and `oculus_quest2_controller` render models: 2.8091 degrees about x at (±3.117, -4.277, 99.501) mm for the Frame, 20.6 degrees at (∓7.0, -1.829, 101.948) mm for the Touch. Moving from one to the other turns a joint 17.8 degrees about x and moves it about 10 mm. The wrist turn of 24.8 degrees came from comparing the joints with xrizer's own hand. SteamVR's palm heads about 24 degrees from its wrist about the wrist's y in the logged samples, both hands.
