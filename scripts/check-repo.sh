@@ -26,7 +26,7 @@ bad() { echo "check-repo: $*" >&2; failed=1; }
 
 # Entries allowed at the repository root. Add one here only with a reason in the commit message.
 declare -A root_allowed=()
-for name in .agents .cargo .clang-format .claude .clippy.toml .githooks .github .gitignore \
+for name in .agents .cargo .clang-format .claude .clippy.toml .envrc .githooks .github .gitignore \
     AGENTS.md CHANGELOG.md CLAUDE.md CONTRIBUTING.md Cargo.lock Cargo.toml LICENSE README.md \
     assets crates deny.toml docs flake.lock flake.nix nix rust-toolchain.toml scripts server; do
     root_allowed[$name]=1
