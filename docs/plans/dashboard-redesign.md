@@ -19,7 +19,7 @@ Stop for: hardware actions, protocol changes or unresolved device registration c
 - [x] Status and latency in kestrel-dashboard, frontend-design and Rust tests.
 - [x] Window, Headsets, Settings and VR View in kestrel-dashboard, frontend-design and Rust tests.
 - [x] Automatic tracker support and callers, Rust tests.
-- [ ] Update documentation and changelog, verify and review.
+- [x] Update documentation and changelog, verify and review.
 
 ## Progress
 The user approved the four mockups. Base 2c00826. The user chose ten permanent tracker slots, including when SlimeVR starts later.
@@ -28,8 +28,12 @@ bbb07e6 implements the dashboard. All 16 dashboard tests and dashboard Clippy pa
 
 The user approved the separate tracker change in this branch. Before the tracker changes, the new session test saw zero slots and the server test found the retired settings key.
 
+412bd66 registers every role, starts the client automatically and reads old settings files. A fresh Sonnet review found no blockers. The follow-up clarifies the startup log and the removed CLI setting.
+
+The default workspace run passed 980 tests, with 81 skipped. Formatting, Clippy with warnings denied, dependency policy and the Monado build passed. The build emitted upstream warnings. In Xvfb with a private bus, the real dashboard, server and CLI and a stand-in session, the two legacy links rendered the same Headsets page as the new link. Alt+1 through Alt+4 selected all four pages at 390 pixels wide. Alt+A opened pairing and the CLI confirmed it. Live video, unpair confirmation and physical trackers remain unverified.
+
 ## Friction
-The checkout had no docs/plans directory. Two Status workers returned without edits, so the parent implemented it. Clippy flagged a similar name and a string allocation. The first GTK capture clipped the Headsets label. A wider default and earlier breakpoint fixed it. Xvfb used software rendering.
+The checkout had no docs/plans directory. Two Status workers returned without edits, so the parent implemented it. Clippy flagged a similar name and a string allocation. The first GTK capture clipped the Headsets label. A wider default and earlier breakpoint fixed it. Xvfb used software rendering and the desktop portals warned at shutdown. The stand-in session initially failed to acknowledge pairing, so the capture preceded the command result. Acknowledging it verified the timeout text with unchanged application code. The review worker had to return to the repository root after changing directories.
 
 ## Later
 Hardware verification on a worn headset.

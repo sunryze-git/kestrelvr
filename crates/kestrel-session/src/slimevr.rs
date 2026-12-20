@@ -78,7 +78,7 @@ impl Running {
             .context("cannot start the SlimeVR client thread")?;
         *client() = Some(Feeding::new(started));
         ENABLED.store(true, Ordering::Release);
-        info!("SlimeVR trackers are on; looking for the SlimeVR server");
+        info!("Looking for the SlimeVR server");
         Ok(Self(()))
     }
 }

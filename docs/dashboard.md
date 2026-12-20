@@ -43,6 +43,8 @@ Pairing from the dashboard stays on for 5 minutes, as with `kestrel pair`, and t
 
 While KestrelVR is not the default OpenXR runtime ([server.md](server.md#runtime-switching)), a banner under the header bar says "Kestrel is currently not the default OpenXR runtime." with a Make Default button, on every page. The banner goes away once the daemon reports KestrelVR as the default, also when another program made the change.
 
+![Headsets with the OpenXR runtime banner](images/dashboard-runtime-banner.png)
+
 When a control fails, the daemon's error message appears as a toast at the bottom of the window, wrapped over as many lines as it needs. A call that gets no answer within 25 s fails with a message that says so.
 
 Other states take the whole window:
