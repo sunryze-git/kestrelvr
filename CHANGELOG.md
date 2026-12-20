@@ -4,6 +4,8 @@ User-visible changes to KestrelVR. The format follows [Keep a Changelog](https:/
 
 ## [Unreleased]
 
+## [26.12] - 2026-12-20
+
 ### Added
 
 - KestrelVR Dashboard starts the server when needed. Use Start Server to retry or run `kestrel start`.
@@ -52,5 +54,6 @@ User-visible changes to KestrelVR. The format follows [Keep a Changelog](https:/
 - A Nix flake package for the PC side, and an archive of the Steam Frame client.
 - The Steam Frame client: hardware decoding of H.265 and AV1, a lobby to find, pair with and connect to PCs and change stream settings, a menu during a stream, controllers with haptics, eye tracking for foveation, and passthrough for apps that blend their frames with the room.
 
-[Unreleased]: https://github.com/sunryze-git/kestrelvr/compare/v26.11...HEAD
+[Unreleased]: https://github.com/sunryze-git/kestrelvr/compare/v26.12...HEAD
+[26.12]: https://github.com/sunryze-git/kestrelvr/compare/v26.11...v26.12
 [26.11]: https://github.com/sunryze-git/kestrelvr/releases/tag/v26.11
