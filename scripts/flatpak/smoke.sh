@@ -39,5 +39,27 @@ kestrel runtime make-default
 test -e /tmp/test/host/openxr/1/active_runtime.json
 kestrel runtime restore
 test ! -e /tmp/test/host/openxr/1/active_runtime.json
+kestrel-dashboard &
+dashboard=$!
+gdbus wait --session --timeout 6 "$FLATPAK_ID"
+# Let the dashboard finish connecting before stopping its server.
+sleep 1
+kill "$pid"
+sleep 1
+if gdbus wait --session --timeout 2 io.github.sunryze_git.KestrelVR; then
+    echo "The dashboard restarted a stopped server" >&2
+    exit 1
+fi
+kestrel start &
+first=$!
+kestrel start &
+second=$!
+wait "$first"
+wait "$second"
+pid=$(owner)
+test -n "$pid"
+echo "Concurrent starts succeeded with server $pid"
+gapplication action "$FLATPAK_ID" quit
+wait "$dashboard"
 kill "$pid" "$display"
 TEST

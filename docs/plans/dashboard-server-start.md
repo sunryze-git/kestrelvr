@@ -23,13 +23,16 @@ Opening KestrelVR Dashboard connects to the local server or starts it. Closing t
 
 - [x] Implement shared startup and CLI support in kestrel-dbus and kestrel-cli, with package integration as needed. Prefer the installed user service where available. Test missing services and duplicate requests on a private bus. Use rust-testing and run targeted cargo nextest tests.
 - [x] Wire the dashboard bridge and window to start once on launch and offer manual retry. Use frontend-design and rust-testing. Exercise the window against the private bus.
-- [ ] Update README.md, docs/dashboard.md, docs/server.md and CHANGELOG.md using declauding. Run cargo fmt --all --check, cargo clippy --workspace --all-targets -- -D warnings, cargo nextest run --workspace and cargo deny check in nix develop. Run scope and repository checks and obtain fresh review.
-
+- [x] Update README.md, docs/dashboard.md, docs/server.md and CHANGELOG.md using declauding. Run cargo fmt --all --check, cargo clippy --workspace --all-targets -- -D warnings, cargo nextest run --workspace and cargo deny check in nix develop. Run scope and repository checks and obtain fresh review.
 - [x] Build the PC and Frame bundles with scripts/flatpak/build.sh. Verify the PC package with scripts/flatpak/smoke.sh and inspect the ARM64 bundle with OSTree. Hardware streaming is manual (user).
 
 ## Progress
 
 The user approved all three scopes. The private bus test covers a missing executable, retry and reuse. The packaged dashboard opened twice with the same server PID on a headless GTK display and restored a temporary OpenXR default.
+
+Startup landed in e7348f9 and packaging in 2e8f8f0. The fresh review found no blockers. Format and Clippy passed. Nextest ran 980 tests with 980 passes and 81 skipped. Cargo deny passed with duplicate version warnings. Both bundles imported into OSTree. All PC binaries and runtime libraries resolved in GNOME 51. The ARM64 bundle contains the client, loader and JsonCpp.
+
+The extended smoke test verified that stopping the server left it stopped and concurrent CLI starts succeeded with a single bus owner. A separate private bus check found the owner still present after the main Flatpak build command exited. The session program was a stand-in. The installed user unit, interactive retry button and headset remain unverified.
 
 ## Friction
 
