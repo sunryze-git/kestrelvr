@@ -62,6 +62,8 @@ enum ViewCommand {
 /// The commands that call `kestrel-server`.
 #[derive(Debug, Subcommand)]
 enum ServerCommand {
+    /// Start the local KestrelVR server.
+    Start,
     /// Show the session, the listening address, pairing and the stream's
     /// statistics.
     Status {
@@ -153,8 +155,7 @@ enum ConfigCommand {
     Reset { key: String },
 }
 
-const NOT_RUNNING: &str =
-    "kestrel-server is not running. Start it with: systemctl --user start kestrel-server";
+const NOT_RUNNING: &str = "kestrel-server is not running. Run kestrel start to start it.";
 
 /// Moves the cursor home and clears the terminal.
 const CLEAR_SCREEN: &str = "\x1b[H\x1b[2J";
@@ -225,6 +226,11 @@ async fn run(command: ServerCommand) -> Result<(), Failure> {
     let connection = Connection::session().await.map_err(|error| {
         Failure::Unreachable(format!("Cannot connect to the session bus: {error}"))
     })?;
+    if matches!(command, ServerCommand::Start) {
+        return kestrel_dbus::start_server(&connection)
+            .await
+            .map_err(Failure::Unreachable);
+    }
     let caching = if matches!(command, ServerCommand::Pair { .. }) {
         CacheProperties::Lazily
     } else {
@@ -235,6 +241,7 @@ async fn run(command: ServerCommand) -> Result<(), Failure> {
         .build()
         .await?;
     match command {
+        ServerCommand::Start => unreachable!(),
         ServerCommand::Status { json, watch: false } => {
             print!("{}", output::status(&read_status(&server).await?, json));
         }

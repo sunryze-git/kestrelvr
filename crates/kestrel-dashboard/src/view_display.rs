@@ -73,9 +73,8 @@ impl ViewDisplay {
             .icon_name("action-unavailable-symbolic")
             .title(UNLINKED_TITLE)
             .description(
-                "The session is not publishing its PipeWire node, <tt>kestrelvr.view</tt>. Its \
-                 log says why: <tt>journalctl --user -u kestrel-server</tt>. The next session \
-                 tries again, after <tt>systemctl --user restart kestrel-server</tt>.",
+                "The session is not publishing its PipeWire node, <tt>kestrelvr.view</tt>. \
+                 Check the session log and reconnect the headset.",
             )
             .build();
         let retry = gtk::Button::builder()

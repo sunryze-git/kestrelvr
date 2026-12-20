@@ -13,6 +13,8 @@
 
 ## Running
 
+Open **KestrelVR Dashboard** or run `kestrel start`. Both check for an owner on the session bus first. A native installation starts the systemd user unit when available. Without the unit, or in the [PC Flatpak](flatpak.md), the launcher runs the server next to its own executable. A masked or failed unit reports an error. Starting the server does not enable it at login.
+
 During development, build the workspace and the session ([session.md](session.md#running)), then start the daemon in a terminal:
 
 ```sh

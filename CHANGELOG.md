@@ -6,6 +6,9 @@ User-visible changes to KestrelVR. The format follows [Keep a Changelog](https:/
 
 ### Added
 
+- KestrelVR Dashboard starts the server when needed. Use Start Server to retry or run `kestrel start`.
+- Experimental Flatpak builds for the PC dashboard and server together and the Steam Frame client.
+
 - Foveated H.265 streams spend more of their bitrate where the eye looks, on GPUs with `VK_KHR_video_encode_quantization_map`. `kestrel-session --qp-ramp` sets how much, and 0 turns it off. AV1 streams do the same with `--av1-qp-ramp`, which is off unless set.
 - The SlimeVR client starts automatically with the session. Remove `kestrel config set slimevr` from startup scripts. The server ignores the old setting in saved configurations. Apps see only the tracker roles SlimeVR exposes at session startup. If more roles become available, the dashboard and CLI prompt you to restart the server. The dashboard and `kestrel status` show the connection state and the number of active trackers.
 - `kestrel doctor` checks for a SlimeVR server, and for the rewrite whether its driver setting is on.

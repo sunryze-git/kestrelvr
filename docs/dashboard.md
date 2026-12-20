@@ -8,9 +8,13 @@ The screenshot uses sample telemetry and a pending pairing request.
 
 ## Running
 
-Start `kestrel-server` first ([server.md](server.md#running)), then:
+Open **KestrelVR Dashboard**. It connects to the running server or starts it once. Closing the window leaves the server running. If the server stops, choose **Start Server** to reconnect.
+
+For a development build, [build the session](server.md#running) and set `KESTREL_SESSION` to its absolute path. Build the server next to the dashboard before the first launch.
 
 ```sh
+nix develop --command cargo build -p kestrel-server
+export KESTREL_SESSION="$PWD/build/session/kestrel-session"
 nix develop --command cargo run -p kestrel-dashboard
 nix develop --command cargo run -p kestrel-dashboard -- --page headsets
 ```
@@ -45,7 +49,7 @@ While KestrelVR is not the default OpenXR runtime ([server.md](server.md#runtime
 
 ![Headsets with the OpenXR runtime banner](images/dashboard-runtime-banner.png)
 
-If SlimeVR offers new tracker roles after startup, a banner offers to copy the restart command. Close VR apps before running it. The dashboard never restarts the session automatically.
+If SlimeVR offers new tracker roles after startup, a banner asks you to restart the server. Native installations offer to copy the user service restart command. Close VR apps before running it. The dashboard never restarts the session automatically.
 
 When a control fails, the daemon's error message appears as a toast at the bottom of the window, wrapped over as many lines as it needs. A call that gets no answer within 25 s fails with a message that says so.
 
@@ -54,8 +58,8 @@ Other states take the whole window:
 | State | Window |
 |---|---|
 | Connecting to the daemon | A spinner |
-| `kestrel-server` not on the bus | How to start it, with a button that copies the command. The window connects when the daemon starts, and returns here when it stops |
-| `kestrel-server` on the bus but not answering within 25 s | How to restart it, with a button that copies the command. The window keeps asking |
+| `kestrel-server` not on the bus | The startup error, if any, and a Start Server button. The window also connects if the server starts elsewhere |
+| `kestrel-server` on the bus but not answering within 25 s | The window keeps trying to reach the same server |
 | No session bus | The error, and that the dashboard has to run in a desktop session |
 
 With no headset paired, the status page says so and offers Pair a Headset, and so does Headsets.

@@ -1,0 +1,31 @@
+# Experimental Flatpaks
+
+Install the Dashboard bundle on the x86-64 PC and the Client bundle on the ARM64 Steam Frame. Open each file in a graphical Flatpak installer or use the matching command on each device.
+
+```sh
+flatpak install --user ./io.github.sunryze_git.KestrelVR.Dashboard.flatpak
+flatpak install --user ./io.github.sunryze_git.KestrelVR.Client.flatpak
+```
+
+Open **KestrelVR Dashboard** on the PC. It starts the bundled server unless a server already owns the session bus name. Choose **Make Default** to let OpenXR games use KestrelVR. To pair, open **Headsets** and choose **Pair a headset** and open **KestrelVR Client** on the Frame with SteamVR running. The client starts in the lobby.
+
+The CLI is in the PC bundle. For example, run `flatpak run --command=kestrel io.github.sunryze_git.KestrelVR.Dashboard status`. Restore the previous runtime before uninstalling with `flatpak run --command=kestrel io.github.sunryze_git.KestrelVR.Dashboard runtime restore`.
+
+## Building
+
+On an x86-64 Linux PC with Flatpak and Nix, run these commands from the repository root. The bundles go in `build/flatpak/`. The scripts use the system Flatpak CLI and the repository's development shell.
+
+```sh
+nix develop --command scripts/flatpak/build.sh server
+nix develop --command scripts/flatpak/build.sh client
+```
+
+Run `scripts/flatpak/smoke.sh` with OSTree and GNOME Platform 51 installed to check desktop startup, server reuse and runtime switching on a private bus. The test substitutes a failing session program so it needs no GPU or headset.
+
+## Sandbox access and limits
+
+Both apps use the network and PipeWire. Each keeps its pairing information in its own Flatpak configuration directory. Native installations keep separate settings and keys.
+
+The PC app uses GNOME 51, GPU access and the KestrelVR session bus name. It copies the runtime libraries and manifest to its own data directory so host games can load them. **Make Default** writes to the host's OpenXR configuration. The runtime and session communicate through `$XDG_RUNTIME_DIR/kestrelvr/monado_comp_ipc`. A game inside another sandbox needs access to that directory and the runtime files. Steam's pressure-vessel may need those paths added to `PRESSURE_VESSEL_FILESYSTEMS_RW` and `PRESSURE_VESSEL_FILESYSTEMS_RO`, respectively. The app does not change the firewall or grant access to uinput.
+
+The Frame app uses Freedesktop 25.08 and includes the OpenXR loader from the pinned Steam Linux Runtime SDK. It requests device access for V4L2 decoding and reads SteamVR and OpenXR configuration. SteamVR discovery, hardware decoding and streaming from these bundles still need a headset test. The [native Frame archive](frame.md) remains available.

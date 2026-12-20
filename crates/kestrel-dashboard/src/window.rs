@@ -1,7 +1,6 @@
 //! The main window: a page for each state the daemon can be in, and the
 //! pages of a running daemon behind a view switcher.
 
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -15,9 +14,6 @@ use crate::view_feed::ViewFeed;
 
 /// The names of the pages, in switcher order.
 pub const PAGES: [&str; 4] = ["status", "headsets", "settings", "vr-view"];
-
-const START_COMMAND: &str = "systemctl --user start kestrel-server";
-const RESTART_COMMAND: &str = "systemctl --user restart kestrel-server";
 
 /// What every page may use: the daemon, page navigation and toasts.
 #[derive(Debug, Clone)]
@@ -62,7 +58,6 @@ struct Window {
     views: gtk::Stack,
     no_bus: adw::StatusPage,
     missing: adw::StatusPage,
-    missing_command: Rc<Cell<&'static str>>,
     status: Rc<StatusPage>,
     pairing: Rc<PairingPage>,
     devices: Rc<DevicesPage>,
@@ -122,16 +117,14 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
     let missing = adw::StatusPage::builder()
         .icon_name("network-offline-symbolic")
         .build();
-    let missing_command = Rc::new(Cell::new(START_COMMAND));
-    views.add_named(&missing_view(&missing, &missing_command), Some("missing"));
+    views.add_named(
+        &missing_view(&missing, context.bridge.clone()),
+        Some("missing"),
+    );
     views.add_named(&state_view(&no_bus), Some("no-bus"));
     let runtime_banner = runtime_banner(&context);
     let (main, narrow) = main_view(&context, &runtime_banner);
-    let tracker_banner = adw::Banner::builder()
-        .title("Close VR apps and restart kestrel-server to add new SlimeVR trackers.")
-        .button_label("Copy restart command")
-        .build();
-    tracker_banner.connect_button_clicked(|banner| banner.clipboard().set_text(RESTART_COMMAND));
+    let tracker_banner = tracker_banner();
     main.add_top_bar(&tracker_banner);
     views.add_named(&main, Some("main"));
     views.set_visible_child_name("loading");
@@ -162,7 +155,6 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
         views,
         no_bus,
         missing,
-        missing_command,
         status,
         pairing,
         devices,
@@ -207,6 +199,25 @@ fn main_view(context: &Context, banner: &adw::Banner) -> (adw::ToolbarView, adw:
     (view, narrow)
 }
 
+fn tracker_banner() -> adw::Banner {
+    let tracker_banner = adw::Banner::builder()
+        .title("Close VR apps and restart kestrel-server to add new SlimeVR trackers.")
+        .build();
+    if std::env::var_os("FLATPAK_ID").is_none() {
+        tracker_banner.set_button_label(Some("Copy restart command"));
+        tracker_banner.connect_button_clicked(|banner| {
+            banner
+                .clipboard()
+                .set_text("systemctl --user restart kestrel-server");
+        });
+    } else {
+        tracker_banner.set_title(
+            "Close VR apps and restart the KestrelVR Flatpak to add new SlimeVR trackers.",
+        );
+    }
+    tracker_banner
+}
+
 fn runtime_banner(context: &Context) -> adw::Banner {
     let banner = adw::Banner::builder()
         .title("Kestrel is currently not the default OpenXR runtime.")
@@ -227,18 +238,18 @@ fn loading_view() -> adw::ToolbarView {
     )
 }
 
-/// The page for a daemon that is not running or not answering. The Copy
-/// Command button copies `command`, which [`Window::show_missing`] sets.
-fn missing_view(page: &adw::StatusPage, command: &Rc<Cell<&'static str>>) -> adw::ToolbarView {
-    let copy = gtk::Button::builder()
-        .label("_Copy Command")
+fn missing_view(page: &adw::StatusPage, bridge: Bridge) -> adw::ToolbarView {
+    let start = gtk::Button::builder()
+        .label("_Start Server")
         .use_underline(true)
         .halign(gtk::Align::Center)
         .css_classes(["pill"])
         .build();
-    let command = Rc::clone(command);
-    copy.connect_clicked(move |button| button.clipboard().set_text(command.get()));
-    page.set_child(Some(&copy));
+    start.connect_clicked(move |button| {
+        button.set_sensitive(false);
+        bridge.send(Command::StartServer);
+    });
+    page.set_child(Some(&start));
     state_view(page)
 }
 
@@ -276,27 +287,25 @@ impl Window {
                     ))));
                 self.views.set_visible_child_name("no-bus");
             }
-            Event::DaemonMissing => {
-                // A restarted daemon numbers its requests from 1 again.
+            Event::DaemonMissing(error) => {
                 self.request_names.clear();
-                self.show_missing(
-                    "kestrel-server is not running",
-                    &format!(
-                        "Start it with <tt>{START_COMMAND}</tt>. This window connects to it \
-                         when it starts."
-                    ),
-                    START_COMMAND,
-                );
+                self.show_missing(error.as_deref());
             }
-            Event::DaemonNotAnswering => self.show_missing(
-                "kestrel-server is not answering",
-                &format!(
-                    "It is on the session bus but did not answer within {} s. Restart it with \
-                     <tt>{RESTART_COMMAND}</tt>. This window keeps asking.",
+            Event::DaemonNotAnswering => {
+                self.missing.set_title("KestrelVR Server is not responding");
+                self.missing.set_description(Some(&format!(
+                    "The server has not answered in {} seconds. The dashboard will keep trying.",
                     bridge::CALL_TIMEOUT.as_secs()
-                ),
-                RESTART_COMMAND,
-            ),
+                )));
+                if let Some(button) = self.missing.child() {
+                    button.set_visible(false);
+                }
+                self.views.set_visible_child_name("missing");
+            }
+            Event::Done {
+                command: Command::StartServer,
+                result: Err(error),
+            } => self.show_missing(Some(&error)),
             Event::Snapshot(snapshot) => {
                 self.tracker_banner.set_revealed(
                     snapshot.slimevr.state == kestrel_dbus::SlimeVrState::RestartRequired.as_str(),
@@ -337,12 +346,15 @@ impl Window {
         }
     }
 
-    /// The page for a daemon that cannot be used, with `description` in
-    /// Pango markup and Copy Command copying `command`.
-    fn show_missing(&self, title: &str, description: &str, command: &'static str) {
-        self.missing.set_title(title);
-        self.missing.set_description(Some(description));
-        self.missing_command.set(command);
+    fn show_missing(&self, error: Option<&str>) {
+        self.missing.set_title("KestrelVR Server is not running");
+        self.missing.set_description(Some(&glib::markup_escape_text(
+            error.unwrap_or("Start the server to connect a headset."),
+        )));
+        if let Some(button) = self.missing.child() {
+            button.set_visible(true);
+            button.set_sensitive(true);
+        }
         self.views.set_visible_child_name("missing");
     }
 

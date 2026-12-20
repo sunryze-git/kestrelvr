@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+export KESTREL_CONFIG_DIR="$XDG_CONFIG_HOME/kestrelvr"
+export XDG_CONFIG_HOME="${HOST_XDG_CONFIG_HOME:-$HOME/.config}"
+exec /app/bin/kestrel-client --openxr "$@"

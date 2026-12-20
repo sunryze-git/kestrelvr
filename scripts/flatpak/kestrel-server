@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+# Host games cannot resolve /app. Publish each file atomically so a running
+# game can keep its previous mapping when the Flatpak updates.
+runtime=$XDG_DATA_HOME/kestrelvr
+mkdir -p "$runtime"
+for source in /app/share/kestrelvr/*; do
+    dest=$runtime/${source##*/}
+    if ! cmp -s "$source" "$dest"; then
+        install -m644 "$source" "$dest.$$"
+        mv -f "$dest.$$" "$dest"
+    fi
+done
+export KESTREL_RUNTIME_MANIFEST="$runtime/openxr_kestrel.json"
+export KESTREL_CONFIG_DIR="$XDG_CONFIG_HOME/kestrelvr"
+export XDG_CONFIG_HOME="${HOST_XDG_CONFIG_HOME:-$HOME/.config}"
+exec /app/libexec/kestrel-server "$@"
