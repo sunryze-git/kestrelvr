@@ -321,7 +321,7 @@ impl Stage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SlimeVrState {
-    /// The `slimevr` setting is off, so the session has no tracker devices.
+    /// The SlimeVR client is not running.
     Off,
     /// No SlimeVR server answers.
     NoServer,

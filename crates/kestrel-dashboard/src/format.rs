@@ -36,7 +36,7 @@ pub fn openxr_runtime(runtime: &OpenXrRuntime) -> String {
 /// client while one runs. The session keeps its client until it starts
 /// again, so a client can run while the setting is already off.
 pub fn slimevr(snapshot: &Snapshot) -> String {
-    let enabled = snapshot.settings.get("slimevr").map(String::as_str) == Some("on");
+    let enabled = snapshot.settings.get("slimevr").map(String::as_str) != Some("off");
     let state = snapshot.slimevr.state.parse();
     match (enabled, state) {
         (false, Ok(SlimeVrState::Off)) => "Off".to_owned(),
@@ -504,7 +504,7 @@ mod tests {
                 ..snapshot("waiting")
             })
         };
-        assert_eq!(slimevr(&snapshot("waiting")), "Off");
+        assert_eq!(slimevr(&snapshot("waiting")), "Waiting for the session");
         assert_eq!(row("off", "off", 0), "Off");
         assert_eq!(
             row("off", "connected", 6),

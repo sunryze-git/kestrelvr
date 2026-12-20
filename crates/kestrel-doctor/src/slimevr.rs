@@ -38,8 +38,9 @@ enum Found {
 }
 
 pub fn check(environment: &Environment, settings: Option<&HashMap<String, String>>) -> Check {
-    let enabled =
-        settings.map(|settings| settings.get("slimevr").map(String::as_str) == Some("on"));
+    let enabled = settings
+        .and_then(|settings| settings.get("slimevr"))
+        .map(|value| value == "on");
     assess(enabled, &detect(&socket_dirs(environment), REWRITE_WAITS))
 }
 
@@ -89,8 +90,7 @@ fn detect(dirs: &SocketDirs, waits: (Duration, Duration)) -> Found {
     leftover.map_or(Found::Nothing(candidates), Found::Leftover)
 }
 
-/// `enabled` is the `slimevr` setting, `None` when the daemon cannot be
-/// reached.
+/// Only older daemons have a tracker switch. A missing local server is normal otherwise.
 fn assess(enabled: Option<bool>, found: &Found) -> Check {
     match (found, enabled) {
         (Found::Unsupported(path), _) => Check::warn(

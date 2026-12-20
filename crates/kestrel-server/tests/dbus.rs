@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use kestrel_dbus::{Error, ServerProxy, SlimeVr, telemetry};
+use kestrel_dbus::{Error, ServerProxy, telemetry};
 use kestrel_proto::control::ProtocolVersion;
 use kestrel_proto::discovery::{Advertisement, SERVICE_TYPE};
 use kestrel_session_link::{
@@ -238,23 +238,23 @@ async fn settings_are_checked_stored_and_reset() {
         ""
     );
 
-    assert_eq!(proxy.settings().await.expect("settings")["slimevr"], "off");
-    assert_eq!(
-        proxy.set_setting("slimevr", "yes").await.unwrap_err(),
-        Error::InvalidSetting("The slimevr setting takes on or off.".into())
+    assert!(
+        !proxy
+            .settings()
+            .await
+            .expect("settings")
+            .contains_key("slimevr")
     );
-    proxy
-        .set_setting("slimevr", "on")
-        .await
-        .expect("setting changes");
-    assert_eq!(proxy.settings().await.expect("settings")["slimevr"], "on");
-    let stored = fs::read_to_string(server.config.path().join("settings.json")).expect("file");
-    assert!(stored.contains("\"slimevr\": true"), "{stored}");
-    proxy
-        .reset_setting("slimevr")
-        .await
-        .expect("setting resets");
-    assert_eq!(proxy.settings().await.expect("settings")["slimevr"], "off");
+    for value in ["on", "off", "yes"] {
+        assert!(matches!(
+            proxy.set_setting("slimevr", value).await,
+            Err(Error::InvalidSetting(_))
+        ));
+    }
+    assert!(matches!(
+        proxy.reset_setting("slimevr").await,
+        Err(Error::InvalidSetting(_))
+    ));
     server.stop();
 }
 
@@ -286,7 +286,7 @@ fn slimevr_session(dir: &Path) -> std::path::PathBuf {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn the_slimevr_setting_restarts_the_session_and_its_client_shows() {
+async fn slimevr_starts_with_the_session_and_survives_a_restart() {
     let bus = PrivateBus::start();
     let dir = tempfile::tempdir().expect("temporary directory");
     let server = Server::start(&bus, &slimevr_session(dir.path()));
@@ -298,32 +298,18 @@ async fn the_slimevr_setting_restarts_the_session_and_its_client_shows() {
         proxy.state().await.expect("state") == "waiting"
     })
     .await;
-    assert_eq!(read(&starts), "off\n");
-    assert_eq!(slimevr().await, SlimeVr::default());
-
-    // The session's devices are fixed when it starts.
-    proxy
-        .set_setting("slimevr", "on")
-        .await
-        .expect("setting changes");
     wait_until("the SlimeVR client", || async {
         slimevr().await.state == "connected"
     })
     .await;
-    assert_eq!(read(&starts), "off\non\n");
+    assert_eq!(read(&starts), "on\n");
     assert_eq!(slimevr().await.trackers, 3);
-
-    // A session that ends takes its client with it.
     proxy
-        .set_setting("slimevr", "off")
+        .set_setting("name", "Another PC")
         .await
-        .expect("setting changes");
+        .expect("restart the session");
     wait_until("the next session", || async {
-        read(&starts) == "off\non\noff\n"
-    })
-    .await;
-    wait_until("the SlimeVR client to go", || async {
-        slimevr().await == SlimeVr::default()
+        read(&starts) == "on\non\n" && slimevr().await.trackers == 3
     })
     .await;
     server.stop();

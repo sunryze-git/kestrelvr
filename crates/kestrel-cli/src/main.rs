@@ -315,7 +315,7 @@ async fn read_status(server: &ServerProxy<'_>) -> Result<output::Status, Failure
         pairing_requests: server.pairing_requests().await?,
         paired_devices: server.devices().await?.len(),
         microphone: on("microphone"),
-        slimevr_enabled: on("slimevr"),
+        slimevr_enabled: !settings.contains_key("slimevr") || on("slimevr"),
         slimevr: server.slimevr().await?,
         telemetry: server.telemetry().await?,
         stream_settings: server.stream_settings().await?,

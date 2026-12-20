@@ -87,7 +87,7 @@ impl Default for SlimeVr {
 /// names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlimeVrState {
-    /// No session runs, or it runs with the `slimevr` setting off.
+    /// No SlimeVR client is running.
     Off,
     /// No SlimeVR server answers.
     NoServer,

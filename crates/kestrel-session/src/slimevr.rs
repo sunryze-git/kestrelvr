@@ -21,12 +21,12 @@ const STATE_POLL: Duration = Duration::from_millis(500);
 /// controller turns off or the user puts it down to track hands.
 const STALE_AFTER: Duration = Duration::from_millis(250);
 
-/// The client while `--slimevr` is on. Monado's threads read tracker poses
+/// The session owns the client. Monado's threads read tracker poses
 /// from it and the event thread feeds it.
 static CLIENT: Mutex<Option<Feeding>> = Mutex::new(None);
 
 /// Fast-path flag so pose ingestion and queries skip locking `CLIENT` while
-/// `--slimevr` is off.
+/// the client is stopped.
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// The client, and when it was last given a tracked pose of each device.
@@ -91,11 +91,6 @@ impl Drop for Running {
         let client = client().take();
         drop(client);
     }
-}
-
-/// Whether the client runs, so that the session has tracker devices.
-pub fn is_on() -> bool {
-    ENABLED.load(Ordering::Acquire)
 }
 
 /// The name of the tracker device for `role`, which is also its serial.

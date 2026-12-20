@@ -172,16 +172,6 @@ struct Args {
         value_parser = BoolishValueParser::new()
     )]
     microphone: bool,
-    /// Give apps the SlimeVR server's trackers as devices. The session's
-    /// device list is fixed when it starts, so changing this takes a new
-    /// session.
-    #[arg(
-        long,
-        env = "KESTREL_SLIMEVR",
-        action = ArgAction::SetTrue,
-        value_parser = BoolishValueParser::new()
-    )]
-    slimevr: bool,
     /// The headset eye the VR View shows (docs/view.md). kestrel-server
     /// changes it during the session as its view-eye setting changes.
     #[arg(long, env = "KESTREL_VIEW_EYE", value_enum, default_value_t = ViewEyeArg::Left)]
@@ -323,8 +313,6 @@ pub struct StreamOptions {
     pub bitrate_mode: BitrateMode,
     /// See `--microphone`.
     pub microphone: bool,
-    /// See `--slimevr`.
-    pub slimevr: bool,
     /// See `--view-eye`.
     pub view_eye: ViewEye,
     /// See `--finger-tracking`.
@@ -412,7 +400,6 @@ impl Default for StreamOptions {
             bitrate_bps: None,
             bitrate_mode: BitrateMode::Adaptive,
             microphone: false,
-            slimevr: false,
             view_eye: ViewEye::Left,
             finger_tracking: false,
             rate_control: RateControl {
@@ -463,7 +450,6 @@ pub fn bind(audio: AudioSet, encoder_limits: Limits) -> Result<(Listening, Strea
                 RateMode::Fixed => BitrateMode::Fixed,
             },
             microphone: args.microphone,
-            slimevr: args.slimevr,
             view_eye: match args.view_eye {
                 ViewEyeArg::Left => ViewEye::Left,
                 ViewEyeArg::Right => ViewEye::Right,

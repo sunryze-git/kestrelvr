@@ -274,10 +274,8 @@ fn spawn(
         "KESTREL_TEN_BIT",
         crate::settings::on_off(settings.ten_bit()),
     );
-    process.env(
-        "KESTREL_SLIMEVR",
-        crate::settings::on_off(settings.slimevr()),
-    );
+    // Older session binaries still require an explicit opt-in.
+    process.env("KESTREL_SLIMEVR", "on");
     process.env("KESTREL_VIEW_EYE", settings.view_eye().name());
     process.env(
         "KESTREL_FINGER_TRACKING",

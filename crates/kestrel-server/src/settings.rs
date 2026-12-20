@@ -22,12 +22,11 @@ pub const MICROPHONE: &str = "microphone";
 pub const BITRATE: &str = "bitrate";
 pub const FOVEATION: &str = "foveation";
 pub const TEN_BIT: &str = "ten-bit";
-pub const SLIMEVR: &str = "slimevr";
 pub const VIEW_EYE: &str = "view-eye";
 pub const FINGER_TRACKING: &str = "finger-tracking";
 
 /// Every setting, in the order `kestrel config get` lists them.
-pub const KEYS: [&str; 12] = [
+pub const KEYS: [&str; 11] = [
     LISTEN,
     UDP_PORT,
     ADVERTISED_UDP_PORT,
@@ -37,7 +36,6 @@ pub const KEYS: [&str; 12] = [
     BITRATE,
     FOVEATION,
     TEN_BIT,
-    SLIMEVR,
     VIEW_EYE,
     FINGER_TRACKING,
 ];
@@ -74,8 +72,9 @@ pub struct Settings {
     foveation: Option<Foveation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ten_bit: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    slimevr: Option<bool>,
+    // Keep loading settings files written before tracker discovery was automatic.
+    #[serde(default, rename = "slimevr", skip_serializing)]
+    legacy_slimevr: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     view_eye: Option<ViewEye>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -171,13 +170,6 @@ impl Settings {
         self.ten_bit.unwrap_or(true)
     }
 
-    /// Whether the session gives apps the trackers of the SlimeVR server on
-    /// this PC and sends that server the headset and controller poses
-    /// (docs/slimevr.md). Off unless set.
-    pub fn slimevr(&self) -> bool {
-        self.slimevr.unwrap_or(false)
-    }
-
     /// The headset eye the VR View shows (docs/view.md). Left unless set.
     pub fn view_eye(&self) -> ViewEye {
         self.view_eye.unwrap_or_default()
@@ -220,7 +212,6 @@ impl Settings {
                 .map_or_else(|| AUTO.to_owned(), |mbps| mbps.to_string()),
             FOVEATION => self.foveation().name().to_owned(),
             TEN_BIT => on_off(self.ten_bit()).into(),
-            SLIMEVR => on_off(self.slimevr()).into(),
             VIEW_EYE => self.view_eye().name().to_owned(),
             FINGER_TRACKING => on_off(self.finger_tracking()).into(),
             _ => return None,
@@ -270,13 +261,6 @@ impl Settings {
                     "on" => true,
                     "off" => false,
                     _ => return Err(format!("The {TEN_BIT} setting takes on or off.")),
-                });
-            }
-            SLIMEVR => {
-                self.slimevr = Some(match value {
-                    "on" => true,
-                    "off" => false,
-                    _ => return Err(format!("The {SLIMEVR} setting takes on or off.")),
                 });
             }
             FINGER_TRACKING => {
@@ -339,7 +323,6 @@ impl Settings {
             BITRATE => self.bitrate = None,
             FOVEATION => self.foveation = None,
             TEN_BIT => self.ten_bit = None,
-            SLIMEVR => self.slimevr = None,
             VIEW_EYE => self.view_eye = None,
             FINGER_TRACKING => self.finger_tracking = None,
             _ => return Err(unknown(key)),
@@ -425,7 +408,7 @@ mod tests {
         assert_eq!(values[BITRATE], "auto");
         assert_eq!(values[FOVEATION], "medium");
         assert_eq!(values[TEN_BIT], "on");
-        assert_eq!(values[SLIMEVR], "off");
+        assert!(!values.contains_key("slimevr"));
         assert_eq!(values[VIEW_EYE], "left");
         assert_eq!(values[FINGER_TRACKING], "off");
         assert_eq!(values.len(), KEYS.len());
@@ -515,20 +498,16 @@ mod tests {
     }
 
     #[test]
-    fn slimevr_is_off_unless_turned_on() {
-        let mut settings = Settings::default();
-        assert!(!settings.slimevr());
-        assert_eq!(settings.values()[SLIMEVR], "off");
-        settings.set(SLIMEVR, " on ").unwrap();
-        assert!(settings.slimevr());
-        assert_eq!(settings.values()[SLIMEVR], "on");
+    fn slimevr_is_automatic_even_with_a_legacy_setting() {
+        let mut settings: Settings =
+            serde_json::from_str(r#"{"slimevr":false,"name":"VR"}"#).unwrap();
+        assert!(!settings.values().contains_key("slimevr"));
+        assert!(settings.set("slimevr", "off").is_err());
+        assert!(settings.reset("slimevr").is_err());
         assert_eq!(
-            settings.set(SLIMEVR, "yes").unwrap_err(),
-            "The slimevr setting takes on or off."
+            serde_json::to_value(settings).unwrap(),
+            serde_json::json!({"name":"VR"})
         );
-        assert!(settings.slimevr());
-        settings.reset(SLIMEVR).unwrap();
-        assert_eq!(settings, Settings::default());
     }
 
     #[test]

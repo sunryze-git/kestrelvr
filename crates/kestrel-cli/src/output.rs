@@ -26,7 +26,7 @@ pub struct Status {
     pub paired_devices: usize,
     /// Whether the `microphone` setting is on.
     pub microphone: bool,
-    /// Whether the `slimevr` setting is on.
+    /// Always enabled unless an older daemon explicitly disables trackers.
     pub slimevr_enabled: bool,
     /// The `SlimeVR` property.
     pub slimevr: SlimeVr,

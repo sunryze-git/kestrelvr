@@ -2,7 +2,7 @@
 
 SlimeVR full-body trackers reach apps through the SlimeVR server on the PC. The server fuses the trackers' IMU data into a skeleton and serves it over SolarXR, a FlatBuffers protocol ([SlimeVR/SolarXR-Protocol](https://github.com/SlimeVR/SolarXR-Protocol)), on a WebSocket at port 21110 and, on Linux, on a Unix socket. KestrelVR's session connects to the Unix socket and gives apps the trackers as Monado devices next to the headset. It also sends the headset and controller poses back, which SlimeVR needs to place the skeleton.
 
-The session runs the `kestrel-solarxr` client while the `slimevr` setting is on. It speaks to server 21 and to the rewrite ([Telling them apart](#telling-them-apart)).
+The session runs the `kestrel-solarxr` client automatically. It speaks to server 21 and to the rewrite ([Telling them apart](#telling-them-apart)).
 
 Versions referred to below:
 
@@ -142,7 +142,7 @@ A role's pose comes from its bone in the latest `SkeletonUpdate` while the lates
 
 ### Devices
 
-With `slimevr` on, `create_system` adds ten generic tracker devices after the controllers, one per SteamVR tracker toggle of server 21: the waist, the chest, and the left and right knee, foot, elbow and hand (`TrackerRole` in `kestrel-solarxr`, `server/monado/tracker.cpp`). Monado's device list cannot change after `create_system` (`oxr_xdev.c`). Each role has its device from the start, so a tracker SlimeVR adds later already has one. A device gives a pose while SlimeVR sends its role to SteamVR: from server 21, the computed tracker with its role while the user has the role's toggle on, and from the rewrite, the role's bone while bone routing sends that bone to the driver ([The rewrite's driver](#the-rewrites-driver)). Otherwise it has no valid pose. Server 21's body part table follows Monado's driver. The hip and the waist count as the waist, the chest and the upper chest as the chest, the upper leg as the knee, and the upper arm and the shoulder as the elbow.
+`create_system` adds ten generic tracker devices after the controllers, one per SteamVR tracker toggle of server 21: the waist, the chest, and the left and right knee, foot, elbow and hand (`TrackerRole` in `kestrel-solarxr`, `server/monado/tracker.cpp`). Monado's device list cannot change after `create_system` (`oxr_xdev.c`). Each role has its device from the start, so a tracker SlimeVR adds later already has one. A device gives a pose while SlimeVR sends its role to SteamVR: from server 21, the computed tracker with its role while the user has the role's toggle on, and from the rewrite, the role's bone while bone routing sends that bone to the driver ([The rewrite's driver](#the-rewrites-driver)). Otherwise it has no valid pose. Server 21's body part table follows Monado's driver. The hip and the waist count as the waist, the chest and the upper chest as the chest, the upper leg as the knee, and the upper arm and the shoulder as the elbow.
 
 Each device's name and serial is `KestrelVR Tracker` and its role, such as `KestrelVR Tracker Left Knee`. xrizer makes an OpenVR generic tracker only of a device whose name contains `tracker` (`create_monado_generic_trackers`, `src/input/devices.rs` at xrizer `a6c27cc`). It gives the tracker no role and fills its other properties from the Vive Tracker profile, so OpenVR apps tell trackers apart only by serial. A device without a pose still counts as a connected tracker in OpenVR, with `bPoseIsValid` false in each frame's pose.
 
@@ -150,9 +150,9 @@ A device's pose is SlimeVR's latest, in the session's stage space, without predi
 
 There is no body device yet. xrizer does not read `XR_FB_body_tracking`, so it would serve only OpenXR apps. `XRT_FEATURE_OPENXR_BODY_TRACKING_FB` turns on `XR_FB_body_tracking`. `XRT_FEATURE_OPENXR_BODY_TRACKING_FULL_BODY_META`, which depends on it and is on by default, turns on `XR_META_body_tracking_full_body`. Monado has `XR_HTCX_vive_tracker_interaction` always off, so OpenXR apps reach single trackers only through `XR_MNDX_xdev_space`. It has no body part field, only each device's name and serial.
 
-### Setting
+### Status
 
-A `slimevr` setting, off by default, turns the client on. `kestrel config set slimevr on` and the SlimeVR Trackers switch on the dashboard's settings page change it. The session's device list is fixed when it starts, so changing `slimevr` restarts the session once no app runs, as `name` does. Until then the running session keeps its client.
+The client starts with the session and keeps looking for SlimeVR. All ten slots exist even when SlimeVR starts later. Apps see valid poses only for roles that SlimeVR supplies.
 
 The session reports the client's state in a `slimevr` message on the link ([server.md](server.md#link)), with the number of trackers apps get a pose for. It sends one at start, then one on each change, checked at most every 500 ms. The daemon shows it as the `SlimeVR` property, and `kestrel status` and the dashboard show it. The states are:
 
@@ -165,7 +165,7 @@ The session reports the client's state in a `slimevr` message on the link ([serv
 | `driver-taken` | The rewrite answers, but another driver named `KestrelVR` is connected to it, such as a second session's client. |
 | `connected` | Connected to server 21, or to the rewrite with an accepted handshake. |
 
-`kestrel doctor` connects to `SlimeVRRpc`, and tells server 21 from the rewrite by whether the `SlimeVRInput` next to it accepts a connection, which it closes at once. Server 21 queues a second `SlimeVRInput` client behind the session's (`UnixSocketBridge.run` accepts the next client only after the current one has gone), so the connection succeeds from the listen backlog, and server 21 drops it when it gets to it. Server 21 checks for a socket in use the same way at startup (`SocketUtils.isSocketInUse`). A file left over from a crash refuses the connection. The doctor sends server 21 nothing. From the rewrite it reads frames for up to a second for `HandshakeAvailable`, and without one sends `DriverSettingsRequest` and waits up to a second for the answer, and after an answer with the setting on, up to a second more for the offer. It never shakes hands, which would take the name `KestrelVR` from a running session and move bones in the rewrite's routing. A connection that does not shake hands costs the rewrite two log lines and stores nothing. The check passes for the rewrite with its driver setting on. It warns when the server says nothing it can read. While the `slimevr` setting is on, or the daemon cannot be reached, it warns when the rewrite's driver setting is off, naming the setting to turn on. While the `slimevr` setting is off, it warns when server 21 or the rewrite with its driver setting on answers.
+`kestrel doctor` connects to `SlimeVRRpc`, and tells server 21 from the rewrite by whether the `SlimeVRInput` next to it accepts a connection, which it closes at once. Server 21 queues a second `SlimeVRInput` client behind the session's (`UnixSocketBridge.run` accepts the next client only after the current one has gone), so the connection succeeds from the listen backlog, and server 21 drops it when it gets to it. Server 21 checks for a socket in use the same way at startup (`SocketUtils.isSocketInUse`). A file left over from a crash refuses the connection. The doctor sends server 21 nothing. From the rewrite it reads frames for up to a second for `HandshakeAvailable`, and without one sends `DriverSettingsRequest` and waits up to a second for the answer, and after an answer with the setting on, up to a second more for the offer. It never shakes hands, which would take the name `KestrelVR` from a running session and move bones in the rewrite's routing. A connection that does not shake hands costs the rewrite two log lines and stores nothing. The check passes for the rewrite with its driver setting on. It warns when the server says nothing it can read. It warns when the rewrite's driver setting is off. A PC without a SlimeVR server passes this check.
 
 ## Spike
 
@@ -182,8 +182,8 @@ Branch `spike/solarxr-driver`, which is not for merging, turns on `drv_solarxr` 
 - A fake server 21 in the crate's tests serves `SlimeVRRpc` and `SlimeVRInput` from a temporary directory, for reconnecting, late trackers and the poses each role gives while its toggle is on.
 - A fake rewrite serves `SlimeVRRpc` alone. It sends an RPC message before `HandshakeAvailable`, checks the handshake's name and mask, answers the trackers as `CREATED` and `ALREADY_EXISTS`, and sends routing and skeletons. The tests cover poses only for routed bones, a routing change taking a pose away, fed poses reaching the right tracker ids with `DISCONNECTED` sent once, tracker ids answered out of order and one tracker refused, the driver setting turned off and on, the setting off at connect, an answer that the setting is on arriving before the offer, a server it cannot read, `REJECTED_DUPLICATE` and a handshake sent again, and reconnecting.
 - `kestrel-session` unit tests: the tracker names, the state report, and a device the headset stops reporting counting as not tracked.
-- `crates/kestrel-server/tests/dbus.rs` checks the `slimevr` setting, that changing it restarts the session with `KESTREL_SLIMEVR`, and that a fake session's `slimevr` message shows in the `SlimeVR` property. `kestrel-doctor` tests its SlimeVR check against listeners in temporary directories, including a rewrite that offers a handshake, one that answers its driver setting is off, and a left-over `SlimeVRInput` file next to the rewrite, with bundles from the `flatc` fixtures.
-- VRChat through Proton and xrizer, with SlimeVR Server v21.1.0 and the `slimevr` setting on, used the session's tracker devices for full-body tracking. After SlimeVR was restarted during the session, the client reconnected and the trackers came back.
+- `crates/kestrel-server/tests/dbus.rs` checks that the daemon rejects changes to the retired switch and that a fake session's `slimevr` message shows in the `SlimeVR` property. `kestrel-doctor` tests its SlimeVR check against listeners in temporary directories, including a rewrite that offers a handshake, one that answers its driver setting is off, and a left-over `SlimeVRInput` file next to the rewrite, with bundles from the `flatc` fixtures.
+- VRChat through Proton and xrizer, with SlimeVR Server v21.1.0, used the session's tracker devices for full-body tracking. After SlimeVR was restarted during the session, the client reconnected and the trackers came back.
 - The client ran against the rewrite at `06a54e1` on 2026-11-28, with six SlimeVR trackers and no headset, feeding a head pose at 1.7 m. The server accepted the handshake and the three trackers. The waist, chest, knees and feet gave poses, the routes automatic routing gives those six trackers. While the fed head swayed 20 cm along x, every one of the six moved with it along x by the same amount.
 - Not yet run: a session with a headset against the rewrite, VRChat against the rewrite, and either server with an OpenXR app that lists `XR_MNDX_xdev_space` devices and reads `XR_FB_body_tracking`. Which app to use is open: `hello_xr` does neither.
 
@@ -193,7 +193,7 @@ Steps 1 to 4 are done.
 
 1. A spike on a branch that is not merged: Monado's driver in the session as WiVRn wires it, against server 21, to see what apps and xrizer get ([Spike](#spike)).
 2. `kestrel-solarxr` with schema 21, its tests and the fake server.
-3. The session's devices, the `slimevr` setting and the status.
+3. The session's devices and tracker status.
 4. The rewrite's schema and `driver_protocol`.
 
 ## Open questions

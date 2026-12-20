@@ -349,9 +349,8 @@ mod ffi {
         /// encode.
         fn send_haptics(hand: ControllerHand, duration_ns: i64, frequency_hz: f32, amplitude: f32);
 
-        /// The SlimeVR trackers Monado creates a device for, one per entry:
-        /// every role with `--slimevr`, else none. Monado lists its devices
-        /// to apps once, so this does not change while the session runs.
+        /// Monado lists devices once. Register every role so trackers can
+        /// start sending poses after the session starts.
         fn tracker_roles() -> Vec<TrackerRole>;
 
         /// The name of `role`'s tracker device, which is also its serial.
@@ -408,8 +407,8 @@ struct Session {
     _audio: Option<AudioOutput>,
     /// The PipeWire source, removed when the session ends.
     _microphone: Option<MicrophoneSource>,
-    /// The SlimeVR client with `--slimevr`, stopped when the session ends.
-    _slimevr: Option<slimevr::Running>,
+    /// Dropping the session stops the SlimeVR client.
+    _slimevr: slimevr::Running,
 }
 
 fn start_session() -> Result<ffi::StreamConfig> {
@@ -427,7 +426,7 @@ fn start_session() -> Result<ffi::StreamConfig> {
                 | MicrophoneSource::capabilities(microphone.as_ref()),
             vulkan.encode_limits()?,
         )?;
-        let slimevr = options.slimevr.then(slimevr::Running::start).transpose()?;
+        let slimevr = slimevr::Running::start()?;
         let display_file = kestrel_transport::keys::default_dir()
             .map(|dir| DisplayFile::in_dir(&dir))
             .ok();
@@ -751,17 +750,7 @@ fn controller_hand(hand: ffi::ControllerHand) -> Result<Hand> {
 }
 
 fn tracker_roles() -> Vec<ffi::TrackerRole> {
-    let roles = guarded(|| {
-        Ok(if slimevr::is_on() {
-            TrackerRole::ALL.map(bridge_tracker_role).to_vec()
-        } else {
-            Vec::new()
-        })
-    });
-    roles.unwrap_or_else(|error| {
-        error!("{error:#}");
-        Vec::new()
-    })
+    TrackerRole::ALL.map(bridge_tracker_role).to_vec()
 }
 
 fn tracker_name(role: ffi::TrackerRole) -> String {
@@ -963,8 +952,9 @@ mod tests {
     }
 
     #[test]
-    fn without_slimevr_there_are_no_trackers() {
-        assert_eq!(tracker_roles(), []);
+    fn all_tracker_slots_exist_before_slimevr_connects() {
+        assert_eq!(tracker_roles().len(), 10);
+        assert_eq!(tracker_roles(), TrackerRole::ALL.map(bridge_tracker_role));
         assert!(!tracker_pose(ffi::TrackerRole::Waist).valid);
     }
 

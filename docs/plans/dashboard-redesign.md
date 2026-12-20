@@ -16,16 +16,20 @@ Stop for: hardware actions, protocol changes or unresolved device registration c
 6. Run cargo fmt --all --check, cargo clippy --workspace --all-targets -- -D warnings, cargo nextest run --workspace and cargo deny check in the dev shell. Run the scope and repository gates.
 
 ## Chunks
-- [ ] Status and latency in kestrel-dashboard, frontend-design and Rust tests.
-- [ ] Window, Headsets, Settings and VR View in kestrel-dashboard, frontend-design and Rust tests.
-- [ ] Automatic tracker support and callers, Rust tests.
+- [x] Status and latency in kestrel-dashboard, frontend-design and Rust tests.
+- [x] Window, Headsets, Settings and VR View in kestrel-dashboard, frontend-design and Rust tests.
+- [x] Automatic tracker support and callers, Rust tests.
 - [ ] Update documentation and changelog, verify and review.
 
 ## Progress
-The user approved the four mockups. Base 2c00826.
+The user approved the four mockups. Base 2c00826. The user chose ten permanent tracker slots, including when SlimeVR starts later.
+
+bbb07e6 implements the dashboard. All 16 dashboard tests and dashboard Clippy passed. Inspected four GTK pages under Xvfb using a synthetic snapshot. The checked-in status screenshot comes from this run. The four latency contributions use median differences. Measured stages keeps the actual p99 values.
+
+The user approved the separate tracker change in this branch. Before the tracker changes, the new session test saw zero slots and the server test found the retired settings key.
 
 ## Friction
-The checkout had no docs/plans directory.
+The checkout had no docs/plans directory. Two Status workers returned without edits, so the parent implemented it. Clippy flagged a similar name and a string allocation. The first GTK capture clipped the Headsets label. A wider default and earlier breakpoint fixed it. Xvfb used software rendering.
 
 ## Later
 Hardware verification on a worn headset.

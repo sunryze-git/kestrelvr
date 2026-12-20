@@ -548,10 +548,7 @@ impl Daemon {
         self.advertise();
         match key {
             settings::LISTEN => self.command(Command::Restart { rebind: true }),
-            settings::UDP_PORT
-            | settings::ADVERTISED_UDP_PORT
-            | settings::NAME
-            | settings::SLIMEVR => {
+            settings::UDP_PORT | settings::ADVERTISED_UDP_PORT | settings::NAME => {
                 self.command(Command::Restart { rebind: false });
             }
             _ => {}
