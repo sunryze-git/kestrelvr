@@ -51,7 +51,7 @@ pub enum Event {
     /// The session bus cannot be reached, so the dashboard cannot work.
     NoBus(String),
     /// `kestrel-server` is not on the bus. The worker waits for it.
-    DaemonMissing,
+    DaemonMissing(Option<String>),
     /// `kestrel-server` is on the bus but did not answer within
     /// [`CALL_TIMEOUT`]. The worker keeps asking.
     DaemonNotAnswering,
@@ -72,6 +72,7 @@ pub enum Event {
 /// A call on the daemon's API.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
+    StartServer,
     StartPairing,
     StopPairing,
     EnterPairingCode { id: u64, code: String },
@@ -130,8 +131,10 @@ async fn run(events: async_channel::Sender<Event>, mut commands: mpsc::Unbounded
             return;
         }
     };
+    let mut startup_error = kestrel_dbus::start_server(&connection).await.err();
     loop {
-        if let Err(error) = follow(&connection, &events, &mut commands).await {
+        if let Err(error) = follow(&connection, &events, &mut commands, startup_error.take()).await
+        {
             let _ = events.send(Event::NoBus(error.to_string())).await;
             return;
         }
@@ -147,13 +150,14 @@ async fn follow(
     connection: &Connection,
     events: &async_channel::Sender<Event>,
     commands: &mut mpsc::UnboundedReceiver<Command>,
+    startup_error: Option<String>,
 ) -> zbus::Result<()> {
     let bus = DBusProxy::new(connection).await?;
     let mut owners = bus
         .receive_name_owner_changed_with_args(&[(0, BUS_NAME)])
         .await?;
     if !bus.name_has_owner(BUS_NAME.try_into()?).await? {
-        let _ = events.send(Event::DaemonMissing).await;
+        let _ = events.send(Event::DaemonMissing(startup_error)).await;
         loop {
             tokio::select! {
                 Some(change) = owners.next() => {
@@ -162,7 +166,11 @@ async fn follow(
                     }
                 }
                 Some(command) = commands.recv() => {
-                    let result = Err(NOT_RUNNING.to_owned());
+                    let result = if command == Command::StartServer {
+                        kestrel_dbus::start_server(connection).await
+                    } else {
+                        Err(NOT_RUNNING.to_owned())
+                    };
                     let _ = events.send(Event::Done { command, result }).await;
                 }
                 else => return Ok(()),
@@ -227,7 +235,7 @@ async fn follow(
                 if change.args().is_ok_and(|args| args.new_owner().is_none()) {
                     // Calls still running fail on their own.
                     tokio::time::sleep(Duration::from_millis(50)).await;
-                    let _ = events.send(Event::DaemonMissing).await;
+                    let _ = events.send(Event::DaemonMissing(None)).await;
                     return Ok(());
                 }
             }
@@ -244,8 +252,7 @@ async fn follow(
     }
 }
 
-const NOT_RUNNING: &str =
-    "kestrel-server is not running. Start it with: systemctl --user start kestrel-server";
+const NOT_RUNNING: &str = "kestrel-server is not running. Run kestrel start to start it.";
 
 /// Whether a call failed because the daemon did not answer in time.
 fn is_timeout(error: &zbus::Error) -> bool {
@@ -294,6 +301,7 @@ async fn update(server: &ServerProxy<'_>, snapshot: &mut Snapshot, name: &str) -
 
 async fn call(server: &ServerProxy<'_>, command: &Command) -> Result<(), kestrel_dbus::Error> {
     match command {
+        Command::StartServer => Ok(()),
         Command::StartPairing => server.start_pairing(PAIRING_SECONDS).await,
         Command::StopPairing => server.stop_pairing().await,
         Command::EnterPairingCode { id, code } => server.enter_pairing_code(*id, code).await,
@@ -314,8 +322,7 @@ fn message(error: &kestrel_dbus::Error) -> String {
     };
     if is_timeout(error) {
         return format!(
-            "kestrel-server did not answer within {} s. Restart it with: systemctl --user \
-             restart kestrel-server",
+            "KestrelVR Server did not answer within {} seconds. Try again.",
             CALL_TIMEOUT.as_secs()
         );
     }

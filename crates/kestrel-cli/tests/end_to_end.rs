@@ -198,6 +198,36 @@ fn start_bus(dir: &Path) -> (Running, String) {
     (bus, address.trim().to_owned())
 }
 
+#[test]
+fn start_retries_after_missing_binary_and_reuses_the_owner() {
+    let dir = TempDir::new().unwrap();
+    let (_bus, address) = start_bus(dir.path());
+    let binary = Path::new(env!("CARGO_BIN_EXE_kestrel"));
+    let bin = TempDir::new_in(binary.parent().unwrap()).unwrap();
+    let cli = bin.path().join("kestrel");
+    fs::hard_link(binary, &cli).unwrap();
+    let start = || {
+        Command::new(&cli)
+            .env("DBUS_SESSION_BUS_ADDRESS", &address)
+            .current_dir(dir.path())
+            .arg("start")
+            .output()
+            .unwrap()
+    };
+    let missing = start();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("Cannot start"));
+    let server = bin.path().join("kestrel-server");
+    fs::write(&server, "#!/bin/sh\necho $$ >> launches\nexec dbus-test-tool echo --name=io.github.sunryze_git.KestrelVR\n").unwrap();
+    fs::set_permissions(&server, fs::Permissions::from_mode(0o755)).unwrap();
+    for _ in 0..2 {
+        let output = start();
+        assert!(output.status.success(), "{output:?}");
+    }
+    let launches = fs::read_to_string(dir.path().join("launches")).unwrap();
+    assert_eq!(launches.lines().count(), 1);
+}
+
 /// The `kestrel` CLI on the private bus.
 struct Cli {
     bus: String,

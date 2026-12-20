@@ -6,6 +6,8 @@ User-visible changes to KestrelVR. The format follows [Keep a Changelog](https:/
 
 ### Added
 
+- KestrelVR Dashboard starts the server when needed. Use Start Server to retry or run `kestrel start`.
+
 - Foveated H.265 streams spend more of their bitrate where the eye looks, on GPUs with `VK_KHR_video_encode_quantization_map`. `kestrel-session --qp-ramp` sets how much, and 0 turns it off. AV1 streams do the same with `--av1-qp-ramp`, which is off unless set.
 - SlimeVR full-body trackers from SlimeVR Server v21 or the server rewrite. With the `slimevr` setting on, apps get the waist, chest, knee, foot, elbow and hand trackers SlimeVR sends to SteamVR: in server 21 those whose SteamVR tracker toggle is on, in the rewrite those whose bone routing goes to SteamVR / Monado. SlimeVR gets the headset and controller poses. Turn it on with `kestrel config set slimevr on` or the SlimeVR Trackers switch on the dashboard. `kestrel status` and the dashboard show whether SlimeVR is connected and how many trackers apps get, or what keeps it from connecting, such as the rewrite's driver setting being off.
 - `kestrel doctor` checks for a SlimeVR server, and for the rewrite whether its driver setting is on.

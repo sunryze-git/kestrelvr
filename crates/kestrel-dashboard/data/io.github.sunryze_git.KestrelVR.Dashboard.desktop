@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=KestrelVR
+Name=KestrelVR Dashboard
 GenericName=VR Streaming
 Comment=Pair headsets and see the stream from this PC
 Exec=kestrel-dashboard

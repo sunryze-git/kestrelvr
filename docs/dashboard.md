@@ -8,9 +8,13 @@ The image shows `hello_xr` streaming to the headless desktop client on the same 
 
 ## Running
 
-Start `kestrel-server` first ([server.md](server.md#running)), then:
+Open **KestrelVR Dashboard**. It connects to the running server or starts it once. Closing the window leaves the server running. If the server stops, choose **Start Server** to reconnect.
+
+For a development build, [build the session](server.md#running) and set `KESTREL_SESSION` to its absolute path. Build the server next to the dashboard before the first launch.
 
 ```sh
+nix develop --command cargo build -p kestrel-server
+export KESTREL_SESSION="$PWD/build/session/kestrel-session"
 nix develop --command cargo run -p kestrel-dashboard
 nix develop --command cargo run -p kestrel-dashboard -- --page pairing
 ```
@@ -53,8 +57,8 @@ Other states take the whole window:
 | State | Window |
 |---|---|
 | Connecting to the daemon | A spinner |
-| `kestrel-server` not on the bus | How to start it, with a button that copies the command. The window connects when the daemon starts, and returns here when it stops |
-| `kestrel-server` on the bus but not answering within 25 s | How to restart it, with a button that copies the command. The window keeps asking |
+| `kestrel-server` not on the bus | The startup error, if any, and a Start Server button. The window also connects if the server starts elsewhere |
+| `kestrel-server` on the bus but not answering within 25 s | The window keeps trying to reach the same server |
 | No session bus | The error, and that the dashboard has to run in a desktop session |
 
 With no headset paired, the status page says so and offers Pair a Headset, and so does the devices page.

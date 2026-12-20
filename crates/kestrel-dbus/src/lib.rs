@@ -5,6 +5,7 @@
 
 use std::fmt;
 use std::str::FromStr;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use zbus::{DBusError, Type, proxy};
@@ -17,6 +18,101 @@ pub const OBJECT_PATH: &str = "/io/github/sunryze_git/KestrelVR";
 
 /// The interface [`ServerProxy`] calls.
 pub const INTERFACE: &str = "io.github.sunryze_git.KestrelVR.Server1";
+
+/// Start the local server if it does not already own the session bus name.
+///
+/// # Errors
+///
+/// Returns the launch error or a timeout if the daemon never acquires its name.
+pub async fn start_server(connection: &zbus::Connection) -> Result<(), String> {
+    tokio::time::timeout(Duration::from_secs(15), launch(connection))
+        .await
+        .map_err(|_| {
+            "KestrelVR Server did not start within 15 seconds. Check the installation and try again."
+                .to_owned()
+        })?
+}
+
+async fn launch(connection: &zbus::Connection) -> Result<(), String> {
+    let bus = zbus::fdo::DBusProxy::new(connection)
+        .await
+        .map_err(|e| e.to_string())?;
+    let running =
+        async || -> zbus::Result<bool> { Ok(bus.name_has_owner(BUS_NAME.try_into()?).await?) };
+    if running().await.map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    let mut process = None;
+    if std::env::var_os("FLATPAK_ID").is_some() || !start_unit(connection).await? {
+        let server = std::env::current_exe()
+            .map_err(|e| e.to_string())?
+            .with_file_name("kestrel-server");
+        let child = tokio::process::Command::new(&server)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            // A caller collecting CLI output must see EOF when the CLI exits.
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| {
+                format!(
+                    "Cannot start {}: {e}. Check the KestrelVR installation.",
+                    server.display()
+                )
+            })?;
+        process = Some(child);
+    }
+    while !running().await.map_err(|e| e.to_string())? {
+        if let Some(child) = &mut process
+            && let Some(status) = child.try_wait().map_err(|e| e.to_string())?
+        {
+            // Another launcher may have acquired the name while this child exited.
+            if running().await.map_err(|e| e.to_string())? {
+                return Ok(());
+            }
+            return Err(format!(
+                "KestrelVR Server exited during startup ({status}). Check the configuration and try again."
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if let Some(mut child) = process {
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+    }
+    Ok(())
+}
+
+async fn start_unit(connection: &zbus::Connection) -> Result<bool, String> {
+    let result = connection
+        .call_method(
+            Some("org.freedesktop.systemd1"),
+            "/org/freedesktop/systemd1",
+            Some("org.freedesktop.systemd1.Manager"),
+            "StartUnit",
+            &("kestrel-server.service", "replace"),
+        )
+        .await;
+    match result {
+        Ok(_) => Ok(true),
+        Err(zbus::Error::FDO(error))
+            if matches!(
+                *error,
+                zbus::fdo::Error::ServiceUnknown(_) | zbus::fdo::Error::NameHasNoOwner(_)
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(zbus::Error::MethodError(name, ..))
+            if name.as_str() == "org.freedesktop.systemd1.NoSuchUnit" =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(format!(
+            "Cannot start kestrel-server.service: {error}. Check the user service and try again."
+        )),
+    }
+}
 
 /// A headset paired with this PC, as the `Devices` property lists it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
