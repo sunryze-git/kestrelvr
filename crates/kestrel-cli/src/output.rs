@@ -141,6 +141,10 @@ fn slimevr_client_text(status: &Status) -> Option<String> {
         Ok(SlimeVrState::DriverTaken) => {
             "another driver named KestrelVR is connected to SlimeVR".to_owned()
         }
+        Ok(SlimeVrState::RestartRequired) => format!(
+            "{} active. Close VR apps and restart kestrel-server to add new trackers",
+            status.slimevr.trackers
+        ),
         Ok(SlimeVrState::Connected) => match status.slimevr.trackers {
             0 => "connected, no trackers".to_owned(),
             1 => "connected, 1 tracker".to_owned(),
@@ -595,6 +599,10 @@ mod tests {
         assert_eq!(
             slimevr(true, "driver-taken", 0),
             "another driver named KestrelVR is connected to SlimeVR"
+        );
+        assert_eq!(
+            slimevr(true, "restart-required", 2),
+            "2 active. Close VR apps and restart kestrel-server to add new trackers"
         );
         assert_eq!(slimevr(true, "connected", 6), "connected, 6 trackers");
         assert_eq!(slimevr(true, "connected", 1), "connected, 1 tracker");

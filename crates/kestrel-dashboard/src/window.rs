@@ -71,6 +71,7 @@ struct Window {
     pairing_tab: adw::ViewStackPage,
     /// Offers to make KestrelVR the default OpenXR runtime while it is not.
     runtime_banner: adw::Banner,
+    tracker_banner: adw::Banner,
     /// The name of each pairing request seen, by id, for the toast when
     /// it ends; the request may be gone from the snapshot by then.
     request_names: HashMap<u64, String>,
@@ -126,6 +127,12 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
     views.add_named(&state_view(&no_bus), Some("no-bus"));
     let runtime_banner = runtime_banner(&context);
     let (main, narrow) = main_view(&context, &runtime_banner);
+    let tracker_banner = adw::Banner::builder()
+        .title("Close VR apps and restart kestrel-server to add new SlimeVR trackers.")
+        .button_label("Copy restart command")
+        .build();
+    tracker_banner.connect_button_clicked(|banner| banner.clipboard().set_text(RESTART_COMMAND));
+    main.add_top_bar(&tracker_banner);
     views.add_named(&main, Some("main"));
     views.set_visible_child_name("loading");
 
@@ -163,6 +170,7 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
         vr_view,
         pairing_tab,
         runtime_banner,
+        tracker_banner,
         request_names: HashMap::new(),
     };
     glib::spawn_future_local(async move {
@@ -290,6 +298,9 @@ impl Window {
                 RESTART_COMMAND,
             ),
             Event::Snapshot(snapshot) => {
+                self.tracker_banner.set_revealed(
+                    snapshot.slimevr.state == kestrel_dbus::SlimeVrState::RestartRequired.as_str(),
+                );
                 self.status.update(&snapshot);
                 self.pairing.update(&snapshot);
                 self.devices.update(&snapshot);

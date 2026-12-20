@@ -332,6 +332,8 @@ pub enum SlimeVrState {
     /// The SlimeVR server rewrite answers, but another driver named
     /// `KestrelVR` is connected to it.
     DriverTaken,
+    /// SlimeVR exposes a role that Monado did not register at startup.
+    RestartRequired,
     /// Connected to SlimeVR server 21 or the rewrite.
     Connected,
 }

@@ -33,13 +33,15 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 #[derive(Debug)]
 struct Feeding {
     client: Client,
+    registered: Vec<TrackerRole>,
     fed_at: [Option<Instant>; 3],
 }
 
 impl Feeding {
-    fn new(client: Client) -> Self {
+    fn new(client: Client, registered: Vec<TrackerRole>) -> Self {
         Self {
             client,
+            registered,
             fed_at: [None; 3],
         }
     }
@@ -74,11 +76,12 @@ impl Running {
     ///
     /// Fails if the client's thread cannot start.
     pub fn start() -> Result<Self> {
-        let started = Client::start(Config::new(SocketDirs::from_env()))
-            .context("cannot start the SlimeVR client thread")?;
-        *client() = Some(Feeding::new(started));
+        let (started, roles) =
+            Client::start_with_roles(Config::new(SocketDirs::from_env()), Duration::from_secs(2))
+                .context("cannot start the SlimeVR client thread")?;
+        info!(?roles, "Registering SlimeVR trackers");
+        *client() = Some(Feeding::new(started, roles));
         ENABLED.store(true, Ordering::Release);
-        info!("Looking for the SlimeVR server");
         Ok(Self(()))
     }
 }
@@ -91,6 +94,12 @@ impl Drop for Running {
         let client = client().take();
         drop(client);
     }
+}
+
+pub fn registered_roles() -> Vec<TrackerRole> {
+    client()
+        .as_ref()
+        .map_or_else(Vec::new, |feeding| feeding.registered.clone())
 }
 
 /// The name of the tracker device for `role`, which is also its serial.
@@ -119,6 +128,7 @@ pub fn pose(role: TrackerRole) -> Option<Pose> {
     }
     client()
         .as_ref()
+        .filter(|feeding| feeding.registered.contains(&role))
         .and_then(|feeding| feeding.client.pose(role))
 }
 
@@ -224,15 +234,37 @@ fn current_state() -> (SlimeVrState, u32) {
         return (SlimeVrState::Off, 0);
     }
     let feeding = client();
-    let Some(Feeding { client, .. }) = feeding.as_ref() else {
+    let Some(Feeding {
+        client, registered, ..
+    }) = feeding.as_ref()
+    else {
         return (SlimeVrState::Off, 0);
     };
-    let trackers = TrackerRole::ALL
-        .into_iter()
-        .filter(|&role| client.pose(role).is_some())
+    tracker_state(&client.snapshot(), registered)
+}
+
+fn tracker_state(
+    snapshot: &kestrel_solarxr::Snapshot,
+    registered: &[TrackerRole],
+) -> (SlimeVrState, u32) {
+    if !matches!(snapshot.status, Status::Connected { .. }) {
+        return (link_state(Some(&snapshot.status)), 0);
+    }
+    let trackers = registered
+        .iter()
+        .filter(|&&role| snapshot.tracking.pose(role).is_some())
         .map(|_| 1)
         .sum();
-    (link_state(Some(&client.snapshot().status)), trackers)
+    let state = if snapshot
+        .tracking
+        .roles()
+        .is_some_and(|roles| roles.iter().any(|role| !registered.contains(role)))
+    {
+        SlimeVrState::RestartRequired
+    } else {
+        SlimeVrState::Connected
+    };
+    (state, trackers)
 }
 
 /// The state kestrel-server shows for a client with `status`, or for no
@@ -272,6 +304,63 @@ mod tests {
             assert!(name.contains("Tracker"), "{name}");
             assert!(name.len() < XRT_DEVICE_NAME_LEN, "{name}");
         }
+    }
+
+    #[test]
+    fn only_registered_poses_count_and_late_roles_need_a_restart() {
+        use kestrel_solarxr::{BodyPart, Snapshot, SteamVrTrackers, Tracker, Tracking};
+        let mut snapshot = Snapshot {
+            status: Status::Connected {
+                socket: "SlimeVRRpc".into(),
+                server: Server::V21,
+            },
+            tracking: Tracking::Server21 {
+                trackers: [(
+                    1,
+                    Tracker {
+                        id: 1,
+                        body_part: Some(BodyPart::Hip),
+                        name: String::new(),
+                        orientation: Some(Quat {
+                            x: 0.0,
+                            y: 0.0,
+                            z: 0.0,
+                            w: 1.0,
+                        }),
+                        position: Some(Vec3 {
+                            x: 0.0,
+                            y: 0.0,
+                            z: 0.0,
+                        }),
+                        angular_velocity: None,
+                    },
+                )]
+                .into(),
+                bones: Vec::new(),
+                steam_vr_trackers: Some(SteamVrTrackers {
+                    waist: true,
+                    ..Default::default()
+                }),
+            },
+            updated_at: None,
+        };
+        assert_eq!(
+            tracker_state(&snapshot, &[]),
+            (SlimeVrState::RestartRequired, 0)
+        );
+        assert_eq!(
+            tracker_state(&snapshot, &[TrackerRole::Chest]),
+            (SlimeVrState::RestartRequired, 0)
+        );
+        assert_eq!(
+            tracker_state(&snapshot, &[TrackerRole::Waist]),
+            (SlimeVrState::Connected, 1)
+        );
+        snapshot.status = Status::NoServer;
+        assert_eq!(
+            tracker_state(&snapshot, &[TrackerRole::Waist]),
+            (SlimeVrState::NoServer, 0)
+        );
     }
 
     #[test]
@@ -351,7 +440,7 @@ mod tests {
             ..SocketDirs::default()
         }))
         .expect("start");
-        let mut feeding = Feeding::new(client);
+        let mut feeding = Feeding::new(client, Vec::new());
         let start = Instant::now();
         let pose = solarxr_pose(kestrel_proto::Pose {
             orientation: [0.0, 0.0, 0.0, 1.0],

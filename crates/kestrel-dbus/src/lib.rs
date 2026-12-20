@@ -98,17 +98,20 @@ pub enum SlimeVrState {
     /// The SlimeVR server rewrite answers, but another driver named
     /// `KestrelVR` is connected to it.
     DriverTaken,
+    /// SlimeVR exposes a role that Monado did not register at startup.
+    RestartRequired,
     /// Connected to SlimeVR server 21 or the rewrite.
     Connected,
 }
 
 impl SlimeVrState {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Off,
         Self::NoServer,
         Self::UnsupportedServer,
         Self::DriverOff,
         Self::DriverTaken,
+        Self::RestartRequired,
         Self::Connected,
     ];
 
@@ -120,6 +123,7 @@ impl SlimeVrState {
             Self::UnsupportedServer => "unsupported-server",
             Self::DriverOff => "driver-off",
             Self::DriverTaken => "driver-taken",
+            Self::RestartRequired => "restart-required",
             Self::Connected => "connected",
         }
     }
@@ -490,6 +494,7 @@ mod tests {
             "unsupported-server",
             "driver-off",
             "driver-taken",
+            "restart-required",
             "connected",
         ] {
             assert_eq!(state.parse::<SlimeVrState>().unwrap().as_str(), state);

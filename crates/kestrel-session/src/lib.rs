@@ -349,8 +349,7 @@ mod ffi {
         /// encode.
         fn send_haptics(hand: ControllerHand, duration_ns: i64, frequency_hz: f32, amplitude: f32);
 
-        /// Monado lists devices once. Register every role so trackers can
-        /// start sending poses after the session starts.
+        /// Monado lists devices once. Only register roles discovered at startup.
         fn tracker_roles() -> Vec<TrackerRole>;
 
         /// The name of `role`'s tracker device, which is also its serial.
@@ -750,7 +749,10 @@ fn controller_hand(hand: ffi::ControllerHand) -> Result<Hand> {
 }
 
 fn tracker_roles() -> Vec<ffi::TrackerRole> {
-    TrackerRole::ALL.map(bridge_tracker_role).to_vec()
+    slimevr::registered_roles()
+        .into_iter()
+        .map(bridge_tracker_role)
+        .collect()
 }
 
 fn tracker_name(role: ffi::TrackerRole) -> String {
@@ -952,9 +954,8 @@ mod tests {
     }
 
     #[test]
-    fn all_tracker_slots_exist_before_slimevr_connects() {
-        assert_eq!(tracker_roles().len(), 10);
-        assert_eq!(tracker_roles(), TrackerRole::ALL.map(bridge_tracker_role));
+    fn no_trackers_are_registered_without_slimevr() {
+        assert_eq!(tracker_roles(), []);
         assert!(!tracker_pose(ffi::TrackerRole::Waist).valid);
     }
 

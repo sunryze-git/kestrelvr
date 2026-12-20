@@ -912,6 +912,9 @@ impl State {
                 SlimeVrState::DriverTaken => {
                     info!("another driver named KestrelVR is connected to SlimeVR");
                 }
+                SlimeVrState::RestartRequired => {
+                    info!("Restart the session to add newly available SlimeVR trackers");
+                }
                 SlimeVrState::Connected => {
                     info!("connected to SlimeVR, which gives apps {tracker_count}");
                 }
@@ -1105,6 +1108,7 @@ fn slimevr_state(state: SlimeVrState) -> kestrel_dbus::SlimeVrState {
         SlimeVrState::UnsupportedServer => kestrel_dbus::SlimeVrState::UnsupportedServer,
         SlimeVrState::DriverOff => kestrel_dbus::SlimeVrState::DriverOff,
         SlimeVrState::DriverTaken => kestrel_dbus::SlimeVrState::DriverTaken,
+        SlimeVrState::RestartRequired => kestrel_dbus::SlimeVrState::RestartRequired,
         SlimeVrState::Connected => kestrel_dbus::SlimeVrState::Connected,
     }
 }

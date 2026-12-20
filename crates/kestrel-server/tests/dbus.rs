@@ -343,6 +343,32 @@ fn read(path: &Path) -> String {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn late_slimevr_roles_request_a_restart_without_restarting_the_session() {
+    let bus = PrivateBus::start();
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let session = recording_session(
+        dir.path(),
+        &[
+            FromSession::Waiting,
+            FromSession::SlimeVr {
+                state: SlimeVrState::RestartRequired,
+                trackers: 2,
+            },
+        ],
+    );
+    let server = Server::start(&bus, &session);
+    let connection = bus.connect().await;
+    let proxy = proxy(&connection).await;
+    wait_until("the tracker notice", || async {
+        proxy.slimevr().await.expect("SlimeVR").state == "restart-required"
+    })
+    .await;
+    assert_eq!(proxy.slimevr().await.expect("SlimeVR").trackers, 2);
+    assert_eq!(read(&dir.path().join("starts")).lines().count(), 1);
+    server.stop();
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn stream_settings_reach_the_running_session_and_others_restart_it() {
     let bus = PrivateBus::start();
     let dir = tempfile::tempdir().expect("temporary directory");

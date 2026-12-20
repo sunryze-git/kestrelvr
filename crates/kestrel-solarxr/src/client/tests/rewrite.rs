@@ -533,3 +533,18 @@ fn reconnects_after_the_server_drops_the_connection() {
         client.pose(TrackerRole::Waist) == Some(pose(1.0))
     });
 }
+
+#[test]
+fn startup_waits_for_handshake_and_registers_only_routed_bones() {
+    let dir = TempDir::new().unwrap();
+    let server = FakeRewrite::listen(dir.path());
+    let config = config(override_dir(dir.path()));
+    let start =
+        std::thread::spawn(move || Client::start_with_roles(config, super::PATIENCE).unwrap());
+    let mut connection = server.accept();
+    connection.handshake(&[HIP, LEFT_UPPER_LEG, LEFT_BIG_TOE]);
+    connection.add_trackers();
+    let (client, roles) = start.join().unwrap();
+    assert_eq!(roles, [TrackerRole::Waist, TrackerRole::LeftKnee]);
+    assert_eq!(client.pose(TrackerRole::Waist), None);
+}
