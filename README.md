@@ -19,7 +19,9 @@ KestrelVR is early in development. It streams OpenXR apps, including Beat Saber 
 
 Releases are on the [releases page](https://github.com/sunryze-git/kestrelvr/releases), with their changes in [CHANGELOG.md](CHANGELOG.md).
 
-On the PC, install the Nix flake of a release, for example `nix profile install github:sunryze-git/kestrelvr/v26.11`, and start `kestrel-server` or its user unit, `kestrel-server.service`. Then run `kestrel runtime make-default` and `kestrel doctor`. On NixOS, the flake's NixOS module sets up the unit, the firewall and the default runtime ([server.md](docs/server.md#nixos)). On other distributions, build from source as below. Flatpak is planned.
+The [experimental Flatpaks](docs/flatpak.md) package **KestrelVR Dashboard** with the server on the PC and **KestrelVR Client** on Steam Frame. Open the dashboard to start the server, then start the client to pair.
+
+For a native PC installation, install the Nix flake of a release, for example `nix profile install github:sunryze-git/kestrelvr/v26.11`, and start `kestrel-server` or its user unit, `kestrel-server.service`. Then run `kestrel runtime make-default` and `kestrel doctor`. On NixOS, the flake's NixOS module sets up the unit, the firewall and the default runtime ([server.md](docs/server.md#nixos)). On other distributions, build from source as below.
 
 On the Steam Frame, unpack `kestrelvr-frame-<version>-arm64.tar.gz`, add `kestrel-client` as a non-Steam game with the Steam Linux Runtime 4 compatibility tool and `%command% --openxr` as launch options, and start it to reach the lobby ([frame.md](docs/frame.md#run-the-client-on-the-frame)).
 

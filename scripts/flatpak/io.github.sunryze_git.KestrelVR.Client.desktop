@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=KestrelVR Client
+Comment=Connect to a KestrelVR PC from Steam Frame
+Exec=kestrel-lobby
+Icon=io.github.sunryze_git.KestrelVR.Client
+Terminal=false
+Categories=Game;

@@ -7,7 +7,7 @@ Opening KestrelVR Dashboard connects to the local server or starts it. Closing t
 ## Contract
 
 - Goal: make the dashboard the PC entry point.
-- Owned paths: crates/kestrel-{dashboard,cli,dbus,server}, nix/package.nix, related tests, README.md, CHANGELOG.md and docs.
+- Owned paths: crates/kestrel-{dashboard,cli,dbus,server}, Cargo.lock, scripts/flatpak, server/monado/CMakeLists.txt, related tests, README.md, CHANGELOG.md and docs.
 - Out of scope: changing login settings, switching the default runtime automatically and publishing packages.
 - Done when: startup, recovery and session continuity meet the checks below.
 - Stop for: host changes, hardware tests or a need to replace a running server.
@@ -21,19 +21,21 @@ Opening KestrelVR Dashboard connects to the local server or starts it. Closing t
 
 ## Chunks
 
-- [ ] Implement shared startup and CLI support in kestrel-dbus and kestrel-cli, with package integration as needed. Prefer the installed user service where available. Test missing services and duplicate requests on a private bus. Use rust-testing and run targeted cargo nextest tests.
-- [ ] Wire the dashboard bridge and window to start once on launch and offer manual retry. Use frontend-design and rust-testing. Exercise the window against the private bus.
+- [x] Implement shared startup and CLI support in kestrel-dbus and kestrel-cli, with package integration as needed. Prefer the installed user service where available. Test missing services and duplicate requests on a private bus. Use rust-testing and run targeted cargo nextest tests.
+- [x] Wire the dashboard bridge and window to start once on launch and offer manual retry. Use frontend-design and rust-testing. Exercise the window against the private bus.
 - [ ] Update README.md, docs/dashboard.md, docs/server.md and CHANGELOG.md using declauding. Run cargo fmt --all --check, cargo clippy --workspace --all-targets -- -D warnings, cargo nextest run --workspace and cargo deny check in nix develop. Run scope and repository checks and obtain fresh review.
+
+- [x] Build the PC and Frame bundles with scripts/flatpak/build.sh. Verify the PC package with scripts/flatpak/smoke.sh and inspect the ARM64 bundle with OSTree. Hardware streaming is manual (user).
 
 ## Progress
 
-Planning only. The Nix package includes both programs and the user unit. The dashboard already watches D-Bus ownership.
+The user approved all three scopes. The private bus test covers a missing executable, retry and reuse. The packaged dashboard opened twice with the same server PID on a headless GTK display and restored a temporary OpenXR default.
 
 ## Friction
 
-flatpak-builder is absent from PATH. Check build tooling in the packaging scopes.
+The build uses the installed Flatpak CLI because flatpak-builder is absent. A temporary directory quota interrupted the first build and test. The test now hard-links the CLI. The private bus exposed the typed zbus ServiceUnknown error. Two partial worker edits needed local completion. The ARM64 loader also needs JsonCpp.
 
 ## Later
 
-- PC Flatpak: ship Dashboard, server, CLI and session runtime together. Test startup without a host service, background lifetime, host game access to OpenXR, GPU, audio and discovery.
-- Steam Frame ARM64 Flatpak: launch straight into the lobby. Verify the OpenXR loader, SteamVR runtime access, hardware decoding, pairing and a stream on the headset.
+- Verify installed background lifetime, host game access to OpenXR, GPU, audio and discovery.
+- On Steam Frame, verify the OpenXR loader, SteamVR runtime access, hardware decoding, pairing and a stream on the headset.

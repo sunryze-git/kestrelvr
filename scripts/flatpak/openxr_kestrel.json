@@ -1,0 +1,8 @@
+{
+    "file_format_version": "1.0.0",
+    "runtime": {
+        "name": "Monado",
+        "library_path": "./libopenxr_kestrel.so",
+        "MND_libmonado_path": "./libmonado.so"
+    }
+}
