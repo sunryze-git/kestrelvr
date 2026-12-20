@@ -9,7 +9,6 @@ use adw::prelude::*;
 use gtk::glib;
 use kestrel_dbus::SessionState;
 
-use super::settings::VIEW_EYE;
 use crate::bridge::{Command, Snapshot};
 use crate::view_display::ViewDisplay;
 use crate::view_feed::ViewFeed;
@@ -17,6 +16,7 @@ use crate::view_window::ViewWindow;
 use crate::window::Context;
 
 /// The setting [`EyePicker`] changes.
+const VIEW_EYE: [(&str, &str); 2] = [("left", "Left eye"), ("right", "Right eye")];
 const VIEW_EYE_KEY: &str = "view-eye";
 
 #[derive(Debug)]
@@ -46,37 +46,41 @@ impl VrViewPage {
         let display = ViewDisplay::new(feed);
         let eye = EyePicker::new(context);
         let node = gtk::Label::builder()
-            .label(format!(
-                "Recorders can capture the PipeWire node {} or the pop-out window.",
-                kestrel_view::NODE_NAME
-            ))
+            .label(format!("PipeWire source    {}", kestrel_view::NODE_NAME))
+            .selectable(true)
             .xalign(0.0)
             .wrap(true)
             .hexpand(true)
             .css_classes(["dim-label", "caption"])
             .build();
         let pop_out = gtk::Button::builder()
-            .label("P_op Out")
+            .label("P_op out")
             .use_underline(true)
             .tooltip_text("Show the view in its own window")
             .valign(gtk::Align::Center)
             .build();
-        let bar = gtk::Box::builder()
-            .spacing(12)
-            .margin_top(6)
-            .margin_bottom(6)
-            .margin_start(12)
-            .margin_end(12)
-            .build();
+        let controls = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        eye.widget.set_hexpand(true);
+        eye.widget.set_halign(gtk::Align::Start);
+        controls.append(&eye.widget);
+        controls.append(&pop_out);
+        let bar = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        bar.append(&controls);
+        bar.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         bar.append(&node);
-        bar.append(&eye.widget);
-        bar.append(&pop_out);
         bar.set_visible(false);
         display.connect_showing_changed({
             let bar = bar.clone();
             move |showing| bar.set_visible(showing)
         });
-        let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let page = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(12)
+            .margin_top(16)
+            .margin_bottom(16)
+            .margin_start(16)
+            .margin_end(16)
+            .build();
         page.append(display.widget());
         page.append(&bar);
 

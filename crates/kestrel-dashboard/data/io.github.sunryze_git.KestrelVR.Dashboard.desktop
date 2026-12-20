@@ -13,4 +13,4 @@ Actions=pair;
 
 [Desktop Action pair]
 Name=Pair a Headset
-Exec=kestrel-dashboard --page pairing
+Exec=kestrel-dashboard --page headsets

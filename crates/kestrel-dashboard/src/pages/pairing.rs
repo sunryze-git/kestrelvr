@@ -3,6 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::fmt::Write;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -17,7 +18,6 @@ use crate::window::Context;
 pub struct PairingPage {
     context: Context,
     page: adw::PreferencesPage,
-    title: gtk::Label,
     description: gtk::Label,
     start: gtk::Button,
     stop: gtk::Button,
@@ -39,6 +39,8 @@ struct RequestRow {
 impl PairingPage {
     pub fn new(context: &Context) -> Rc<Self> {
         let title = gtk::Label::builder()
+            .label("Headsets")
+            .hexpand(true)
             .xalign(0.0)
             .wrap(true)
             .css_classes(["title-1"])
@@ -46,18 +48,18 @@ impl PairingPage {
             .build();
         let description = gtk::Label::builder().xalign(0.0).wrap(true).build();
         let start = gtk::Button::builder()
-            .label("St_art Pairing")
+            .label("P_air a headset")
             .use_underline(true)
-            .css_classes(["pill", "suggested-action"])
+            .css_classes(["suggested-action"])
             .build();
         start.connect_clicked({
             let context = context.clone();
             move |_| context.bridge.send(Command::StartPairing)
         });
         let stop = gtk::Button::builder()
-            .label("S_top Pairing")
+            .label("S_top pairing")
             .use_underline(true)
-            .css_classes(["pill"])
+            .valign(gtk::Align::Center)
             .build();
         stop.connect_clicked({
             let context = context.clone();
@@ -65,27 +67,23 @@ impl PairingPage {
         });
         let actions = gtk::Box::builder()
             .spacing(12)
-            .margin_top(18)
-            .halign(gtk::Align::Start)
+            .valign(gtk::Align::Center)
             .build();
+        actions.append(&title);
         actions.append(&start);
         actions.append(&stop);
         let hero = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        hero.append(&title);
-        hero.append(&description);
         hero.append(&actions);
+        hero.append(&description);
         let hero_group = adw::PreferencesGroup::new();
         hero_group.add(&hero);
 
         let no_requests = adw::ActionRow::builder()
-            .title("No requests yet")
-            .subtitle("A request appears here when a headset asks to pair.")
+            .title("Waiting for a headset")
             .build();
         let requests_group = adw::PreferencesGroup::builder()
-            .title("Requests")
-            .description(
-                "Enter the code the headset shows. A request waits 2 minutes for its code.",
-            )
+            .title("Pairing requests")
+            .description("Enter the six-digit code within 2 minutes.")
             .build();
         requests_group.add(&no_requests);
 
@@ -95,7 +93,6 @@ impl PairingPage {
         Rc::new(Self {
             context: context.clone(),
             page,
-            title,
             description,
             start,
             stop,
@@ -107,8 +104,8 @@ impl PairingPage {
         })
     }
 
-    pub fn widget(&self) -> &gtk::Widget {
-        self.page.upcast_ref()
+    pub fn widget(&self) -> &adw::PreferencesPage {
+        &self.page
     }
 
     pub fn update(self: &Rc<Self>, snapshot: &Snapshot) {
@@ -151,7 +148,7 @@ impl PairingPage {
             if !rows.contains_key(&request.id) {
                 let row = self.request_row(request);
                 self.requests_group.add(&row.row);
-                if rows.is_empty() && self.context.is_showing("pairing") {
+                if rows.is_empty() && self.context.is_showing("headsets") {
                     row.row.grab_focus();
                 }
                 rows.insert(request.id, row);
@@ -160,7 +157,7 @@ impl PairingPage {
     }
 
     /// The pairing button on show: Start Pairing or Stop Pairing.
-    fn toggle(&self) -> &gtk::Button {
+    pub(super) fn toggle(&self) -> &gtk::Button {
         if self.stop.get_visible() {
             &self.stop
         } else {
@@ -173,23 +170,17 @@ impl PairingPage {
             .port
             .borrow()
             .map_or_else(|| "its port".to_owned(), |port| format!("port {port}"));
+        self.description.set_visible(on);
         if on {
-            self.title.set_label("Pairing is on");
-            let mut text = format!(
-                "On the headset, connect to this PC on {port} and choose to pair. \
-                 Pairing turns off once a headset pairs."
-            );
+            let mut text = format!("On the headset, connect to this PC on {port} and choose Pair.");
             if self.started_here.get() {
-                text.push_str(" Closing this window turns it off too.");
+                let _ = write!(
+                    text,
+                    " Pairing stops after {} minutes or when you close this window.",
+                    PAIRING_SECONDS / 60
+                );
             }
             self.description.set_label(&text);
-        } else {
-            self.title.set_label("Pairing is off");
-            self.description.set_label(&format!(
-                "Turn pairing on, then choose to pair on the headset. Pairing stays on for {} \
-                 minutes or until a headset pairs.",
-                PAIRING_SECONDS / 60
-            ));
         }
     }
 

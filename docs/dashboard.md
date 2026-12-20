@@ -4,7 +4,7 @@
 
 ![The status page while a headset streams](images/dashboard-status.png)
 
-The image shows `hello_xr` streaming to the headless desktop client on the same PC. It was taken before the latency bar's lighter segments were darkened for contrast, so they look lighter than in the current build.
+The screenshot uses sample telemetry and a pending pairing request.
 
 ## Running
 
@@ -12,10 +12,10 @@ Start `kestrel-server` first ([server.md](server.md#running)), then:
 
 ```sh
 nix develop --command cargo run -p kestrel-dashboard
-nix develop --command cargo run -p kestrel-dashboard -- --page pairing
+nix develop --command cargo run -p kestrel-dashboard -- --page headsets
 ```
 
-`--page` opens `status`, `pairing`, `devices`, `settings` or `vr-view`. A second start raises the window that is already open, on the page it names. The dashboard needs GTK 4.16, libadwaita 1.6 and GLib 2.80 or later.
+`--page` opens `status`, `headsets`, `settings` or `vr-view`. Older links to `pairing` and `devices` open Headsets. A second start raises the window that is already open, on the page it names. The dashboard needs GTK 4.16, libadwaita 1.6 and GLib 2.80 or later.
 
 To add it to the desktop's application menu with a build from this tree:
 
@@ -26,25 +26,22 @@ install -Dm644 crates/kestrel-dashboard/data/io.github.sunryze_git.KestrelVR.Das
 install -Dm644 crates/kestrel-dashboard/data/io.github.sunryze_git.KestrelVR.Dashboard.svg -t ~/.local/share/icons/hicolor/scalable/apps
 ```
 
-The desktop file's "Pair a Headset" action opens the pairing page. The application id, `io.github.sunryze_git.KestrelVR.Dashboard`, names the desktop file and the icon, which a Wayland compositor matches to the window.
+The desktop file's "Pair a Headset" action opens Headsets. The application id, `io.github.sunryze_git.KestrelVR.Dashboard`, names the desktop file and the icon, which a Wayland compositor matches to the window.
 
 ## Pages
 
 | Page | Shows | Controls | `kestrel` command |
 |---|---|---|---|
-| Status | What the session does, with the number of apps waiting for a headset, the last error, and while a headset streams, its statistics: the median frame from commit to composited split into encode and send, network, decode, and wait and composite; each stage's median and 99th percentile; frame rate, bitrates, loss, parity and recovery counts; and the settings the stream runs with, which the headset can change, with the codec and its bit depth, foveation as off or as the share encoded, whether the full-detail band follows the eyes or holds a fixed center, and its width. Then the listening address, pairing, the number of paired headsets, whether the headset microphone is on, the SlimeVR client's state with the number of trackers apps get, and the daemon's version | Pair a Headset, Disconnect | `kestrel status --watch`, `kestrel pair`, `kestrel disconnect` |
-| Pairing | Whether pairing is on, and each request that waits for its code | Start Pairing, Stop Pairing, a code entry and Reject for each request | `kestrel pair`, `kestrel pair stop`, `kestrel pair reject ID` |
-| Devices | The paired headsets with their pairing time and key, and which one streams | Copy Key, Unpair, after a confirmation | `kestrel devices`, `kestrel devices revoke DEVICE` |
-| Settings | Every setting the daemon has ([server.md](server.md#settings)), with `bitrate`, `foveation` and `ten-bit` under Stream, `foveation` as a choice of Off, Light, Medium or Strong, `ten-bit` as the 10-bit Color switch, `slimevr` as the SlimeVR Trackers switch under Full-Body Tracking, `finger-tracking` as the Finger Tracking switch under Controllers, `microphone` and `advertise` as switches under Privacy, `view-eye` as the Eye choice of Left or Right under VR View, and the default OpenXR runtime with the manifest that selects it | Apply a new value with Enter or the apply button, Reset to Default, the foveation choice, the 10-bit Color switch, the SlimeVR Trackers switch, the Finger Tracking switch, a switch for each privacy setting, the Eye choice, Make Default while KestrelVR is not the default runtime, Restore Previous while an earlier runtime is saved | `kestrel config set KEY VALUE`, `kestrel config reset KEY`, `kestrel runtime make-default`, `kestrel runtime restore` |
-| VR View | The headset eye the `view-eye` setting picks, from the session's `kestrelvr.view` PipeWire node ([view.md](view.md)), scaled to fit the page | Left and Right, Pop Out | `kestrel config set view-eye left` or `right`; `kestrel view snapshot PATH` saves one frame |
+| Status | Session state, errors, latency, frame rate, video sent and packet loss. Frame latency divides the median frame into four stages. Measured stages shows medians and 99th percentiles. Stream details includes the negotiated settings, network and recovery statistics and PC status. | Pair a headset, Disconnect | `kestrel status --watch`, `kestrel pair`, `kestrel disconnect` |
+| Headsets | Pending requests above the paired list, with a badge on the tab and a Streaming label on the active headset | Pair a headset, Stop pairing, enter a six-digit code or reject a request. Each headset's menu offers Copy key and Unpair with confirmation. | `kestrel pair`, `kestrel pair stop`, `kestrel pair reject ID`, `kestrel devices`, `kestrel devices revoke DEVICE` |
+| Settings | PC name, discovery, microphone access, finger tracking and OpenXR runtime. Advanced holds the listen address, UDP ports and per-eye bitrate limit. Choose codec, color and foveation on the headset. | Apply an entry with Enter or the apply button, reset a field, change a switch, make KestrelVR the default runtime or restore the previous one | `kestrel config set KEY VALUE`, `kestrel config reset KEY`, `kestrel runtime make-default`, `kestrel runtime restore` |
+| VR View | One eye from the session's `kestrelvr.view` PipeWire node | Left eye, Right eye, Pop out | `kestrel config set view-eye left` or `right`. `kestrel view snapshot PATH` saves one frame. |
 
 The statistics come from the `Telemetry` property ([server.md](server.md#telemetry)) and change about once a second. The stream's settings come from the `StreamSettings` property ([server.md](server.md#stream-settings)). The band's size and fixed center are the headset's settings, chosen in its lobby ([lobby.md](lobby.md)), so the dashboard and `kestrel` show them without a control. Medians of different stages do not add up exactly, so each segment of the bar is the difference between two medians, and 0 when the later median is the smaller one.
 
 Pairing from the dashboard stays on for 5 minutes, as with `kestrel pair`, and turns off sooner when a headset pairs or when the dashboard closes. The daemon turns pairing off when the client that turned it on leaves the bus. A pairing request waits 2 minutes for its code.
 
 While KestrelVR is not the default OpenXR runtime ([server.md](server.md#runtime-switching)), a banner under the header bar says "Kestrel is currently not the default OpenXR runtime." with a Make Default button, on every page. The banner goes away once the daemon reports KestrelVR as the default, also when another program made the change.
-
-![The banner while another runtime is the default](images/dashboard-runtime-banner.png)
 
 When a control fails, the daemon's error message appears as a toast at the bottom of the window, wrapped over as many lines as it needs. A call that gets no answer within 25 s fails with a message that says so.
 
@@ -57,7 +54,7 @@ Other states take the whole window:
 | `kestrel-server` on the bus but not answering within 25 s | How to restart it, with a button that copies the command. The window keeps asking |
 | No session bus | The error, and that the dashboard has to run in a desktop session |
 
-With no headset paired, the status page says so and offers Pair a Headset, and so does the devices page.
+With no headset paired, the status page says so and offers Pair a Headset, and so does Headsets.
 
 ## VR View
 
@@ -65,7 +62,7 @@ The VR View page reads `kestrelvr.view` only while it is the open page and the w
 
 | State | Page and pop-out |
 |---|---|
-| No app runs in the session, from the daemon's `Apps` and `State` | "No VR App Running" |
+| No app runs in the session, from the daemon's `Apps` and `State` | "No VR app running" |
 | Linked to the node, no frame yet | A spinner |
 | An app runs and the session publishes no `kestrelvr.view` node | The `journalctl` command for the session's log, which says why, and that restarting `kestrel-server` starts a session that tries again |
 | The PipeWire stream failed, or PipeWire is not running | The error, with Try Again, which starts a new stream |
@@ -79,14 +76,14 @@ The picture's accessible name is "Headset view", and each change of state is sen
 
 | Keys | Action |
 |---|---|
-| Alt+1 to Alt+5 | Status, Pairing, Devices, Settings, VR View |
+| Alt+1 to Alt+4 | Status, Headsets, Settings, VR View |
 | Alt and the underlined letter | The page or button with that letter, such as Alt+M for Make Default, or Alt+L and Alt+R for the VR View page's Left and Right. Where several buttons share it, such as Reject on two requests, it moves the focus between them |
 | F11 | In the VR View pop-out, enter or leave fullscreen |
 | Escape | In the VR View pop-out, leave fullscreen |
 | Ctrl+W | Close the window |
 | Ctrl+Q | Quit |
 
-While the pairing page is open, the first pairing request to arrive takes the focus, so its code can be typed at once. Each new request is also sent to screen readers as an announcement, whichever page is open. Rows read their values to screen readers through their accessible description, and the latency bar has a text description of its segments.
+While Headsets is open, the first pairing request to arrive takes the focus, so its code can be typed at once. Each new request is also sent to screen readers as an announcement, whichever page is open. Rows read their values to screen readers through their accessible description, and the latency bar has a text description of its segments.
 
 ## Code
 
@@ -96,7 +93,7 @@ While the pairing page is open, the first pairing request to arrive takes the fo
 |---|---|
 | `bridge.rs` | The D-Bus connection: a worker thread runs zbus on a tokio runtime, waits for the daemon, mirrors its properties and runs the UI's commands. Events reach the GTK main loop over an `async-channel` that `glib::spawn_future_local` reads |
 | `window.rs` | The window, its states, the runtime banner and the toasts |
-| `pages/` | One file per page |
+| `pages/` | Page widgets, including the pairing and device sections of Headsets |
 | `view_feed.rs` | The VR View's frames: a `kestrel_view::Viewer` that runs while the page or the pop-out is mapped, with frames turned into textures on the viewer's thread |
 | `view_display.rs` | The VR View's picture and its states, shared by the page and the pop-out |
 | `view_window.rs` | The VR View's pop-out window |

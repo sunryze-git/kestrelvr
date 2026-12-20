@@ -18,6 +18,7 @@ pub struct StatusPage {
     page: adw::PreferencesPage,
     session: Session,
     error: (adw::PreferencesGroup, adw::ActionRow),
+    summary: Summary,
     latency: Latency,
     stats: Vec<StatGroup>,
     stream_settings: StreamSettings,
@@ -28,6 +29,7 @@ impl StatusPage {
     pub fn new(context: &Context) -> Rc<Self> {
         let session = Session::new(context);
         let error = error_group();
+        let summary = Summary::new();
         let latency = Latency::new();
         let stats = stat_groups();
         let stream_settings = StreamSettings::new();
@@ -35,16 +37,27 @@ impl StatusPage {
         let page = adw::PreferencesPage::new();
         page.add(&session.group);
         page.add(&error.0);
+        page.add(&summary.group);
         page.add(&latency.group);
+        let details_box = gtk::Box::new(gtk::Orientation::Vertical, 18);
+        details_box.append(&stream_settings.group);
         for stats in &stats {
-            page.add(&stats.group);
+            details_box.append(&stats.group);
         }
-        page.add(&stream_settings.group);
-        page.add(&pc.group);
+        details_box.append(&pc.group);
+        let details = gtk::Expander::builder()
+            .label("Stream details")
+            .child(&details_box)
+            .build();
+        details_box.set_margin_top(12);
+        let group = adw::PreferencesGroup::new();
+        group.add(&details);
+        page.add(&group);
         Rc::new(Self {
             page,
             session,
             error,
+            summary,
             latency,
             stats,
             stream_settings,
@@ -61,6 +74,7 @@ impl StatusPage {
         let (group, row) = &self.error;
         group.set_visible(!snapshot.last_error.is_empty());
         row.set_subtitle(&snapshot.last_error);
+        self.summary.update(&snapshot.telemetry);
         self.latency.update(&snapshot.telemetry);
         for stats in &self.stats {
             stats.update(&snapshot.telemetry);
@@ -108,7 +122,7 @@ impl Session {
             let context = context.clone();
             move |_| {
                 context.bridge.send(Command::StartPairing);
-                context.show_page("pairing");
+                context.show_page("headsets");
             }
         });
         let end = gtk::Button::builder()
@@ -123,17 +137,19 @@ impl Session {
         });
         let actions = gtk::Box::builder()
             .spacing(12)
-            .margin_top(18)
-            .halign(gtk::Align::Start)
+            .valign(gtk::Align::Center)
             .build();
         actions.append(&pair);
         actions.append(&end);
         let column = gtk::Box::new(gtk::Orientation::Vertical, 6);
         column.append(&heading);
         column.append(&description);
-        column.append(&actions);
+        column.set_hexpand(true);
+        let header = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        header.append(&column);
+        header.append(&actions);
         let group = adw::PreferencesGroup::new();
-        group.add(&column);
+        group.add(&header);
         Self {
             group,
             indicator,
@@ -148,6 +164,7 @@ impl Session {
     fn update(&self, snapshot: &Snapshot) {
         let (title, description) = format::session_headline(snapshot);
         self.title.set_label(&title);
+        self.description.set_visible(!description.is_empty());
         self.description.set_label(&description);
         let state = snapshot.state.parse().ok();
         for (class, on) in [
@@ -184,6 +201,63 @@ fn error_group() -> (adw::PreferencesGroup, adw::ActionRow) {
     (group, row)
 }
 
+#[derive(Debug)]
+struct Summary {
+    group: adw::PreferencesGroup,
+    values: [gtk::Label; 4],
+}
+
+impl Summary {
+    fn new() -> Self {
+        let group = adw::PreferencesGroup::new();
+        let grid = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .homogeneous(true)
+            .min_children_per_line(2)
+            .max_children_per_line(4)
+            .row_spacing(12)
+            .column_spacing(8)
+            .build();
+        let values = ["Latency", "Frame rate", "Video sent", "Packet loss"].map(|name| {
+            let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            let title = gtk::Label::builder()
+                .label(name)
+                .xalign(0.0)
+                .css_classes(["dim-label"])
+                .build();
+            let value = gtk::Label::builder()
+                .xalign(0.0)
+                .css_classes(["title-2", "numeric"])
+                .build();
+            column.append(&title);
+            column.append(&value);
+            grid.insert(&column, -1);
+            value
+        });
+        group.add(&grid);
+        Self { group, values }
+    }
+
+    fn update(&self, telemetry: &HashMap<String, f64>) {
+        let readings = [
+            telemetry
+                .get(&telemetry::p50_key("commit-to-presented"))
+                .map(|v| format::milliseconds(*v)),
+            telemetry
+                .get(telemetry::FRAME_RATE)
+                .map(|v| format!("{v:.1} fps")),
+            telemetry
+                .get(telemetry::VIDEO_MBPS)
+                .map(|v| format::mbps(*v)),
+            telemetry.get(telemetry::LOSS_PERCENT).map(|v| percent(*v)),
+        ];
+        self.group.set_visible(readings.iter().any(Option::is_some));
+        for (label, reading) in self.values.iter().zip(readings) {
+            label.set_label(reading.as_deref().unwrap_or("N/A"));
+        }
+    }
+}
+
 /// The median frame's breakdown, and every stage on request.
 #[derive(Debug)]
 struct Latency {
@@ -196,7 +270,7 @@ impl Latency {
     fn new() -> Self {
         let strip = LatencyStrip::new();
         let expander = adw::ExpanderRow::builder()
-            .title("Stages")
+            .title("Measured stages")
             .subtitle("Median and 99th percentile of each stage over the last second")
             .build();
         let stages: Vec<StageRow> = format::STAGE_LABELS
@@ -213,7 +287,9 @@ impl Latency {
             .css_classes(["boxed-list"])
             .build();
         list.append(&expander);
-        let group = adw::PreferencesGroup::builder().title("Latency").build();
+        let group = adw::PreferencesGroup::builder()
+            .title("Frame latency")
+            .build();
         group.add(strip.widget());
         group.add(&list);
         Self {
@@ -298,12 +374,8 @@ type StatSpec = (&'static str, &'static str, fn(f64) -> String);
 fn stat_groups() -> Vec<StatGroup> {
     vec![
         StatGroup::new(
-            "Stream",
-            [
-                ("Frame rate", telemetry::FRAME_RATE, per_eye_fps),
-                ("Video sent", telemetry::VIDEO_MBPS, format::mbps),
-                ("Encoder bitrate", telemetry::ENCODER_MBPS, per_eye_mbps),
-            ],
+            "Encoder",
+            [("Encoder bitrate", telemetry::ENCODER_MBPS, per_eye_mbps)],
         ),
         StatGroup::new(
             "Network",
@@ -314,7 +386,6 @@ fn stat_groups() -> Vec<StatGroup> {
                     format::mbps,
                 ),
                 ("Send rate allowed", telemetry::SEND_RATE_MBPS, format::mbps),
-                ("Loss", telemetry::LOSS_PERCENT, percent),
                 ("Parity", telemetry::PARITY, parity),
                 ("Send rate lowered", telemetry::RATE_DECREASES, times),
             ],
@@ -382,8 +453,7 @@ impl StreamSettings {
 
     fn new() -> Self {
         let group = adw::PreferencesGroup::builder()
-            .title("Stream Settings")
-            .description("The headset can change these during the stream.")
+            .title("Active stream")
             .build();
         let rows = Self::TITLES
             .into_iter()
@@ -433,10 +503,9 @@ impl Pc {
         let slimevr = ValueRow::new("SlimeVR");
         let version = ValueRow::new("kestrel-server version");
         for (row, page) in [
-            (&pairing, "pairing"),
-            (&devices, "devices"),
+            (&pairing, "headsets"),
+            (&devices, "headsets"),
             (&microphone, "settings"),
-            (&slimevr, "settings"),
         ] {
             row.row.set_activatable(true);
             row.row
@@ -491,10 +560,6 @@ impl Pc {
         self.slimevr.set(&format::slimevr(snapshot));
         self.version.set(&snapshot.version);
     }
-}
-
-fn per_eye_fps(fps: f64) -> String {
-    format!("{fps:.1} fps per eye")
 }
 
 fn per_eye_mbps(mbps: f64) -> String {

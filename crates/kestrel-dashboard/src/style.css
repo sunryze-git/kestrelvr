@@ -3,19 +3,19 @@
 }
 
 .latency-swatch-0 {
-  background-color: var(--accent-bg-color);
+  background-color: #60abf9;
 }
 
 .latency-swatch-1 {
-  background-color: color-mix(in srgb, var(--accent-bg-color), currentColor 25%);
+  background-color: #48c5a4;
 }
 
 .latency-swatch-2 {
-  background-color: color-mix(in srgb, var(--accent-bg-color), currentColor 50%);
+  background-color: #b297ed;
 }
 
 .latency-swatch-3 {
-  background-color: color-mix(in srgb, var(--accent-bg-color), currentColor 75%);
+  background-color: #ecac5f;
 }
 
 .session-indicator {
@@ -39,4 +39,8 @@
 
 .vr-view-frame {
   background-color: black;
+}
+
+.frame-breakdown {
+  padding: 4px 16px 16px;
 }

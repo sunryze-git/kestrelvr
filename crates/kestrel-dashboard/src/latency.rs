@@ -8,12 +8,12 @@ use adw::prelude::*;
 
 use crate::format::{self, Breakdown};
 
-/// How much of the text colour each segment mixes into the accent colour,
-/// from first to last. Mixing toward the text colour keeps every segment at
-/// least 3:1 against the window background in light and dark styles, which
-/// lighter shades of the accent are not. The legend's swatches use the same
-/// values in style.css.
-const SEGMENT_MIX: [f32; 4] = [0.0, 0.25, 0.5, 0.75];
+const COLORS: [(f64, f64, f64); 4] = [
+    (0.38, 0.67, 0.98),
+    (0.28, 0.77, 0.64),
+    (0.70, 0.59, 0.93),
+    (0.93, 0.67, 0.37),
+];
 
 const BAR_HEIGHT: i32 = 14;
 const GAP: f64 = 2.0;
@@ -21,24 +21,13 @@ const GAP: f64 = 2.0;
 #[derive(Debug)]
 pub struct LatencyStrip {
     root: gtk::Box,
-    total: gtk::Label,
     bar: gtk::DrawingArea,
-    legend: Vec<gtk::Label>,
+    legend: Vec<(gtk::Label, gtk::Label)>,
     breakdown: Rc<RefCell<Option<Breakdown>>>,
 }
 
 impl LatencyStrip {
     pub fn new() -> Self {
-        let total = gtk::Label::builder()
-            .xalign(0.0)
-            .css_classes(["title-1", "numeric"])
-            .build();
-        let caption = gtk::Label::builder()
-            .label("from commit to composited, median of the last second")
-            .xalign(0.0)
-            .wrap(true)
-            .css_classes(["dim-label"])
-            .build();
         let breakdown: Rc<RefCell<Option<Breakdown>>> = Rc::default();
         let bar = gtk::DrawingArea::builder()
             .content_height(BAR_HEIGHT)
@@ -48,34 +37,36 @@ impl LatencyStrip {
             .build();
         bar.set_draw_func({
             let breakdown = Rc::clone(&breakdown);
-            move |area, cairo, width, height| {
+            move |_, cairo, width, height| {
                 if let Some(breakdown) = &*breakdown.borrow() {
-                    let text = area.color();
-                    draw(cairo, f64::from(width), f64::from(height), &text, breakdown);
+                    draw(cairo, f64::from(width), f64::from(height), breakdown);
                 }
             }
         });
-        adw::StyleManager::default().connect_accent_color_notify({
-            let bar = bar.clone();
-            move |_| bar.queue_draw()
-        });
-
-        let legend_box = gtk::FlowBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
-            .max_children_per_line(4)
-            .column_spacing(18)
-            .row_spacing(6)
-            .margin_top(10)
-            .homogeneous(true)
-            .can_focus(false)
+        let legend_box = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        legend_box.set_margin_top(16);
+        let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        header.add_css_class("dim-label");
+        let stage = gtk::Label::builder()
+            .label("Frame stage")
+            .hexpand(true)
+            .xalign(0.0)
             .build();
+        header.append(&stage);
+        header.append(&gtk::Label::new(Some("Median contribution")));
+        legend_box.append(&header);
         let mut legend = Vec::new();
-        for index in 0..SEGMENT_MIX.len() {
+        for index in 0..COLORS.len() {
             let swatch = gtk::Box::builder()
                 .width_request(10)
                 .height_request(10)
                 .valign(gtk::Align::Center)
                 .css_classes(["latency-swatch", &format!("latency-swatch-{index}")])
+                .build();
+            let name = gtk::Label::builder()
+                .hexpand(true)
+                .xalign(0.0)
+                .wrap(true)
                 .build();
             let label = gtk::Label::builder()
                 .xalign(0.0)
@@ -83,18 +74,19 @@ impl LatencyStrip {
                 .build();
             let item = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             item.append(&swatch);
+            item.append(&name);
             item.append(&label);
-            legend_box.insert(&item, -1);
-            legend.push(label);
+            legend_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+            legend_box.append(&item);
+            legend.push((name, label));
         }
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        root.append(&total);
-        root.append(&caption);
+        root.add_css_class("card");
+        root.add_css_class("frame-breakdown");
         root.append(&bar);
         root.append(&legend_box);
         Self {
             root,
-            total,
             bar,
             legend,
             breakdown,
@@ -106,11 +98,10 @@ impl LatencyStrip {
     }
 
     pub fn set(&self, breakdown: Breakdown) {
-        self.total
-            .set_label(&format::milliseconds(breakdown.total_ms));
         let mut description = Vec::new();
-        for (label, (name, ms)) in self.legend.iter().zip(breakdown.segments) {
-            label.set_label(&format!("{name} {}", format::milliseconds(ms)));
+        for ((stage, label), (name, ms)) in self.legend.iter().zip(breakdown.segments) {
+            stage.set_label(name);
+            label.set_label(&format::milliseconds(ms));
             description.push(format!("{name} {}", format::milliseconds(ms)));
         }
         self.bar
@@ -126,14 +117,7 @@ impl LatencyStrip {
 
 /// Segments in proportion to their time, with a gap between them so they
 /// stay apart without relying on colour.
-fn draw(
-    cairo: &gtk::cairo::Context,
-    width: f64,
-    height: f64,
-    text: &gtk::gdk::RGBA,
-    breakdown: &Breakdown,
-) {
-    let accent = adw::StyleManager::default().accent_color_rgba();
+fn draw(cairo: &gtk::cairo::Context, width: f64, height: f64, breakdown: &Breakdown) {
     let sum: f64 = breakdown.segments.iter().map(|(_, ms)| ms).sum();
     if sum <= 0.0 {
         return;
@@ -146,18 +130,12 @@ fn draw(
     #[expect(clippy::cast_precision_loss, reason = "at most four segments")]
     let usable = width - GAP * shown.saturating_sub(1) as f64;
     let mut x = 0.0;
-    for ((_, ms), mix) in breakdown.segments.iter().zip(SEGMENT_MIX) {
+    for ((_, ms), (red, green, blue)) in breakdown.segments.iter().zip(COLORS) {
         if *ms <= 0.0 {
             continue;
         }
         let segment = usable * ms / sum;
-        let channel = |accent: f32, text: f32| f64::from(accent + (text - accent) * mix);
-        cairo.set_source_rgba(
-            channel(accent.red(), text.red()),
-            channel(accent.green(), text.green()),
-            channel(accent.blue(), text.blue()),
-            channel(accent.alpha(), text.alpha()),
-        );
+        cairo.set_source_rgb(red, green, blue);
         rounded_rect(cairo, x, 0.0, segment, height, 3.0);
         let _ = cairo.fill();
         x += segment + GAP;

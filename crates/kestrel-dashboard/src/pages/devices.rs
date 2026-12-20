@@ -6,7 +6,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use kestrel_dbus::Device;
 
-use super::holds_focus;
+use super::{PairingPage, holds_focus};
 use crate::bridge::{Command, Snapshot};
 use crate::format;
 use crate::window::Context;
@@ -14,8 +14,8 @@ use crate::window::Context;
 #[derive(Debug)]
 pub struct DevicesPage {
     context: Context,
-    stack: gtk::Stack,
-    pair: gtk::Button,
+    pairing: Rc<PairingPage>,
+    empty: adw::PreferencesGroup,
     group: adw::PreferencesGroup,
     rows: RefCell<Vec<adw::ActionRow>>,
     /// What the rows show: the devices and the key of the streaming
@@ -24,55 +24,33 @@ pub struct DevicesPage {
 }
 
 impl DevicesPage {
-    pub fn new(context: &Context) -> Rc<Self> {
-        let pair = gtk::Button::builder()
-            .label("Pair a _Headset")
-            .use_underline(true)
-            .halign(gtk::Align::Center)
-            .css_classes(["pill", "suggested-action"])
-            .build();
-        pair.connect_clicked({
-            let context = context.clone();
-            move |_| {
-                context.bridge.send(Command::StartPairing);
-                context.show_page("pairing");
-            }
-        });
-        let empty = adw::StatusPage::builder()
-            .icon_name("video-joined-displays-symbolic")
-            .title("No paired headsets")
-            .description("A headset has to pair once before it can connect to this PC.")
-            .child(&pair)
-            .build();
-
+    pub fn new(context: &Context, pairing: &Rc<PairingPage>) -> Rc<Self> {
+        let empty = adw::PreferencesGroup::new();
+        empty.add(
+            &adw::ActionRow::builder()
+                .title("No paired headsets")
+                .build(),
+        );
         let group = adw::PreferencesGroup::builder()
             .title("Paired headsets")
-            .description(
-                "These headsets can connect to this PC. Unpairing one ends its session if it \
-                 is streaming, and it has to pair again to connect.",
-            )
             .build();
-        let list = adw::PreferencesPage::new();
-        list.add(&group);
-
-        let stack = gtk::Stack::new();
-        stack.add_named(&empty, Some("empty"));
-        stack.add_named(&list, Some("list"));
+        pairing.widget().add(&empty);
+        pairing.widget().add(&group);
         Rc::new(Self {
             context: context.clone(),
-            stack,
-            pair,
+            pairing: Rc::clone(pairing),
+            empty,
             group,
             rows: RefCell::default(),
             shown: RefCell::default(),
         })
     }
 
-    pub fn widget(&self) -> &gtk::Widget {
-        self.stack.upcast_ref()
-    }
-
     pub fn update(&self, snapshot: &Snapshot) {
+        self.empty.set_visible(
+            snapshot.devices.is_empty() && !snapshot.pairing && snapshot.requests.is_empty(),
+        );
+        self.group.set_visible(!snapshot.devices.is_empty());
         let shown = (
             snapshot.devices.clone(),
             snapshot.headset.public_key.clone(),
@@ -87,18 +65,12 @@ impl DevicesPage {
             self.group.add(&row);
             self.rows.borrow_mut().push(row);
         }
-        self.stack
-            .set_visible_child_name(if snapshot.devices.is_empty() {
-                "empty"
-            } else {
-                "list"
-            });
         // The new rows take the focus before the old ones go, so GTK does
         // not move it elsewhere.
         if let Some(index) = focused {
             match self.rows.borrow().get(index).or(self.rows.borrow().last()) {
                 Some(row) => row.grab_focus(),
-                None => self.pair.grab_focus(),
+                None => self.pairing.toggle().grab_focus(),
             };
         }
         for row in old_rows {
@@ -112,24 +84,19 @@ impl DevicesPage {
         let row = adw::ActionRow::builder()
             .title(name.as_str())
             .use_markup(false)
-            .subtitle(format!(
-                "Paired {}\nKey {}",
-                format::paired_at(&device.paired_at),
-                format::short_key(&device.public_key)
-            ))
-            .subtitle_lines(2)
-            .tooltip_text(format!("Key {}", device.public_key))
+            .subtitle(format!("Paired {}", format::paired_at(&device.paired_at)))
+            .tooltip_text(format!("Key {}", format::short_key(&device.public_key)))
             .build();
         if streaming {
             let badge = gtk::Label::builder()
                 .label("Streaming")
                 .valign(gtk::Align::Center)
-                .css_classes(["accent", "caption-heading"])
+                .css_classes(["success", "caption-heading"])
                 .build();
             row.add_suffix(&badge);
         }
         let copy = gtk::Button::builder()
-            .icon_name("edit-copy-symbolic")
+            .label("Copy key")
             .valign(gtk::Align::Center)
             .tooltip_text("Copy Key")
             .css_classes(["flat"])
@@ -160,8 +127,27 @@ impl DevicesPage {
             let public_key = device.public_key.clone();
             move |button| confirm_unpair(&context, button, &public_key, &name, streaming)
         });
-        row.add_suffix(&copy);
-        row.add_suffix(&unpair);
+        let actions = gtk::Box::new(gtk::Orientation::Vertical, 3);
+        actions.append(&copy);
+        actions.append(&unpair);
+        let popover = gtk::Popover::builder().child(&actions).build();
+        for button in [&copy, &unpair] {
+            let popover = popover.downgrade();
+            button.connect_clicked(move |_| {
+                if let Some(popover) = popover.upgrade() {
+                    popover.popdown();
+                }
+            });
+        }
+        let menu = gtk::MenuButton::builder()
+            .icon_name("view-more-symbolic")
+            .tooltip_text(format!("Manage {}", format::device_name(&device.name)))
+            .valign(gtk::Align::Center)
+            .css_classes(["flat"])
+            .popover(&popover)
+            .build();
+        row.set_activatable_widget(Some(&menu));
+        row.add_suffix(&menu);
         row
     }
 }

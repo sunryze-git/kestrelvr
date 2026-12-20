@@ -28,7 +28,7 @@ fn main() -> glib::ExitCode {
         glib::Char::from(0),
         glib::OptionFlags::NONE,
         glib::OptionArg::String,
-        "Open a page: status, pairing, devices, settings or vr-view",
+        "Open a page: status, headsets, settings or vr-view",
         Some("PAGE"),
     );
     app.connect_startup(|app| {
@@ -57,7 +57,8 @@ fn open(app: &adw::Application, command_line: &gio::ApplicationCommandLine) -> g
         .options_dict()
         .lookup::<String>("page")
         .ok()
-        .flatten();
+        .flatten()
+        .map(|page| canonical_page(&page).to_owned());
     if let Some(page) = &page
         && !window::PAGES.contains(&page.as_str())
     {
@@ -93,4 +94,25 @@ fn load_style() {
         &provider,
         gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
+}
+
+fn canonical_page(page: &str) -> &str {
+    match page {
+        "pairing" | "devices" => "headsets",
+        _ => page,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_links_open_the_combined_headsets_tab() {
+        assert_eq!(window::PAGES, ["status", "headsets", "settings", "vr-view"]);
+        for page in ["pairing", "devices", "headsets"] {
+            assert_eq!(canonical_page(page), "headsets");
+        }
+        assert_eq!(canonical_page("unknown"), "unknown");
+    }
 }

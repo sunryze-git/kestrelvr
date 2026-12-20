@@ -14,7 +14,7 @@ use crate::pages::{DevicesPage, PairingPage, SettingsPage, StatusPage, VrViewPag
 use crate::view_feed::ViewFeed;
 
 /// The names of the pages, in switcher order.
-pub const PAGES: [&str; 5] = ["status", "pairing", "devices", "settings", "vr-view"];
+pub const PAGES: [&str; 4] = ["status", "headsets", "settings", "vr-view"];
 
 const START_COMMAND: &str = "systemctl --user start kestrel-server";
 const RESTART_COMMAND: &str = "systemctl --user restart kestrel-server";
@@ -85,7 +85,7 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
     };
     let status = StatusPage::new(&context);
     let pairing = PairingPage::new(&context);
-    let devices = DevicesPage::new(&context);
+    let devices = DevicesPage::new(&context, &pairing);
     let settings = SettingsPage::new(&context);
     let vr_view = VrViewPage::new(&context, &ViewFeed::default());
     let tab = |widget: &gtk::Widget, index: usize, title: &str, icon: &str| {
@@ -101,15 +101,14 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
         "_Status",
         "network-wireless-signal-excellent-symbolic",
     );
-    let pairing_tab = tab(pairing.widget(), 1, "_Pairing", "insert-link-symbolic");
-    tab(
-        devices.widget(),
-        2,
-        "_Devices",
+    let pairing_tab = tab(
+        pairing.widget().upcast_ref(),
+        1,
+        "_Headsets",
         "video-joined-displays-symbolic",
     );
-    tab(settings.widget(), 3, "S_ettings", "emblem-system-symbolic");
-    tab(vr_view.widget(), 4, "VR _View", "video-display-symbolic");
+    tab(settings.widget(), 2, "S_ettings", "emblem-system-symbolic");
+    tab(vr_view.widget(), 3, "VR _View", "video-display-symbolic");
 
     let no_bus = adw::StatusPage::builder()
         .icon_name("dialog-error-symbolic")
@@ -133,8 +132,8 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("KestrelVR")
-        .default_width(760)
-        .default_height(820)
+        .default_width(860)
+        .default_height(760)
         .width_request(360)
         .height_request(294)
         .content(&views)
@@ -192,7 +191,7 @@ fn main_view(context: &Context, banner: &adw::Banner) -> (adw::ToolbarView, adw:
     view.set_content(Some(&context.toasts));
     let narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
         adw::BreakpointConditionLengthType::MaxWidth,
-        550.0,
+        760.0,
         adw::LengthUnit::Sp,
     ));
     narrow.add_setter(&switcher, "visible", Some(&false.to_value()));

@@ -106,8 +106,8 @@ pub fn session_headline(snapshot: &Snapshot) -> (String, String) {
     };
     match snapshot.state.parse() {
         Ok(SessionState::Streaming) => (
-            format!("Streaming to {headset}"),
-            format!("Connected from {}.", ip(&snapshot.headset.address)),
+            headset.to_owned(),
+            format!("Streaming · {}", ip(&snapshot.headset.address)),
         ),
         Ok(SessionState::LinkLost) => (
             format!("Lost the link to {headset}"),
@@ -333,10 +333,7 @@ mod tests {
         let headline = |snapshot: &Snapshot| session_headline(snapshot);
         assert_eq!(
             headline(&snapshot("streaming")),
-            (
-                "Streaming to Steam Frame".into(),
-                "Connected from 10.26.0.80.".into()
-            )
+            ("Steam Frame".into(), "Streaming · 10.26.0.80".into())
         );
         assert_eq!(
             headline(&Snapshot {

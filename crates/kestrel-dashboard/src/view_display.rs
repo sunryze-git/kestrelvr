@@ -9,7 +9,7 @@ use gtk::{gdk, glib};
 
 use crate::view_feed::{FeedState, ViewFeed, WatchGuard};
 
-const NO_APP_TITLE: &str = "No VR App Running";
+const NO_APP_TITLE: &str = "No VR app running";
 const UNLINKED_TITLE: &str = "No View From the Session";
 const FAILED_TITLE: &str = "Cannot Show the VR View";
 
@@ -62,10 +62,7 @@ impl ViewDisplay {
         let no_app = adw::StatusPage::builder()
             .icon_name("video-display-symbolic")
             .title(NO_APP_TITLE)
-            .description(
-                "The view shows the headset eye the Eye setting picks while an OpenXR or OpenVR \
-                 app runs in KestrelVR's session.",
-            )
+            .description("Start an OpenXR or OpenVR app on this PC to see its view.")
             .build();
         let waiting = adw::StatusPage::builder()
             .paintable(&adw::SpinnerPaintable::new(None::<&gtk::Widget>))
