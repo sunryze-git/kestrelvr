@@ -161,23 +161,16 @@ impl Tracking {
                 trackers,
                 steam_vr_trackers: Some(toggles),
                 ..
-            } => {
-                if *toggles != SteamVrTrackers::default()
-                    && !trackers.values().any(|tracker| tracker.body_part.is_some())
-                {
-                    return None;
-                }
-                Some(
-                    roles
-                        .filter(|&role| {
-                            toggles.enabled(role)
-                                && trackers.values().any(|tracker| {
-                                    tracker.body_part.and_then(TrackerRole::of) == Some(role)
-                                })
-                        })
-                        .collect(),
-                )
-            }
+            } => Some(
+                roles
+                    .filter(|&role| {
+                        toggles.enabled(role)
+                            && trackers.values().any(|tracker| {
+                                tracker.body_part.and_then(TrackerRole::of) == Some(role)
+                            })
+                    })
+                    .collect(),
+            ),
             Self::Rewrite {
                 routed: Some(routed),
                 ..
@@ -216,6 +209,17 @@ impl State {
             let Some(roles) = self.tracking.roles() else {
                 return;
             };
+            // Server 21 can split computed tracker metadata across updates.
+            if let Tracking::Server21 {
+                steam_vr_trackers: Some(toggles),
+                ..
+            } = &self.tracking
+                && TrackerRole::ALL
+                    .iter()
+                    .any(|&role| toggles.enabled(role) && !roles.contains(&role))
+            {
+                return;
+            }
             roles
         } else {
             Vec::new()
@@ -241,6 +245,7 @@ impl State {
         else {
             return;
         };
+        let mut discovery_changed = bundle.settings.is_some();
         if let Some(toggles) = bundle.settings {
             *steam_vr_trackers = Some(toggles);
         }
@@ -255,6 +260,7 @@ impl State {
                     angular_velocity: None,
                 });
                 if let Some(info) = tracker.info {
+                    discovery_changed = true;
                     entry.body_part = info.body_part;
                     entry.name = info.name;
                 }
@@ -270,7 +276,9 @@ impl State {
                 self.updated_at = Some(now);
             }
         }
-        self.publish_initial_roles();
+        if discovery_changed {
+            self.publish_initial_roles();
+        }
     }
 
     /// The rewrite's skeleton and routing, empty unless the client is
@@ -314,7 +322,16 @@ impl Client {
     ) -> io::Result<(Self, Vec<TrackerRole>)> {
         let (sender, receiver) = mpsc::channel();
         let client = Self::spawn(config, Some(sender))?;
-        let roles = receiver.recv_timeout(timeout).unwrap_or_default();
+        let roles = receiver.recv_timeout(timeout).unwrap_or_else(|_| {
+            // A toggle alone is insufficient. Keep only confirmed roles at the deadline.
+            let mut state = lock(&client.state);
+            state.initial_roles = None;
+            if matches!(state.status, Status::Connected { .. }) {
+                state.tracking.roles().unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        });
         Ok((client, roles))
     }
 

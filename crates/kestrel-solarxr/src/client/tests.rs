@@ -463,7 +463,9 @@ fn startup_uses_only_enabled_computed_trackers_without_waiting_for_poses() {
     let dir = TempDir::new().unwrap();
     let server = FakeServer21::listen(dir.path());
     let config = config(override_dir(dir.path()));
-    let start = std::thread::spawn(move || Client::start_with_roles(config, PATIENCE).unwrap());
+    let start = std::thread::spawn(move || {
+        Client::start_with_roles(config, Duration::from_millis(500)).unwrap()
+    });
     let mut connection = server.accept();
     connection.handshake();
     connection.send(&settings_response(SteamVrTrackers {
@@ -513,4 +515,26 @@ fn a_silent_server_does_not_block_device_creation() {
             .unwrap();
     assert_eq!(roles, []);
     assert!(start.elapsed() < PATIENCE);
+}
+
+#[test]
+fn startup_collects_enabled_roles_across_separate_info_updates() {
+    let dir = TempDir::new().unwrap();
+    let server = FakeServer21::listen(dir.path());
+    let config = config(override_dir(dir.path()));
+    let start = std::thread::spawn(move || Client::start_with_roles(config, PATIENCE).unwrap());
+    let mut connection = server.accept();
+    connection.handshake();
+    connection.send(&settings_response(SteamVrTrackers {
+        waist: true,
+        left_knee: true,
+        ..SteamVrTrackers::default()
+    }));
+    connection.send(&data_feed_update(&[info(3, BodyPart::Hip, "Hip")], &[]));
+    connection.send(&data_feed_update(
+        &[info(4, BodyPart::LeftUpperLeg, "Knee")],
+        &[],
+    ));
+    let (_client, roles) = start.join().unwrap();
+    assert_eq!(roles, [TrackerRole::Waist, TrackerRole::LeftKnee]);
 }

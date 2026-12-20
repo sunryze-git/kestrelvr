@@ -47,7 +47,10 @@ pub fn slimevr(snapshot: &Snapshot) -> String {
         (true, Ok(SlimeVrState::DriverOff)) => "Driver setting off".to_owned(),
         (true, Ok(SlimeVrState::DriverTaken)) => "Another KestrelVR is connected".to_owned(),
         (true, Ok(SlimeVrState::RestartRequired)) => {
-            format!("{} active, restart required", snapshot.slimevr.trackers)
+            format!(
+                "Active trackers: {}. Restart required",
+                snapshot.slimevr.trackers
+            )
         }
         (true, Ok(SlimeVrState::Connected)) => match snapshot.slimevr.trackers {
             0 => "Connected, no trackers".to_owned(),
@@ -523,7 +526,7 @@ mod tests {
         );
         assert_eq!(
             row("on", "restart-required", 2),
-            "2 active, restart required"
+            "Active trackers: 2. Restart required"
         );
         assert_eq!(row("on", "connected", 6), "6 trackers");
         assert_eq!(row("on", "connected", 1), "1 tracker");

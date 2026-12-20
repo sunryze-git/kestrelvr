@@ -144,7 +144,7 @@ A role's pose comes from its bone in the latest `SkeletonUpdate` while the lates
 
 Monado fixes its device list in `create_system`. KestrelVR registers only the roles SlimeVR exposes at startup. For server 21, a computed tracker must have a known body part and its SteamVR toggle must be on. For the rewrite, the driver handshake must succeed and bone routing must send the role to the driver. Neither requires a valid pose at startup.
 
-If no server answers the socket search, the session starts with no trackers. A listening server has up to two seconds to supply the initial list. If it misses that deadline, the session starts without trackers and the client keeps listening.
+If no server answers the socket search, the session starts with no trackers. A listening server has up to two seconds to supply the initial list. At the deadline the session registers only confirmed roles. A silent server yields no devices and the client keeps listening.
 
 Server 21's body part table follows Monado's driver. The hip and the waist count as the waist, the chest and the upper chest as the chest, the upper leg as the knee, and the upper arm and the shoulder as the elbow.
 
