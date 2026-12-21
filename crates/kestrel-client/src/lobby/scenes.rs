@@ -239,6 +239,29 @@ pub fn all(config: &Path, now: Instant) -> Vec<Scene> {
     );
     scene("3c-refused", refused, Some(design(1062.0, 812.0)), 0.0);
 
+    let mut blocked = lobby(config);
+    blocked.connect(0);
+    blocked.client_state(
+        &State::Closed(kestrel_transport::CloseCause::UdpBlocked { port: 9771 }),
+        now,
+    );
+    scene("3d-udp-blocked", blocked, None, 0.0);
+
+    let mut ended = lobby(config);
+    ended.connect(0);
+    ended.client_state(
+        &State::Closed(kestrel_transport::CloseCause::Peer {
+            reason: kestrel_proto::control::CloseReason::NORMAL,
+            detail: Some(
+                "the PC cannot encode H.265 10-bit at 2704x2704 for the right eye. Choose another \
+                 codec or a lower eye resolution in Settings"
+                    .to_owned(),
+            ),
+        }),
+        now,
+    );
+    scene("3e-ended-by-pc", ended, None, 0.0);
+
     let mut settings = lobby(config);
     settings.display_period(11_111_111);
     settings.show_page(Page::Settings);

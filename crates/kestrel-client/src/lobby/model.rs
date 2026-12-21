@@ -1411,10 +1411,10 @@ fn digits(code: &kestrel_transport::PairingCode) -> [u8; 6] {
     digits
 }
 
-/// Whether the session ended because someone ended it, which returns to the
-/// lobby without an error.
+/// Whether the PC ended the session without saying why, which returns to
+/// the lobby without an error.
 fn is_normal_end(cause: &CloseCause) -> bool {
-    matches!(cause, CloseCause::Peer { reason, .. } if *reason == CloseReason::NORMAL)
+    matches!(cause, CloseCause::Peer { reason, detail: None } if *reason == CloseReason::NORMAL)
 }
 
 /// `text` as a sentence: capitalised and ending with a full stop.
@@ -1445,6 +1445,11 @@ fn failure(name: &str, cause: &CloseCause) -> Failure {
             format!("Pairing with {name} failed"),
             "The code was not entered in time, or the pairing was rejected on the PC.".to_owned(),
             Some(Retry::Pair),
+        ),
+        CloseCause::Peer { reason, .. } if *reason == CloseReason::STOPPED => other(
+            format!("KestrelVR stopped on {name}"),
+            "Start it on the PC, then connect again.".to_owned(),
+            Some(Retry::Connect),
         ),
         CloseCause::UdpBlocked { port } => other(
             format!("Cannot stream from {name}"),
@@ -1749,6 +1754,50 @@ mod tests {
             transport.connected.clone().map(|(_, pair)| pair),
             Some(true)
         );
+    }
+
+    #[test]
+    fn a_stream_the_pc_ends_shows_why() {
+        let peer = |reason, detail: &str| CloseCause::Peer {
+            reason,
+            detail: Some(detail.to_owned()),
+        };
+        for (cause, wanted_title, wanted_body) in [
+            (
+                peer(CloseReason::NORMAL, "the connection was ended on the PC"),
+                "desk-pc closed the connection",
+                "The connection was ended on the PC.",
+            ),
+            (
+                peer(CloseReason::STOPPED, "the server is shutting down"),
+                "KestrelVR stopped on desk-pc",
+                "Start it on the PC, then connect again.",
+            ),
+            (
+                CloseCause::UdpBlocked { port: 9771 },
+                "Cannot stream from desk-pc",
+                "UDP port 9771 is blocked, most likely by the PC\u{2019}s firewall. Allow it \
+                 there, then connect again.",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut lobby, mut transport) = lobby(dir.path());
+            transport.script = [State::Streaming(session(4)), State::Closed(cause)].into();
+            lobby.connect(0);
+            let now = Instant::now();
+            transport.step(&mut lobby, now);
+            transport.step(&mut lobby, now);
+            let Connection::Failed {
+                failure: Failure::Other { title, body, retry },
+                ..
+            } = lobby.connection()
+            else {
+                panic!("expected an error, got {:?}", lobby.connection());
+            };
+            assert_eq!(title, wanted_title);
+            assert_eq!(body, wanted_body);
+            assert_eq!(*retry, Some(Retry::Connect));
+        }
     }
 
     #[test]
