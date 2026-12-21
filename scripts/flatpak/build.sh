@@ -20,10 +20,14 @@ server)
     version=51
     command=kestrel-dashboard
     permissions+=(--device=dri --own-name="$base" --filesystem=xdg-config/openxr:create
-        --filesystem=xdg-run/kestrelvr:create)
+        --filesystem=xdg-run/wivrn:create
+        --filesystem=xdg-run/SlimeVRRpc --filesystem=xdg-run/SlimeVRInput
+        --filesystem=xdg-run/.flatpak/dev.slimevr.SlimeVR/xdg-run)
     session=build/flatpak/session
+    # Flatpak shares a socket with the host only through a directory. This is the one path in a
+    # directory that Steam's pressure-vessel shares with games.
     cmake -S server/monado -B "$session" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-        -DXRT_HAVE_SYSTEM_CJSON=OFF -DKESTREL_IPC_SOCKET=kestrelvr/monado_comp_ipc
+        -DKESTREL_IPC_SOCKET=wivrn/comp_ipc
     cmake --build "$session"
     cargo build --locked --release -p kestrel-server -p kestrel-cli -p kestrel-dashboard
     install -Dm755 "$target"/release/{kestrel,kestrel-dashboard} -t "$app/bin"
@@ -44,8 +48,10 @@ client)
     runtime=org.freedesktop.Platform
     version=25.08
     command=kestrel-lobby
-    # V4L2 decoding needs /dev/video* and the Frame's media devices.
-    permissions+=(--device=all --filesystem=xdg-config/openxr:ro --filesystem=xdg-config/openvr:ro
+    # V4L2 decoding needs /dev/video* and the Frame's media devices. SteamVR is in /opt/steamvr
+    # and talks to its clients through /dev/shm, which --device=all leaves out.
+    permissions+=(--device=all --device=shm --filesystem=/opt/steamvr:ro
+        --filesystem=xdg-config/openxr:ro --filesystem=xdg-config/openvr:ro
         --filesystem=xdg-data/Steam/steamapps/common/SteamVR:ro
         --filesystem=xdg-run/steamvr:ro)
     cargo xtask frame-build
