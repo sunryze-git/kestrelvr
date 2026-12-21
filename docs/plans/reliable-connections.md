@@ -35,21 +35,33 @@ Protocol 1.11 adds two close reasons and one check.
 
 ## Chunks
 
-- [ ] Transport and protocol: criteria 1, 2, 3, 6.
-- [ ] Session: criterion 4, and an end chosen on the PC keeps `NORMAL`.
-- [ ] Client and lobby: criterion 5.
+- [x] Transport and protocol: criteria 1, 2, 3, 6.
+- [x] Session: criterion 4, and an end chosen on the PC keeps `NORMAL`.
+- [x] Client and lobby: criterion 5.
 - [ ] Docs, changelog, full checks and a review by another model family.
 
 ## Progress
 
 The restart and the blocked port were reproduced on d53bea9 with throwaway tests. After a clean restart the client got `Close(NORMAL)` and did not return. With UDP blocked it connected 29 times in 60 s.
 
+Undoing each fix in turn fails the tests for its criterion and no others. With the release client, `kestrel-session` and `hello_xr` on an RX 9070 XT:
+
+- The session was stopped with SIGTERM and started 8 s later. The client streamed again at 90 fps by itself.
+- With a dead advertised UDP port, the client stopped after 3.1 s and named the port.
+- With the right eye's encoder asked for an impossible size, the client ended with the reason. The session and the app kept running.
+
+The headset checks of criterion 9 are open.
+
 ## Friction
 
-None yet.
+- `docs/session.md` said a 10-bit headset without pictures reconnects for 8-bit. The client's timer starts at the first frame, so it never did.
+- The session built in the dev shell does not start on polaris, since it links the host's cJSON. The fix is on `t3/kestrelvr-project-improvements` (9e03f53).
+- The audio loss tests passed only with some seeds.
+- The guard blocked a stray in-place `sed` twice and a variable in a `cp` path once.
 
 ## Later
 
 - Show a blocked UDP port on the PC's dashboard too.
 - Keep state changes when the event queue overflows. Tracking alone did not fill it in a 2.9 s stall.
 - The PC advertises a changed name or port before the running session uses it.
+- With seed 17 at 2% loss, the audio loss test sees the playout buffer skip one packet. Seeds 1 to 16 and 18 to 20 pass.
