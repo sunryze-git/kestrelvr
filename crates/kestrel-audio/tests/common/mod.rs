@@ -490,7 +490,9 @@ pub fn check(run: &Run, loss: f64) {
             "{run:?}"
         );
     }
-    // Each burst after the warm-up whose onset arrived.
+    // Each burst after the warm-up whose onset arrived. Which bursts lose
+    // theirs depends on the seed, and few do at 2% loss.
+    assert!(run.delivery.lost_onsets() <= 3, "{run:?}");
     assert!(
         run.onset_latency_ms.len() + run.delivery.lost_onsets() >= 2 * SECONDS - 3,
         "{run:?}"
