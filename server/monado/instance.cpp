@@ -84,7 +84,8 @@ xrt_result_t create_system(xrt_instance *xinst, xrt_system **out_xsys,
     // always offer hand tracking and report a hand inactive while its joints are not current.
     xsysd->static_roles.hand_tracking.conforming.left = left;
     xsysd->static_roles.hand_tracking.conforming.right = right;
-    // Monado fixes the device list here. Later SlimeVR roles need a new session.
+    // Monado lists its devices to apps once, so every tracker SlimeVR may give a pose for has a
+    // device from the start. The space overseer attaches the devices in static_xdevs.
     for (const kestrel::TrackerRole role : kestrel::tracker_roles()) {
         if (xsysd->static_xdev_count == XRT_SYSTEM_MAX_DEVICES) {
             U_LOG_E("Monado takes at most %d devices; leaving out the remaining SlimeVR trackers",

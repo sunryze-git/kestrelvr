@@ -1,5 +1,7 @@
 # SlimeVR startup discovery
 
+Superseded. The session registers all ten tracker slots again ([slimevr.md](../slimevr.md#devices)), because a list taken at startup missed trackers SlimeVR routed a moment later.
+
 ## Contract
 Goal: register only SlimeVR roles exposed at startup and report late additions.
 Owned paths: SolarXR client, session, Monado device registration comment, session link, server, D-Bus, CLI, dashboard, related tests and docs.

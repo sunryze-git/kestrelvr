@@ -50,7 +50,6 @@ fn slimevr_state_is_flat() {
         (SlimeVrState::UnsupportedServer, "unsupported-server"),
         (SlimeVrState::DriverOff, "driver-off"),
         (SlimeVrState::DriverTaken, "driver-taken"),
-        (SlimeVrState::RestartRequired, "restart-required"),
         (SlimeVrState::Connected, "connected"),
     ] {
         let message = FromSession::SlimeVr { state, trackers: 0 };

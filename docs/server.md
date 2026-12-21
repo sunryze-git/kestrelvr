@@ -140,7 +140,7 @@ Each side writes one JSON object per line. The daemon's first message is always 
 | Session | `link-lost`, `link-up` | | The headset's link was lost or resumed |
 | Session | `telemetry` | The fields of `kestrel_session_link::Telemetry` | The stream's statistics over the last second, sent about once a second while a headset streams or its link is lost |
 | Session | `settings` | The fields of `kestrel_session_link::StreamSettings` | The settings the stream runs with, sent when a headset starts streaming, after each change the headset asks for, and when the headset's display rate changes |
-| Session | `slimevr` | `state`, `trackers` | The SlimeVR client's state, `off`, `no-server`, `unsupported-server`, `driver-off`, `driver-taken`, `restart-required` or `connected`, and the number of trackers apps get a pose for ([slimevr.md](slimevr.md#status)). Sent at start and on each change. |
+| Session | `slimevr` | `state`, `trackers` | The SlimeVR client's state, `off`, `no-server`, `unsupported-server`, `driver-off`, `driver-taken` or `connected`, and the number of trackers apps get a pose for ([slimevr.md](slimevr.md#status)). Sent at start and on each change. |
 
 The session writes with `MSG_NOSIGNAL`, because the C++ `main` of `kestrel-session` does not ignore SIGPIPE. If the daemon closes the link, the session turns pairing off and keeps running.
 
@@ -216,7 +216,7 @@ All are read-only and announce changes with `PropertiesChanged`, except `Version
 | `Telemetry` | `a{sd}` | The stream's statistics over the last second ([Telemetry](#telemetry)); empty unless `State` is `streaming` or `link-lost` |
 | `StreamSettings` | `a{ss}` | The settings the stream runs with ([Stream settings](#stream-settings)); empty unless `State` is `streaming` or `link-lost` |
 | `OpenXRRuntime` | `(bsssb)` | Whether the active OpenXR runtime is KestrelVR's, its name from its manifest, the path of that manifest, the path of KestrelVR's manifest, and whether `RestorePreviousRuntime` has a runtime to return to ([Runtime switching](#runtime-switching)). A path is empty when there is no such file. |
-| `SlimeVR` | `(su)` | The session's SlimeVR client: `off` (no client is running), `no-server`, `unsupported-server` (a server the client cannot read), `driver-off` (the rewrite with its driver setting off), `driver-taken` (another driver named `KestrelVR` is connected to the rewrite), `restart-required` (new tracker roles) or `connected`, and the number of trackers apps get a pose for ([slimevr.md](slimevr.md#status)) |
+| `SlimeVR` | `(su)` | The session's SlimeVR client: `off` (no client is running), `no-server`, `unsupported-server` (a server the client cannot read), `driver-off` (the rewrite with its driver setting off), `driver-taken` (another driver named `KestrelVR` is connected to the rewrite) or `connected`, and the number of trackers apps get a pose for ([slimevr.md](slimevr.md#status)) |
 
 Device names are empty when the headset sent none.
 

@@ -119,67 +119,6 @@ pub enum Tracking {
     },
 }
 
-impl Tracking {
-    /// The pose available for a routed role in this snapshot.
-    #[must_use]
-    pub fn pose(&self, role: TrackerRole) -> Option<Pose> {
-        match self {
-            Tracking::None => None,
-            Tracking::Server21 {
-                trackers,
-                steam_vr_trackers,
-                ..
-            } => {
-                if !steam_vr_trackers.is_some_and(|toggles| toggles.enabled(role)) {
-                    return None;
-                }
-                trackers
-                    .values()
-                    .filter(|tracker| tracker.body_part.and_then(TrackerRole::of) == Some(role))
-                    .find_map(|tracker| {
-                        Some(Pose {
-                            orientation: tracker.orientation?,
-                            position: tracker.position?,
-                        })
-                    })
-            }
-            Tracking::Rewrite { skeleton, routed } => routed
-                .as_ref()
-                .is_some_and(|routed| routed.contains(&role.bone()))
-                .then(|| skeleton.get(role.bone()))
-                .flatten(),
-        }
-    }
-
-    /// Roles SlimeVR exposes to apps, independent of whether a pose is valid yet.
-    /// None means that the server has not supplied its routing information.
-    #[must_use]
-    pub fn roles(&self) -> Option<Vec<TrackerRole>> {
-        let roles = TrackerRole::ALL.into_iter();
-        match self {
-            Self::Server21 {
-                trackers,
-                steam_vr_trackers: Some(toggles),
-                ..
-            } => Some(
-                roles
-                    .filter(|&role| {
-                        toggles.enabled(role)
-                            && trackers.values().any(|tracker| {
-                                tracker.body_part.and_then(TrackerRole::of) == Some(role)
-                            })
-                    })
-                    .collect(),
-            ),
-            Self::Rewrite {
-                routed: Some(routed),
-                ..
-            } => Some(roles.filter(|role| routed.contains(&role.bone())).collect()),
-            _ => None,
-        }
-    }
-}
-
 /// The client's state at one moment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
@@ -191,7 +130,6 @@ pub struct Snapshot {
 
 #[derive(Debug)]
 struct State {
-    initial_roles: Option<Sender<Vec<TrackerRole>>>,
     status: Status,
     tracking: Tracking,
     updated_at: Option<Instant>,
@@ -201,39 +139,10 @@ struct State {
 }
 
 impl State {
-    fn publish_initial_roles(&mut self) {
-        if self.initial_roles.is_none() {
-            return;
-        }
-        let roles = if matches!(self.status, Status::Connected { .. }) {
-            let Some(roles) = self.tracking.roles() else {
-                return;
-            };
-            // Server 21 can split computed tracker metadata across updates.
-            if let Tracking::Server21 {
-                steam_vr_trackers: Some(toggles),
-                ..
-            } = &self.tracking
-                && TrackerRole::ALL
-                    .iter()
-                    .any(|&role| toggles.enabled(role) && !roles.contains(&role))
-            {
-                return;
-            }
-            roles
-        } else {
-            Vec::new()
-        };
-        if let Some(sender) = self.initial_roles.take() {
-            let _ = sender.send(roles);
-        }
-    }
-
     fn disconnect(&mut self, status: Status) {
         self.status = status;
         self.tracking = Tracking::None;
         self.updated_at = None;
-        self.publish_initial_roles();
     }
 
     fn apply(&mut self, bundle: v21::Bundle, now: Instant) {
@@ -245,7 +154,6 @@ impl State {
         else {
             return;
         };
-        let mut discovery_changed = bundle.settings.is_some();
         if let Some(toggles) = bundle.settings {
             *steam_vr_trackers = Some(toggles);
         }
@@ -260,7 +168,6 @@ impl State {
                     angular_velocity: None,
                 });
                 if let Some(info) = tracker.info {
-                    discovery_changed = true;
                     entry.body_part = info.body_part;
                     entry.name = info.name;
                 }
@@ -275,9 +182,6 @@ impl State {
                 *bones = update.bones;
                 self.updated_at = Some(now);
             }
-        }
-        if discovery_changed {
-            self.publish_initial_roles();
         }
     }
 
@@ -306,38 +210,7 @@ impl Client {
     ///
     /// Fails if the thread cannot be spawned.
     pub fn start(config: Config) -> io::Result<Self> {
-        Self::spawn(config, None)
-    }
-
-    /// Wait for the first socket search and, if connected, the initial role list.
-    /// A silent server cannot hold up device creation beyond `timeout`.
-    /// The same client keeps running after a timeout or an empty search.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the client thread cannot start.
-    pub fn start_with_roles(
-        config: Config,
-        timeout: Duration,
-    ) -> io::Result<(Self, Vec<TrackerRole>)> {
-        let (sender, receiver) = mpsc::channel();
-        let client = Self::spawn(config, Some(sender))?;
-        let roles = receiver.recv_timeout(timeout).unwrap_or_else(|_| {
-            // A toggle alone is insufficient. Keep only confirmed roles at the deadline.
-            let mut state = lock(&client.state);
-            state.initial_roles = None;
-            if matches!(state.status, Status::Connected { .. }) {
-                state.tracking.roles().unwrap_or_default()
-            } else {
-                Vec::new()
-            }
-        });
-        Ok((client, roles))
-    }
-
-    fn spawn(config: Config, initial_roles: Option<Sender<Vec<TrackerRole>>>) -> io::Result<Self> {
         let state = Arc::new(Mutex::new(State {
-            initial_roles,
             status: Status::NoServer,
             tracking: Tracking::None,
             updated_at: None,
@@ -379,7 +252,32 @@ impl Client {
         if !matches!(state.status, Status::Connected { .. }) {
             return None;
         }
-        state.tracking.pose(role)
+        match &state.tracking {
+            Tracking::None => None,
+            Tracking::Server21 {
+                trackers,
+                steam_vr_trackers,
+                ..
+            } => {
+                if !steam_vr_trackers.is_some_and(|toggles| toggles.enabled(role)) {
+                    return None;
+                }
+                trackers
+                    .values()
+                    .filter(|tracker| tracker.body_part.and_then(TrackerRole::of) == Some(role))
+                    .find_map(|tracker| {
+                        Some(Pose {
+                            orientation: tracker.orientation?,
+                            position: tracker.position?,
+                        })
+                    })
+            }
+            Tracking::Rewrite { skeleton, routed } => routed
+                .as_ref()
+                .is_some_and(|routed| routed.contains(&role.bone()))
+                .then(|| skeleton.get(role.bone()))
+                .flatten(),
+        }
     }
 
     /// Gives the client the latest pose of `device`, or `None` while it is
@@ -778,7 +676,6 @@ impl Driver<'_> {
             }
             state.status = status;
         }
-        state.publish_initial_roles();
     }
 
     fn receive(&mut self, state: &Mutex<State>, message: Message) -> io::Result<()> {
@@ -790,14 +687,10 @@ impl Driver<'_> {
                     "connected to the SlimeVR server rewrite as driver {}",
                     rewrite::DRIVER_NAME
                 );
-                {
-                    let mut state = lock(state);
-                    state.status = Status::Connected {
-                        socket: self.socket.clone(),
-                        server: Server::Rewrite,
-                    };
-                    state.publish_initial_roles();
-                }
+                lock(state).status = Status::Connected {
+                    socket: self.socket.clone(),
+                    server: Server::Rewrite,
+                };
                 self.tracker_ids = [None; 3];
                 for device in FedDevice::ALL {
                     let tx_id = self.tx_id();
@@ -858,13 +751,8 @@ impl Driver<'_> {
                 }
             }
             Message::BoneRoutingSettingsResponse(update) => {
-                let mut state = lock(state);
-                if let Some((_, routed)) = state.rewrite() {
+                if let Some((_, routed)) = lock(state).rewrite() {
                     *routed = Some(update);
-                }
-                // Routing can arrive before the handshake is accepted.
-                if matches!(state.status, Status::Connected { .. }) {
-                    state.publish_initial_roles();
                 }
             }
             Message::DriverSettingsResponse { .. } => {}

@@ -49,8 +49,6 @@ While KestrelVR is not the default OpenXR runtime ([server.md](server.md#runtime
 
 ![Headsets with the OpenXR runtime banner](images/dashboard-runtime-banner.png)
 
-If SlimeVR offers new tracker roles after startup, a banner asks you to restart the server. Native installations offer to copy the user service restart command. Close VR apps before running it. The dashboard never restarts the session automatically.
-
 When a control fails, the daemon's error message appears as a toast at the bottom of the window, wrapped over as many lines as it needs. A call that gets no answer within 25 s fails with a message that says so.
 
 Other states take the whole window:
