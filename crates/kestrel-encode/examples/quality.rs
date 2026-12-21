@@ -94,10 +94,13 @@ struct Args {
     /// The ffmpeg to run, built with libvmaf. ffprobe is taken from the same directory.
     #[arg(long, default_value = "ffmpeg")]
     ffmpeg: PathBuf,
-    /// Encode each frame at this share of its width and height through the foveation warp,
-    /// centred on the frame.
+    /// Encode each frame at this share of its width and height through the foveation warp.
     #[arg(long)]
     foveation: Option<f32>,
+    /// Where the full-resolution band is centred with --foveation, as a share of the frame's
+    /// width and height. A headset's gaze rarely puts it at 0.5.
+    #[arg(long, default_value_t = 0.5)]
+    center: f32,
     /// How far the full-resolution band reaches to each side of the center with --foveation,
     /// as a share of the frame's width and height.
     #[arg(long, default_value_t = 0.1)]
@@ -177,8 +180,8 @@ impl Args {
             (encoded_len(width, share), encoded_len(height, share));
         Some((
             Foveation {
-                x: Axis::aligned(width, picture_width, 0.5, self.fovea),
-                y: Axis::aligned(height, picture_height, 0.5, self.fovea),
+                x: Axis::aligned(width, picture_width, self.center, self.fovea),
+                y: Axis::aligned(height, picture_height, self.center, self.fovea),
             },
             picture_width,
             picture_height,

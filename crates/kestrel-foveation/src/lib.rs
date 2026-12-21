@@ -91,18 +91,20 @@ impl Axis {
 
     /// The axis of an eye image `source` pixels long encoded into `encoded` pixels. `center`
     /// is held within 0.25 and 0.75, then moved to the nearest position where the band's
-    /// pixels map one to one onto encoded pixels, so that the band is not resampled. Sizes
-    /// whose pixel grids meet too rarely to find that position within
-    /// [`MAX_ALIGNMENT_SHIFT`] keep the held center.
+    /// pixels map one to one onto encoded pixels, so that the band is not resampled. If the
+    /// lengths are too close to find that position within [`MAX_ALIGNMENT_SHIFT`], the held
+    /// center stays.
     #[must_use]
     pub fn aligned(source: u32, encoded: u32, center: f32, fovea: f32) -> Self {
-        // Both images have a pixel edge at multiples of 1 / gcd.
+        let encoded = encoded.min(source);
         #[expect(clippy::cast_precision_loss, reason = "image sizes are far below 2^24")]
-        let grid = gcd(source, encoded).max(1) as f32;
-        #[expect(clippy::cast_precision_loss, reason = "image sizes are far below 2^24")]
-        let scale = encoded.min(source) as f32 / source.max(1) as f32;
+        let scale = encoded as f32 / source.max(1) as f32;
         let center = center.clamp(0.25, 0.75);
-        let snapped = (center * grid).round() / grid;
+        // Pixel p of the band lands at p - center * (source - encoded), which is a whole pixel
+        // where the center is a multiple of 1 / (source - encoded).
+        #[expect(clippy::cast_precision_loss, reason = "image sizes are far below 2^24")]
+        let removed = (source - encoded).max(1) as f32;
+        let snapped = (center * removed).round() / removed;
         Self {
             center: if (snapped - center).abs() <= MAX_ALIGNMENT_SHIFT {
                 snapped
@@ -422,13 +424,6 @@ pub fn encoded_len(source: u32, share: f32) -> u32 {
     (half * 2).clamp(2, source.max(2))
 }
 
-fn gcd(mut a: u32, mut b: u32) -> u32 {
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    a
-}
-
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -469,15 +464,28 @@ mod tests {
 
     #[test]
     fn an_aligned_band_maps_pixels_one_to_one() {
-        let axis = Axis::aligned(2160, 1404, 0.43, 0.1);
-        // gcd(2160, 1404) = 108, so the center lies on a multiple of 1/108.
-        assert!(((axis.center * 108.0).round() - axis.center * 108.0).abs() < 1e-4);
-        let positions = axis.encoded_positions(2160, 1404);
-        // The band's pixels sit on encoded pixel centers, one encoded pixel apart.
-        let center = positions.partition_point(|&position| position < axis.center * 1404.0);
-        for pair in positions[center - 150..center + 150].windows(2) {
-            assert!((pair[1] - pair[0] - 1.0).abs() < 2e-3, "{pair:?}");
-            assert!((pair[0].fract() - 0.5).abs() < 2e-3, "{pair:?}");
+        // The eye widths of the Steam Frame at 100% and 125%, the Quest 3 and the Quest 2.
+        for source in [2160u32, 2704, 2064, 2208, 1832] {
+            for level in Level::ALL {
+                let encoded = encoded_len(source, f32::from(level.thousandths()) / 1000.0);
+                for center in [0.25, 0.43, 0.463_67, 0.52, 0.75] {
+                    let axis = Axis::aligned(source, encoded, center, 0.15);
+                    assert!((axis.center - center).abs() <= MAX_ALIGNMENT_SHIFT);
+                    let positions = axis.encoded_positions(source as usize, encoded as usize);
+                    #[expect(clippy::cast_precision_loss, reason = "image sizes are small")]
+                    let middle = axis.center * encoded as f32;
+                    // The band's pixels sit on encoded pixel centers, one encoded pixel apart.
+                    let center = positions.partition_point(|&position| position < middle);
+                    for pair in positions[center - 150..center + 150].windows(2) {
+                        assert!(
+                            (pair[1] - pair[0] - 1.0).abs() < 2e-3
+                                && (pair[0].fract() - 0.5).abs() < 2e-3,
+                            "{source} to {encoded} at {}: {pair:?}",
+                            axis.center
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -491,13 +499,12 @@ mod tests {
     }
 
     #[test]
-    fn sizes_with_a_coarse_shared_grid_keep_the_center() {
-        // gcd(1832, 1466) = 2 puts the nearest aligned position at 1.0.
-        let axis = Axis::aligned(1832, 1466, 0.9, 0.15);
-        assert_eq!(axis.center, 0.75);
+    fn a_picture_almost_as_long_as_the_eye_keeps_the_center() {
+        // Aligned centers are 1/2 apart, so the nearest one to 0.7 is 0.5.
+        let axis = Axis::aligned(1832, 1830, 0.7, 0.15);
+        assert_eq!(axis.center, 0.7);
         assert!(axis.is_valid());
-        // gcd(2064, 1444) = 4 puts it at 0.5.
-        assert_eq!(Axis::aligned(2064, 1444, 0.58, 0.15).center, 0.58);
+        assert_eq!(Axis::aligned(1832, 1832, 0.7, 0.15).center, 0.7);
     }
 
     #[test]

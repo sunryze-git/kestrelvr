@@ -150,8 +150,7 @@ mod tests {
         assert!((warp.x.center - 0.5).abs() < f32::EPSILON);
         assert!((warp.y.center - 0.5).abs() < f32::EPSILON);
         // Wider to the left than to the right, and lower than up: the band
-        // moves right and up, to the pixel grid both images share
-        // (216 = gcd(2160, 1512)).
+        // moves right and up, to a multiple of 1 / (2160 - 1512).
         let left_eye = Fov {
             angle_left: -0.95,
             angle_right: 0.75,
@@ -160,9 +159,9 @@ mod tests {
         };
         let warp = super::warp(eye, picture, &left_eye, AHEAD, 0.15);
         let expected_x = 0.95f32.tan() / (0.95f32.tan() + 0.75f32.tan());
-        assert!((warp.x.center - expected_x).abs() <= 0.5 / 216.0);
+        assert!((warp.x.center - expected_x).abs() <= 0.5 / 648.0);
         assert!(warp.y.center < 0.5);
-        assert!(((warp.x.center * 216.0).round() - warp.x.center * 216.0).abs() < 1e-3);
+        assert!(((warp.x.center * 648.0).round() - warp.x.center * 648.0).abs() < 1e-3);
         assert!(warp.is_valid());
     }
 
