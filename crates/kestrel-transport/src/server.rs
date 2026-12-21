@@ -229,6 +229,7 @@ impl Server {
             udp_port: udp.local_addr()?.port(),
             udp,
             slot: Mutex::new(Slot::Empty),
+            ended: Mutex::new(None),
             stopping: AtomicBool::new(false),
             handshakes: AtomicUsize::new(0),
             pairing: Mutex::new(None),
@@ -853,7 +854,8 @@ impl ServerSession {
     }
 
     /// Ends the session for the reason `detail`, which the headset shows the
-    /// user. The headset does not come back on its own.
+    /// user. The headset does not come back on its own. If its link is lost,
+    /// it gets the reason when it tries to resume.
     pub fn end(&self, detail: &str) {
         self.core.end(None, Some((CloseReason::NORMAL, detail)));
     }
@@ -875,6 +877,9 @@ struct ServerCore {
     udp: UdpSocket,
     udp_port: u16,
     slot: Mutex<Slot>,
+    /// The last session ended for a reason, and the reason. Its headset may
+    /// have been out of reach then, and gets the reason when it returns.
+    ended: Mutex<Option<(SessionToken, String)>>,
     stopping: AtomicBool,
     handshakes: AtomicUsize,
     /// Where pairing requests go while pairing is on.
@@ -896,6 +901,8 @@ enum Claim {
     New,
     Resume(Arc<SessionCore>),
     Busy,
+    /// Someone ended the session to resume, for this reason.
+    Ended(String),
 }
 
 impl ServerCore {
@@ -915,27 +922,28 @@ impl ServerCore {
     /// section 4.8).
     fn claim(&self, resume: Option<SessionToken>, client: PublicKey) -> Claim {
         let mut slot = self.slot();
+        if let Slot::Active(session) = &*slot
+            && !session.is_closed()
+            && resume == Some(session.token)
+            && session.client_key == client
+        {
+            return Claim::Resume(Arc::clone(session));
+        }
+        if let Some((token, detail)) = &*lock(&self.ended)
+            && resume == Some(*token)
+        {
+            return Claim::Ended(detail.clone());
+        }
         match &*slot {
-            Slot::Active(session) if session.is_closed() => {
-                *slot = Slot::Pending;
-                Claim::New
-            }
-            Slot::Active(session)
-                if resume == Some(session.token) && session.client_key == client =>
-            {
-                Claim::Resume(Arc::clone(session))
-            }
+            Slot::Active(session) if session.is_closed() => {}
             Slot::Active(session) if session.is_link_lost() => {
                 session.close_state(Some(CloseCause::Replaced), None);
-                *slot = Slot::Pending;
-                Claim::New
             }
-            Slot::Active(_) | Slot::Pending => Claim::Busy,
-            Slot::Empty => {
-                *slot = Slot::Pending;
-                Claim::New
-            }
+            Slot::Active(_) | Slot::Pending => return Claim::Busy,
+            Slot::Empty => {}
         }
+        *slot = Slot::Pending;
+        Claim::New
     }
 
     fn active(&self) -> Option<Arc<SessionCore>> {
@@ -1034,13 +1042,16 @@ impl SessionCore {
     }
 
     /// Where datagrams go and their sealer, or `None` while the link is
-    /// lost.
+    /// lost or in the UDP check.
     fn client_udp(&self) -> Result<Option<(SocketAddr, Arc<DatagramSealer>)>, Error> {
         match &*self.state() {
             LinkState::Connected {
-                client_udp, sealer, ..
+                client_udp,
+                sealer,
+                ready: true,
+                ..
             } => Ok(Some((*client_udp, Arc::clone(sealer)))),
-            LinkState::Lost { .. } => Ok(None),
+            LinkState::Connected { .. } | LinkState::Lost { .. } => Ok(None),
             LinkState::Closed => Err(Error::SessionClosed),
         }
     }
@@ -1126,7 +1137,6 @@ impl SessionCore {
             lock(&self.settings).for_minor(self.minor),
         ));
         *ready = true;
-        drop(state);
         self.link_changed.notify_all();
         // The first connection starts the session and every later one resumes
         // it.
@@ -1171,8 +1181,7 @@ impl SessionCore {
                 let left = check_ends.saturating_duration_since(Instant::now());
                 match link_events.recv_timeout(left) {
                     Err(RecvTimeoutError::Timeout) => {
-                        if self.is_checking_udp(generation) {
-                            self.udp_blocked(generation);
+                        if self.udp_blocked(generation) {
                             return;
                         }
                         continue;
@@ -1233,14 +1242,31 @@ impl SessionCore {
         }
     }
 
-    /// Ends connection `generation`, whose UDP check failed.
-    fn udp_blocked(&self, generation: u64) {
+    /// Ends connection `generation` if it is still in the UDP check. Returns
+    /// whether it was.
+    fn udp_blocked(&self, generation: u64) -> bool {
+        let mut state = self.state();
+        if !matches!(
+            &*state,
+            LinkState::Connected { generation: current, ready: false, .. } if *current == generation
+        ) {
+            return false;
+        }
         let port = self.server.advertised_udp_port();
         tracing::warn!(
             "no UDP datagrams get through to the headset and back; let UDP port {port} through \
              this PC's firewall"
         );
-        if let LinkState::Connected { link, .. } = &*self.state() {
+        // The application last heard that the link is lost, so there is no
+        // event.
+        let previous = mem::replace(
+            &mut *state,
+            LinkState::Lost {
+                since: Instant::now(),
+                udp_blocked: true,
+            },
+        );
+        if let LinkState::Connected { link, .. } = previous {
             link.close(
                 CloseReason::UDP_BLOCKED,
                 Some(&format!(
@@ -1248,16 +1274,13 @@ impl SessionCore {
                 )),
             );
         }
-        self.lose_link(generation, true);
+        self.link_changed.notify_all();
+        true
     }
 
     /// Starts the grace period if `generation` is still the session's
     /// connection.
     fn link_lost(&self, generation: u64) {
-        self.lose_link(generation, false);
-    }
-
-    fn lose_link(&self, generation: u64, udp_blocked: bool) {
         let mut state = self.state();
         let LinkState::Connected {
             generation: current,
@@ -1273,9 +1296,8 @@ impl SessionCore {
         let was_ready = *ready;
         *state = LinkState::Lost {
             since: Instant::now(),
-            udp_blocked,
+            udp_blocked: false,
         };
-        drop(state);
         self.link_changed.notify_all();
         // The application last heard that the link is lost if this
         // connection never got through the UDP check.
@@ -1292,13 +1314,19 @@ impl SessionCore {
         cause: Option<CloseCause>,
         farewell: Option<(CloseReason, &str)>,
     ) -> bool {
-        let previous = mem::replace(&mut *self.state(), LinkState::Closed);
-        self.link_changed.notify_all();
-        if let (LinkState::Connected { link, .. }, Some((reason, detail))) = (&previous, farewell) {
-            link.close(reason, Some(detail));
-        }
+        let mut state = self.state();
+        let previous = mem::replace(&mut *state, LinkState::Closed);
         if matches!(previous, LinkState::Closed) {
             return false;
+        }
+        self.link_changed.notify_all();
+        if let Some((reason, detail)) = farewell {
+            if reason == CloseReason::NORMAL {
+                *lock(&self.server.ended) = Some((self.token, detail.to_owned()));
+            }
+            if let LinkState::Connected { link, .. } = &previous {
+                link.close(reason, Some(detail));
+            }
         }
         if let Some(cause) = cause {
             self.send_event(ServerEvent::Closed(cause));
@@ -2020,6 +2048,7 @@ fn start_session(
             }));
         }
         Claim::Busy => link.close(CloseReason::BUSY, Some("another headset is streaming")),
+        Claim::Ended(detail) => link.close(CloseReason::NORMAL, Some(&detail)),
     }
 }
 

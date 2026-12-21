@@ -218,6 +218,59 @@ fn a_session_resumes_once_udp_is_back() {
 }
 
 #[test]
+fn a_headset_out_of_reach_when_its_session_is_ended_gets_the_reason_later() {
+    let link = Link::new(6, |_| {});
+    let session = link.session();
+    link.tcp.set_stalled(true);
+    link.udp.set_blackhole(true);
+    wait_for(&session.events, "link loss", |event| {
+        matches!(event, ServerEvent::LinkLost).then_some(())
+    });
+    session.server.end("ended on the PC");
+    link.tcp.set_stalled(false);
+    link.udp.set_blackhole(false);
+    link.tcp.cut();
+    assert_eq!(
+        closed(&session.receivers.events),
+        CloseCause::Peer {
+            reason: CloseReason::NORMAL,
+            detail: Some("ended on the PC".into()),
+        }
+    );
+
+    // The user connects again.
+    drop(session);
+    link.session()
+        .round_trip(Eye::Left, &metadata(0, true), &bitstream(5000, 0));
+}
+
+#[test]
+fn no_frame_is_sent_during_the_udp_check() {
+    let link = Link::new(7, |_| {});
+    let session = link.session();
+    link.udp.set_upstream(BLOCKED);
+    link.tcp.cut();
+    wait_for(&session.events, "link loss", |event| {
+        matches!(event, ServerEvent::LinkLost).then_some(())
+    });
+    // The client is back over TCP, and its clock sync answers are lost.
+    std::thread::sleep(Duration::from_secs(1));
+    session
+        .server
+        .send_frame(Eye::Left, &metadata(0, true), &bitstream(5000, 0))
+        .expect("the frame is dropped");
+    let received =
+        common::frames(&session.receivers, Eye::Left).recv_timeout(Duration::from_millis(500));
+    assert!(received.is_err(), "a frame arrived before the resume");
+
+    link.udp.set_upstream(Impairment::default());
+    wait_for(&session.events, "the resume", |event| {
+        matches!(event, ServerEvent::Resumed).then_some(())
+    });
+    session.round_trip(Eye::Left, &metadata(1, true), &bitstream(5000, 1));
+}
+
+#[test]
 fn settings_changed_during_the_udp_check_arrive_with_the_first_settings() {
     let link = Link::new(4, |_| {});
     let session = link.session();

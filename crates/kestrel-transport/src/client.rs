@@ -101,10 +101,10 @@ pub struct ClientConfig {
     /// How long after its first shard a frame may stay incomplete. Then it
     /// is dropped and the eye's next keyframe requested.
     pub frame_deadline: Duration,
-    /// How long to keep trying to reach the server for the first session.
+    /// How long to keep starting attempts to reach the server for the first
+    /// session. The last attempt may finish later.
     pub connect_window: Duration,
-    /// How long to keep trying to reach the server after losing the link.
-    /// Matches the server's grace period by default.
+    /// The same after losing the link. Matches the server's grace period by default.
     pub reconnect_window: Duration,
     pub clock: XrClock,
     /// This client's key and the servers it paired with.
