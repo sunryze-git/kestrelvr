@@ -7,7 +7,7 @@ A headset comes back by itself after the PC restarts, and it says why whenever a
 ## Contract
 
 - Goal: as above.
-- Owned paths: crates/kestrel-{proto,transport,client,client-linux,session,test-server}, crates/kestrel-audio/tests, CHANGELOG.md, docs/images/lobby, docs/{protocol,session,lobby,client,architecture}.md and this plan.
+- Owned paths: crates/kestrel-{proto,transport,client,client-linux,session,test-server}, crates/kestrel-{audio,cli}/tests, CHANGELOG.md, docs/images/lobby, docs/{protocol,session,lobby,client,architecture}.md and this plan.
 - Out of scope: how the stream's settings are agreed, the daemon's settings, the dashboard, changes during a stream.
 - Done when: the criteria below hold.
 - Stop for: headset installs, deploys, or a change that breaks peers of protocol 1.10.
@@ -38,7 +38,7 @@ Protocol 1.11 adds two close reasons and one check.
 - [x] Transport and protocol: criteria 1, 2, 3, 6.
 - [x] Session: criterion 4, and an end chosen on the PC keeps `NORMAL`.
 - [x] Client and lobby: criterion 5.
-- [ ] Docs, changelog, full checks and a review by another model family.
+- [x] Docs, changelog, full checks and a review by another model family.
 
 ## Progress
 
@@ -52,10 +52,19 @@ Undoing each fix in turn fails the tests for its criterion and no others. With t
 
 The headset checks of criterion 9 are open.
 
+`gpt-6.3-astra` reviewed e134f8f. Its findings are fixed:
+
+- A headset whose session was ended on the PC while it was out of reach got a new session when it returned. A test reproduces it.
+- Frames went out during the UDP check of a resume. A test reproduces it.
+- The end of the UDP check could close a connection that had just passed it, and events could be sent out of order with the state changes. Both now happen under one lock. No test forces these races.
+- The docs say that the last attempt can outlast the retry window.
+- The audio loss tests limit how many onsets may be lost.
+- The CLI's test session and the test server end their sessions for good instead of asking the client back.
+
 ## Friction
 
 - `docs/session.md` said a 10-bit headset without pictures reconnects for 8-bit. The client's timer starts at the first frame, so it never did.
-- The session built in the dev shell does not start on polaris, since it links the host's cJSON. The fix is on `t3/kestrelvr-project-improvements` (9e03f53).
+- The session built in the dev shell does not start on polaris, since it links the host's cJSON. 9e03f53 fixes it.
 - The audio loss tests passed only with some seeds.
 - The guard blocked a stray in-place `sed` twice and a variable in a `cp` path once.
 
