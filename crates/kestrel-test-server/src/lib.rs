@@ -266,8 +266,8 @@ impl TestServer {
                 .unwrap_or("a headset"),
             incoming.peer_addr()
         );
-        let config = &self.config;
         let codec = stream_codec(&incoming);
+        let config = &self.config;
         let (session, events) = incoming.accept(Settings {
             codec: Some(codec),
             view_size: Some(ViewSize {
@@ -280,6 +280,21 @@ impl TestServer {
             microphone: None,
             ..Default::default()
         })?;
+        let result = self.stream(&session, &events, codec);
+        if let Err(error) = &result {
+            session.end(&error.to_string());
+        }
+        result
+    }
+
+    /// Streams to the headset until the session ends.
+    fn stream(
+        &mut self,
+        session: &ServerSession,
+        events: &Receiver<ServerEvent>,
+        codec: Codec,
+    ) -> Result<Report, Error> {
+        let config = &self.config;
         let encoder_config = encoder_config(config, codec);
         let queues = self.device.encode_queues().len();
         let encoders = [
@@ -287,7 +302,7 @@ impl TestServer {
             Encoder::new(Arc::clone(&self.device), 1 % queues, encoder_config)?,
         ];
         let mut stream = Stream {
-            session: &session,
+            session,
             scenes: &mut self.scenes,
             encoders,
             corrupt_frame: config.corrupt_frame,
@@ -318,7 +333,7 @@ impl TestServer {
         let started = Instant::now();
         let mut next = started;
         loop {
-            if let Some(end) = stream.handle_events(&events) {
+            if let Some(end) = stream.handle_events(events) {
                 stream.report.end = end;
                 return Ok(stream.report);
             }

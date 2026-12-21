@@ -139,6 +139,7 @@ fn stand_in_stream(server: &Mutex<Server>, link: &SessionLink) {
             Ok(_) | Err(RecvTimeoutError::Timeout) => {}
         }
     }
+    session.close();
 }
 
 /// Kills the process when dropped, also when the test fails.
