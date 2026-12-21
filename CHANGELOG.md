@@ -8,6 +8,7 @@ User-visible changes to KestrelVR. The format follows [Keep a Changelog](https:/
 
 - Foveation no longer blurs the area you look at. The Strong and Light levels resampled it on eye sizes such as 2704x2704 on a Steam Frame at 125% and the Quest 3's 2064x2208.
 - Apps get all ten SlimeVR tracker slots from the start of the session. Trackers that SlimeVR sends later work without a server restart.
+- The session starts again after it was killed. It failed with `Address already in use` until someone deleted its socket.
 
 ## [26.12] - 2026-12-20
 

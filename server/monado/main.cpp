@@ -2,12 +2,19 @@
 
 #include "server/ipc_server.h"
 #include "server/ipc_server_interface.h"
+#include "util/u_file.h"
+#include "util/u_logging.h"
+#include "xrt/xrt_config_build.h"
 
+#include <cerrno>
 #include <csignal>
 #include <cstdint>
 #include <mutex>
 #include <pthread.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <thread>
+#include <unistd.h>
 
 namespace {
 
@@ -72,6 +79,27 @@ bool stop_requested() {
     return stopper.requested;
 }
 
+// A killed session leaves its IPC socket behind, and Monado does not start while the file exists.
+// Only a socket without a listener refuses a connection, so a running service keeps its own.
+void remove_stale_socket() {
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    int length = u_file_get_path_in_runtime_dir(XRT_IPC_MSG_SOCK_FILENAME, address.sun_path,
+                                                sizeof(address.sun_path));
+    if (length <= 0 || static_cast<size_t>(length) >= sizeof(address.sun_path)) {
+        return; // Monado reports the path when it creates the socket.
+    }
+    int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (probe < 0) {
+        return;
+    }
+    if (connect(probe, reinterpret_cast<sockaddr *>(&address), sizeof(address)) < 0 &&
+        errno == ECONNREFUSED && unlink(address.sun_path) == 0) {
+        U_LOG_W("Removed %s, which a killed session left behind", address.sun_path);
+    }
+    close(probe);
+}
+
 } // namespace
 
 int main() {
@@ -82,6 +110,8 @@ int main() {
     // Every thread started after this, Monado's and the Rust core's, inherits the mask.
     pthread_sigmask(SIG_BLOCK, &signals, nullptr);
     std::thread(handle_signals, signals).detach();
+
+    remove_stale_socket();
 
     ipc_server_main_info info{};
     // By default the server stops on any input on stdin. The session is
