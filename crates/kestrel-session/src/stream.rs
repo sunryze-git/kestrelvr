@@ -8,7 +8,7 @@ use std::num::NonZeroI64;
 use std::ops::{ControlFlow, RangeInclusive};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -632,6 +632,9 @@ pub struct Connection {
     microphone: AtomicBool,
     telemetry: Mutex<Telemetry>,
     gaze: Mutex<Gaze>,
+    /// Why the stream cannot go on, for the headset. The event thread ends
+    /// the connection for it.
+    failure: OnceLock<String>,
 }
 
 /// The headset's gaze, and what the frames last did with it.
@@ -895,6 +898,7 @@ impl StreamState {
             microphone,
             telemetry: Mutex::new(Telemetry::new(monotonic_ns())),
             gaze: Mutex::default(),
+            failure: OnceLock::new(),
         }));
         self.set_link_up(true);
         self.remember(&display);
@@ -973,6 +977,21 @@ impl Connection {
 
     pub fn is_link_up(&self) -> bool {
         self.link_up.load(Ordering::Relaxed)
+    }
+
+    /// Ends the connection because `eye` has no encoder, and tells the
+    /// headset so.
+    pub fn encoder_failed(&self, eye: Eye) {
+        let eye = match eye {
+            Eye::Left => "left",
+            Eye::Right => "right",
+        };
+        let codec = self.session.settings().codec.map_or("video", codec_name);
+        let (width, height) = self.picture;
+        let _ = self.failure.set(format!(
+            "the PC cannot encode {codec} at {width}x{height} for the {eye} eye. Choose another \
+             codec or a lower eye resolution in Settings"
+        ));
     }
 
     /// Encoder settings for each eye at the most bitrate and the rate the
@@ -1358,6 +1377,7 @@ fn next_headset(state: &Weak<StreamState>) -> Result<Option<(Incoming, Codec)>> 
                     "turned away {}: it cannot decode H.265",
                     incoming.peer_addr()
                 );
+                incoming.decline("this headset cannot decode H.265");
             }
             Err(error @ Error::VersionMismatch { .. }) => warn!("{error}"),
             Err(error) => return Err(error).context("cannot accept headsets"),
@@ -1666,6 +1686,10 @@ fn handle_events(events: &Receiver<ServerEvent>, state: &Weak<StreamState>) {
             connection.session.end("the connection was ended on the PC");
             return;
         }
+        if let Some(reason) = connection.failure.get() {
+            connection.session.end(reason);
+            return;
+        }
         connection.follow_microphone(state.options);
         slimevr::expire_stale_poses();
         state.report_slimevr();
@@ -1881,7 +1905,7 @@ mod tests {
     use std::os::unix::net::UnixStream;
 
     use kestrel_netsim::{TcpProxy, UdpProxy};
-    use kestrel_proto::control::{ProtocolVersion, Thousandths};
+    use kestrel_proto::control::{CloseReason, ProtocolVersion, Thousandths};
     use kestrel_proto::feedback::DisplayTiming;
     use kestrel_proto::frame::{FrameFlags, FrameMetadata};
     use kestrel_proto::input::{
@@ -1891,7 +1915,7 @@ mod tests {
     use kestrel_proto::{Fov, Hand, Pose, PoseFlags, Velocity};
     use kestrel_session_link::{SlimeVrState, StreamDefaults, ToSession};
     use kestrel_transport::{
-        Client, ClientConfig, ClientEvent, ClientKeys, ClientReceivers, XrClock,
+        Client, ClientConfig, ClientEvent, ClientKeys, ClientReceivers, CloseCause, XrClock,
     };
     use tempfile::TempDir;
 
@@ -2680,22 +2704,70 @@ mod tests {
             (1832, 1920)
         );
 
-        // kestrel-server ends it, and the headset learns at once.
-        drop(second);
+        // kestrel-server ends it, and the headset learns at once, even while
+        // an encoder thread still holds the connection.
         linked.send(&ToSession::Disconnect);
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match receivers.events.recv_timeout(left) {
-                Ok(ClientEvent::Closed(_)) => break,
-                Ok(_) => {}
-                Err(error) => panic!("the headset was not told: {error}"),
-            }
-        }
+        assert_eq!(
+            ended(&receivers).as_deref(),
+            Some("the connection was ended on the PC")
+        );
+        drop(second);
         assert_eq!(linked.next(), FromSession::Waiting);
         assert!(linked.stream.connection().is_none());
         assert!(!CLOSED_STOPPED.load(Ordering::Relaxed));
         linked.connect(config);
+    }
+
+    /// The PC's reason for ending the headset's session for good.
+    fn ended(receivers: &ClientReceivers) -> Option<String> {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match receivers.events.recv_timeout(left) {
+                Ok(ClientEvent::Closed(CloseCause::Peer { reason, detail })) => {
+                    assert_eq!(reason, CloseReason::NORMAL);
+                    return detail;
+                }
+                Ok(ClientEvent::Closed(cause)) => panic!("ended by {cause:?}"),
+                Ok(_) => {}
+                Err(error) => panic!("the headset was not told: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_headset_whose_eye_cannot_be_encoded_is_told_why() {
+        let mut linked = Linked::new(None);
+        assert_eq!(linked.next(), FromSession::Waiting);
+        let config = client_config(linked.address, &linked.keys);
+        let (_client, receivers) = linked.connect(config);
+        let connection = connected(&linked.stream);
+        connection.encoder_failed(Eye::Right);
+        let (width, height) = connection.picture;
+        let wanted = format!("the PC cannot encode H.265 at {width}x{height} for the right eye");
+        let reason = ended(&receivers).expect("a reason");
+        assert!(reason.starts_with(&wanted), "{reason}");
+        assert_eq!(linked.next(), FromSession::Waiting);
+    }
+
+    #[test]
+    fn a_stopping_session_leaves_the_headset_reconnecting() {
+        let mut linked = Linked::new(None);
+        assert_eq!(linked.next(), FromSession::Waiting);
+        let config = client_config(linked.address, &linked.keys);
+        let (_client, receivers) = linked.connect(config);
+        linked.stream.end();
+        drop(linked);
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match receivers.events.recv_timeout(left) {
+                Ok(ClientEvent::LinkLost) => break,
+                Ok(ClientEvent::Closed(cause)) => panic!("the headset gave up: {cause:?}"),
+                Ok(_) => {}
+                Err(error) => panic!("the headset was not told: {error}"),
+            }
+        }
     }
 
     #[test]

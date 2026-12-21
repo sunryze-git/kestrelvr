@@ -269,8 +269,8 @@ struct Worker {
     /// recovery tracking. Replaced on a new connection so in-flight frames of
     /// an old connection never touch the new one's state.
     recovery: Arc<Mutex<Recovery>>,
-    /// Whether no encoder could be created for `sent_to`, so this eye sends
-    /// that headset nothing.
+    /// Whether no encoder could be created for `sent_to`, whose connection
+    /// is ending.
     skips_connection: bool,
     gpu_done: SyncSender<()>,
     send_jobs: SyncSender<SendJob>,
@@ -293,14 +293,11 @@ impl Worker {
                 self.skips_connection = self
                     .follow_connection(&connection)
                     .inspect_err(|error| {
-                        error!(
-                            "{error:#}; the {:?} eye sends this headset nothing",
-                            self.eye
-                        );
+                        error!("{error:#}; ending the headset's connection");
+                        connection.encoder_failed(self.eye);
                     })
                     .is_err();
             }
-            // A 10-bit headset that gets no pictures reconnects for 8-bit.
             let Some((encoder, _)) = self.encoder.as_mut().filter(|_| !self.skips_connection)
             else {
                 let _ = self.gpu_done.send(());

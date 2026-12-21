@@ -16,6 +16,7 @@ User-visible changes to KestrelVR. The format follows [Keep a Changelog](https:/
 - The PC Flatpak works with Steam games without launch options and connects to SlimeVR, and the Steam Frame Flatpak can load SteamVR.
 - The headset reconnects by itself after KestrelVR restarts on the PC during a stream.
 - With the PC's UDP port blocked, the headset stops connecting and names the port to allow, instead of connecting and losing the stream over and over.
+- The headset says why when the PC ends the stream. If the PC cannot encode one of the eyes, the stream ends with that reason instead of leaving the eye black.
 
 ## [26.12] - 2026-12-20
 
