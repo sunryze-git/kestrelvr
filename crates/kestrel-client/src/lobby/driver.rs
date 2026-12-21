@@ -41,9 +41,10 @@ use crate::{
     MicrophoneLink, PoseSource, SinkError, State, settings,
 };
 
-/// How long a connection tries to reach the PC, from the first attempt or
-/// from losing the link, before the lobby says the PC is not answering.
-const RECONNECT_WINDOW: Duration = Duration::from_secs(15);
+/// How long a new connection tries to reach the PC before the lobby says
+/// the PC is not answering. After a lost link it tries for the longer
+/// [`ClientConfig::reconnect_window`], in which a PC can restart.
+const CONNECT_WINDOW: Duration = Duration::from_secs(15);
 
 /// Most network changes the lobby takes in one frame, so that a host that
 /// floods the network with advertisements cannot stall frames.
@@ -516,7 +517,7 @@ impl<A: StreamAudio> Connector<A> {
         config.server_address.clone_from(&pc.key_address);
         config.server_key = pc.key;
         config.pair = pair;
-        config.reconnect_window = RECONNECT_WINDOW;
+        config.connect_window = CONNECT_WINDOW;
         if let Some(port) = self.udp_port {
             config.udp_bind.set_port(port);
         }

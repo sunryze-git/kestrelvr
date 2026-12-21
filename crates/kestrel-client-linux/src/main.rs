@@ -317,6 +317,7 @@ fn client_config(
     config.server_key = target.key;
     config.pair = args.pair;
     // Keep trying until the user stops the client.
+    config.connect_window = Duration::MAX;
     config.reconnect_window = Duration::MAX;
     if let Some(port) = args.udp_port {
         config.udp_bind = udp_bind(server, port);

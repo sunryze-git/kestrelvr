@@ -248,7 +248,7 @@ pub struct Welcome {
 pub struct CloseReason(pub u16);
 
 impl CloseReason {
-    /// The user ended the session.
+    /// Someone ended the session. The client does not come back on its own.
     pub const NORMAL: Self = Self(0);
     /// Major versions differ. [`Close::version`] carries the sender's.
     pub const VERSION_MISMATCH: Self = Self(1);
@@ -260,6 +260,12 @@ impl CloseReason {
     pub const PROTOCOL_ERROR: Self = Self(4);
     /// Another headset is streaming.
     pub const BUSY: Self = Self(5);
+    /// The server is stopping. The client keeps trying to reconnect, since
+    /// the server may start again.
+    pub const STOPPED: Self = Self(6);
+    /// No clock sync answer reached the server, so datagrams are blocked in
+    /// at least one direction.
+    pub const UDP_BLOCKED: Self = Self(7);
 }
 
 impl FieldValue for CloseReason {

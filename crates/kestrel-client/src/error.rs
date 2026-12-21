@@ -42,6 +42,9 @@ fn describe(cause: &CloseCause) -> String {
             peer.major, peer.minor, local.major, local.minor
         ),
         CloseCause::LinkLost => "the server could not be reached".to_owned(),
+        CloseCause::UdpBlocked { port } => {
+            format!("UDP port {port} is blocked, most likely by the PC's firewall; allow it there")
+        }
         CloseCause::Replaced => "another headset took over the session".to_owned(),
         CloseCause::PairingFailed(detail) => format!("pairing failed: {detail}"),
         CloseCause::AuthFailed => {

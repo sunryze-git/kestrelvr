@@ -1663,6 +1663,7 @@ fn handle_events(events: &Receiver<ServerEvent>, state: &Weak<StreamState>) {
             .is_some_and(SessionLink::take_disconnect)
         {
             info!("kestrel-server ended the headset's connection");
+            connection.session.end("the connection was ended on the PC");
             return;
         }
         connection.follow_microphone(state.options);
@@ -2049,6 +2050,8 @@ mod tests {
         let mut second_config = client_config(direct, &keys);
         second_config.capabilities.codecs = second_codecs;
         let (second, second_receivers) = Client::connect(second_config).expect("client starts");
+        udp.set_client(second.local_udp_addr());
+        udp.set_blackhole(false);
         assert!(!wait_for_connected(&second_receivers));
         wait_until("the new connection", || {
             stream.is_link_up()

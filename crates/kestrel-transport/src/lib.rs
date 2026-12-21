@@ -72,6 +72,11 @@ const PAIRING_TIMEOUT: Duration = Duration::from_secs(120);
 /// this long means the link is lost (protocol.md section 4.10).
 const LINK_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long the server waits for a new connection's first clock sync answer
+/// (protocol.md section 4.8). Less than [`HANDSHAKE_TIMEOUT`], which the
+/// client waits for the `Settings` that follow.
+const UDP_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// FEC set bit 0 allows at most 255 shards per block (protocol.md section
 /// 4.5).
 const MAX_BLOCK_SHARDS: u16 = 255;

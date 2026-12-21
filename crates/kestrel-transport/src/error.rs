@@ -21,6 +21,8 @@ pub enum Error {
     FrameTooLarge { len: usize },
     #[error("the session has ended")]
     SessionClosed,
+    #[error("no UDP datagrams get through between this PC and the headset")]
+    UdpBlocked,
     #[error("the headset did not agree to audio output")]
     AudioNotAgreed,
     #[error("the server has not turned the microphone on")]
@@ -60,6 +62,9 @@ pub enum CloseCause {
     /// The link stayed lost for the whole grace period on the server, or the
     /// client could not reconnect within its reconnect window.
     LinkLost,
+    /// Datagrams between this client and the server's UDP `port` are blocked
+    /// in at least one direction, most likely by the PC's firewall.
+    UdpBlocked { port: u16 },
     /// A headset without this session's token started a new session while
     /// this one was waiting for its client to come back.
     Replaced,

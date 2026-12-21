@@ -1145,8 +1145,8 @@ fn wait_idle_runs_before_dropping_shown_frames() {
         "codec change did not call sink.wait_idle()"
     );
 
-    // Dropping the server session closes the client, which must wait for the sink.
-    drop(harness.session);
+    // The end of the session closes the client, which must wait for the sink.
+    harness.session.close();
     let deadline = Instant::now() + TIMEOUT;
     loop {
         assert!(Instant::now() < deadline, "timed out waiting for close");

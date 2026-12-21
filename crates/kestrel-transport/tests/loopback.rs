@@ -546,7 +546,9 @@ fn new_headset_replaces_a_session_waiting_for_its_client() {
     // A second headset reaches the server directly, without a token.
     let mut config = link.client_config();
     config.server = link.server.local_addr();
-    let (_other, _receivers) = kestrel_transport::Client::connect(config).expect("client starts");
+    let (other, _receivers) = kestrel_transport::Client::connect(config).expect("client starts");
+    link.udp.set_client(other.local_udp_addr());
+    link.udp.set_blackhole(false);
     let incoming = link.server.accept().expect("second headset arrives");
     let cause = wait_for(
         &session.events,
@@ -609,7 +611,7 @@ fn second_headset_is_turned_away_while_one_streams() {
     let link = Link::new(10, |_| {});
     let _session = link.session();
     let mut config = link.client_config();
-    config.reconnect_window = Duration::from_millis(500);
+    config.connect_window = Duration::from_millis(500);
     let (_other, receivers) = kestrel_transport::Client::connect(config).expect("client starts");
     let cause = wait_for(&receivers.events, "the refusal", |event| match event {
         ClientEvent::Closed(cause) => Some(cause),

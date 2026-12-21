@@ -23,7 +23,7 @@ use kestrel_proto::control::{
     self, AuthMessage, Close, CloseReason, ControlMessage, Hello, PairFinish, PairStart,
     ProtocolVersion, Received, Sealed, SessionRequest,
 };
-use kestrel_proto::datagram::{Header, StreamId};
+use kestrel_proto::datagram::{Header, PacketHeader, StreamId};
 use kestrel_proto::input::{Haptics, HeadPose, InputRecord};
 use kestrel_proto::{Hand, Pose, PoseFlags, Velocity};
 use kestrel_transport::{
@@ -248,6 +248,7 @@ struct RawClient {
     sent: u64,
     received: u64,
     datagram_s2c: [u8; 32],
+    datagram_c2s: [u8; 32],
     udp: UdpSocket,
 }
 
@@ -338,6 +339,7 @@ impl RawClient {
             sent: 0,
             received: 0,
             datagram_s2c: key("KestrelVR 1 datagram s2c"),
+            datagram_c2s: key("KestrelVR 1 datagram c2s"),
             udp: UdpSocket::bind(loopback()).expect("binds"),
         }
     }
@@ -382,6 +384,59 @@ impl RawClient {
                 Received::Unknown(kind) => panic!("unknown message type {kind}"),
             }
         }
+    }
+
+    /// Reads `SessionAccept` and the server's first datagram, a clock query,
+    /// and answers it. The server's `Settings` follow the answer.
+    fn answer_clock_query(&mut self) {
+        let ControlMessage::SessionAccept(accept) = self.receive_sealed() else {
+            panic!("expected SessionAccept");
+        };
+        let cipher = ChaCha20Poly1305::new(&self.datagram_s2c.into());
+        self.udp
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let mut datagram = [0; 2048];
+        let (len, from) = self
+            .udp
+            .recv_from(&mut datagram)
+            .expect("a datagram arrives");
+        assert_eq!(from.port(), accept.udp_port);
+        let (header, header_len) = Header::decode(&datagram[..len]).expect("header");
+        assert_eq!(header.stream(), StreamId::CLOCK_SYNC);
+        let (associated, rest) = datagram[..len].split_at_mut(header_len);
+        let (body, tag) = rest.split_at_mut(rest.len() - 16);
+        cipher
+            .decrypt_inout_detached(
+                &nonce(1, header.counter()),
+                associated,
+                body.into(),
+                &Tag::try_from(&*tag).expect("tag"),
+            )
+            .expect("the datagram decrypts with the specified nonce and associated data");
+        let Ok(ClockSync::Query { server_send_ns }) = ClockSync::decode(body) else {
+            panic!("expected a clock query");
+        };
+
+        let mut answer = Vec::new();
+        PacketHeader {
+            stream: StreamId::CLOCK_SYNC,
+            counter: 0,
+        }
+        .encode(&mut answer);
+        let mut body = Vec::new();
+        ClockSync::Response {
+            server_send_ns,
+            client_receive: 1,
+            client_send: 1,
+        }
+        .encode(&mut body);
+        let tag = ChaCha20Poly1305::new(&self.datagram_c2s.into())
+            .encrypt_inout_detached(&nonce(0, 0), &answer, body.as_mut_slice().into())
+            .expect("encrypts");
+        answer.extend_from_slice(&body);
+        answer.extend_from_slice(&tag);
+        self.udp.send_to(&answer, from).expect("sent");
     }
 
     fn request_session(&mut self) {
@@ -453,36 +508,13 @@ fn an_independent_peer_reads_sealed_frames_and_datagrams() {
     raw.request_session();
     let incoming = server.accept().expect("raw client arrives");
     assert_eq!(incoming.client_key(), public);
-    let (_session, _events) = incoming.accept(settings()).expect("session starts");
-    assert!(matches!(
-        raw.receive_sealed(),
-        ControlMessage::SessionAccept(_)
-    ));
+    let session = thread::spawn(move || incoming.accept(settings()));
+    raw.answer_clock_query();
     assert!(matches!(raw.receive_sealed(), ControlMessage::Settings(_)));
-
-    // Clock queries are the server's first datagrams.
-    let cipher = ChaCha20Poly1305::new(&raw.datagram_s2c.into());
-    raw.udp
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("timeout");
-    let mut datagram = [0; 2048];
-    let len = raw.udp.recv(&mut datagram).expect("a datagram arrives");
-    let (header, header_len) = Header::decode(&datagram[..len]).expect("header");
-    assert_eq!(header.stream(), StreamId::CLOCK_SYNC);
-    let (associated, rest) = datagram[..len].split_at_mut(header_len);
-    let (body, tag) = rest.split_at_mut(rest.len() - 16);
-    cipher
-        .decrypt_inout_detached(
-            &nonce(1, header.counter()),
-            associated,
-            body.into(),
-            &Tag::try_from(&*tag).expect("tag"),
-        )
-        .expect("the datagram decrypts with the specified nonce and associated data");
-    assert!(matches!(
-        ClockSync::decode(body),
-        Ok(ClockSync::Query { .. })
-    ));
+    session
+        .join()
+        .expect("no panic")
+        .expect("the server reads the answer");
 }
 
 #[test]
@@ -492,15 +524,10 @@ fn a_second_session_request_is_a_protocol_error() {
     let (secret, _) = raw_keys(&keys);
     let mut raw = RawClient::connect(&server, &secret, keys.server.public_key());
     raw.request_session();
-    let (_session, _events) = server
-        .accept()
-        .expect("raw client arrives")
-        .accept(settings())
-        .expect("session starts");
-    assert!(matches!(
-        raw.receive_sealed(),
-        ControlMessage::SessionAccept(_)
-    ));
+    let incoming = server.accept().expect("raw client arrives");
+    let session = thread::spawn(move || incoming.accept(settings()));
+    raw.answer_clock_query();
+    let _session = session.join().expect("no panic").expect("session starts");
     raw.request_session();
     loop {
         match raw.receive_sealed() {

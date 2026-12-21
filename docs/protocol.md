@@ -2,7 +2,7 @@
 
 This is the wire format between `kestrel-session` on the PC (server) and the headset client (client). The design behind it is in [architecture.md](architecture.md) section 6, and the threat model in [security.md](security.md).
 
-This document is version 1.10, which `kestrel-proto` and `kestrel-transport` implement. The TCP-only wired mode is not part of it.
+This document is version 1.11, which `kestrel-proto` and `kestrel-transport` implement. The TCP-only wired mode is not part of it.
 
 ## 1. Conventions
 
@@ -34,6 +34,7 @@ The protocol version is a major and a minor number, both `u16`.
 | 8 | passthrough: the blend set in `Hello` (section 4.5), the alpha field of `Settings` (section 4.9), and the alpha-blend flag and alpha band in frames (section 5.3) |
 | 9 | the headset's eyes: each eye's field of view and the IPD in `Hello` (section 4.5) |
 | 10 | hand joints: their bit in the tracking set (section 4.5) and the hand joints record (section 6) |
+| 11 | the UDP check before the first `Settings` (section 4.8), and the close reasons `STOPPED` and `UDP_BLOCKED` (section 4.12) |
 
 These parts are frozen across all major versions, so any two builds can recognize a mismatch: the control framing (section 4.1), message types `0x0001` to `0x0003`, field 1 of `Hello` and `Welcome`, and fields 1 to 3 of `Close`.
 
@@ -128,7 +129,9 @@ client                               server
 
   sealed from here on:
   SessionRequest    ------------->
-                    <-------------   SessionAccept, Settings
+                    <-------------   SessionAccept
+                                     UDP check
+                    <-------------   Settings, or Close(UDP_BLOCKED)
 
   streaming: Heartbeat, Settings, SettingsRequest, RecoveryRequest, Close
 ```
@@ -273,7 +276,11 @@ Each side sends datagrams to the peer's TCP address and the UDP port the peer na
 
 When the link is lost (section 4.10), the server keeps the session for a grace period (target 30 s) so the OpenXR app keeps running. A client that reconnects within it authenticates as on any connection and sends the token from its last `SessionAccept`. If the token names a live session that the same client key started, the server sets `resumed` and makes the next frame of every video stream a keyframe. Otherwise it starts a new session and sets `resumed` to false. Headset sleep, Wi-Fi drops and address changes all go through this path.
 
-After `SessionAccept`, the server sends `Settings` with every field of the lower of both versions set, field 6 aside (section 4.9). Packet counters (section 5.1) start at 0 in both directions at the connection's only `SessionAccept`, under the datagram keys of that connection (section 9.6). Frame indexes (section 5.2) continue across a resume, so frames the server dropped while the link was lost leave a gap; a new session starts them at 0. Audio sequence numbers and timestamps (section 5.4) may start anywhere.
+When both sides are of version 1.11 or later, the server checks after `SessionAccept` that datagrams pass in both directions. It sends clock sync queries (section 8), every 20 ms in `kestrel-transport`, and the check succeeds when the first answer arrives. Without an answer in 3 s the server closes the connection with `UDP_BLOCKED`. If the connection was to start a new session, that session ends with it. If it resumed one, it counts as a lost link and starts the grace period again.
+
+A client that has not had `Settings` from this server since the user connected gives up on `UDP_BLOCKED` and names the server's UDP port to the user. One that has streamed keeps trying to reconnect, since a returning Wi-Fi link can carry TCP before UDP.
+
+After the check, or right after `SessionAccept` with an older peer, the server sends `Settings` with every field of the lower of both versions set, field 6 aside (section 4.9). The session streams from then on. Packet counters (section 5.1) start at 0 in both directions at the connection's only `SessionAccept`, under the datagram keys of that connection (section 9.6). Frame indexes (section 5.2) continue across a resume, so frames the server dropped while the link was lost leave a gap; a new session starts them at 0. Audio sequence numbers and timestamps (section 5.4) may start anywhere.
 
 ### 4.9 Settings
 
@@ -344,14 +351,16 @@ A server of version 1.2 or later ignores a request whose field 2 names a frame s
 
 | Reason | Name | Meaning |
 |---|---|---|
-| 0 | `NORMAL` | The user ended the session. The server ends it without a grace period. |
+| 0 | `NORMAL` | The session is over: someone ended it on either side, or the server cannot stream to this client. The detail, if set, is for the user. The server ends the session without a grace period, and the client does not reconnect on its own. |
 | 1 | `VERSION_MISMATCH` | Major versions differ. |
 | 2 | `PAIRING_FAILED` | Pairing did not complete: the code did not match, the user cancelled, or the PC is not accepting pairing. The detail says which. |
 | 3 | `AUTH_FAILED` | The Noise handshake failed, or the server does not know the client's key. |
 | 4 | `PROTOCOL_ERROR` | A frame was malformed or unexpected. |
 | 5 | `BUSY` | Another headset is streaming. |
+| 6 | `STOPPED` | The server is stopping, from version 1.11. The client keeps trying to reconnect, since the server may start again. |
+| 7 | `UDP_BLOCKED` | The UDP check of section 4.8 failed, from version 1.11. |
 
-Inside a session only `NORMAL` ends it. A `Close` with any other reason ends the connection and counts as a lost link (section 4.10), so the server keeps the session for the grace period and the client may reconnect. A receiver shows an unknown reason as its number. The sender closes the TCP connection after `Close`. Before `AuthResponse` a `Close` ends only its connection, since that connection belongs to no session yet; after it, `Close` is only accepted inside `Sealed`.
+Inside a session only `NORMAL` ends it. A `Close` with any other reason ends the connection and counts as a lost link (section 4.10), so the server keeps the session for the grace period and the client may reconnect. A client of version 1.10 treats `STOPPED` this way too. A receiver shows an unknown reason as its number. The sender closes the TCP connection after `Close`. Before `AuthResponse` a `Close` ends only its connection, since that connection belongs to no session yet; after it, `Close` is only accepted inside `Sealed`.
 
 ## 5. Datagrams
 

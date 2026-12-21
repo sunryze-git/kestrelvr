@@ -1446,6 +1446,14 @@ fn failure(name: &str, cause: &CloseCause) -> Failure {
             "The code was not entered in time, or the pairing was rejected on the PC.".to_owned(),
             Some(Retry::Pair),
         ),
+        CloseCause::UdpBlocked { port } => other(
+            format!("Cannot stream from {name}"),
+            format!(
+                "UDP port {port} is blocked, most likely by the PC\u{2019}s firewall. Allow it \
+                 there, then connect again."
+            ),
+            Some(Retry::Connect),
+        ),
         CloseCause::PairingFailed(detail) => other(
             format!("Pairing with {name} failed"),
             sentence(detail),

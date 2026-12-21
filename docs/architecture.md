@@ -221,6 +221,8 @@ Reconnect and session stability problems are among the top complaints for both e
 
 - Keepalives on both channels. The control channel uses a heartbeat with a short timeout (target 2 s). Media silence beyond the timeout marks the link as lost without tearing down the session.
 - A lost link keeps the headset's connection for a grace period (30 s). The client reconnects with a fast handshake using the stored keys and resumes the same connection. The server sends an IDR on resume.
+- A server that stops says so, and the client keeps trying for the same 30 s. A restarted server starts a new session with it.
+- A connection counts as established only once datagrams have passed in both directions. If they do not on the first connection, the client names the blocked UDP port ([protocol.md](protocol.md) section 4.8).
 - Headset sleep and wake, Wi-Fi drops and IP address changes all go through the same resume path. After the grace period the connection ends and `kestrel-session` waits for the next headset. The OpenXR apps keep running through all of it.
 - The loopback harness includes link-drop, sleep and address-change scenarios as regression tests.
 

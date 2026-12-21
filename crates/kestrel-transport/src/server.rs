@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::mpsc::{
     self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError,
 };
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -39,7 +39,7 @@ use crate::time::{self, monotonic_ns};
 use crate::udp::{self, RecvBatch, SEND_BATCH_SIZE};
 use crate::{
     CloseCause, Error, Eye, HANDSHAKE_TIMEOUT, LINK_TIMEOUT, MAX_BLOCK_SHARDS, MAX_SHARD_PAYLOAD,
-    PAIRING_TIMEOUT, is_complete, lock, spawn,
+    PAIRING_TIMEOUT, UDP_CHECK_TIMEOUT, is_complete, lock, spawn,
 };
 
 /// Events queued for the application before new ones are dropped.
@@ -49,6 +49,14 @@ const EVENT_QUEUE: usize = 1024;
 const MAX_HANDSHAKES: usize = 4;
 
 const POLL: Duration = Duration::from_millis(100);
+
+/// The minor version from which a client waits for the UDP check before
+/// `Settings` (protocol.md section 4.8).
+const UDP_CHECK_SINCE_MINOR: u16 = 11;
+
+/// How often the server sends clock queries during the UDP check. The
+/// client can miss the first ones, which may overtake `SessionAccept`.
+const UDP_CHECK_QUERY_INTERVAL: Duration = Duration::from_millis(20);
 
 /// The least bitrate a client may ask for.
 const LEAST_REQUESTED_BITRATE_BPS: u64 = 1_000_000;
@@ -313,13 +321,17 @@ impl Drop for Server {
             _ => None,
         };
         if let Some(session) = active {
-            session.end(None, Some("the server is shutting down"));
+            session.end(
+                None,
+                Some((CloseReason::STOPPED, "the server is shutting down")),
+            );
         }
     }
 }
 
 /// A headset that authenticated and asked for a new session. Dropping it
-/// turns the headset away.
+/// tells the headset that the server is stopping, so it tries again.
+/// [`decline`](Self::decline) turns it away for good.
 #[derive(Debug)]
 pub struct Incoming {
     core: Arc<ServerCore>,
@@ -378,14 +390,47 @@ impl Incoming {
     /// it. Returns the session and the channel of its events, which
     /// disconnects after the session ends.
     ///
+    /// With a client of protocol 1.11 or later, blocks until a datagram has
+    /// crossed UDP both ways, for up to 3 s.
+    ///
     /// # Errors
     ///
     /// Fails on incomplete or unsupported settings, which turns the headset
-    /// away, or if a thread cannot be started.
+    /// away, if a thread cannot be started, with [`Error::UdpBlocked`] if no
+    /// datagram gets through, or with [`Error::SessionClosed`] if the headset
+    /// leaves meanwhile.
     pub fn accept(
-        mut self,
+        self,
         settings: Settings,
     ) -> Result<(ServerSession, Receiver<ServerEvent>), Error> {
+        match self.first_settings(settings) {
+            Ok(settings) => self.start(settings),
+            Err(error) => {
+                self.decline(&error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    /// Turns the headset away for the reason `detail`, which it shows the
+    /// user.
+    pub fn decline(mut self, detail: &str) {
+        self.turn_away(CloseReason::NORMAL, detail);
+    }
+
+    fn turn_away(&mut self, reason: CloseReason, detail: &str) {
+        if let Some((link, _)) = self.link.take() {
+            link.close(reason, Some(detail));
+            let mut slot = self.core.slot();
+            if matches!(*slot, Slot::Pending) {
+                *slot = Slot::Empty;
+            }
+        }
+    }
+
+    /// `settings` with the [`ServerConfig`]'s defaults, if a session can
+    /// start with them.
+    fn first_settings(&self, settings: Settings) -> Result<Settings, Error> {
         check_settings(&settings, &self.capabilities)?;
         if !is_complete(&settings) {
             return Err(Error::Settings("the first settings must set every field"));
@@ -408,7 +453,16 @@ impl Incoming {
             (&mut settings.min_bitrate_bps, false),
             (&mut settings.bitrate_bps, false),
         );
-        let start_bitrate_bps = settings.bitrate_bps.unwrap_or(config.min_bitrate_bps);
+        Ok(settings)
+    }
+
+    fn start(
+        mut self,
+        settings: Settings,
+    ) -> Result<(ServerSession, Receiver<ServerEvent>), Error> {
+        let start_bitrate_bps = settings
+            .bitrate_bps
+            .unwrap_or(self.core.config.min_bitrate_bps);
         let max_bitrate_bps = self
             .max_bitrate_bps
             .map_or(start_bitrate_bps, |most| most.max(start_bitrate_bps));
@@ -432,7 +486,9 @@ impl Incoming {
             events,
             state: Mutex::new(LinkState::Lost {
                 since: Instant::now(),
+                udp_blocked: false,
             }),
+            link_changed: Condvar::new(),
             opener: Mutex::new(None),
             frame_indexes: [AtomicU32::new(0), AtomicU32::new(0)],
             clock: Mutex::new(MinWindow::new()),
@@ -455,19 +511,14 @@ impl Incoming {
             let session = Arc::clone(&session);
             move || session.dispatch(&link_events, generation)
         })?;
+        session.wait_until_ready()?;
         Ok((ServerSession { core: session }, receiver))
     }
 }
 
 impl Drop for Incoming {
     fn drop(&mut self) {
-        if let Some((link, _)) = self.link.take() {
-            link.close(CloseReason::NORMAL, Some("the server declined the session"));
-            let mut slot = self.core.slot();
-            if matches!(*slot, Slot::Pending) {
-                *slot = Slot::Empty;
-            }
-        }
+        self.turn_away(CloseReason::STOPPED, "the server is shutting down");
     }
 }
 
@@ -507,7 +558,8 @@ pub enum ServerEvent {
     Closed(CloseCause),
 }
 
-/// One headset's session. Dropping it ends the session.
+/// One headset's session. Dropping it tells the headset that the server is
+/// stopping, so it tries to reconnect. [`end`](Self::end) ends it for good.
 #[derive(Debug)]
 pub struct ServerSession {
     core: Arc<SessionCore>,
@@ -737,7 +789,9 @@ impl ServerSession {
         let sent = settings.for_minor(session.minor);
         match &*state {
             LinkState::Closed => return Err(Error::SessionClosed),
-            LinkState::Connected { link, .. } if !sent.is_empty() => {
+            LinkState::Connected {
+                link, ready: true, ..
+            } if !sent.is_empty() => {
                 link.send(ControlMessage::Settings(sent));
             }
             LinkState::Connected { .. } | LinkState::Lost { .. } => {}
@@ -768,10 +822,12 @@ impl ServerSession {
         let next = apply_request(*current, request, session.max_bitrate_bps);
         match &*state {
             LinkState::Closed => return Err(Error::SessionClosed),
-            LinkState::Connected { link, .. } => {
+            LinkState::Connected {
+                link, ready: true, ..
+            } => {
                 link.send(ControlMessage::Settings(next.for_minor(session.minor)));
             }
-            LinkState::Lost { .. } => {}
+            LinkState::Connected { .. } | LinkState::Lost { .. } => {}
         }
         *current = next;
         Ok(next)
@@ -791,15 +847,24 @@ impl ServerSession {
         lock(&self.core.clock).best()
     }
 
-    /// Ends the session and tells the client.
+    /// Ends the session for good and tells the client.
     pub fn close(self) {
-        drop(self);
+        self.end("the server ended the session");
+    }
+
+    /// Ends the session for the reason `detail`, which the headset shows the
+    /// user. The headset does not come back on its own.
+    pub fn end(&self, detail: &str) {
+        self.core.end(None, Some((CloseReason::NORMAL, detail)));
     }
 }
 
 impl Drop for ServerSession {
     fn drop(&mut self) {
-        self.core.end(None, Some("the server ended the session"));
+        self.core.end(
+            None,
+            Some((CloseReason::STOPPED, "the server is shutting down")),
+        );
     }
 }
 
@@ -902,6 +967,9 @@ struct SessionCore {
     capabilities: Capabilities,
     events: SyncSender<ServerEvent>,
     state: Mutex<LinkState>,
+    /// Signals [`wait_until_ready`](Self::wait_until_ready) when `state`
+    /// changes.
+    link_changed: Condvar,
     /// The current connection's generation and datagram receiver. Only the
     /// datagram receive thread uses it.
     opener: Mutex<Option<(u64, DatagramOpener)>>,
@@ -928,9 +996,14 @@ enum LinkState {
         client_udp: SocketAddr,
         sealer: Arc<DatagramSealer>,
         generation: u64,
+        /// The client has its first `Settings`, which from protocol 1.11 on
+        /// follow the UDP check.
+        ready: bool,
     },
     Lost {
         since: Instant,
+        /// The connection failed the UDP check.
+        udp_blocked: bool,
     },
     Closed,
 }
@@ -985,10 +1058,11 @@ impl SessionCore {
         }
     }
 
-    /// Makes `link` the session's connection: sends `SessionAccept` and the
-    /// settings and starts the packet counters, datagram keys and clock sync
-    /// of the connection. Returns the connection's generation, or `None` if
-    /// the session has ended.
+    /// Makes `link` the session's connection: sends `SessionAccept` and
+    /// starts the packet counters, datagram keys and clock sync of the
+    /// connection. The settings follow at once for a client older than the
+    /// UDP check, or else from [`udp_works`](Self::udp_works). Returns the
+    /// connection's generation, or `None` if the session has ended.
     fn connect(
         &self,
         link: ControlLink,
@@ -999,7 +1073,7 @@ impl SessionCore {
         let generation = self.generations.fetch_add(1, Ordering::Relaxed) + 1;
         let mut state = self.state();
         if matches!(*state, LinkState::Closed) {
-            link.close(CloseReason::NORMAL, Some("the session has ended"));
+            link.close(CloseReason::STOPPED, Some("the session has ended"));
             return None;
         }
         *lock(&self.opener) = Some((
@@ -1015,9 +1089,6 @@ impl SessionCore {
             resumed,
             udp_port: self.server.advertised_udp_port(),
         }));
-        link.send(ControlMessage::Settings(
-            lock(&self.settings).for_minor(self.minor),
-        ));
         *state = LinkState::Connected {
             link,
             client_udp,
@@ -1026,20 +1097,92 @@ impl SessionCore {
                 &keys.datagram_s2c,
             )),
             generation,
+            ready: false,
         };
         drop(state);
-        if resumed {
-            self.send_event(ServerEvent::Resumed);
+        if self.minor < UDP_CHECK_SINCE_MINOR {
+            self.udp_works(generation);
         }
         Some(generation)
     }
 
+    /// Sends the settings of connection `generation` and reports a resumed
+    /// session, once.
+    fn udp_works(&self, generation: u64) {
+        let mut state = self.state();
+        let LinkState::Connected {
+            link,
+            generation: current,
+            ready: ready @ false,
+            ..
+        } = &mut *state
+        else {
+            return;
+        };
+        if *current != generation {
+            return;
+        }
+        link.send(ControlMessage::Settings(
+            lock(&self.settings).for_minor(self.minor),
+        ));
+        *ready = true;
+        drop(state);
+        self.link_changed.notify_all();
+        // The first connection starts the session and every later one resumes
+        // it.
+        if generation > 1 {
+            self.send_event(ServerEvent::Resumed);
+        }
+    }
+
+    /// Waits for the end of the first connection's UDP check, and ends the
+    /// session if it fails.
+    fn wait_until_ready(&self) -> Result<(), Error> {
+        let checking =
+            |state: &mut LinkState| matches!(state, LinkState::Connected { ready: false, .. });
+        let (state, _) = self
+            .link_changed
+            .wait_timeout_while(self.state(), UDP_CHECK_TIMEOUT * 2, checking)
+            .unwrap_or_else(PoisonError::into_inner);
+        let failure = match &*state {
+            LinkState::Connected { ready: true, .. } => return Ok(()),
+            LinkState::Lost {
+                udp_blocked: true, ..
+            } => Error::UdpBlocked,
+            _ => Error::SessionClosed,
+        };
+        drop(state);
+        self.end(None, None);
+        Err(failure)
+    }
+
+    /// Whether connection `generation` is still in the UDP check.
+    fn is_checking_udp(&self, generation: u64) -> bool {
+        matches!(
+            &*self.state(),
+            LinkState::Connected { generation: current, ready: false, .. } if *current == generation
+        )
+    }
+
     fn dispatch(&self, link_events: &Receiver<LinkEvent>, generation: u64) {
+        let check_ends = Instant::now() + UDP_CHECK_TIMEOUT;
         loop {
-            let event = link_events
-                .recv()
-                .unwrap_or(LinkEvent::Lost(LinkLoss::Closed));
-            match event {
+            let event = if self.is_checking_udp(generation) {
+                let left = check_ends.saturating_duration_since(Instant::now());
+                match link_events.recv_timeout(left) {
+                    Err(RecvTimeoutError::Timeout) => {
+                        if self.is_checking_udp(generation) {
+                            self.udp_blocked(generation);
+                            return;
+                        }
+                        continue;
+                    }
+                    received => received.ok(),
+                }
+            } else {
+                link_events.recv().ok()
+            };
+            match event.unwrap_or(LinkEvent::Lost(LinkLoss::Closed)) {
                 LinkEvent::Message(ControlMessage::Heartbeat) => {}
                 LinkEvent::Message(ControlMessage::RecoveryRequest(request)) => {
                     if let Some(eye) = Eye::from_stream(request.stream) {
@@ -1090,12 +1233,35 @@ impl SessionCore {
         }
     }
 
+    /// Ends connection `generation`, whose UDP check failed.
+    fn udp_blocked(&self, generation: u64) {
+        let port = self.server.advertised_udp_port();
+        tracing::warn!(
+            "no UDP datagrams get through to the headset and back; let UDP port {port} through \
+             this PC's firewall"
+        );
+        if let LinkState::Connected { link, .. } = &*self.state() {
+            link.close(
+                CloseReason::UDP_BLOCKED,
+                Some(&format!(
+                    "UDP port {port} is blocked, most likely by the PC's firewall"
+                )),
+            );
+        }
+        self.lose_link(generation, true);
+    }
+
     /// Starts the grace period if `generation` is still the session's
     /// connection.
     fn link_lost(&self, generation: u64) {
+        self.lose_link(generation, false);
+    }
+
+    fn lose_link(&self, generation: u64, udp_blocked: bool) {
         let mut state = self.state();
         let LinkState::Connected {
             generation: current,
+            ready,
             ..
         } = &*state
         else {
@@ -1104,20 +1270,32 @@ impl SessionCore {
         if *current != generation {
             return;
         }
+        let was_ready = *ready;
         *state = LinkState::Lost {
             since: Instant::now(),
+            udp_blocked,
         };
         drop(state);
-        self.send_event(ServerEvent::LinkLost);
+        self.link_changed.notify_all();
+        // The application last heard that the link is lost if this
+        // connection never got through the UDP check.
+        if was_ready {
+            self.send_event(ServerEvent::LinkLost);
+        }
     }
 
-    /// Marks the session closed and reports `cause`. With `farewell`, a
-    /// connected client gets `Close(NORMAL)` with that detail. Returns
-    /// whether the session was still open.
-    fn close_state(&self, cause: Option<CloseCause>, farewell: Option<&str>) -> bool {
+    /// Marks the session closed and reports `cause`. A connected client gets
+    /// `Close` with `farewell`'s reason and detail. Returns whether the
+    /// session was still open.
+    fn close_state(
+        &self,
+        cause: Option<CloseCause>,
+        farewell: Option<(CloseReason, &str)>,
+    ) -> bool {
         let previous = mem::replace(&mut *self.state(), LinkState::Closed);
-        if let (LinkState::Connected { link, .. }, Some(detail)) = (&previous, farewell) {
-            link.close(CloseReason::NORMAL, Some(detail));
+        self.link_changed.notify_all();
+        if let (LinkState::Connected { link, .. }, Some((reason, detail))) = (&previous, farewell) {
+            link.close(reason, Some(detail));
         }
         if matches!(previous, LinkState::Closed) {
             return false;
@@ -1128,7 +1306,7 @@ impl SessionCore {
         true
     }
 
-    fn end(&self, cause: Option<CloseCause>, farewell: Option<&str>) {
+    fn end(&self, cause: Option<CloseCause>, farewell: Option<(CloseReason, &str)>) {
         if self.close_state(cause, farewell) {
             self.server.release(self);
         }
@@ -1137,19 +1315,25 @@ impl SessionCore {
     /// Sends clock queries and watches for datagram silence and the end of
     /// the grace period until the session ends.
     fn run_timer(&self) {
+        let mut interval = UDP_CHECK_QUERY_INTERVAL;
         while !self.server.stopping() {
-            thread::sleep(clock::QUERY_INTERVAL);
+            thread::sleep(interval);
             let now_ns = monotonic_ns();
+            interval = clock::QUERY_INTERVAL;
             let (query_to, silent, expired) = match &*self.state() {
                 LinkState::Connected {
                     client_udp,
                     sealer,
                     generation,
+                    ready,
                     ..
                 } => {
+                    if !ready {
+                        interval = UDP_CHECK_QUERY_INTERVAL;
+                    }
                     let silent_since = self.last_datagram_ns.load(Ordering::Relaxed);
-                    let silent =
-                        Duration::from_nanos(now_ns.saturating_sub(silent_since)) > LINK_TIMEOUT;
+                    let silent = *ready
+                        && Duration::from_nanos(now_ns.saturating_sub(silent_since)) > LINK_TIMEOUT;
                     (
                         Some((*client_udp, Arc::clone(sealer))),
                         silent.then_some(*generation),
@@ -1250,6 +1434,9 @@ impl SessionCore {
                     )
                 {
                     lock(&self.clock).push(received_ns, offset.round_trip_ns, offset);
+                    if self.is_checking_udp(generation) {
+                        self.udp_works(generation);
+                    }
                 }
             }
             StreamId::INPUT => input::decode(payload)

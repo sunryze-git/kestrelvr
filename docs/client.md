@@ -52,7 +52,7 @@ Given a name, the client browses for up to 5 s and connects to a server whose in
 
 `kestrel_client::discovery` holds the browsing behind a small API, which the lobby uses: `Browser::start` or `Browser::on_interface`, `next_event` for servers found and lost, `collect` for the servers found within a time, and `find` for one by name. It uses the `mdns-sd` crate, which binds UDP port 5353 with `SO_REUSEPORT` and so runs next to Avahi.
 
-In the window, dragging with the left mouse button turns the head, on top of `--motion`. The client keeps reconnecting until it is stopped.
+In the window, dragging with the left mouse button turns the head, on top of `--motion`. The client keeps reconnecting until it is stopped. It gives up at once if the PC's UDP port is blocked on the first connection.
 
 The client sends a left and a right controller with the buttons of the Oculus Touch profile. Each follows the head: the grip sits 0.2 m to the side, 0.45 m below and 0.35 m in front of the eyes, the aim 5 cm in front of the grip, and both face where the head faces. In the window, these keys hold controls, in addition to `--press-buttons`:
 

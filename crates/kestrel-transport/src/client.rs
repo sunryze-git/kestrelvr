@@ -101,9 +101,10 @@ pub struct ClientConfig {
     /// How long after its first shard a frame may stay incomplete. Then it
     /// is dropped and the eye's next keyframe requested.
     pub frame_deadline: Duration,
-    /// How long to keep trying to reach the server, counted from the first
-    /// attempt or from losing the link. Matches the server's grace period
-    /// by default.
+    /// How long to keep trying to reach the server for the first session.
+    pub connect_window: Duration,
+    /// How long to keep trying to reach the server after losing the link.
+    /// Matches the server's grace period by default.
     pub reconnect_window: Duration,
     pub clock: XrClock,
     /// This client's key and the servers it paired with.
@@ -156,6 +157,7 @@ impl ClientConfig {
             eye_fovs: None,
             ipd_micrometers: None,
             frame_deadline: Duration::from_millis(100),
+            connect_window: Duration::from_secs(30),
             reconnect_window: Duration::from_secs(30),
             clock: XrClock::monotonic(),
             keys,
@@ -615,18 +617,18 @@ struct Established {
     keys: ConnectionKeys,
     welcome: Welcome,
     accept: SessionAccept,
-    deadline: Instant,
 }
 
 enum Attempt {
-    /// Try again until the reconnect window ends; the cause is reported if
-    /// it does.
+    /// Try again until the window for it ends; the cause is reported if it
+    /// does.
     Retry(Option<CloseCause>),
     Fatal(CloseCause),
 }
 
 enum SessionEnd {
-    Lost,
+    /// The client tries to resume. The cause is reported if it cannot.
+    Lost(CloseCause),
     Closed(CloseCause),
 }
 
@@ -757,11 +759,12 @@ impl ClientCore {
     }
 
     /// Connects, serves the session and reconnects after a lost link until
-    /// the reconnect window runs out or the server ends the session.
+    /// the window for it runs out or the server ends the session.
     fn supervise(&self, woken: &Receiver<()>) {
         let mut token = None;
         let mut trying_since = Instant::now();
         let mut failure = CloseCause::LinkLost;
+        let mut has_streamed = false;
         let cause = loop {
             if self.stopping() {
                 break None;
@@ -774,19 +777,32 @@ impl ClientCore {
                 self.serve(established)
             });
             match served {
-                Ok(SessionEnd::Lost) => {
+                Ok(SessionEnd::Lost(cause)) => {
                     if !self.stopping() {
                         self.send_event(ClientEvent::LinkLost);
                     }
+                    has_streamed = true;
                     trying_since = Instant::now();
-                    failure = CloseCause::LinkLost;
+                    failure = cause;
+                }
+                // Datagrams that never got through need the user. Ones that
+                // did may be back with the Wi-Fi link.
+                Err(Attempt::Retry(Some(cause @ CloseCause::UdpBlocked { .. })))
+                    if !has_streamed =>
+                {
+                    break Some(cause);
                 }
                 Ok(SessionEnd::Closed(cause)) | Err(Attempt::Fatal(cause)) => break Some(cause),
                 Err(Attempt::Retry(cause)) => {
                     if let Some(cause) = cause {
                         failure = cause;
                     }
-                    if trying_since.elapsed() >= self.config.reconnect_window {
+                    let window = if has_streamed {
+                        self.config.reconnect_window
+                    } else {
+                        self.config.connect_window
+                    };
+                    if trying_since.elapsed() >= window {
                         break Some(failure);
                     }
                     let _ = woken.recv_timeout(RETRY_INTERVAL);
@@ -891,7 +907,6 @@ impl ClientCore {
             keys,
             welcome,
             accept,
-            deadline,
         })
     }
 
@@ -981,8 +996,8 @@ impl ClientCore {
         }
     }
 
-    /// Publishes the connection, so datagrams flow while the first
-    /// `Settings` is on its way, and handles control messages until the link
+    /// Publishes the connection, so that the server's clock queries are
+    /// answered while it checks UDP before the first `Settings`, and handles control messages until the link
     /// is lost or the session ends.
     fn serve(&self, established: Established) -> Result<SessionEnd, Attempt> {
         let Established {
@@ -991,7 +1006,6 @@ impl ClientCore {
             keys,
             welcome,
             accept,
-            deadline,
         } = established;
         let server_udp = SocketAddr::new(link.peer().ip(), accept.udp_port);
         lock(&self.server_clock).clear();
@@ -1009,13 +1023,7 @@ impl ClientCore {
             datagram_s2c: keys.datagram_s2c.clone(),
             minor: welcome.version.minor.min(self.minor()),
         }));
-        let settings = match self.next_message(&link_events, deadline) {
-            Ok(ControlMessage::Settings(settings)) if is_complete(&settings) => settings,
-            other => {
-                let active = self.replace_link(None).expect("only serve clears the link");
-                return Err(refused(&active.control, other));
-            }
-        };
+        let settings = self.first_settings(&link_events, accept.udp_port)?;
         let microphone_agreed = welcome.capabilities.audio.contains(AudioSet::MICROPHONE);
         self.microphone.store(
             microphone_agreed && settings.microphone == Some(true),
@@ -1041,7 +1049,7 @@ impl ClientCore {
         }
         let end = loop {
             if self.leaves_for_a_new_session() {
-                break SessionEnd::Lost;
+                break SessionEnd::Lost(CloseCause::LinkLost);
             }
             let event = match link_events.recv_timeout(POLL) {
                 Ok(event) => event,
@@ -1051,7 +1059,7 @@ impl ClientCore {
                         > LINK_TIMEOUT
                     {
                         tracing::info!("no datagrams from the server for {LINK_TIMEOUT:?}");
-                        break SessionEnd::Lost;
+                        break SessionEnd::Lost(CloseCause::LinkLost);
                     }
                     continue;
                 }
@@ -1074,17 +1082,41 @@ impl ClientCore {
                             Some("unexpected message during the session"),
                         );
                     }
-                    break SessionEnd::Lost;
+                    break SessionEnd::Lost(CloseCause::LinkLost);
                 }
                 LinkEvent::Lost(loss) => {
                     tracing::info!("control link lost: {loss:?}");
-                    break SessionEnd::Lost;
+                    break SessionEnd::Lost(CloseCause::LinkLost);
                 }
             }
         };
         self.microphone.store(false, Ordering::Relaxed);
         self.replace_link(None);
         Ok(end)
+    }
+
+    /// Waits for the `Settings` that make a connection usable, or takes the
+    /// link down again.
+    fn first_settings(
+        &self,
+        link_events: &Receiver<LinkEvent>,
+        udp_port: u16,
+    ) -> Result<Settings, Attempt> {
+        let received = self.next_message(link_events, Instant::now() + HANDSHAKE_TIMEOUT);
+        if let Ok(ControlMessage::Settings(settings)) = &received
+            && is_complete(settings)
+        {
+            return Ok(*settings);
+        }
+        let active = self
+            .replace_link(None)
+            .expect("only serve and first_settings clear the link");
+        Err(match received {
+            Ok(ControlMessage::Close(close)) if close.reason == CloseReason::UDP_BLOCKED => {
+                Attempt::Retry(Some(CloseCause::UdpBlocked { port: udp_port }))
+            }
+            other => refused(&active.control, other),
+        })
     }
 
     /// Answers clock queries, rebuilds frames and sends feedback until the
@@ -1448,14 +1480,16 @@ impl DatagramReceiver<'_> {
 /// What a `Close` from the server means for the session. Any reason but
 /// `NORMAL` ends only the connection, and the client tries to resume.
 fn close_end(close: Close) -> SessionEnd {
-    if close.reason == CloseReason::NORMAL {
-        SessionEnd::Closed(CloseCause::Peer {
-            reason: close.reason,
-            detail: close.message,
-        })
-    } else {
-        tracing::info!("server closed the link: {close:?}");
-        SessionEnd::Lost
+    tracing::info!("server closed the link: {close:?}");
+    let reason = close.reason;
+    let cause = CloseCause::Peer {
+        reason,
+        detail: close.message,
+    };
+    match reason {
+        CloseReason::NORMAL => SessionEnd::Closed(cause),
+        CloseReason::STOPPED => SessionEnd::Lost(cause),
+        _ => SessionEnd::Lost(CloseCause::LinkLost),
     }
 }
 
@@ -1469,10 +1503,12 @@ fn refused(link: &ControlLink, received: Result<ControlMessage, Interrupted>) ->
                     peer,
                 })
             }
-            (CloseReason::BUSY, _) => Attempt::Retry(Some(CloseCause::Peer {
-                reason: close.reason,
-                detail: close.message,
-            })),
+            (CloseReason::BUSY | CloseReason::STOPPED, _) => {
+                Attempt::Retry(Some(CloseCause::Peer {
+                    reason: close.reason,
+                    detail: close.message,
+                }))
+            }
             (reason, _) => Attempt::Fatal(CloseCause::Peer {
                 reason,
                 detail: close.message,
