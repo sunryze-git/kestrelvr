@@ -49,8 +49,8 @@ monado_set_options(
         XRT_MODULE_OPENXR_STATE_TRACKER
         XRT_FEATURE_OPENXR
         XRT_FEATURE_SERVICE
-    KEEP
-        XRT_HAVE_SYSTEM_CJSON
+    # XRT_HAVE_SYSTEM_CJSON stays off. In the dev shell CMake finds the host's cJSON in /usr, which
+    # the Nix loader does not find when the session starts.
     KEEP_SET
         OPENXR_FEATURES
 )
