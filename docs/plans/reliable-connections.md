@@ -7,7 +7,7 @@ A headset comes back by itself after the PC restarts, and it says why whenever a
 ## Contract
 
 - Goal: as above.
-- Owned paths: crates/kestrel-{proto,transport,client,client-linux,session,test-server}, CHANGELOG.md, docs/{protocol,session,lobby,client,architecture}.md and this plan.
+- Owned paths: crates/kestrel-{proto,transport,client,client-linux,session,test-server}, crates/kestrel-audio/tests, CHANGELOG.md, docs/images/lobby, docs/{protocol,session,lobby,client,architecture}.md and this plan.
 - Out of scope: how the stream's settings are agreed, the daemon's settings, the dashboard, changes during a stream.
 - Done when: the criteria below hold.
 - Stop for: headset installs, deploys, or a change that breaks peers of protocol 1.10.
