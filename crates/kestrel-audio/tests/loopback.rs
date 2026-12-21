@@ -73,7 +73,7 @@ fn run(loss: f64, seed: u64) -> Run {
         stats,
         broken_windows,
         windows,
-        onset_latency_ms: played.onset_latency_ms(capture_start_ns),
+        onset_latency_ms: played.onset_latency_ms(capture_start_ns, &delivery),
         report_latency_ms,
         datagrams_dropped: link.udp.downstream_stats().dropped,
         delivery,

@@ -176,7 +176,7 @@ pub struct Run {
     /// 20 dB below the tone.
     pub broken_windows: usize,
     pub windows: usize,
-    /// Capture to playback of each burst onset, in ms.
+    /// Capture to playback of each burst onset whose packet arrived, in ms.
     pub onset_latency_ms: Vec<f64>,
     /// Capture to playback from the reports the receiving side gets, in ms.
     pub report_latency_ms: Vec<f64>,
@@ -249,6 +249,20 @@ impl Delivery {
     #[allow(clippy::cast_precision_loss)]
     pub fn max_delay_ms(&self) -> f64 {
         self.delay_ns.iter().copied().max().unwrap_or(0) as f64 / 1e6
+    }
+
+    /// Whether the packet with the onset of burst `burst` arrived. Without
+    /// it, the burst plays too quietly at first to time its onset.
+    fn has_onset(&self, burst: usize) -> bool {
+        let sequence = u32::try_from(burst * BURST_EVERY / PACKET_FRAMES).unwrap();
+        self.sequences.contains(&sequence)
+    }
+
+    /// Bursts after the warm-up whose onset was lost.
+    fn lost_onsets(&self) -> usize {
+        (WARM_UP_FRAMES / BURST_EVERY..SECONDS * SAMPLE_RATE as usize / BURST_EVERY)
+            .filter(|&burst| !self.has_onset(burst))
+            .count()
     }
 
     /// Gaps of two or more packets lost in a row.
@@ -346,8 +360,9 @@ impl Played {
     }
 
     /// Delay of each burst onset after the warm-up from its capture, for a
-    /// capture whose first sample was taken at `capture_start_ns`.
-    pub fn onset_latency_ms(&self, capture_start_ns: u64) -> Vec<f64> {
+    /// capture whose first sample was taken at `capture_start_ns`. Leaves
+    /// out the onsets `delivery` lost.
+    pub fn onset_latency_ms(&self, capture_start_ns: u64, delivery: &Delivery) -> Vec<f64> {
         let right: Vec<f64> = self
             .samples
             .iter()
@@ -367,11 +382,14 @@ impl Played {
                 let burst = (played_ns.saturating_sub(capture_start_ns)) * u64::from(SAMPLE_RATE)
                     / 1_000_000_000
                     / BURST_EVERY as u64;
-                (0..=burst).rev().find_map(|burst| {
+                let (burst, latency_ms) = (0..=burst).rev().find_map(|burst| {
                     let onset_ns = capture_start_ns + frames_ns(burst * BURST_EVERY as u64);
                     let latency_ns = played_ns.checked_sub(onset_ns)?;
-                    (latency_ns < 400_000_000).then_some(latency_ns as f64 / 1e6)
-                })
+                    (latency_ns < 400_000_000).then_some((burst, latency_ns as f64 / 1e6))
+                })?;
+                delivery
+                    .has_onset(usize::try_from(burst).unwrap())
+                    .then_some(latency_ms)
             })
             .collect()
     }
@@ -472,8 +490,11 @@ pub fn check(run: &Run, loss: f64) {
             "{run:?}"
         );
     }
-    // Each burst after the warm-up.
-    assert!(run.onset_latency_ms.len() >= 2 * SECONDS - 3, "{run:?}");
+    // Each burst after the warm-up whose onset arrived.
+    assert!(
+        run.onset_latency_ms.len() + run.delivery.lost_onsets() >= 2 * SECONDS - 3,
+        "{run:?}"
+    );
     for latency in run.onset_latency_ms.iter().chain(&run.report_latency_ms) {
         assert!((20.0..60.0).contains(latency), "{run:?}");
     }
