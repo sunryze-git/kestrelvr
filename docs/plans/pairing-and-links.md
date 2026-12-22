@@ -16,7 +16,7 @@ Seen on 2026-12-21 with a PC on both the router and the Steam Frame's own Wi-Fi.
 ## Contract
 
 - Goal: as above.
-- Owned paths: crates/kestrel-{client,client-linux,client-android,transport,session,server,dashboard,cli}, CHANGELOG.md, docs/images, docs/{lobby,protocol,security,server,dashboard,client,flatpak}.md and this plan.
+- Owned paths: crates/kestrel-{client,client-linux,client-android,transport,session,session-link,server,dbus,dashboard,cli}, CHANGELOG.md, docs/images, docs/{lobby,protocol,security,server,dashboard,client,flatpak}.md and this plan.
 - Out of scope: moving a running stream from one link to another, how the stream's settings are agreed.
 - Done when: the criteria below hold.
 - Stop for: headset installs, or a change that breaks peers of protocol 1.10.

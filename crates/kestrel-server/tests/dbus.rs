@@ -783,6 +783,44 @@ async fn requests_arrive_without_a_pairing_window_while_a_client_takes_them() {
     server.stop();
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn a_headset_that_pairs_ends_the_requests_of_others() {
+    let bus = PrivateBus::start();
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let request = |request| FromSession::PairingRequest {
+        request,
+        name: None,
+        address: "127.0.0.1:41000".parse().expect("address"),
+    };
+    let paired = FromSession::PairingResult {
+        request: 1,
+        outcome: PairingOutcome::Paired,
+    };
+    let session = session_on_cue(
+        dir.path(),
+        &[
+            ("first", &request(1)),
+            ("second", &request(2)),
+            ("paired", &paired),
+        ],
+    );
+    let server = Server::start(&bus, &session);
+    let connection = bus.connect().await;
+    let proxy = proxy(&connection).await;
+    let requests = || async { proxy.pairing_requests().await.expect("requests").len() };
+    let cue = |name: &str| fs::write(dir.path().join(name), "").expect("written");
+
+    proxy.start_pairing(60).await.expect("pairing on");
+    cue("first");
+    wait_until("the first request", || async { requests().await == 1 }).await;
+    cue("second");
+    wait_until("the second request", || async { requests().await == 2 }).await;
+    cue("paired");
+    wait_until("no requests", || async { requests().await == 0 }).await;
+    assert!(!proxy.pairing().await.expect("pairing"));
+    server.stop();
+}
+
 /// A session program that appends the daemon's messages to `link` in `dir`
 /// and reports a message of `cues` each time the file it is named by appears
 /// there.

@@ -32,6 +32,7 @@ pub struct PairingPage {
 
 #[derive(Debug)]
 struct RequestRow {
+    request: PairingRequest,
     row: adw::EntryRow,
     spinner: adw::Spinner,
     reject: gtk::Button,
@@ -136,22 +137,23 @@ impl PairingPage {
         self.no_requests.set_visible(snapshot.requests.is_empty());
 
         let mut rows = self.requests.borrow_mut();
-        let is_open = |id: u64| snapshot.requests.iter().any(|request| request.id == id);
+        // A server that restarted numbers its requests from 1 again.
+        let is_open = |row: &RequestRow| snapshot.requests.contains(&row.request);
         // GTK would move the focus of a removed row on its own, possibly to
         // another page, so it moves to the next request first.
         if rows
-            .iter()
-            .any(|(id, row)| !is_open(*id) && holds_focus(&row.row))
+            .values()
+            .any(|row| !is_open(row) && holds_focus(&row.row))
         {
-            match rows.iter().find(|(id, _)| is_open(**id)) {
-                Some((_, row)) => {
+            match rows.values().find(|row| is_open(row)) {
+                Some(row) => {
                     row.row.grab_focus();
                 }
                 None => self.take_focus(),
             }
         }
-        rows.retain(|id, row| {
-            let open = is_open(*id);
+        rows.retain(|_, row| {
+            let open = is_open(row);
             if !open {
                 self.requests_group.remove(&row.row);
             }
@@ -255,6 +257,7 @@ impl PairingPage {
         row.connect_entry_activated(submit);
         row.connect_changed(|row| set_invalid(row, false));
         RequestRow {
+            request: request.clone(),
             row,
             spinner,
             reject,

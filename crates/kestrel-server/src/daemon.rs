@@ -1031,9 +1031,7 @@ impl State {
             announcements.change(Change::Devices);
             if self.pairing.take().is_some() {
                 announcements.change(Change::Pairing);
-                if !self.takes_requests() {
-                    self.send(ToSession::Pairing { on: false });
-                }
+                self.pairing_stopped(announcements);
             }
         }
         if let Some(answer) = request.answer {
