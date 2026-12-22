@@ -25,6 +25,9 @@ impl ValueRow {
     fn new(title: &str) -> Self {
         let value = gtk::Label::builder()
             .xalign(1.0)
+            .justify(gtk::Justification::Right)
+            .wrap(true)
+            .natural_wrap_mode(gtk::NaturalWrapMode::None)
             .css_classes(["numeric"])
             .build();
         let row = adw::ActionRow::builder().title(title).build();

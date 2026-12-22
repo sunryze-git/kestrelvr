@@ -18,6 +18,7 @@ User-visible changes to KestrelVR. The format follows [Keep a Changelog](https:/
 - With the PC's UDP port blocked, the headset stops connecting and names the port to allow, instead of connecting and losing the stream over and over.
 - Disconnecting a headset on the PC while its link is lost keeps it disconnected. It came back by itself.
 - The headset says why when the PC ends the stream. If the PC cannot encode one of the eyes, the stream ends with that reason instead of leaving the eye black.
+- Long values on the dashboard's Status page wrap instead of squeezing the row's title, as Foveation did.
 
 ## [26.12] - 2026-12-20
 
