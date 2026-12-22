@@ -30,6 +30,14 @@ pub const MAX_SERVERS: usize = 64;
 /// server with the name but an unknown key answered.
 const KNOWN_KEY_GRACE: Duration = Duration::from_secs(1);
 
+/// An address a server advertised.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundAddress {
+    pub address: SocketAddr,
+    /// The network interface of this device that found it, such as `wlan0`.
+    pub interface: String,
+}
+
 /// A server that advertised itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredServer {
@@ -40,14 +48,14 @@ pub struct DiscoveredServer {
     pub advertisement: Advertisement,
     /// TCP addresses of the control channel, the most likely to work
     /// first: IPv4, then routable IPv6, then link-local and loopback.
-    pub addresses: Vec<SocketAddr>,
+    pub addresses: Vec<FoundAddress>,
 }
 
 impl DiscoveredServer {
     /// The address to connect to.
     #[must_use]
     pub fn address(&self) -> Option<SocketAddr> {
-        self.addresses.first().copied()
+        self.addresses.first().map(|found| found.address)
     }
 
     /// Whether this client can connect: the major versions match.
@@ -89,13 +97,16 @@ impl DiscoveredServer {
                 }
             };
         let port = service.get_port();
-        let mut addresses: Vec<SocketAddr> = service
+        let mut addresses: Vec<FoundAddress> = service
             .get_addresses()
             .iter()
-            .map(|address| socket_address(address, port))
+            .map(|address| FoundAddress {
+                address: socket_address(address, port),
+                interface: interface(address),
+            })
             .collect();
-        addresses.sort_by_key(|address| (Reverse(preference(address.ip())), *address));
-        addresses.dedup();
+        addresses.sort_by_key(|found| (Reverse(preference(found.address.ip())), found.address));
+        addresses.dedup_by_key(|found| found.address);
         Some(Self {
             instance,
             advertisement,
@@ -119,6 +130,16 @@ fn socket_address(address: &ScopedIp, port: u16) -> SocketAddr {
         }
         address => SocketAddr::new(address.to_ip_addr(), port),
     }
+}
+
+/// The network interface that found `address`.
+fn interface(address: &ScopedIp) -> String {
+    match address {
+        ScopedIp::V4(v4) => v4.interface_ids().first().map(|id| id.name.clone()),
+        ScopedIp::V6(v6) => Some(v6.scope_id().name.clone()),
+        _ => None,
+    }
+    .unwrap_or_default()
 }
 
 /// Higher for addresses more likely to reach the server from a headset.

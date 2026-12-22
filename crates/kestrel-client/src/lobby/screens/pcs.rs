@@ -1,16 +1,30 @@
 //! The list of PCs on the network.
 
+use std::net::IpAddr;
+
 use egui::{Align2, Id, Rect, pos2, vec2};
 use kestrel_proto::PROTOCOL_MAJOR;
 
 use super::super::kit::{
-    ACCENT_TEXT, ButtonKind, GROUP_TITLE, Icon, Kit, PANEL, TEXT, TEXT_2, TEXT_3, Text,
+    ACCENT_TEXT, ButtonKind, GROUP_TITLE, Icon, Kit, PANEL, Segments, TEXT, TEXT_2, TEXT_3, Text,
 };
-use super::super::model::{Lobby, Page, Pc};
+use super::super::model::{Lobby, Page};
+use super::super::pc::{Link, Pc};
 use super::{HEADER, RIGHT, SIDE, ScreenState, TWO_LINES, list, row_hover, row_text, tab_header};
+
+/// The height a PC's row gains for the choice of its links.
+const LINKS_HEIGHT: f32 = 84.0;
+
+/// Most links a row shows. More do not fit next to each other.
+const MAX_LINKS: usize = 3;
+
+/// The height of a PC's row.
+const PC_HEIGHT: f32 = TWO_LINES + 36.0;
 
 enum PcAction {
     Connect(usize),
+    /// Use the link through this network interface, or the fastest.
+    ChooseLink(usize, Option<String>),
     AddManually,
 }
 
@@ -27,7 +41,13 @@ pub(super) fn pcs(kit: &mut Kit<'_>, lobby: &mut Lobby, state: &mut ScreenState)
         },
         Some,
     );
-    let mut heights: Vec<f32> = pcs.iter().map(|_| (TWO_LINES + 36.0).max(108.0)).collect();
+    let mut heights: Vec<f32> = pcs
+        .iter()
+        .map(|pc| {
+            let links = if offers_links(pc) { LINKS_HEIGHT } else { 0.0 };
+            PC_HEIGHT + links
+        })
+        .collect();
     heights.push(if searching_sub.is_some() {
         TWO_LINES + 36.0
     } else {
@@ -80,8 +100,14 @@ pub(super) fn pcs(kit: &mut Kit<'_>, lobby: &mut Lobby, state: &mut ScreenState)
             if kit.is_pointer_over(*row) {
                 row_hover(kit, *row, index == 0, index + 1 == count);
             }
-            if pc_row(kit, *row, pc, index) {
+            let (top, links) = row.split_top_bottom_at_y(row.top() + PC_HEIGHT);
+            if pc_row(kit, top, pc, index) {
                 action = Some(PcAction::Connect(index));
+            }
+            if offers_links(pc)
+                && let Some(choice) = link_choice(kit, links, pc, lobby.chosen_link(pc), index)
+            {
+                action = Some(choice);
             }
         }
         if let Some(row) = rows.last() {
@@ -90,6 +116,9 @@ pub(super) fn pcs(kit: &mut Kit<'_>, lobby: &mut Lobby, state: &mut ScreenState)
     });
     match action {
         Some(PcAction::Connect(index)) => lobby.connect(index),
+        Some(PcAction::ChooseLink(index, interface)) => {
+            lobby.choose_link(index, interface.as_deref());
+        }
         Some(PcAction::AddManually) => lobby.show_page(Page::AddManually),
         None => {}
     }
@@ -160,6 +189,68 @@ fn pc_row(kit: &mut Kit<'_>, row: Rect, pc: &Pc, index: usize) -> bool {
         Some((&sub, TEXT_2)),
     );
     clicked
+}
+
+/// Whether the row of `pc` has a choice of links.
+fn offers_links(pc: &Pc) -> bool {
+    pc.is_compatible() && pc.links().len() > 1
+}
+
+/// The links of `pc`, of which `chosen` is the interface the user chose.
+/// Returns the choice if one was clicked.
+fn link_choice(
+    kit: &mut Kit<'_>,
+    row: Rect,
+    pc: &Pc,
+    chosen: Option<&str>,
+    index: usize,
+) -> Option<PcAction> {
+    let mut links = pc.links();
+    links.truncate(MAX_LINKS);
+    let labels: Vec<String> = links.iter().map(|link| link_label(link)).collect();
+    let mut options = vec![("Fastest", true)];
+    options.extend(labels.iter().map(|label| (label.as_str(), true)));
+    let selected = links
+        .iter()
+        .position(|link| Some(link.interface.as_str()) == chosen)
+        .map_or(0, |link| link + 1);
+    let y = row.top() + 28.0;
+    if links.len() < MAX_LINKS {
+        kit.text(
+            pos2(row.left() + 104.0, y),
+            Align2::LEFT_CENTER,
+            Text::new("Link", 26.0).color(TEXT_2),
+        );
+    }
+    let clicked = kit.segmented(
+        row.right() - 28.0,
+        y,
+        &Segments {
+            options: &options,
+            selected: Some(selected),
+            small: true,
+            enabled: true,
+        },
+        Id::unique(("links", index)),
+    )?;
+    let interface = clicked
+        .checked_sub(1)
+        .map(|link| links[link].interface.clone());
+    Some(PcAction::ChooseLink(index, interface))
+}
+
+/// The address of `link` and how fast it answers. An IPv6 address is too
+/// long, so its network interface stands in.
+fn link_label(link: &Link) -> String {
+    let name = match link.address.ip() {
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(_) => link.interface.clone(),
+    };
+    match link.response().map(|response| response.as_millis()) {
+        Some(0) => format!("{name} \u{b7} <1 ms"),
+        Some(millis) => format!("{name} \u{b7} {millis} ms"),
+        None => name,
+    }
 }
 
 /// Which side to update when a PC speaks another major version.

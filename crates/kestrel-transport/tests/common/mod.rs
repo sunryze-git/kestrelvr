@@ -183,8 +183,9 @@ pub fn client_config(server: SocketAddr, keys: &Keys) -> ClientConfig {
 /// Accepts the session of a connecting client with [`settings`].
 pub fn start_session(server: &Server, (client, receivers): (Client, ClientReceivers)) -> Session {
     let (session, events) = server
-        .accept()
-        .expect("client arrives")
+        .accept_timeout(TIMEOUT)
+        .expect("server runs")
+        .expect("client arrives in time")
         .accept(settings())
         .expect("session starts");
     wait_for(&receivers.events, "the session", |event| {

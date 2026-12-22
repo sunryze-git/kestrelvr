@@ -2,6 +2,7 @@
 //! directory next to `stream-settings.json`: what the headset offers the PC
 //! and how the lobby looks.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::net::SocketAddrV4;
@@ -22,7 +23,7 @@ pub const AUDIO_BUFFER_MS: std::ops::RangeInclusive<u16> = 10..=500;
 
 /// Unknown keys are ignored and missing ones take their default, so an
 /// older client reads a newer file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", default)]
 pub struct Prefs {
     /// Show the room behind the panel where the runtime can.
@@ -36,6 +37,10 @@ pub struct Prefs {
     /// The address last entered in Add Manually.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub manual_address: Option<SocketAddrV4>,
+    /// The network interface of the link chosen for each PC, by the PC's key
+    /// fingerprint. PCs not in here use their fastest link.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub links: BTreeMap<String, String>,
 }
 
 impl Default for Prefs {
@@ -46,6 +51,7 @@ impl Default for Prefs {
             audio_buffer_ms: DEFAULT_AUDIO_BUFFER_MS,
             performance: Performance::default(),
             manual_address: None,
+            links: BTreeMap::new(),
         }
     }
 }
@@ -113,6 +119,7 @@ mod tests {
             audio_buffer_ms: 120,
             performance: Performance::SustainedLow,
             manual_address: Some("192.168.1.42:9770".parse().unwrap()),
+            links: [("7b6e47".to_owned(), "wlan0".to_owned())].into(),
         };
         prefs.save(dir.path()).unwrap();
         assert_eq!(Prefs::load(dir.path()).unwrap(), prefs);
@@ -126,6 +133,7 @@ mod tests {
                 "audio-buffer-ms": 120,
                 "performance": "sustained-low",
                 "manual-address": "192.168.1.42:9770",
+                "links": {"7b6e47": "wlan0"},
             })
         );
     }

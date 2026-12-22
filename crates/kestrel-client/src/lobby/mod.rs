@@ -19,7 +19,10 @@ pub mod driver;
 mod fonts;
 mod input;
 mod kit;
+#[cfg(feature = "openxr")]
+mod meter;
 mod model;
+mod pc;
 mod prefs;
 #[cfg(test)]
 pub(crate) mod raster;
@@ -31,8 +34,9 @@ mod ui;
 pub use fonts::{DEFAULT_FONT_DIR, FONT_DIR_VAR, FontError, Fonts};
 pub use input::{ControllerState, HandInput, PointerRouter, QuadPlacement, Routed, ray_quad};
 pub use model::{
-    Command, Connection, Failure, HeadsetInfo, Lobby, PAIRING_TIME, Page, Pc, Retry, Screen,
+    Command, Connection, Failure, HeadsetInfo, Lobby, PAIRING_TIME, Page, Retry, Screen,
     StreamStats, TenBit,
 };
+pub use pc::{Link, Pc};
 pub use prefs::Prefs;
 pub use ui::{Drawn, LobbyUi, UiFrame};

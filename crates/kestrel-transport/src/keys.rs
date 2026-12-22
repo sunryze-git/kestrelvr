@@ -10,6 +10,7 @@
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
+use std::mem;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -169,15 +170,71 @@ pub struct PairedHeadset {
     pub paired_at: String,
 }
 
-/// A server this client paired with, as `servers.json` lists it.
+/// Most earlier addresses `servers.json` keeps for a server.
+const MAX_EARLIER_ADDRESSES: usize = 7;
+
+/// A server this client paired with, as `servers.json` lists it: one entry
+/// for each key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairedServer {
-    /// The address the user entered.
+    /// The address the key was last stored under, as the user entered it or
+    /// as the client found it.
     pub address: String,
+    /// The addresses before it, latest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier_addresses: Vec<String>,
     /// The server name from `Welcome`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub public_key: PublicKey,
+}
+
+impl PairedServer {
+    /// Whether the server was reached at `address`.
+    #[must_use]
+    pub fn was_at(&self, address: &str) -> bool {
+        self.address == address || self.earlier_addresses.iter().any(|known| known == address)
+    }
+
+    /// Adds the addresses and, if this entry has none, the name of an older
+    /// entry with the same key.
+    fn absorb(&mut self, older: Self) {
+        for address in std::iter::once(older.address).chain(older.earlier_addresses) {
+            if !self.was_at(&address) {
+                self.earlier_addresses.push(address);
+            }
+        }
+        self.earlier_addresses.truncate(MAX_EARLIER_ADDRESSES);
+        self.name = self.name.take().or(older.name);
+    }
+
+    /// The entry without `address`, or `None` if it has no other.
+    fn without(mut self, address: &str) -> Option<Self> {
+        self.earlier_addresses.retain(|known| known != address);
+        if self.address == address {
+            if self.earlier_addresses.is_empty() {
+                return None;
+            }
+            self.address = self.earlier_addresses.remove(0);
+        }
+        Some(self)
+    }
+}
+
+/// `servers` with one entry for each key. KestrelVR 26.12 stored one
+/// for each address.
+fn merged(servers: Vec<PairedServer>) -> Vec<PairedServer> {
+    let mut merged: Vec<PairedServer> = Vec::with_capacity(servers.len());
+    for mut server in servers {
+        if let Some(index) = merged
+            .iter()
+            .position(|known| known.public_key == server.public_key)
+        {
+            server.absorb(merged.remove(index));
+        }
+        merged.push(server);
+    }
+    merged
 }
 
 /// The PC's key and its paired headsets. Cloning shares the store.
@@ -284,16 +341,17 @@ impl ClientKeys {
         &self.0.secret
     }
 
-    /// The paired servers, read from `servers.json` now.
+    /// The paired servers, read from `servers.json` now, the one stored last
+    /// at the end.
     ///
     /// # Errors
     ///
     /// Fails if the list cannot be read or is not safe to use.
     pub fn servers(&self) -> Result<Vec<PairedServer>, KeyStoreError> {
-        self.0.read_list()
+        self.0.read_list().map(merged)
     }
 
-    /// The key of the server paired under `address`.
+    /// The key of the server last reached at `address`.
     ///
     /// # Errors
     ///
@@ -302,12 +360,13 @@ impl ClientKeys {
         Ok(self
             .servers()?
             .into_iter()
-            .find(|server| server.address == address)
+            .find(|server| server.was_at(address))
             .map(|server| server.public_key))
     }
 
-    /// Stores a server under `address`, replacing the entry for that
-    /// address.
+    /// Stores the server with `key` under `address`. It keeps the addresses
+    /// it was stored under before. Another server that had `address` loses
+    /// it, and its entry too if it has no other.
     ///
     /// # Errors
     ///
@@ -319,12 +378,23 @@ impl ClientKeys {
         key: PublicKey,
     ) -> Result<(), KeyStoreError> {
         self.0.update_list(|servers: &mut Vec<PairedServer>| {
-            servers.retain(|server| server.address != address);
-            servers.push(PairedServer {
+            let mut listed: Vec<PairedServer> = mem::take(servers)
+                .into_iter()
+                .filter_map(|server| {
+                    if server.public_key == key {
+                        Some(server)
+                    } else {
+                        server.without(address)
+                    }
+                })
+                .collect();
+            listed.push(PairedServer {
                 address: address.to_owned(),
+                earlier_addresses: Vec::new(),
                 name: name.map(str::to_owned),
                 public_key: key,
             });
+            *servers = merged(listed);
         })
     }
 }
@@ -656,6 +726,67 @@ mod tests {
         );
         assert_eq!(keys.servers().unwrap().len(), 2);
         assert_eq!(keys.server_key("unknown:9770").unwrap(), None);
+    }
+
+    #[test]
+    fn a_server_at_several_addresses_is_one_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = ClientKeys::open(dir.path()).unwrap();
+        // As KestrelVR 26.12 wrote it.
+        let hex = PublicKey([7; 32]).to_string();
+        let list = dir.path().join("servers.json");
+        let entry = |address: &str| {
+            format!(r#"{{"address": "{address}", "name": "polaris", "public_key": "{hex}"}}"#)
+        };
+        fs::write(
+            &list,
+            format!(
+                "[{}, {}, {}]",
+                entry("10.26.0.56:9770"),
+                entry("10.35.78.30:9770"),
+                entry("10.35.78.20:9770")
+            ),
+        )
+        .unwrap();
+        set_mode(&list, 0o600);
+
+        let polaris = PairedServer {
+            address: "10.35.78.20:9770".to_owned(),
+            earlier_addresses: vec!["10.35.78.30:9770".to_owned(), "10.26.0.56:9770".to_owned()],
+            name: Some("polaris".to_owned()),
+            public_key: PublicKey([7; 32]),
+        };
+        assert_eq!(keys.servers().unwrap(), [polaris]);
+        for address in ["10.26.0.56:9770", "10.35.78.30:9770", "10.35.78.20:9770"] {
+            assert_eq!(
+                keys.server_key(address).unwrap(),
+                Some(PublicKey([7; 32])),
+                "{address}"
+            );
+        }
+
+        // Another PC takes over one of its addresses.
+        keys.add_server("10.35.78.20:9770", None, PublicKey([8; 32]))
+            .unwrap();
+        assert_eq!(
+            keys.server_key("10.35.78.20:9770").unwrap(),
+            Some(PublicKey([8; 32]))
+        );
+        assert_eq!(
+            keys.server_key("10.26.0.56:9770").unwrap(),
+            Some(PublicKey([7; 32]))
+        );
+
+        // The list of addresses stays short.
+        for port in 1..=20 {
+            keys.add_server(&format!("pc:{port}"), None, PublicKey([7; 32]))
+                .unwrap();
+        }
+        let servers = keys.servers().unwrap();
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers[1].address, "pc:20");
+        assert_eq!(servers[1].earlier_addresses.len(), MAX_EARLIER_ADDRESSES);
+        assert_eq!(servers[1].name.as_deref(), Some("polaris"));
     }
 
     #[test]

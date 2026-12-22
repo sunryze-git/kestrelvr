@@ -4,12 +4,18 @@ User-visible changes to KestrelVR. The format follows [Keep a Changelog](https:/
 
 ## [Unreleased]
 
+### Added
+
+- A PC that the headset reaches over two networks, such as the router and the Steam Frame's own Wi-Fi, shows both links with their response times. Connect uses the fastest one, or the one you choose.
+
 ### Changed
 
 - The headset tries for 30 s instead of 15 s to get a lost stream back.
 
 ### Fixed
 
+- A paired PC connects at a new address without pairing again, also when you type the address. The headset lists it once.
+- When pairing fails, the headset shows the reason the PC gave.
 - Foveation no longer blurs the area you look at. The Strong and Light levels resampled it on eye sizes such as 2704x2704 on a Steam Frame at 125% and the Quest 3's 2064x2208.
 - Apps get all ten SlimeVR tracker slots from the start of the session. Trackers that SlimeVR sends later work without a server restart.
 - The session starts again after it was killed. It failed with `Address already in use` until someone deleted its socket.

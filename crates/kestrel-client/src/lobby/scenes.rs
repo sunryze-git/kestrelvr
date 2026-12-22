@@ -21,7 +21,7 @@ use super::model::{GazeAxis, HeadsetInfo, Lobby, Page, StreamStats};
 use super::prefs::Prefs;
 use super::ui::{Drawn, LobbyUi, PANEL_DISTANCE_M, PANEL_WIDTH_M};
 use crate::State;
-use crate::discovery::DiscoveredServer;
+use crate::discovery::{DiscoveredServer, FoundAddress};
 use crate::display::{EyeBase, EyeBaseSource};
 use crate::settings::Setting;
 
@@ -88,7 +88,10 @@ fn server(
             fingerprint,
             udp_port: None,
         },
-        addresses: vec![address.parse().expect("an address")],
+        addresses: vec![FoundAddress {
+            address: address.parse().expect("an address"),
+            interface: "wlan0".to_owned(),
+        }],
     }
 }
 
@@ -193,6 +196,21 @@ pub fn all(config: &Path, now: Instant) -> Vec<Scene> {
     };
 
     scene("1-pcs", lobby(config), Some(design(1500.0, 458.0)), 0.0);
+
+    let mut links = lobby(config);
+    let mut two_links = network();
+    two_links[0].addresses.push(FoundAddress {
+        address: "10.35.78.20:9770".parse().expect("an address"),
+        interface: "wlanap".to_owned(),
+    });
+    links.pcs_found(&two_links);
+    for (address, micros) in [("192.168.1.20:9770", 4_400), ("10.35.78.20:9770", 2_000)] {
+        links.link_measured(
+            address.parse().expect("an address"),
+            Some(Duration::from_micros(micros)),
+        );
+    }
+    scene("1c-pcs-links", links, Some(design(1130.0, 586.0)), 0.0);
 
     let keys = ClientKeys::open(config).expect("a key store");
     let empty = Lobby::new(keys, headset(), Settings::default(), Prefs::default());

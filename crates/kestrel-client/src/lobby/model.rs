@@ -10,13 +10,13 @@ use std::time::{Duration, Instant};
 use kestrel_proto::control::{
     CloseReason, Codec, CodecSet, ProtocolVersion, Settings, Thousandths, TrackingSet,
 };
-use kestrel_proto::discovery::Fingerprint;
 use kestrel_proto::feedback;
 use kestrel_proto::{PROTOCOL_MAJOR, PROTOCOL_MINOR, ViewSize};
 use kestrel_transport::keys::PairedServer;
-use kestrel_transport::{ClientKeys, CloseCause, PublicKey, SessionInfo};
+use kestrel_transport::{ClientKeys, CloseCause, Pair, SessionInfo};
 
 use super::address::{AddressForm, Field, Key};
+use super::pc::Pc;
 use super::prefs::{AUDIO_BUFFER_MS, Performance, Prefs};
 use crate::State;
 use crate::discovery::{DiscoveredServer, MAX_SERVERS};
@@ -26,80 +26,10 @@ use crate::settings::{DEFAULT_FOVEATION, Setting, headset_defaults};
 /// How long a pairing code stays valid on the PC (protocol.md section 9.3).
 pub const PAIRING_TIME: Duration = Duration::from_secs(120);
 
-/// A PC in the list, found on the network or entered by address.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Pc {
-    pub name: String,
-    pub address: SocketAddr,
-    /// What the PC's key is stored under once paired: the address as
-    /// entered, or as found.
-    pub key_address: String,
-    /// The protocol version it advertises; `None` for a PC entered by
-    /// address.
-    pub version: Option<ProtocolVersion>,
-    /// The fingerprint it advertises.
-    pub fingerprint: Option<Fingerprint>,
-    /// The stored key of a paired PC.
-    pub key: Option<PublicKey>,
-    /// The DNS-SD instance name of a PC found on the network.
-    pub instance: Option<String>,
-}
-
-impl Pc {
-    /// A PC from its advertisement, or `None` if it advertised no address.
-    #[must_use]
-    pub fn discovered(server: &DiscoveredServer) -> Option<Self> {
-        let address = server.address()?;
-        Some(Self {
-            name: server.instance.clone(),
-            address,
-            key_address: address.to_string(),
-            version: Some(server.advertisement.version),
-            fingerprint: Some(server.advertisement.fingerprint),
-            key: None,
-            instance: Some(server.instance.clone()),
-        })
-    }
-
-    /// A PC entered by address.
-    #[must_use]
-    pub fn manual(address: SocketAddr) -> Self {
-        Self {
-            name: address.ip().to_string(),
-            address,
-            key_address: address.to_string(),
-            version: None,
-            fingerprint: None,
-            key: None,
-            instance: None,
-        }
-    }
-
-    #[must_use]
-    pub fn is_paired(&self) -> bool {
-        self.key.is_some()
-    }
-
-    /// Whether this client can connect: the major versions match, or the
-    /// version is not known.
-    #[must_use]
-    pub fn is_compatible(&self) -> bool {
-        self.version
-            .is_none_or(|version| version.major == PROTOCOL_MAJOR)
-    }
-
-    /// Looks up the stored key: by the advertised fingerprint for a PC
-    /// found on the network, so a PC paired at another address counts, or
-    /// by address.
-    fn find_key(&mut self, paired: &[PairedServer]) {
-        self.key = paired
-            .iter()
-            .find(|server| match self.fingerprint {
-                Some(fingerprint) => server.public_key.fingerprint() == fingerprint,
-                None => server.address == self.key_address,
-            })
-            .map(|server| server.public_key);
-    }
+/// The network interface of the link `prefs` hold for `pc`.
+fn chosen_link<'a>(prefs: &'a Prefs, pc: &Pc) -> Option<&'a str> {
+    let links = &prefs.links;
+    links.get(&pc.fingerprint?.to_string()).map(String::as_str)
 }
 
 /// The paired PCs in the key store, or none if it cannot be read.
@@ -113,9 +43,9 @@ fn paired(keys: &ClientKeys) -> Vec<PairedServer> {
 /// What the lobby asks the application to do.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
-    /// Connect to `pc`, pairing first if `pair` is set. The application
-    /// reports the connection's state with [`Lobby::client_state`].
-    Connect { pc: Pc, pair: bool },
+    /// Connect to `pc`, pairing first as `pair` says. The application reports
+    /// the connection's state with [`Lobby::client_state`].
+    Connect { pc: Pc, pair: Pair },
     /// Drop the connection.
     Disconnect,
     /// Ask the PC for these settings during the stream.
@@ -197,7 +127,6 @@ pub enum Connection {
     Idle,
     Connecting {
         pc: Pc,
-        pair: bool,
     },
     Pairing {
         pc: Pc,
@@ -541,11 +470,15 @@ impl Lobby {
                 continue;
             };
             pc.find_key(&paired);
-            if let Some(known) = self
+            let known = self
                 .pcs
                 .iter_mut()
-                .find(|known| known.instance == pc.instance)
-            {
+                .find(|known| known.instance == pc.instance);
+            if let Some(known) = &known {
+                pc.keep_measurements(known);
+            }
+            pc.choose(chosen_link(&self.prefs, &pc));
+            if let Some(known) = known {
                 *known = pc;
             } else if self.pcs.len() < MAX_SERVERS {
                 self.pcs.push(pc);
@@ -554,6 +487,54 @@ impl Lobby {
         // Paired PCs first, PCs that cannot connect last.
         self.pcs
             .sort_by_key(|pc| (!pc.is_compatible(), !pc.is_paired(), pc.name.to_lowercase()));
+        self.changed = true;
+    }
+
+    /// The addresses whose response time the list shows now.
+    #[must_use]
+    pub fn addresses_to_measure(&self) -> Vec<SocketAddr> {
+        if self.screen() != Screen::Pcs || self.is_streaming() {
+            return Vec::new();
+        }
+        self.pcs.iter().flat_map(Pc::addresses_to_measure).collect()
+    }
+
+    /// `address` answered after `response`, or did not answer.
+    pub fn link_measured(&mut self, address: SocketAddr, response: Option<Duration>) {
+        for pc in &mut self.pcs {
+            pc.measured(address, response);
+            pc.choose(chosen_link(&self.prefs, pc));
+        }
+        self.changed = true;
+    }
+
+    /// The network interface of the link the user chose for `pc`, or `None`
+    /// for the fastest.
+    #[must_use]
+    pub fn chosen_link(&self, pc: &Pc) -> Option<&str> {
+        chosen_link(&self.prefs, pc)
+    }
+
+    /// Connects to the listed PC at `index` through network interface
+    /// `interface` from now on, or on the fastest link.
+    pub fn choose_link(&mut self, index: usize, interface: Option<&str>) {
+        let Some(pc) = self.pcs.get_mut(index) else {
+            return;
+        };
+        let Some(fingerprint) = pc.fingerprint else {
+            return;
+        };
+        let fingerprint = fingerprint.to_string();
+        match interface {
+            Some(interface) => {
+                self.prefs.links.insert(fingerprint, interface.to_owned());
+            }
+            None => {
+                self.prefs.links.remove(&fingerprint);
+            }
+        }
+        pc.choose(interface);
+        self.commands.push(Command::SavePrefs(self.prefs.clone()));
         self.changed = true;
     }
 
@@ -576,7 +557,7 @@ impl Lobby {
         let connection = mem::replace(&mut self.connection, Connection::Idle);
         let (next, changed) = match (connection, state) {
             (Connection::Pairing { pc, .. }, State::Connecting) => {
-                (Connection::Connecting { pc, pair: false }, true)
+                (Connection::Connecting { pc }, true)
             }
             (Connection::Connecting { pc, .. }, State::Pairing(code)) => (
                 Connection::Pairing {
@@ -796,23 +777,23 @@ impl Lobby {
         self.changed = true;
     }
 
-    /// Connects to the listed PC at `index`, pairing first if it is not
-    /// paired.
+    /// Connects to the listed PC at `index` on its chosen or fastest link,
+    /// pairing first if it is not paired.
     pub fn connect(&mut self, index: usize) {
         if let Some(pc) = self.pcs.get(index).cloned()
             && pc.is_compatible()
         {
-            let pair = !pc.is_paired();
+            let pair = pc.pair();
             self.start(pc, pair);
         }
     }
 
-    fn start(&mut self, pc: Pc, pair: bool) {
+    fn start(&mut self, pc: Pc, pair: Pair) {
         self.commands.push(Command::Connect {
             pc: pc.clone(),
             pair,
         });
-        self.connection = Connection::Connecting { pc, pair };
+        self.connection = Connection::Connecting { pc };
         self.changed = true;
     }
 
@@ -844,9 +825,18 @@ impl Lobby {
                 retry: Some(retry), ..
             } => *retry,
         };
-        let mut pc = pc.clone();
+        // The network may know the PC at another address by now.
+        let mut pc = self
+            .pcs
+            .iter()
+            .find(|listed| listed.instance == pc.instance)
+            .unwrap_or(pc)
+            .clone();
         pc.find_key(&paired(&self.keys));
-        let pair = retry == Retry::Pair || !pc.is_paired();
+        let pair = match retry {
+            Retry::Pair => Pair::Always,
+            Retry::Connect => pc.pair(),
+        };
         self.start(pc, pair);
     }
 
@@ -869,11 +859,11 @@ impl Lobby {
         };
         if self.prefs.manual_address != Some(address) {
             self.prefs.manual_address = Some(address);
-            self.commands.push(Command::SavePrefs(self.prefs));
+            self.commands.push(Command::SavePrefs(self.prefs.clone()));
         }
         let mut pc = Pc::manual(address.into());
         pc.find_key(&paired(&self.keys));
-        let pair = !pc.is_paired();
+        let pair = pc.pair();
         self.page = Page::Pcs;
         self.start(pc, pair);
     }
@@ -1330,25 +1320,25 @@ impl Lobby {
             i32::from(*AUDIO_BUFFER_MS.end()),
         );
         self.prefs.audio_buffer_ms = u16::try_from(value).unwrap_or(*AUDIO_BUFFER_MS.end());
-        self.commands.push(Command::SavePrefs(self.prefs));
+        self.commands.push(Command::SavePrefs(self.prefs.clone()));
         self.changed = true;
     }
 
     pub fn set_microphone(&mut self, on: bool) {
         self.prefs.microphone = on;
-        self.commands.push(Command::SavePrefs(self.prefs));
+        self.commands.push(Command::SavePrefs(self.prefs.clone()));
         self.changed = true;
     }
 
     pub fn set_passthrough(&mut self, on: bool) {
         self.prefs.passthrough = on;
-        self.commands.push(Command::SavePrefs(self.prefs));
+        self.commands.push(Command::SavePrefs(self.prefs.clone()));
         self.changed = true;
     }
 
     pub fn set_performance(&mut self, performance: Performance) {
         self.prefs.performance = performance;
-        self.commands.push(Command::SavePrefs(self.prefs));
+        self.commands.push(Command::SavePrefs(self.prefs.clone()));
         self.changed = true;
     }
 
@@ -1373,7 +1363,7 @@ impl Lobby {
         self.commands.push(Command::SaveChoices(self.choices));
         self.prefs.audio_buffer_ms = Prefs::default().audio_buffer_ms;
         self.prefs.performance = Prefs::default().performance;
-        self.commands.push(Command::SavePrefs(self.prefs));
+        self.commands.push(Command::SavePrefs(self.prefs.clone()));
         if self.is_streaming() {
             self.commands.push(Command::RequestSettings(Settings {
                 bitrate_mode: Some(defaults::BITRATE_MODE),
@@ -1441,9 +1431,15 @@ fn failure(name: &str, cause: &CloseCause) -> Failure {
             format!("Another headset is streaming from {name}."),
             Some(Retry::Connect),
         ),
-        CloseCause::Peer { reason, .. } if *reason == CloseReason::PAIRING_FAILED => other(
+        CloseCause::Peer { reason, detail } if *reason == CloseReason::PAIRING_FAILED => other(
             format!("Pairing with {name} failed"),
-            "The code was not entered in time, or the pairing was rejected on the PC.".to_owned(),
+            detail.as_deref().map_or_else(
+                || {
+                    "The code was not entered in time, or the pairing was rejected on the PC."
+                        .to_owned()
+                },
+                sentence,
+            ),
             Some(Retry::Pair),
         ),
         CloseCause::Peer { reason, .. } if *reason == CloseReason::STOPPED => other(
@@ -1506,8 +1502,10 @@ mod tests {
 
     use kestrel_proto::control::{AudioSet, Capabilities, FecSet, GazeOffset};
     use kestrel_proto::discovery::Advertisement;
+    use kestrel_transport::PublicKey;
 
     use super::*;
+    use crate::discovery::FoundAddress;
     use crate::display::EyeBaseSource;
 
     const DESK_PC_KEY: PublicKey = PublicKey([7; 32]);
@@ -1541,7 +1539,10 @@ mod tests {
                 fingerprint: key.fingerprint(),
                 udp_port: None,
             },
-            addresses: vec![address.parse().unwrap()],
+            addresses: vec![FoundAddress {
+                address: address.parse().unwrap(),
+                interface: "wlan0".to_owned(),
+            }],
         }
     }
 
@@ -1569,7 +1570,7 @@ mod tests {
     /// report them. Pairing stores the PC's key, as the transport does.
     struct FakeTransport {
         keys: ClientKeys,
-        connected: Option<(Pc, bool)>,
+        connected: Option<(Pc, Pair)>,
         script: VecDeque<State>,
         requests: Vec<Settings>,
         saved: Vec<Settings>,
@@ -1606,10 +1607,10 @@ mod tests {
             }
             if let Some(state) = self.script.pop_front() {
                 if matches!(state, State::Connecting)
-                    && let Some((pc, true)) = &self.connected
+                    && let Some((pc, Pair::Always)) = &self.connected
                 {
                     self.keys
-                        .add_server(&pc.key_address, Some(&pc.name), WORKSHOP_KEY)
+                        .add_server(&pc.address.to_string(), Some(&pc.name), WORKSHOP_KEY)
                         .unwrap();
                 }
                 lobby.client_state(&state, now);
@@ -1648,6 +1649,114 @@ mod tests {
         assert_eq!(lobby.screen(), Screen::Pcs);
     }
 
+    /// desk-pc on the router's Wi-Fi and on the headset's own.
+    fn desk_pc_on_two_links(direct: &str) -> DiscoveredServer {
+        let mut desk_pc = server("desk-pc", "192.168.1.20:9770", 4, DESK_PC_KEY);
+        desk_pc.addresses.push(FoundAddress {
+            address: direct.parse().unwrap(),
+            interface: "wlanap".to_owned(),
+        });
+        desk_pc
+    }
+
+    fn connected_address(lobby: &mut Lobby) -> SocketAddr {
+        lobby.connect(0);
+        let connected = lobby.take_commands().into_iter().find_map(|command| {
+            let Command::Connect { pc, pair } = command else {
+                return None;
+            };
+            assert_eq!((pc.name.as_str(), pair), ("desk-pc", Pair::Never));
+            Some(pc.address)
+        });
+        lobby.cancel();
+        lobby.take_commands();
+        connected.expect("the lobby connects")
+    }
+
+    #[test]
+    fn a_pc_on_two_links_is_listed_once_and_uses_the_faster_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut lobby, _) = lobby(dir.path());
+        assert_eq!(lobby.addresses_to_measure(), [], "nothing to choose from");
+
+        let router: SocketAddr = "192.168.1.20:9770".parse().unwrap();
+        let direct: SocketAddr = "10.35.78.20:9770".parse().unwrap();
+        lobby.pcs_found(&[desk_pc_on_two_links("10.35.78.20:9770")]);
+        assert_eq!(lobby.pcs().len(), 2, "desk-pc and workshop");
+        assert_eq!(lobby.pcs()[0].links().len(), 2);
+        assert_eq!(lobby.addresses_to_measure(), [router, direct]);
+
+        let millis = |millis| Some(Duration::from_millis(millis));
+        lobby.link_measured(router, millis(4));
+        lobby.link_measured(direct, millis(2));
+        assert_eq!(connected_address(&mut lobby), direct);
+        // One slow or lost answer changes nothing.
+        lobby.link_measured(direct, millis(2));
+        lobby.link_measured(direct, millis(90));
+        lobby.link_measured(direct, None);
+        assert_eq!(connected_address(&mut lobby), direct);
+
+        // The direct link goes away.
+        lobby.link_measured(direct, None);
+        assert_eq!(lobby.pcs()[0].links().len(), 1);
+        assert_eq!(connected_address(&mut lobby), router);
+
+        // Nothing is measured away from the list.
+        lobby.show_page(Page::Settings);
+        assert_eq!(lobby.addresses_to_measure(), []);
+    }
+
+    #[test]
+    fn a_chosen_link_is_kept_when_its_address_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut lobby, _) = lobby(dir.path());
+        let millis = |millis| Some(Duration::from_millis(millis));
+        let router: SocketAddr = "192.168.1.20:9770".parse().unwrap();
+        let old: SocketAddr = "10.35.78.30:9770".parse().unwrap();
+        let new: SocketAddr = "10.35.78.20:9770".parse().unwrap();
+        lobby.pcs_found(&[desk_pc_on_two_links("10.35.78.30:9770")]);
+        lobby.link_measured(router, millis(1));
+        lobby.link_measured(old, millis(5));
+        assert_eq!(connected_address(&mut lobby), router);
+
+        lobby.choose_link(0, Some("wlanap"));
+        let [Command::SavePrefs(prefs)] = &lobby.take_commands()[..] else {
+            panic!("the choice is saved");
+        };
+        let prefs = prefs.clone();
+        assert_eq!(connected_address(&mut lobby), old);
+
+        // The next run finds the PC at both its old and its new address.
+        let mut lobby = Lobby::new(
+            ClientKeys::open(dir.path()).unwrap(),
+            headset(),
+            Settings::default(),
+            prefs,
+        );
+        let mut desk_pc = desk_pc_on_two_links("10.35.78.30:9770");
+        desk_pc.addresses.push(FoundAddress {
+            address: new,
+            interface: "wlanap".to_owned(),
+        });
+        lobby.pcs_found(&[desk_pc]);
+        lobby.link_measured(router, millis(1));
+        lobby.link_measured(old, None);
+        lobby.link_measured(new, millis(5));
+        assert_eq!(lobby.pcs()[0].links().len(), 2, "one for each interface");
+        assert_eq!(connected_address(&mut lobby), new);
+
+        // Without that link the other one works, and the choice stays.
+        lobby.link_measured(new, None);
+        lobby.link_measured(new, None);
+        lobby.link_measured(old, None);
+        assert_eq!(connected_address(&mut lobby), router);
+        lobby.link_measured(new, millis(5));
+        assert_eq!(connected_address(&mut lobby), new);
+
+        lobby.choose_link(0, None);
+        assert_eq!(connected_address(&mut lobby), router);
+    }
+
     #[test]
     fn pairing_shows_the_code_then_streams_and_the_menu_disconnects() {
         let dir = tempfile::tempdir().unwrap();
@@ -1667,7 +1776,7 @@ mod tests {
         assert_eq!(lobby.screen(), Screen::Connecting);
         transport.step(&mut lobby, start);
         let (pc, pair) = transport.connected.clone().unwrap();
-        assert_eq!((pc.name.as_str(), pair), ("workshop", true));
+        assert_eq!((pc.name.as_str(), pair), ("workshop", Pair::Always));
         assert_eq!(lobby.screen(), Screen::Connecting);
 
         transport.step(&mut lobby, start + Duration::from_secs(1));
@@ -1725,7 +1834,7 @@ mod tests {
         lobby.retry();
         transport.step(&mut lobby, now);
         let (pc, pair) = transport.connected.clone().unwrap();
-        assert_eq!((pc.name.as_str(), pair), ("desk-pc", false));
+        assert_eq!((pc.name.as_str(), pair), ("desk-pc", Pair::Never));
         assert_eq!(lobby.screen(), Screen::Connecting);
     }
 
@@ -1752,7 +1861,7 @@ mod tests {
         transport.step(&mut lobby, now);
         assert_eq!(
             transport.connected.clone().map(|(_, pair)| pair),
-            Some(true)
+            Some(Pair::Always)
         );
     }
 
@@ -1856,6 +1965,22 @@ mod tests {
         );
         lobby.connection_failed("the left eye decoder failed: no decoder");
         assert!(matches!(lobby.connection(), Connection::Failed { .. }));
+
+        let off = "Pairing is off on this PC. Run kestrel pair, then try again.";
+        assert_eq!(
+            super::failure(
+                "workshop",
+                &CloseCause::Peer {
+                    reason: CloseReason::PAIRING_FAILED,
+                    detail: Some(off.to_owned()),
+                }
+            ),
+            Failure::Other {
+                title: "Pairing with workshop failed".to_owned(),
+                body: off.to_owned(),
+                retry: Some(Retry::Pair),
+            }
+        );
     }
 
     #[test]
@@ -2255,7 +2380,9 @@ mod tests {
             Command::SavePrefs(prefs) if prefs.manual_address == Some("192.168.1.20:9770".parse().unwrap())
         ));
         // desk-pc's key is stored under this address.
-        assert!(matches!(&commands[1], Command::Connect { pair: false, pc } if pc.is_paired()));
+        assert!(
+            matches!(&commands[1], Command::Connect { pair: Pair::IfUnknown, pc } if pc.is_paired())
+        );
         transport.script = [State::Connecting].into();
         transport.step(&mut lobby, Instant::now());
         assert_eq!(lobby.screen(), Screen::Connecting);

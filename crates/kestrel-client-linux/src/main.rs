@@ -37,7 +37,7 @@ use kestrel_proto::ViewSize;
 use kestrel_proto::control::{
     AudioSet, BlendSet, Capabilities, CodecSet, FecSet, Settings, TrackingSet,
 };
-use kestrel_transport::{ClientConfig, ClientKeys, XrClock, keys};
+use kestrel_transport::{ClientConfig, ClientKeys, Pair, XrClock, keys};
 use tracing_subscriber::EnvFilter;
 
 use crate::audio::{Audio, Playing};
@@ -315,7 +315,9 @@ fn client_config(
     );
     config.server_address.clone_from(&target.server_address);
     config.server_key = target.key;
-    config.pair = args.pair;
+    if args.pair {
+        config.pair = Pair::Always;
+    }
     // Keep trying until the user stops the client.
     config.connect_window = Duration::MAX;
     config.reconnect_window = Duration::MAX;

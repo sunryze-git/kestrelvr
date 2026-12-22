@@ -27,7 +27,7 @@ use kestrel_proto::datagram::{Header, PacketHeader, StreamId};
 use kestrel_proto::input::{Haptics, HeadPose, InputRecord};
 use kestrel_proto::{Hand, Pose, PoseFlags, Velocity};
 use kestrel_transport::{
-    Client, ClientEvent, CloseCause, Error, Eye, PairingCode, PairingError, PairingRequest,
+    Client, ClientEvent, CloseCause, Error, Eye, Pair, PairingCode, PairingError, PairingRequest,
     PublicKey, Server, ServerEvent,
 };
 use sha2::{Digest, Sha256};
@@ -66,7 +66,7 @@ fn pairing_with_the_right_code_stores_both_keys_and_streams() {
     let server = Server::bind(server_config(&keys)).expect("server binds");
     let requests = server.accept_pairing();
     let mut config = client_config(server.local_addr(), &keys);
-    config.pair = true;
+    config.pair = Pair::Always;
     let (client, receivers) = Client::connect(config).expect("client starts");
 
     let code = pairing_code(&receivers.events);
@@ -133,12 +133,78 @@ fn a_key_found_by_fingerprint_authenticates_at_a_new_address() {
 }
 
 #[test]
+fn a_paired_server_at_a_new_address_does_not_pair_again() {
+    let keys = Keys::unpaired();
+    let server = Server::bind(server_config(&keys)).expect("server binds");
+    let requests = server.accept_pairing();
+    let address = server.local_addr();
+    keys.server
+        .add_headset(keys.client.public_key(), None)
+        .expect("headset stored");
+    // Two PCs of that name, the wrong one stored last and so tried first.
+    for (port, key) in [
+        (1, keys.server.public_key()),
+        (2, Keys::unpaired().server.public_key()),
+    ] {
+        keys.client
+            .add_server(&format!("192.0.2.1:{port}"), Some("test server"), key)
+            .expect("server stored");
+    }
+
+    let mut config = client_config(address, &keys);
+    config.pair = Pair::IfUnknown;
+    let session = start_session(&server, Client::connect(config).expect("client starts"));
+    session.round_trip(Eye::Left, &metadata(1, true), &bitstream(1000, 1));
+    assert!(requests.try_recv().is_err(), "no code was needed");
+    drop(session);
+
+    // It is known at the new address from now on.
+    let session = start_session(
+        &server,
+        Client::connect(client_config(address, &keys)).expect("client starts"),
+    );
+    session.round_trip(Eye::Left, &metadata(2, true), &bitstream(1000, 2));
+}
+
+#[test]
+fn a_server_without_a_stored_key_pairs() {
+    // `stored` keys carry this server's name or address, but it holds none
+    // of them, or it does not know the headset.
+    let impostor = Keys::unpaired().server.public_key();
+    for (what, own_key) in [("another PC's key", false), ("a forgotten headset", true)] {
+        let keys = Keys::unpaired();
+        let server = Server::bind(server_config(&keys)).expect("server binds");
+        let requests = server.accept_pairing();
+        let address = server.local_addr();
+        let key = if own_key {
+            keys.server.public_key()
+        } else {
+            impostor
+        };
+        keys.client
+            .add_server(&address.to_string(), Some("test server"), key)
+            .expect("server stored");
+
+        let mut config = client_config(address, &keys);
+        config.pair = Pair::IfUnknown;
+        let (client, receivers) = Client::connect(config).expect("client starts");
+        let code = pairing_code(&receivers.events);
+        next_request(&requests).enter_code(code).expect(what);
+        let _session = start_session(&server, (client, receivers));
+        assert_eq!(
+            keys.client.server_key(&address.to_string()).expect(what),
+            Some(keys.server.public_key())
+        );
+    }
+}
+
+#[test]
 fn a_wrong_code_fails_on_both_sides_and_is_used_up() {
     let keys = Keys::unpaired();
     let server = Server::bind(server_config(&keys)).expect("server binds");
     let requests = server.accept_pairing();
     let mut config = client_config(server.local_addr(), &keys);
-    config.pair = true;
+    config.pair = Pair::Always;
     let (_client, receivers) = Client::connect(config).expect("client starts");
 
     let code = pairing_code(&receivers.events);
@@ -163,23 +229,23 @@ fn a_wrong_code_fails_on_both_sides_and_is_used_up() {
 fn pairing_needs_the_pc_to_allow_it() {
     let keys = Keys::unpaired();
     let mut config = server_config(&keys);
-    config.pairing_off_detail = "Pairing is off on this PC. Run kestrel pair on the PC.".into();
+    config.pairing_off_detail = "Pairing is off on this PC.".into();
     let server = Server::bind(config).expect("server binds");
     let mut client = client_config(server.local_addr(), &keys);
-    client.pair = true;
+    client.pair = Pair::Always;
     let (_client, receivers) = Client::connect(client).expect("client starts");
     assert_eq!(
         closed(&receivers.events),
         CloseCause::Peer {
             reason: CloseReason::PAIRING_FAILED,
-            detail: Some("Pairing is off on this PC. Run kestrel pair on the PC.".into()),
+            detail: Some("Pairing is off on this PC.".into()),
         }
     );
 
     // Dropping the receiver turns pairing off again.
     drop(server.accept_pairing());
     let mut client = client_config(server.local_addr(), &keys);
-    client.pair = true;
+    client.pair = Pair::Always;
     let (_client, receivers) = Client::connect(client).expect("client starts");
     assert!(matches!(
         closed(&receivers.events),

@@ -6,7 +6,7 @@ use std::time::Instant;
 use kestrel_proto::ViewSize;
 use kestrel_proto::control::{AudioSet, Capabilities, CodecSet, FecSet, TrackingSet};
 use kestrel_transport::{
-    Client, ClientConfig, ClientEvent, ClientKeys, CloseCause, ServerConfig, ServerKeys,
+    Client, ClientConfig, ClientEvent, ClientKeys, CloseCause, Pair, ServerConfig, ServerKeys,
 };
 use tempfile::TempDir;
 
@@ -187,7 +187,7 @@ impl Fixture {
         );
         config.udp_bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         config.device_name = Some("test headset".into());
-        config.pair = true;
+        config.pair = Pair::Always;
         let (client, receivers) = Client::connect(config).unwrap();
         (client, receivers.events)
     }

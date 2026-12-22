@@ -1927,6 +1927,11 @@ fn handshake(
             }));
             return;
         }
+        // A client that measures its links closes them without `Hello`.
+        Err(Interrupted::Lost(LinkLoss::Closed)) => {
+            tracing::debug!("{} closed without Hello", link.peer());
+            return;
+        }
         other => return reject(&link, other.map(|(message, _)| message)),
     };
     let capabilities = hello.capabilities.intersection(core.config.capabilities);

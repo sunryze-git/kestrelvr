@@ -6,7 +6,8 @@ The lobby is what the headset shows before and around a stream: the PCs on the n
 
 | Screen | Design | Shows |
 |---|---|---|
-| PCs | [1-pcs](images/lobby/1-pcs.png) | The PCs that advertise over mDNS. Paired ones first with Paired and Connect, then Not paired with Pair, then Incompatible ones dimmed, with which side needs a newer KestrelVR and the PC's protocol version. A "Searching for PCs" row with growing rings ends the list. Add Manually is at the top right. |
+| PCs | [1-pcs](images/lobby/1-pcs.png) | The PCs that advertise over mDNS. Paired ones first with Paired and Connect, then Not paired with Pair, then Incompatible ones dimmed, with which side needs a newer KestrelVR and the PC's protocol version. A PC the headset reaches over more than one network shows its [links](#links). A "Searching for PCs" row with growing rings ends the list. Add Manually is at the top right. |
+| PCs, two links | [1c-pcs-links](images/lobby/1c-pcs-links.png) | Under the PC's name, Fastest and up to three links, each with its address and response time. |
 | PCs, none found | [1b-pcs-empty](images/lobby/1b-pcs-empty.png) | Only the searching row, which says "Turn on Advertise on the Network in the PC's KestrelVR settings, or add the PC by its address.", and Add Manually as the primary button. If browsing cannot start, the row says "Cannot search for PCs" and why. |
 | Pairing | [2-pairing](images/lobby/2-pairing.png) | "Pair with *PC*", the six digits of the code in wells, two steps ("On *PC*, choose Pair a Headset in the KestrelVR dashboard, or run `kestrel pair`." and "Enter this code."), "Code expires in 1:42" counting down from 2 minutes, and Cancel. |
 | Connecting | [3a-connecting](images/lobby/3a-connecting.png) | "Connecting to *PC*" with the address and Cancel. After a lost link during a stream, or when KestrelVR stops on the PC, it says "Reconnecting to *PC*" for about 30 s. |
@@ -14,7 +15,7 @@ The lobby is what the headset shows before and around a stream: the PCs on the n
 | PC refused this headset | [3c-refused](images/lobby/3c-refused.png) | "*PC* refused this headset" when the PC has no key for it, with "It has no key for this headset. Pair again to connect." Pair Again. |
 | UDP blocked | [3d-udp-blocked](images/lobby/3d-udp-blocked.png) | "Cannot stream from *PC*" when the PC answers but no datagrams pass on the first connection: "UDP port *port* is blocked, most likely by the PC's firewall. Allow it there, then connect again." Try Again. |
 | PC ended the stream | [3e-ended-by-pc](images/lobby/3e-ended-by-pc.png) | "*PC* closed the connection" with the PC's reason, such as an eye it cannot encode or Disconnect on the PC. Try Again. |
-| Other errors | | The same layout with the cause: pairing failed, the PC is busy with another headset, another headset took over, the PC runs another major version, the PC did not prove its key, the key could not be saved, KestrelVR stopped on the PC and did not come back, or the stream stopped. Try Again or Pair Again where either helps. |
+| Other errors | | The same layout with the cause: pairing failed, with the PC's reason, the PC is busy with another headset, another headset took over, the PC runs another major version, the PC did not prove its key, the key could not be saved, KestrelVR stopped on the PC and did not come back, or the stream stopped. Try Again or Pair Again where either helps. |
 | Settings | [4-settings](images/lobby/4-settings.png) | Stream: refresh rate, bitrate per eye in steps of 10 Mbit/s, microphone. Headset: passthrough. Advanced at the top right. |
 | Settings, bitrate chosen | test render `4j-settings-bitrate-chosen` | Until a bitrate is chosen on the headset, the row says "For each eye. The PC's default." Once one is chosen, PC Default appears left of the stepper. A chosen bitrate makes the row say "For each eye. The most in adaptive mode." PC Default clears the choice from `stream-settings.json`, so later streams start at the PC's bitrate. During a stream it also asks the PC for more than any PC allows, which the PC answers with the bitrate its stream started with. |
 | Settings, bitrate limit | test render `4i-settings-bitrate-limit` | During a stream, if the bitrate chosen on the headset is above the one the PC streams at, the PC's `bitrate` setting holds it there ([server.md](server.md#settings)). A PC whose `bitrate` is `auto` allows the stepper's whole range. The bitrate row then says "*PC* allows at most *N* Mbit/s." and its + button is off. |
@@ -28,6 +29,14 @@ The lobby is what the headset shows before and around a stream: the PCs on the n
 Settings marked "Next stream" apply when the next stream starts: codec, 10-bit color, eye resolution, microphone and audio buffer. The other stream settings, apart from the refresh rate, are asked for at once during a stream ([protocol.md](protocol.md) section 4.9), and the page then shows the PC's answer. A row the PC cannot take stays, dimmed, with the reason: "Needs a newer KestrelVR on *PC*" for a PC of protocol 1.3, "*PC* supports only H.265" under the codec, "Adaptive mode only" for the minimum bitrate in fixed mode. The PC the settings pages describe is the one streaming, or else the one streamed from last. Before the first stream, no row is dimmed for a PC. A bitrate nobody chose shows the PC's default for the display's refresh rate: 60 Mbit/s at 90 Hz and 80 at 120 Hz. Raising the minimum error correction above the maximum raises the maximum with it, and the other way round.
 
 The refresh rate is the headset's: choosing one switches the display at once, and a PC of protocol 1.5 follows it during the stream ([client.md](client.md#display-rate)). With an older PC, which sets the display to the rate it streams at, the row is dimmed with "Needs a newer KestrelVR on *PC*". The lobby offers the rates the runtime lists, with the display's rate selected. SteamVR on the Frame lists only the rate it displays at, refused a request for 90 Hz while it displayed 120 Hz, and sets the rate per app in its own settings ([frame.md](frame.md#steamvr-settings-per-binary-name)).
+
+## Links
+
+A PC on two of the headset's networks, such as the router's and the Steam Frame's own Wi-Fi, advertises on both. The lobby lists it once, with one link for each of the headset's network interfaces. While the PC list shows, the lobby times three TCP connections to each address every 2 s and keeps the fastest. A link's response time is the median of its last five measurements. A link that misses two in a row is left out.
+
+With Fastest selected, Connect takes the link with the lowest response time. A link the user chooses is saved for that PC by its network interface, because addresses change. While that link is not there, Connect takes the fastest. A running stream stays on the link it started on.
+
+A PC entered by address is matched to a paired PC as [security.md](security.md#keys-on-disk) describes, so a new address shows no code.
 
 ## Foveation calibration
 
@@ -72,6 +81,7 @@ The lobby saves the stream settings in `stream-settings.json` ([client.md](clien
 | `audio-buffer-ms` | `30` | How far audio plays behind the newest packet, 10 to 500 |
 | `performance` | `sustained-high` | The CPU and GPU performance level: `power-savings`, `sustained-low`, `sustained-high` or `boost` |
 | `manual-address` | none | The address last entered in Add Manually |
+| `links` | none | The network interface chosen for each PC, by the fingerprint of the PC's key |
 
 Unknown keys are ignored and missing ones take the default.
 
@@ -80,6 +90,7 @@ Unknown keys are ignored and missing ones take the default.
 | Part | Where |
 |---|---|
 | State: the connection, the list, the choices and the commands for the application | `crates/kestrel-client/src/lobby/model.rs` |
+| A PC's links and which one Connect takes, their response times | `lobby/pc.rs`, `lobby/meter.rs` |
 | Screens, laid out at the design's pixel positions | `lobby/screens/`, with colours and controls in `lobby/kit.rs` |
 | Rays to panel points, the pointer's owner, scrolling, moving the panel, the ray's quad | `lobby/input.rs` |
 | egui frames: when to draw, the pointer dot, the hover tick | `lobby/ui.rs` |

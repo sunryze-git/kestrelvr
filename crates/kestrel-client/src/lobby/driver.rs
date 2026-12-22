@@ -27,8 +27,9 @@ use kestrel_proto::input::{
     InputRecord,
 };
 use kestrel_proto::{Hand, ViewSize};
-use kestrel_transport::{ClientConfig, ClientKeys, XrClock};
+use kestrel_transport::{ClientConfig, ClientKeys, Pair, XrClock};
 
+use super::meter::Meter;
 use super::prefs::Performance;
 use super::{
     Command, ControllerState, Fonts, HeadsetInfo, Lobby, LobbyUi, Pc, Prefs, Screen, StreamStats,
@@ -238,7 +239,7 @@ pub fn run<A: StreamAudio>(
         tracking: headset.tracking(),
         clock: headset.clock(),
     };
-    let browser = browse(mdns_interface.as_deref(), &mut lobby);
+    let mut network = Network::start(mdns_interface.as_deref(), &mut lobby);
 
     // The session's audio threads read the clock, which calls into the
     // OpenXR instance, so the session drops before this returns.
@@ -250,11 +251,11 @@ pub fn run<A: StreamAudio>(
         if poll_events(Duration::ZERO).is_break() {
             break Ok(());
         }
-        follow_network(browser.as_ref(), &mut lobby);
         let now = Instant::now();
         if let Some(session) = &mut session {
             follow_session(session, &mut lobby, now);
         }
+        network.follow(&mut lobby, now);
         for command in lobby.take_commands() {
             connector.execute(command, &mut session, &mut lobby, &mut headset.sink);
         }
@@ -365,20 +366,40 @@ fn performance_level(performance: Performance) -> openxr::PerfSettingsLevelEXT {
     }
 }
 
-/// Starts browsing for PCs on `interface`, or on every interface. Tells the
-/// lobby why if browsing cannot start.
-fn browse(interface: Option<&str>, lobby: &mut Lobby) -> Option<Browser> {
-    let browser = match interface {
-        Some(interface) => Browser::on_interface(interface),
-        None => Browser::start(),
-    };
-    browser
-        .inspect_err(|error| lobby.search_failed(error.to_string()))
-        .ok()
+/// The PCs on the network and how fast they answer.
+struct Network {
+    browser: Option<Browser>,
+    meter: Option<Meter>,
+}
+
+impl Network {
+    /// Starts browsing for PCs on `interface`, or on every interface. Tells
+    /// the lobby why if browsing cannot start.
+    fn start(interface: Option<&str>, lobby: &mut Lobby) -> Self {
+        let browser = match interface {
+            Some(interface) => Browser::on_interface(interface),
+            None => Browser::start(),
+        };
+        Self {
+            browser: browser
+                .inspect_err(|error| lobby.search_failed(error.to_string()))
+                .ok(),
+            meter: Meter::start()
+                .inspect_err(|error| tracing::warn!("cannot measure the links to PCs: {error}"))
+                .ok(),
+        }
+    }
+
+    fn follow(&mut self, lobby: &mut Lobby, now: Instant) {
+        follow_browser(self.browser.as_ref(), lobby);
+        if let Some(meter) = &mut self.meter {
+            meter.follow(lobby, now);
+        }
+    }
 }
 
 /// Follows the PCs found on the network.
-fn follow_network(browser: Option<&Browser>, lobby: &mut Lobby) {
+fn follow_browser(browser: Option<&Browser>, lobby: &mut Lobby) {
     let Some(browser) = browser else {
         return;
     };
@@ -390,11 +411,13 @@ fn follow_network(browser: Option<&Browser>, lobby: &mut Lobby) {
         match event {
             DiscoveryEvent::Found(server) => {
                 tracing::info!(
-                    "found {} at {}",
+                    "found {} at {:?}",
                     server.instance,
                     server
-                        .address()
-                        .map_or_else(|| "no address".to_owned(), |address| address.to_string())
+                        .addresses
+                        .iter()
+                        .map(|found| format!("{} on {}", found.address, found.interface))
+                        .collect::<Vec<_>>()
                 );
                 found.push(server);
             }
@@ -480,11 +503,11 @@ impl<A: StreamAudio> Connector<A> {
     }
 
     /// Starts connecting to `pc` with the lobby's choices and the eye views
-    /// `sink` reports, pairing first if `pair` is set.
+    /// `sink` reports, pairing first as `pair` says.
     fn connect(
         &self,
         pc: &Pc,
-        pair: bool,
+        pair: Pair,
         lobby: &Lobby,
         sink: &dyn FrameSink,
     ) -> Result<Session<A>, crate::Error> {
@@ -514,7 +537,6 @@ impl<A: StreamAudio> Connector<A> {
             headset.refresh_rates_millihertz.clone(),
             self.keys.clone(),
         );
-        config.server_address.clone_from(&pc.key_address);
         config.server_key = pc.key;
         config.pair = pair;
         config.connect_window = CONNECT_WINDOW;
@@ -538,7 +560,7 @@ impl<A: StreamAudio> Connector<A> {
             "connecting to {} at {}{}",
             pc.name,
             pc.address,
-            if pair { " to pair" } else { "" }
+            if pair == Pair::Always { " to pair" } else { "" }
         );
         let mut client = Client::connect(config, self.decoders.clone())?;
         let link = client.take_audio();

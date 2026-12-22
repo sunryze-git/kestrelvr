@@ -138,6 +138,8 @@ client                               server
 
 Before `AuthResponse`, only `Hello`, `Welcome`, `Close`, the pairing messages, `AuthInit` and `Heartbeat` are valid, in plaintext frames. Any other message in that state is a protocol error. After `AuthResponse`, every frame in both directions is `Sealed` and carries `SessionRequest`, `SessionAccept`, `Settings`, `SettingsRequest`, `Heartbeat`, `RecoveryRequest` or `Close` inside (section 9.5). The server seals every frame it sends after `AuthResponse`. The client seals every frame from its first `Sealed` frame on, which it sends once `AuthResponse` has arrived. Until that frame arrives, the server also accepts plaintext `Heartbeat` frames.
 
+A client may open a connection and close it without sending `Hello`, to time how fast an address answers. The server treats that as no connection.
+
 `SessionRequest` and `SessionAccept` are each sent once per connection. A second `SessionRequest`, or a second `SessionAccept` on the client, is a protocol error.
 
 ### 4.5 Handshake

@@ -117,9 +117,9 @@ pub struct ClientConfig {
     /// advertises. Without it, the key stored under `server_address` is
     /// used.
     pub server_key: Option<PublicKey>,
-    /// Pair with the server on the first connection. The code arrives as
-    /// [`ClientEvent::PairingCode`] for the user to type on the PC.
-    pub pair: bool,
+    /// Whether to pair with the server on the first connection. The code
+    /// arrives as [`ClientEvent::PairingCode`] for the user to type on the PC.
+    pub pair: Pair,
     /// Settings to ask the server for at the start of each new session,
     /// such as the user's choices from an earlier run. The server's answer
     /// arrives as [`ClientEvent::Settings`].
@@ -128,6 +128,20 @@ pub struct ClientConfig {
     /// Each session uses the lower of this and the server's. Tests lower it
     /// to stand in for an older client.
     pub protocol_minor: u16,
+}
+
+/// When a client pairs before it authenticates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Pair {
+    /// Never: without a stored key [`Client::connect`] fails.
+    #[default]
+    Never,
+    /// Unless the server proves a key the client has: the given one, the one
+    /// stored for the address, or that of a paired server with the name in
+    /// `Welcome`. So a paired server at a new address does not pair again.
+    IfUnknown,
+    /// Always, such as when the server no longer knows this client.
+    Always,
 }
 
 impl ClientConfig {
@@ -163,7 +177,7 @@ impl ClientConfig {
             keys,
             server_address: server.to_string(),
             server_key: None,
-            pair: false,
+            pair: Pair::Never,
             settings_request: Settings::default(),
             protocol_minor: PROTOCOL_MINOR,
         }
@@ -251,19 +265,22 @@ impl Client {
     /// # Errors
     ///
     /// Fails if the key store cannot be read, no key is stored for the
-    /// server and [`ClientConfig::pair`] is not set, the UDP socket cannot
+    /// server and [`ClientConfig::pair`] is [`Pair::Never`], the UDP socket cannot
     /// be bound, or a thread cannot be started.
     pub fn connect(config: ClientConfig) -> Result<(Self, ClientReceivers), Error> {
-        let stored_key = match config.server_key {
-            Some(key) => Some(key),
-            None => config.keys.server_key(&config.server_address)?,
+        let server_key = match (config.pair, config.server_key) {
+            (Pair::Never, Some(key)) => Some(key),
+            (Pair::Never, None) => {
+                let stored = config.keys.server_key(&config.server_address)?;
+                if stored.is_none() {
+                    return Err(Error::NotPaired {
+                        address: config.server_address,
+                    });
+                }
+                stored
+            }
+            (Pair::IfUnknown | Pair::Always, _) => None,
         };
-        if stored_key.is_none() && !config.pair {
-            return Err(Error::NotPaired {
-                address: config.server_address,
-            });
-        }
-        let server_key = stored_key.filter(|_| !config.pair);
         let udp = udp::bind(config.udp_bind)?;
         let local_udp = udp.local_addr()?;
         let (events, event_receiver) = mpsc::sync_channel(EVENT_QUEUE);
@@ -281,6 +298,7 @@ impl Client {
             udp,
             local_udp_port: local_udp.port(),
             server_key: Mutex::new(server_key),
+            unproven_keys: Mutex::new(Vec::new()),
             link: Mutex::new(None),
             link_version: AtomicU64::new(0),
             last_datagram_ns: AtomicU64::new(0),
@@ -564,8 +582,11 @@ struct ClientCore {
     config: ClientConfig,
     udp: UdpSocket,
     local_udp_port: u16,
-    /// The paired server's key, or `None` until pairing has run.
+    /// The server's key. `None` until the server proved a stored key or
+    /// pairing has run, if [`ClientConfig::pair`] allows pairing.
     server_key: Mutex<Option<PublicKey>>,
+    /// Stored keys this server did not prove.
+    unproven_keys: Mutex<Vec<PublicKey>>,
     link: Mutex<Option<ActiveLink>>,
     /// Incremented under `link` whenever `link` changes, so the UDP receive
     /// thread only locks `link` on connect, resume, or disconnect.
@@ -610,6 +631,16 @@ struct ActiveLink {
     minor: u16,
 }
 
+/// A connection that exchanged `Hello` and `Welcome`.
+struct Greeted {
+    link: ControlLink,
+    link_events: Receiver<LinkEvent>,
+    welcome: Welcome,
+    transcript: Transcript,
+    /// When the handshake has to be done, pairing aside.
+    deadline: Instant,
+}
+
 /// A connection that reached `SessionAccept`.
 struct Established {
     link: ControlLink,
@@ -624,6 +655,18 @@ enum Attempt {
     /// does.
     Retry(Option<CloseCause>),
     Fatal(CloseCause),
+}
+
+impl Attempt {
+    /// Whether the server does not hold the key the client expected, or does
+    /// not know the client.
+    fn is_auth_failure(&self) -> bool {
+        match self {
+            Self::Fatal(CloseCause::AuthFailed) => true,
+            Self::Fatal(CloseCause::Peer { reason, .. }) => *reason == CloseReason::AUTH_FAILED,
+            _ => false,
+        }
+    }
 }
 
 enum SessionEnd {
@@ -821,41 +864,20 @@ impl ClientCore {
     /// first if the client has no key for the server.
     fn establish(&self, token: Option<SessionToken>) -> Result<Established, Attempt> {
         let config = &self.config;
-        let stream = TcpStream::connect_timeout(&config.server, LINK_TIMEOUT).map_err(|error| {
-            tracing::debug!("cannot reach {}: {error}", config.server);
-            Attempt::Retry(None)
-        })?;
-        let (link, link_events) = ControlLink::open(stream, Role::Client).map_err(|error| {
-            tracing::warn!("cannot start a control connection: {error}");
-            Attempt::Retry(None)
-        })?;
-        let hello = ControlMessage::Hello(self.hello());
-        let mut hello_frame = Vec::new();
-        hello.encode(&mut hello_frame).map_err(|error| {
-            tracing::warn!("cannot encode Hello: {error}");
-            Attempt::Fatal(CloseCause::LinkLost)
-        })?;
-        link.send(hello);
-        let mut deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-        let (welcome, welcome_frame) = match self.next_event(&link_events, deadline) {
-            Ok((ControlMessage::Welcome(welcome), Some(frame)))
-                if welcome.version.major == PROTOCOL_MAJOR =>
-            {
-                (welcome, frame)
-            }
-            Ok((ControlMessage::Welcome(Welcome { version, .. }), _))
-            | Err(Interrupted::Lost(LinkLoss::ForeignVersion(version))) => {
-                link.close(CloseReason::VERSION_MISMATCH, None);
-                return Err(Attempt::Fatal(CloseCause::VersionMismatch {
-                    local: ProtocolVersion::CURRENT,
-                    peer: version,
-                }));
-            }
-            other => return Err(refused(&link, other.map(|(message, _)| message))),
-        };
-        let transcript = noise::transcript(&hello_frame, &welcome_frame);
+        let Greeted {
+            link,
+            link_events,
+            welcome,
+            transcript,
+            mut deadline,
+        } = self.greet()?;
         let known_key = *lock(&self.server_key);
-        let (server_key, paired) = if let Some(key) = known_key {
+        let expected_key = if known_key.is_none() {
+            self.expected_key(welcome.server_name.as_deref())?
+        } else {
+            None
+        };
+        let (server_key, paired) = if let Some(key) = known_key.or(expected_key) {
             (key, false)
         } else {
             let key = self.pair(&link, &link_events, &transcript)?;
@@ -864,7 +886,7 @@ impl ClientCore {
         };
         let (initiator, init) = Initiator::start(config.keys.secret(), &server_key, &transcript);
         link.send(ControlMessage::AuthInit(AuthMessage { noise: init }));
-        let keys = match self.next_message(&link_events, deadline) {
+        let authenticated = match self.next_message(&link_events, deadline) {
             Ok(ControlMessage::AuthResponse(response)) => {
                 initiator.finish(&response.noise).map_err(|_| {
                     link.close(
@@ -872,18 +894,40 @@ impl ClientCore {
                         Some("the PC did not prove it holds the key this headset paired with"),
                     );
                     Attempt::Fatal(CloseCause::AuthFailed)
-                })?
+                })
             }
             other => {
                 let attempt = refused(&link, other);
-                return Err(if paired {
+                Err(if paired {
                     Attempt::Fatal(pairing_lost(attempt))
                 } else {
                     attempt
-                });
+                })
             }
         };
+        let keys = match authenticated {
+            Ok(keys) => keys,
+            Err(attempt) if expected_key.is_some() && attempt.is_auth_failure() => {
+                tracing::info!("{} did not prove a stored key", config.server);
+                lock(&self.unproven_keys).push(server_key);
+                drop((link, link_events));
+                // Each round rules out one stored key, then the client pairs.
+                return self.establish(token);
+            }
+            Err(attempt) => return Err(attempt),
+        };
         link.seal(&keys);
+        if expected_key.is_some() {
+            *lock(&self.server_key) = Some(server_key);
+            // The next connection to this address finds the key there.
+            if let Err(error) = config.keys.add_server(
+                &config.server_address,
+                welcome.server_name.as_deref(),
+                server_key,
+            ) {
+                tracing::warn!("the PC's new address is not stored: {error}");
+            }
+        }
         if paired {
             self.store_server_key(server_key, welcome.server_name.as_deref())
                 .inspect_err(|_| {
@@ -908,6 +952,77 @@ impl ClientCore {
             welcome,
             accept,
         })
+    }
+
+    /// Connects over TCP and exchanges `Hello` and `Welcome`.
+    fn greet(&self) -> Result<Greeted, Attempt> {
+        let config = &self.config;
+        let stream = TcpStream::connect_timeout(&config.server, LINK_TIMEOUT).map_err(|error| {
+            tracing::debug!("cannot reach {}: {error}", config.server);
+            Attempt::Retry(None)
+        })?;
+        let (link, link_events) = ControlLink::open(stream, Role::Client).map_err(|error| {
+            tracing::warn!("cannot start a control connection: {error}");
+            Attempt::Retry(None)
+        })?;
+        let hello = ControlMessage::Hello(self.hello());
+        let mut hello_frame = Vec::new();
+        hello.encode(&mut hello_frame).map_err(|error| {
+            tracing::warn!("cannot encode Hello: {error}");
+            Attempt::Fatal(CloseCause::LinkLost)
+        })?;
+        link.send(hello);
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        let (welcome, welcome_frame) = match self.next_event(&link_events, deadline) {
+            Ok((ControlMessage::Welcome(welcome), Some(frame)))
+                if welcome.version.major == PROTOCOL_MAJOR =>
+            {
+                (welcome, frame)
+            }
+            Ok((ControlMessage::Welcome(Welcome { version, .. }), _))
+            | Err(Interrupted::Lost(LinkLoss::ForeignVersion(version))) => {
+                link.close(CloseReason::VERSION_MISMATCH, None);
+                return Err(Attempt::Fatal(CloseCause::VersionMismatch {
+                    local: ProtocolVersion::CURRENT,
+                    peer: version,
+                }));
+            }
+            other => return Err(refused(&link, other.map(|(message, _)| message))),
+        };
+        let transcript = noise::transcript(&hello_frame, &welcome_frame);
+        Ok(Greeted {
+            link,
+            link_events,
+            welcome,
+            transcript,
+            deadline,
+        })
+    }
+
+    /// With [`Pair::IfUnknown`], the next key to expect of a server that
+    /// calls itself `name`, or `None` once it proved none of them.
+    fn expected_key(&self, name: Option<&str>) -> Result<Option<PublicKey>, Attempt> {
+        let config = &self.config;
+        if config.pair != Pair::IfUnknown {
+            return Ok(None);
+        }
+        let servers = config.keys.servers().map_err(|error| {
+            tracing::error!("{error}");
+            Attempt::Fatal(CloseCause::KeyStore(error.to_string()))
+        })?;
+        let at_address = servers
+            .iter()
+            .filter(|server| server.was_at(&config.server_address));
+        let named = servers
+            .iter()
+            .rev()
+            .filter(|server| name.is_some() && server.name.as_deref() == name);
+        let unproven = lock(&self.unproven_keys);
+        Ok(config
+            .server_key
+            .into_iter()
+            .chain(at_address.chain(named).map(|server| server.public_key))
+            .find(|key| !unproven.contains(key)))
     }
 
     /// Runs pairing with a new code and returns the server's key. Any

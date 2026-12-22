@@ -8,7 +8,8 @@ use egui::{Align2, FontId, Galley, Id, Pos2, Rect, pos2, vec2};
 use super::super::kit::{
     ButtonKind, Icon, Kit, LINE, NORMAL_LINE, PANEL, TEXT, TEXT_2, Text, WELL, Weight, font, format,
 };
-use super::super::model::{Connection, Failure, Lobby, Pc, Retry};
+use super::super::model::{Connection, Failure, Lobby, Retry};
+use super::super::pc::Pc;
 use super::{HEADER, RIGHT, SIDE, back_header};
 
 pub(super) fn pairing(kit: &mut Kit<'_>, lobby: &mut Lobby, now: Instant) {
@@ -27,10 +28,7 @@ pub(super) fn pairing(kit: &mut Kit<'_>, lobby: &mut Lobby, now: Instant) {
     let mut job = LayoutJob::default();
     let body = format(30.0, Weight::Regular, TEXT, 1.45);
     job.append(
-        &format!(
-            "On {}, choose Pair\u{a0}a\u{a0}Headset in the KestrelVR dashboard, or run ",
-            pc.name
-        ),
+        &format!("On {}, choose Pair\u{a0}a\u{a0}Headset in the KestrelVR dashboard, or run ", pc.name),
         0.0,
         body.clone(),
     );

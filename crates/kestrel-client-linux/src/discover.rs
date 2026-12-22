@@ -166,6 +166,7 @@ fn table(servers: &[DiscoveredServer], paired: &[bool]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use kestrel_client::discovery::FoundAddress;
     use kestrel_proto::control::ProtocolVersion;
     use kestrel_proto::discovery::{Advertisement, Fingerprint};
 
@@ -180,7 +181,10 @@ mod tests {
                 fingerprint: Fingerprint([0xc6; 16]),
                 udp_port: None,
             },
-            addresses: vec!["10.26.0.56:9770".parse().expect("an address")],
+            addresses: vec![FoundAddress {
+                address: "10.26.0.56:9770".parse().expect("an address"),
+                interface: "wlan0".to_owned(),
+            }],
         }
     }
 
