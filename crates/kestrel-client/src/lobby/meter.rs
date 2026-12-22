@@ -24,10 +24,12 @@ const TIMEOUT: Duration = Duration::from_millis(500);
 /// Measures on a thread of its own, which ends when this is dropped.
 #[derive(Debug)]
 pub(super) struct Meter {
-    rounds: Sender<Vec<SocketAddr>>,
+    addresses: Sender<SocketAddr>,
     measured: Receiver<(SocketAddr, Option<Duration>)>,
-    /// Addresses of the current round without a result.
-    waiting: usize,
+    /// The addresses of this round that are still to be measured.
+    round: Vec<SocketAddr>,
+    /// The thread measures an address.
+    busy: bool,
     next_round: Option<Instant>,
 }
 
@@ -36,40 +38,45 @@ impl Meter {
     ///
     /// Fails if the thread cannot start.
     pub(super) fn start() -> io::Result<Self> {
-        let (rounds, addresses) = mpsc::channel::<Vec<SocketAddr>>();
+        let (addresses, to_measure) = mpsc::channel();
         let (results, measured) = mpsc::channel();
         thread::Builder::new()
             .name("kestrel-links".to_owned())
             .spawn(move || {
-                for address in addresses.iter().flatten() {
+                for address in to_measure {
                     if results.send((address, response(address))).is_err() {
                         return;
                     }
                 }
             })?;
         Ok(Self {
-            rounds,
+            addresses,
             measured,
-            waiting: 0,
+            round: Vec::new(),
+            busy: false,
             next_round: None,
         })
     }
 
-    /// Hands the results so far to `lobby` and starts the next round when it
-    /// is due.
+    /// Hands a result to `lobby` and has the next address measured. The thread
+    /// gets one at a time, so it stops soon after the list closes.
     pub(super) fn follow(&mut self, lobby: &mut Lobby, now: Instant) {
         for (address, response) in self.measured.try_iter() {
-            self.waiting -= 1;
+            self.busy = false;
             lobby.link_measured(address, response);
         }
-        if self.waiting > 0 || self.next_round.is_some_and(|due| now < due) {
+        let round_due = self.next_round.is_none_or(|due| now >= due);
+        if self.busy || (self.round.is_empty() && !round_due) {
             return;
         }
-        let addresses = lobby.addresses_to_measure();
-        let count = addresses.len();
-        if count > 0 && self.rounds.send(addresses).is_ok() {
-            self.waiting = count;
+        let shown = lobby.addresses_to_measure();
+        if self.round.is_empty() {
+            self.round.clone_from(&shown);
             self.next_round = Some(now + INTERVAL);
+        }
+        self.round.retain(|address| shown.contains(address));
+        if let Some(address) = self.round.pop() {
+            self.busy = self.addresses.send(address).is_ok();
         }
     }
 }

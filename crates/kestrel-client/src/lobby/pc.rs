@@ -9,7 +9,7 @@ use std::time::Duration;
 use kestrel_proto::PROTOCOL_MAJOR;
 use kestrel_proto::control::ProtocolVersion;
 use kestrel_proto::discovery::Fingerprint;
-use kestrel_transport::keys::PairedServer;
+use kestrel_transport::keys::{PairedServer, server_at};
 use kestrel_transport::{Pair, PublicKey};
 
 use crate::discovery::DiscoveredServer;
@@ -160,13 +160,13 @@ impl Pc {
     /// found on the network, so a PC paired at another address counts, or
     /// by address.
     pub(super) fn find_key(&mut self, paired: &[PairedServer]) {
-        self.key = paired
-            .iter()
-            .find(|server| match self.fingerprint {
-                Some(fingerprint) => server.public_key.fingerprint() == fingerprint,
-                None => server.was_at(&self.address.to_string()),
-            })
-            .map(|server| server.public_key);
+        self.key = match self.fingerprint {
+            Some(fingerprint) => paired
+                .iter()
+                .find(|server| server.public_key.fingerprint() == fingerprint),
+            None => server_at(paired, &self.address.to_string()),
+        }
+        .map(|server| server.public_key);
     }
 
     /// The links to choose from, one for each network interface. An

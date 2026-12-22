@@ -766,7 +766,7 @@ seal_s  = HKDF-SHA256(salt = "", IKM = ISK, info = "KestrelVR 1 pair server", L 
 
 An abort sends `Close` with `PAIRING_FAILED` and ends the run like a mismatch: the code is used up. Both sides compare tags in constant time. A sealed key is the ChaCha20-Poly1305 encryption of the 32-byte X25519 public key with an all-zero nonce and empty associated data: 32 bytes of ciphertext followed by the tag. Each sealing key encrypts one message, so the nonce is never reused.
 
-The connection continues with section 9.4, using the keys just exchanged. The client stores the server's key once `AuthResponse` has been verified on that connection, replacing any key it holds for the server address it connected to. The server stores the client's key once a `SessionRequest` from the client has arrived in a `Sealed` frame, which shows that the client finished the handshake. It adds an entry for that public key, or updates the entry that already has it; it never replaces an entry because a device name matches, since `Hello` names are chosen by the sender.
+The connection continues with section 9.4, using the keys just exchanged. The client stores the server's key once `AuthResponse` has been verified on that connection, and uses it for the server address it connected to from then on. The server stores the client's key once a `SessionRequest` from the client has arrived in a `Sealed` frame, which shows that the client finished the handshake. It adds an entry for that public key, or updates the entry that already has it; it never replaces an entry because a device name matches, since `Hello` names are chosen by the sender.
 
 Guessing is limited to one online guess per code, a 10^-6 chance:
 

@@ -32,7 +32,7 @@ The refresh rate is the headset's: choosing one switches the display at once, an
 
 ## Links
 
-A PC on two of the headset's networks, such as the router's and the Steam Frame's own Wi-Fi, advertises on both. The lobby lists it once, with one link for each of the headset's network interfaces. While the PC list shows, the lobby times three TCP connections to each address every 2 s and keeps the fastest. A link's response time is the median of its last five measurements. A link that misses two in a row is left out.
+A PC on two of the headset's networks, such as the router's and the Steam Frame's own Wi-Fi, advertises on both. The lobby lists it once, with one link for each of the headset's network interfaces. While the PC list shows, the lobby times three TCP connections to each address about every 2 s and keeps the fastest. A link's response time is the median of its last five measurements. A link that misses two in a row is left out.
 
 With Fastest selected, Connect takes the link with the lowest response time. A link the user chooses is saved for that PC by its network interface, because addresses change. While that link is not there, Connect takes the fastest. A running stream stays on the link it started on.
 

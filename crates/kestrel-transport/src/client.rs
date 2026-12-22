@@ -1012,6 +1012,7 @@ impl ClientCore {
         })?;
         let at_address = servers
             .iter()
+            .rev()
             .filter(|server| server.was_at(&config.server_address));
         let named = servers
             .iter()

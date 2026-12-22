@@ -825,11 +825,12 @@ impl Lobby {
                 retry: Some(retry), ..
             } => *retry,
         };
-        // The network may know the PC at another address by now.
+        // The network may know the PC at another address by now, or another
+        // PC by its name.
         let mut pc = self
             .pcs
             .iter()
-            .find(|listed| listed.instance == pc.instance)
+            .find(|listed| (&listed.instance, listed.fingerprint) == (&pc.instance, pc.fingerprint))
             .unwrap_or(pc)
             .clone();
         pc.find_key(&paired(&self.keys));
@@ -1704,6 +1705,36 @@ mod tests {
         // Nothing is measured away from the list.
         lobby.show_page(Page::Settings);
         assert_eq!(lobby.addresses_to_measure(), []);
+    }
+
+    #[test]
+    fn retry_follows_the_pc_and_not_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut lobby, _) = lobby(dir.path());
+        let key = lobby.pcs()[0].key.expect("desk-pc is paired");
+        let mut retried = |address: &str, key: PublicKey| {
+            lobby.connect(0);
+            lobby.connection_failed("no decoder");
+            lobby.pcs_found(&[server("desk-pc", address, 4, key)]);
+            lobby.take_commands();
+            lobby.connection = match mem::replace(&mut lobby.connection, Connection::Idle) {
+                Connection::Failed { pc, .. } => Connection::Failed {
+                    pc,
+                    failure: Failure::NotAnswering,
+                },
+                other => panic!("{other:?}"),
+            };
+            lobby.retry();
+            let Connection::Connecting { pc } = lobby.connection() else {
+                panic!("{:?}", lobby.connection());
+            };
+            let address = pc.address.to_string();
+            lobby.cancel();
+            address
+        };
+        assert_eq!(retried("192.168.1.99:9770", key), "192.168.1.99:9770");
+        let other = PublicKey([99; 32]);
+        assert_eq!(retried("10.0.0.7:9770", other), "192.168.1.99:9770");
     }
 
     #[test]

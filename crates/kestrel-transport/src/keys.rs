@@ -208,17 +208,23 @@ impl PairedServer {
         self.name = self.name.take().or(older.name);
     }
 
-    /// The entry without `address`, or `None` if it has no other.
-    fn without(mut self, address: &str) -> Option<Self> {
+    /// Forgets `address`, unless the server has no other: its key counts at
+    /// any address.
+    fn forget(&mut self, address: &str) {
         self.earlier_addresses.retain(|known| known != address);
-        if self.address == address {
-            if self.earlier_addresses.is_empty() {
-                return None;
-            }
+        if self.address == address && !self.earlier_addresses.is_empty() {
             self.address = self.earlier_addresses.remove(0);
         }
-        Some(self)
     }
+}
+
+/// The server of `servers`, as [`ClientKeys::servers`] lists them, that was
+/// last at `address`.
+#[must_use]
+pub fn server_at<'a>(servers: &'a [PairedServer], address: &str) -> Option<&'a PairedServer> {
+    let latest =
+        |at: &dyn Fn(&PairedServer) -> bool| servers.iter().rev().find(|&server| at(server));
+    latest(&|server| server.address == address).or_else(|| latest(&|server| server.was_at(address)))
 }
 
 /// `servers` with one entry for each key. KestrelVR 26.12 stored one
@@ -357,16 +363,12 @@ impl ClientKeys {
     ///
     /// As [`servers`](Self::servers).
     pub fn server_key(&self, address: &str) -> Result<Option<PublicKey>, KeyStoreError> {
-        Ok(self
-            .servers()?
-            .into_iter()
-            .find(|server| server.was_at(address))
-            .map(|server| server.public_key))
+        Ok(server_at(&self.servers()?, address).map(|server| server.public_key))
     }
 
     /// Stores the server with `key` under `address`. It keeps the addresses
     /// it was stored under before. Another server that had `address` loses
-    /// it, and its entry too if it has no other.
+    /// it if it has others.
     ///
     /// # Errors
     ///
@@ -378,16 +380,10 @@ impl ClientKeys {
         key: PublicKey,
     ) -> Result<(), KeyStoreError> {
         self.0.update_list(|servers: &mut Vec<PairedServer>| {
-            let mut listed: Vec<PairedServer> = mem::take(servers)
-                .into_iter()
-                .filter_map(|server| {
-                    if server.public_key == key {
-                        Some(server)
-                    } else {
-                        server.without(address)
-                    }
-                })
-                .collect();
+            let mut listed = mem::take(servers);
+            for server in listed.iter_mut().filter(|server| server.public_key != key) {
+                server.forget(address);
+            }
             listed.push(PairedServer {
                 address: address.to_owned(),
                 earlier_addresses: Vec::new(),
@@ -711,7 +707,7 @@ mod tests {
     }
 
     #[test]
-    fn servers_are_replaced_by_address() {
+    fn an_address_has_the_key_stored_last() {
         let dir = tempfile::tempdir().unwrap();
         let keys = ClientKeys::open(dir.path()).unwrap();
         keys.add_server("pc:9770", Some("old"), PublicKey([1; 32]))
@@ -724,7 +720,8 @@ mod tests {
             keys.server_key("pc:9770").unwrap(),
             Some(PublicKey([3; 32]))
         );
-        assert_eq!(keys.servers().unwrap().len(), 2);
+        // The PC that was there before may have moved.
+        assert_eq!(keys.servers().unwrap().len(), 3);
         assert_eq!(keys.server_key("unknown:9770").unwrap(), None);
     }
 
@@ -787,6 +784,23 @@ mod tests {
         assert_eq!(servers[1].address, "pc:20");
         assert_eq!(servers[1].earlier_addresses.len(), MAX_EARLIER_ADDRESSES);
         assert_eq!(servers[1].name.as_deref(), Some("polaris"));
+    }
+
+    #[test]
+    fn servers_that_swap_addresses_keep_their_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = ClientKeys::open(dir.path()).unwrap();
+        let [first, second] = [PublicKey([1; 32]), PublicKey([2; 32])];
+        keys.add_server("pc:1", None, first).unwrap();
+        keys.add_server("pc:2", None, second).unwrap();
+
+        keys.add_server("pc:2", None, first).unwrap();
+        assert_eq!(keys.servers().unwrap().len(), 2);
+        assert_eq!(keys.server_key("pc:2").unwrap(), Some(first));
+
+        keys.add_server("pc:1", None, second).unwrap();
+        assert_eq!(keys.server_key("pc:1").unwrap(), Some(second));
+        assert_eq!(keys.server_key("pc:2").unwrap(), Some(first));
     }
 
     #[test]
