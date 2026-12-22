@@ -3,8 +3,8 @@
 //! UI an [`Event`] for each change; the UI sends it [`Command`]s.
 //!
 //! The worker holds one connection for the dashboard's lifetime, because the
-//! daemon turns pairing off when the client that turned it on leaves the
-//! bus.
+//! daemon takes pairing requests only while the client that asked for them is
+//! on the bus.
 
 use std::collections::{BTreeMap, HashMap};
 use std::thread;
@@ -36,6 +36,9 @@ pub struct Snapshot {
     pub apps: u32,
     pub last_error: String,
     pub pairing: bool,
+    /// The server passes pairing requests on for as long as the dashboard
+    /// runs. An older server needs pairing turned on.
+    pub takes_requests: bool,
     pub requests: Vec<PairingRequest>,
     pub devices: Vec<Device>,
     pub settings: BTreeMap<String, String>,
@@ -259,6 +262,7 @@ fn is_timeout(error: &zbus::Error) -> bool {
     matches!(error, zbus::Error::InputOutput(error) if error.kind() == std::io::ErrorKind::TimedOut)
 }
 
+/// Asks the daemon to pass pairing requests on and reads its properties.
 async fn read_snapshot(server: &ServerProxy<'_>) -> zbus::Result<Snapshot> {
     Ok(Snapshot {
         version: server.version().await?,
@@ -268,6 +272,7 @@ async fn read_snapshot(server: &ServerProxy<'_>) -> zbus::Result<Snapshot> {
         apps: server.apps().await?,
         last_error: server.last_error().await?,
         pairing: server.pairing().await?,
+        takes_requests: server.accept_pairing_requests().await.is_ok(),
         requests: server.pairing_requests().await?,
         devices: server.devices().await?,
         settings: server.settings().await?.into_iter().collect(),

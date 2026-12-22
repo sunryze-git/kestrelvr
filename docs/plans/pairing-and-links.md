@@ -16,7 +16,7 @@ Seen on 2026-12-21 with a PC on both the router and the Steam Frame's own Wi-Fi.
 ## Contract
 
 - Goal: as above.
-- Owned paths: crates/kestrel-{client,client-linux,client-android,transport,session,server,dashboard,cli}, CHANGELOG.md, docs/images, docs/{lobby,protocol,security,server,dashboard,client}.md and this plan.
+- Owned paths: crates/kestrel-{client,client-linux,client-android,transport,session,server,dashboard,cli}, CHANGELOG.md, docs/images, docs/{lobby,protocol,security,server,dashboard,client,flatpak}.md and this plan.
 - Out of scope: moving a running stream from one link to another, how the stream's settings are agreed.
 - Done when: the criteria below hold.
 - Stop for: headset installs, or a change that breaks peers of protocol 1.10.
@@ -25,7 +25,7 @@ Seen on 2026-12-21 with a PC on both the router and the Steam Frame's own Wi-Fi.
 
 1. A PC is known by its key. The headset stores one entry per key and merges old duplicates. A typed address uses the key of a PC found at that address. For any other address it tries the stored key of the PC with the name in `Welcome`, and shows a code only if the PC does not hold that key.
 2. The list shows a PC once, with its links below the name and the response time of each. Connect takes the fastest link. Choosing another link remembers it for that PC by the headset's network interface, since addresses change.
-3. A pairing request shows on the PC while the dashboard is open, without choosing Pair a Headset first. The six-digit code stays. Without the dashboard, `kestrel pair` works as now.
+3. A pairing request shows on the PC while the dashboard is open, without choosing Pair a Headset first, and goes when the headset gives up. The six-digit code stays. Without the dashboard, `kestrel pair` works as now.
 
 ## Done criteria
 

@@ -297,10 +297,7 @@ impl Window {
                 for request in &snapshot.requests {
                     let name = format::device_name(&request.name);
                     if !self.request_names.contains_key(&request.id) {
-                        self.context.toasts.upcast_ref::<gtk::Widget>().announce(
-                            &format!("{name} asks to pair"),
-                            gtk::AccessibleAnnouncementPriority::Medium,
-                        );
+                        self.request_arrived(name);
                     }
                     self.request_names.insert(request.id, name.to_owned());
                 }
@@ -317,6 +314,24 @@ impl Window {
                 self.vr_view.done(&command, &result);
                 self.command_done(&command, &result);
             }
+        }
+    }
+
+    /// Shows where to enter the code. Only the Status page gives way to it,
+    /// since the user may be typing on another page.
+    fn request_arrived(&self, name: &str) {
+        if self.context.is_showing("status") {
+            self.context.show_page("headsets");
+        }
+        if self.context.is_showing("headsets") {
+            self.context.toasts.upcast_ref::<gtk::Widget>().announce(
+                &format!("{name} asks to pair"),
+                gtk::AccessibleAnnouncementPriority::Medium,
+            );
+        } else {
+            self.context.toast(&format!(
+                "{name} asks to pair. Enter its code on the Headsets page."
+            ));
         }
     }
 

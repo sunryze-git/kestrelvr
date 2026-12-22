@@ -14,7 +14,7 @@ use kestrel_dbus::{Error, ServerProxy, telemetry};
 use kestrel_proto::control::ProtocolVersion;
 use kestrel_proto::discovery::{Advertisement, SERVICE_TYPE};
 use kestrel_session_link::{
-    FromSession, Headset, SlimeVrState, Stage, StageLatency, Telemetry, encode,
+    FromSession, Headset, PairingOutcome, SlimeVrState, Stage, StageLatency, Telemetry, encode,
 };
 use kestrel_transport::{PublicKey, ServerKeys};
 use mdns_sd::{ServiceDaemon, ServiceEvent};
@@ -714,6 +714,108 @@ async fn pairing_turns_off_when_its_client_leaves_the_bus() {
     })
     .await;
     server.stop();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn requests_arrive_without_a_pairing_window_while_a_client_takes_them() {
+    let bus = PrivateBus::start();
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let request = FromSession::PairingRequest {
+        request: 7,
+        name: Some("Steam Frame".into()),
+        address: "127.0.0.1:41000".parse().expect("address"),
+    };
+    let gone = FromSession::PairingResult {
+        request: 7,
+        outcome: PairingOutcome::Disconnected,
+    };
+    let session = session_on_cue(dir.path(), &[("ask", &request), ("leave", &gone)]);
+    let server = Server::start(&bus, &session);
+    let watcher = bus.connect().await;
+    let proxy = proxy(&watcher).await;
+    let requests = || async { proxy.pairing_requests().await.expect("requests").len() };
+    let link = || read(&dir.path().join("link"));
+    let cue = |name: &str| fs::write(dir.path().join(name), "").expect("written");
+    let on = "{\"type\":\"pairing\",\"on\":true}";
+    let off = "{\"type\":\"pairing\",\"on\":false}";
+
+    wait_until("the session", || async { link().contains(off) }).await;
+    cue("ask");
+    wait_until("the request to be turned away", || async {
+        link().contains("\"type\":\"reject\"")
+    })
+    .await;
+    assert_eq!(requests().await, 0);
+
+    let dashboard = bus.connect().await;
+    ServerProxy::new(&dashboard)
+        .await
+        .expect("proxy")
+        .accept_pairing_requests()
+        .await
+        .expect("requests taken");
+    wait_until("pairing on the link", || async { link().contains(on) }).await;
+    assert!(!proxy.pairing().await.expect("pairing"));
+    // This proxy keeps the properties the daemon announced last.
+    let announced = ServerProxy::new(&watcher).await.expect("proxy");
+    let shown = || async { announced.pairing_requests().await.expect("requests").len() };
+    assert_eq!(shown().await, 0);
+    cue("ask");
+    wait_until("the request", || async { shown().await == 1 }).await;
+    cue("leave");
+    wait_until("the headset to leave", || async { shown().await == 0 }).await;
+    cue("ask");
+    wait_until("the next request", || async { requests().await == 1 }).await;
+
+    // A window that closes leaves the dashboard's request alone.
+    proxy.start_pairing(60).await.expect("pairing on");
+    proxy.stop_pairing().await.expect("pairing off");
+    assert!(!proxy.pairing().await.expect("pairing"));
+    assert_eq!(requests().await, 1);
+    assert_eq!(link().matches(off).count(), 1, "{}", link());
+
+    drop(dashboard);
+    wait_until("the request to end", || async { requests().await == 0 }).await;
+    wait_until("pairing off on the link", || async {
+        link().matches(off).count() == 2
+    })
+    .await;
+    server.stop();
+}
+
+/// A session program that appends the daemon's messages to `link` in `dir`
+/// and reports a message of `cues` each time the file it is named by appears
+/// there.
+fn session_on_cue(dir: &Path, cues: &[(&str, &FromSession)]) -> std::path::PathBuf {
+    let line = |message: &FromSession| String::from_utf8(encode(message)).expect("UTF-8");
+    let reports: Vec<String> = cues
+        .iter()
+        .map(|(name, message)| {
+            let cue = dir.join(name);
+            let cue = cue.display();
+            let message = line(message);
+            format!("if [ -e '{cue}' ]; then rm '{cue}'; printf '%s' '{message}' >&4; fi\n")
+        })
+        .collect();
+    let reports = reports.concat();
+    let script = dir.join("session");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s' '{waiting}' >&4\n\
+             cat <&4 >> '{link}' &\n\
+             while kill -0 $!; do\n\
+             {reports}\
+             sleep 0.02\n\
+             done\n",
+            waiting = line(&FromSession::Waiting),
+            link = dir.join("link").display(),
+        ),
+    )
+    .expect("script written");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("executable");
+    script
 }
 
 #[tokio::test(flavor = "current_thread")]

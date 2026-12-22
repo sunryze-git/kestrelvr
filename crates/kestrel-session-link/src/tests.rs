@@ -254,6 +254,23 @@ fn the_daemon_pairs_a_headset_through_the_link() {
 }
 
 #[test]
+fn a_headset_that_gives_up_ends_its_request() {
+    let mut fixture = Fixture::new(true);
+    let (client, _events) = fixture.pairing_client();
+    let FromSession::PairingRequest { request, .. } = fixture.receive() else {
+        panic!("expected a pairing request");
+    };
+    drop(client);
+    assert_eq!(
+        fixture.receive(),
+        FromSession::PairingResult {
+            request,
+            outcome: PairingOutcome::Disconnected
+        }
+    );
+}
+
+#[test]
 fn turning_pairing_off_turns_headsets_away() {
     let mut fixture = Fixture::new(true);
     fixture.send(&ToSession::Pairing { on: false });

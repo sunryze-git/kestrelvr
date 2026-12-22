@@ -69,6 +69,9 @@ struct State {
     last_error: String,
     settings: Settings,
     pairing: Option<PairingWindow>,
+    /// Unique bus names of the clients that take pairing requests for as long
+    /// as they are on the bus.
+    request_takers: Vec<String>,
     /// Counts pairing windows, so a window's timer leaves later ones alone.
     pairing_windows: u64,
     requests: Vec<Request>,
@@ -176,6 +179,7 @@ impl Daemon {
                 last_error: String::new(),
                 settings,
                 pairing: None,
+                request_takers: Vec::new(),
                 pairing_windows: 0,
                 requests: Vec::new(),
                 last_request: 0,
@@ -384,8 +388,21 @@ impl Daemon {
         Ok(())
     }
 
-    /// Closes the pairing window and turns away the requests that have no
-    /// code yet.
+    /// Takes pairing requests outside a pairing window too, until `client`
+    /// leaves the bus.
+    pub fn accept_pairing_requests(&self, client: String) {
+        let mut state = self.state();
+        if !state.takes_requests() {
+            info!("{client} takes pairing requests");
+            state.send(ToSession::Pairing { on: true });
+        }
+        if !state.request_takers.contains(&client) {
+            state.request_takers.push(client);
+        }
+    }
+
+    /// Closes the pairing window. Unless a client still takes requests, those
+    /// that have no code yet are turned away.
     pub async fn stop_pairing(&self) {
         let mut announcements = Announcements::default();
         {
@@ -394,25 +411,24 @@ impl Daemon {
                 return;
             }
             announcements.change(Change::Pairing);
-            state.send(ToSession::Pairing { on: false });
-            state.requests.retain(|request| {
-                if request.answer.is_some() {
-                    return true;
-                }
-                announcements.change(Change::PairingRequests);
-                announcements.finished(
-                    request.id,
-                    PairingResult::Cancelled,
-                    "Pairing was turned off.",
-                );
-                false
-            });
+            state.pairing_stopped(&mut announcements);
         }
         self.announce(announcements).await;
     }
 
-    /// Closes the pairing window if `name` opened it and has left the bus.
+    /// Closes the pairing window if `name` opened it and has left the bus,
+    /// and stops taking requests for `name`.
     pub async fn bus_name_left(&self, name: &str) {
+        let mut announcements = Announcements::default();
+        {
+            let mut state = self.state();
+            let before = state.request_takers.len();
+            state.request_takers.retain(|client| client != name);
+            if state.request_takers.len() != before {
+                state.pairing_stopped(&mut announcements);
+            }
+        }
+        self.announce(announcements).await;
         let owned = self
             .state()
             .pairing
@@ -623,7 +639,7 @@ impl Daemon {
         {
             let mut state = self.state();
             let _ = to_session.send(ToSession::Pairing {
-                on: state.pairing.is_some(),
+                on: state.takes_requests(),
             });
             let _ = to_session.send(ToSession::Microphone {
                 on: state.settings.microphone(),
@@ -927,6 +943,32 @@ impl State {
         announcements.change(Change::LastError);
     }
 
+    /// Whether a headset can ask to pair now.
+    fn takes_requests(&self) -> bool {
+        self.pairing.is_some() || !self.request_takers.is_empty()
+    }
+
+    /// Turns pairing off in the session and turns away the requests that have
+    /// no code yet, unless requests are still taken.
+    fn pairing_stopped(&mut self, announcements: &mut Announcements) {
+        if self.takes_requests() {
+            return;
+        }
+        self.send(ToSession::Pairing { on: false });
+        self.requests.retain(|request| {
+            if request.answer.is_some() {
+                return true;
+            }
+            announcements.change(Change::PairingRequests);
+            announcements.finished(
+                request.id,
+                PairingResult::Cancelled,
+                "Pairing was turned off.",
+            );
+            false
+        });
+    }
+
     /// Adds a request and returns its id, or turns it away while pairing
     /// is off.
     fn pairing_requested(
@@ -936,7 +978,7 @@ impl State {
         address: SocketAddr,
         announcements: &mut Announcements,
     ) -> Option<u64> {
-        if self.pairing.is_none() {
+        if !self.takes_requests() {
             self.send(ToSession::Reject {
                 request: session_id,
             });
@@ -982,11 +1024,16 @@ impl State {
         let (result, message) = describe(&outcome);
         info!("pairing request {}: {}", request.id, result.as_str());
         announcements.finished(request.id, result, message);
+        if request.answer.is_none() {
+            announcements.change(Change::PairingRequests);
+        }
         if outcome == PairingOutcome::Paired {
             announcements.change(Change::Devices);
             if self.pairing.take().is_some() {
-                self.send(ToSession::Pairing { on: false });
                 announcements.change(Change::Pairing);
+                if !self.takes_requests() {
+                    self.send(ToSession::Pairing { on: false });
+                }
             }
         }
         if let Some(answer) = request.answer {

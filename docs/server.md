@@ -135,7 +135,7 @@ Each side writes one JSON object per line. The daemon's first message is always 
 | Session | `apps` | `count` | The number of OpenXR apps connected to Monado, sent when it changes |
 | Session | `display-changed` | | The streaming headset's display differs from the one Monado's system was created for |
 | Session | `pairing-request` | `request`, `name`, `address` | A headset asked to pair. `request` numbers requests within the session. |
-| Session | `pairing-result` | `request`, `outcome` | `outcome.result` is `paired`, `wrong-code`, `timed-out`, `disconnected` or `failed` with `outcome.detail` |
+| Session | `pairing-result` | `request`, `outcome` | How a request ended, except for one the daemon rejected. `outcome.result` is `paired`, `wrong-code`, `timed-out`, `disconnected` or `failed` with `outcome.detail` |
 | Session | `streaming` | `headset` with `name`, `address`, `public_key` | A headset authenticated and the session streams to it |
 | Session | `link-lost`, `link-up` | | The headset's link was lost or resumed |
 | Session | `telemetry` | The fields of `kestrel_session_link::Telemetry` | The stream's statistics over the last second, sent about once a second while a headset streams or its link is lost |
@@ -173,7 +173,9 @@ The transport runs pairing on the connection that then streams ([protocol.md](pr
 3. The client calls `EnterPairingCode(id, code)`. The daemon checks that the code is six digits and passes it to the session, which runs the rest of the exchange. The call returns once the headset's key is stored, or with the error that ended the run.
 4. One headset pairing closes the window. So do `StopPairing`, the end of the requested time, and the client that opened the window leaving the bus, as `kestrel pair` does when it is stopped with Ctrl+C.
 
-A request without a code is turned away after 2 minutes, when the headset stops waiting (`PairingFinished` with `timed-out`). A wrong code ends the request; the headset has to start pairing again for a new code. The code passes from the client to the daemon on the session bus and from the daemon to the session over the link, never on a command line.
+A client that calls `AcceptPairingRequests`, as the dashboard does, gets requests without a window until it leaves the bus. `Pairing` stays false. While such a client is on the bus, a window that closes turns no request away.
+
+A request without a code is turned away after 2 minutes, when the headset stops waiting (`PairingFinished` with `timed-out`). The request also ends when the headset gives up or leaves (`disconnected`). A wrong code ends the request; the headset has to start pairing again for a new code. The code passes from the client to the daemon on the session bus and from the daemon to the session over the link, never on a command line.
 
 ## D-Bus API
 
@@ -185,6 +187,7 @@ Bus name `io.github.sunryze_git.KestrelVR`, object `/io/github/sunryze_git/Kestr
 |---|---|---|
 | `StartPairing` | `u seconds`, 1 to 3600 | `InvalidArgument` |
 | `StopPairing` | | |
+| `AcceptPairingRequests` | | |
 | `EnterPairingCode` | `t id`, `s code` | `InvalidCode`, `NoSuchRequest`, `WrongCode`, `TimedOut`, `Disconnected`, `PairingFailed` |
 | `RejectPairingRequest` | `t id` | `NoSuchRequest` |
 | `RevokeDevice` | `s public_key`, 64 hex digits | `InvalidArgument`, `NoSuchDevice`, `Failed` |
@@ -209,7 +212,7 @@ All are read-only and announce changes with `PropertiesChanged`, except `Version
 | `Apps` | `u` | The number of OpenXR apps connected to the session |
 | `Headset` | `(sss)` | Name, address and public key of the headset the session streams to; all empty without one |
 | `LastError` | `s` | Why the listener or the last session failed; empty if neither did, and cleared when a headset streams |
-| `Pairing` | `b` | Whether pairing is on |
+| `Pairing` | `b` | Whether a pairing window is open |
 | `PairingRequests` | `a(tss)` | Id, device name and address of each request that waits for a code |
 | `Devices` | `a(sss)` | Public key, device name and pairing time (RFC 3339, UTC) of each paired headset, read from `headsets.json` |
 | `Settings` | `a{ss}` | Every setting and its current value |

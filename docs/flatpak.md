@@ -7,7 +7,7 @@ flatpak install --user ./io.github.sunryze_git.KestrelVR.Dashboard.flatpak
 flatpak install --user ./io.github.sunryze_git.KestrelVR.Client.flatpak
 ```
 
-Open **KestrelVR Dashboard** on the PC. It starts the bundled server unless a server already owns the session bus name. Choose **Make Default** to let OpenXR games use KestrelVR. To pair, open **Headsets** and choose **Pair a headset** and open **KestrelVR Client** on the Frame with SteamVR running. The client starts in the lobby.
+Open **KestrelVR Dashboard** on the PC. It starts the bundled server unless a server already owns the session bus name. Choose **Make Default** to let OpenXR games use KestrelVR. To pair, open **KestrelVR Client** on the Frame with SteamVR running and choose the PC. Enter the code it shows in the dashboard.
 
 The CLI is in the PC bundle. For example, run `flatpak run --command=kestrel io.github.sunryze_git.KestrelVR.Dashboard status`. Restore the previous runtime before uninstalling with `flatpak run --command=kestrel io.github.sunryze_git.KestrelVR.Dashboard runtime restore`.
 

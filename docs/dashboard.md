@@ -36,14 +36,14 @@ The desktop file's "Pair a Headset" action opens Headsets. The application id, `
 
 | Page | Shows | Controls | `kestrel` command |
 |---|---|---|---|
-| Status | Session state, errors, latency, frame rate, video sent and packet loss. Frame latency divides the median frame into four stages. Measured stages shows medians and 99th percentiles. Stream details includes the negotiated settings, network and recovery statistics and PC status. | Pair a headset, Disconnect | `kestrel status --watch`, `kestrel pair`, `kestrel disconnect` |
-| Headsets | Pending requests above the paired list, with a badge on the tab and a Streaming label on the active headset | Pair a headset, Stop pairing, enter a six-digit code or reject a request. Each headset's menu offers Copy key and Unpair with confirmation. | `kestrel pair`, `kestrel pair stop`, `kestrel pair reject ID`, `kestrel devices`, `kestrel devices revoke DEVICE` |
+| Status | Session state, errors, latency, frame rate, video sent and packet loss. Frame latency divides the median frame into four stages. Measured stages shows medians and 99th percentiles. Stream details includes the negotiated settings, network and recovery statistics and PC status. | Disconnect | `kestrel status --watch`, `kestrel disconnect` |
+| Headsets | Pending requests above the paired list, with a badge on the tab and a Streaming label on the active headset | Enter a six-digit code or reject a request. Each headset's menu offers Copy key and Unpair with confirmation. | `kestrel pair`, `kestrel pair stop`, `kestrel pair reject ID`, `kestrel devices`, `kestrel devices revoke DEVICE` |
 | Settings | PC name, discovery, microphone access, finger tracking and OpenXR runtime. Advanced holds the listen address, UDP ports and per-eye bitrate limit. Choose codec, color and foveation on the headset. | Apply an entry with Enter or the apply button, reset a field, change a switch, make KestrelVR the default runtime or restore the previous one | `kestrel config set KEY VALUE`, `kestrel config reset KEY`, `kestrel runtime make-default`, `kestrel runtime restore` |
 | VR View | One eye from the session's `kestrelvr.view` PipeWire node | Left eye, Right eye, Pop out | `kestrel config set view-eye left` or `right`. `kestrel view snapshot PATH` saves one frame. |
 
 The statistics come from the `Telemetry` property ([server.md](server.md#telemetry)) and change about once a second. The stream's settings come from the `StreamSettings` property ([server.md](server.md#stream-settings)). The band's size and fixed center are the headset's settings, chosen in its lobby ([lobby.md](lobby.md)), so the dashboard and `kestrel` show them without a control. Medians of different stages do not add up exactly, so each segment of the bar is the difference between two medians, and 0 when the later median is the smaller one.
 
-Pairing from the dashboard stays on for 5 minutes, as with `kestrel pair`, and turns off sooner when a headset pairs or when the dashboard closes. The daemon turns pairing off when the client that turned it on leaves the bus. A pairing request waits 2 minutes for its code.
+While the dashboard is open, a headset can ask to pair at any time ([server.md](server.md#pairing)). A request that arrives while Status is open switches to Headsets, with the cursor in the code field. On the other pages a toast names the headset, and the Headsets tab shows a badge. A request waits 2 minutes for its code. With a server that lacks `AcceptPairingRequests`, Status and Headsets show Pair a Headset, which turns pairing on for 5 minutes, and Headsets shows Stop pairing.
 
 While KestrelVR is not the default OpenXR runtime ([server.md](server.md#runtime-switching)), a banner under the header bar says "Kestrel is currently not the default OpenXR runtime." with a Make Default button, on every page. The banner goes away once the daemon reports KestrelVR as the default, also when another program made the change.
 
@@ -60,7 +60,7 @@ Other states take the whole window:
 | `kestrel-server` on the bus but not answering within 25 s | The window keeps trying to reach the same server |
 | No session bus | The error, and that the dashboard has to run in a desktop session |
 
-With no headset paired, the status page says so and offers Pair a Headset, and so does Headsets.
+With no headset paired, the status page and Headsets say so and tell the user to open KestrelVR on the headset and choose this PC.
 
 ## VR View
 

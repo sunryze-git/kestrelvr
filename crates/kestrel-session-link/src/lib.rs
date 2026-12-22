@@ -147,7 +147,7 @@ pub enum FromSession {
         name: Option<String>,
         address: SocketAddr,
     },
-    /// How a request the daemon sent a code for ended.
+    /// How a request ended, except for one the daemon rejected.
     PairingResult {
         request: u64,
         outcome: PairingOutcome,
@@ -726,7 +726,8 @@ impl Pairing {
     }
 }
 
-/// Passes each request on `requests` to the daemon until `stop` is set.
+/// Passes each request on `requests` to the daemon until `stop` is set, and
+/// tells it when a headset gives up before its code is entered.
 /// Returning drops `requests`, which turns pairing off on the server.
 fn forward(
     requests: &Receiver<PairingRequest>,
@@ -736,6 +737,16 @@ fn forward(
     last_request: &AtomicU64,
 ) {
     while !stop.load(Ordering::Relaxed) {
+        lock(pending).retain(|&id, request| {
+            let Some(error) = request.ended() else {
+                return true;
+            };
+            link.report(&FromSession::PairingResult {
+                request: id,
+                outcome: Err(error).into(),
+            });
+            false
+        });
         match requests.recv_timeout(POLL) {
             Ok(request) => {
                 let id = last_request.fetch_add(1, Ordering::Relaxed) + 1;

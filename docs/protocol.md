@@ -771,7 +771,7 @@ The connection continues with section 9.4, using the keys just exchanged. The cl
 Guessing is limited to one online guess per code, a 10^-6 chance:
 
 - The client generates a new code for every `PairStart` and discards it after that run, whatever the outcome. It starts pairing only when the user asks and does not retry on its own.
-- The server accepts `PairStart` only while the user has turned pairing on, and runs one pairing at a time; another `PairStart` meanwhile gets `Close` with `PAIRING_FAILED`. A code the user enters serves one run, failed or not. The server gives up with `PAIRING_FAILED` after 2 minutes without a code.
+- The server accepts `PairStart` only while a program that asks the user for the code is open on the PC, and runs one pairing at a time; another `PairStart` meanwhile gets `Close` with `PAIRING_FAILED`. A code the user enters serves one run, failed or not. The server gives up with `PAIRING_FAILED` after 2 minutes without a code.
 
 ### 9.4 Authentication
 

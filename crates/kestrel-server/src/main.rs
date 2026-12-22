@@ -142,7 +142,8 @@ async fn follow_openxr_runtime(daemon: Arc<Daemon>) {
 }
 
 /// Closes the pairing window when the client that opened it leaves the bus,
-/// for example a `kestrel pair` stopped with Ctrl+C.
+/// for example a `kestrel pair` stopped with Ctrl+C, and stops taking requests
+/// for a dashboard that closed.
 async fn close_pairing_of_departed_clients(connection: Connection, daemon: Arc<Daemon>) {
     let changes = async {
         let bus = zbus::fdo::DBusProxy::new(&connection).await?;

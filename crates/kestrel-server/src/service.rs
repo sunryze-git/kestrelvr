@@ -32,6 +32,16 @@ impl ServerInterface {
         self.daemon.start_pairing(seconds, owner).await
     }
 
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "zbus passes the header by value"
+    )]
+    fn accept_pairing_requests(&self, #[zbus(header)] header: Header<'_>) {
+        if let Some(client) = header.sender() {
+            self.daemon.accept_pairing_requests(client.to_string());
+        }
+    }
+
     async fn stop_pairing(&self) {
         self.daemon.stop_pairing().await;
     }

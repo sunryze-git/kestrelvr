@@ -116,7 +116,11 @@ pub fn session_headline(snapshot: &Snapshot) -> (String, String) {
         Ok(SessionState::Starting) => ("Starting the session".to_owned(), listening),
         Ok(SessionState::Waiting) if snapshot.devices.is_empty() => (
             "No headset paired".to_owned(),
-            "Pair a headset to stream to it from this PC.".to_owned(),
+            if snapshot.takes_requests {
+                "Open KestrelVR on the headset and choose this PC.".to_owned()
+            } else {
+                "Pair a headset to stream to it from this PC.".to_owned()
+            },
         ),
         Ok(SessionState::Waiting) => {
             let apps = match snapshot.apps {
@@ -357,7 +361,21 @@ mod tests {
             devices: Vec::new(),
             ..snapshot("waiting")
         };
-        assert_eq!(headline(&unpaired).0, "No headset paired");
+        assert_eq!(
+            headline(&unpaired),
+            (
+                "No headset paired".into(),
+                "Pair a headset to stream to it from this PC.".into()
+            )
+        );
+        assert_eq!(
+            headline(&Snapshot {
+                takes_requests: true,
+                ..unpaired
+            })
+            .1,
+            "Open KestrelVR on the headset and choose this PC."
+        );
         let unbound = Snapshot {
             address: String::new(),
             ..snapshot("waiting")

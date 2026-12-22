@@ -177,7 +177,7 @@ impl Session {
                 self.indicator.remove_css_class(class);
             }
         }
-        let pair = snapshot.devices.is_empty() && !snapshot.pairing;
+        let pair = snapshot.devices.is_empty() && !snapshot.pairing && !snapshot.takes_requests;
         let end = matches!(
             state,
             Some(SessionState::Streaming | SessionState::LinkLost)
@@ -543,13 +543,15 @@ impl Pc {
         } else {
             &snapshot.address
         });
-        self.pairing
-            .set(&match (snapshot.pairing, snapshot.requests.len()) {
-                (false, _) => "Off".to_owned(),
-                (true, 0) => "On".to_owned(),
-                (true, 1) => "On, 1 request waits".to_owned(),
-                (true, count) => format!("On, {count} requests wait"),
-            });
+        self.pairing.set(&match (
+            snapshot.pairing || snapshot.takes_requests,
+            snapshot.requests.len(),
+        ) {
+            (false, _) => "Off".to_owned(),
+            (true, 0) => "On".to_owned(),
+            (true, 1) => "On, 1 request waits".to_owned(),
+            (true, count) => format!("On, {count} requests wait"),
+        });
         self.devices.set(&snapshot.devices.len().to_string());
         self.microphone.set(
             match snapshot.settings.get("microphone").map(String::as_str) {

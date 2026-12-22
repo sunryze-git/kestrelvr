@@ -69,9 +69,11 @@ impl DevicesPage {
         // not move it elsewhere.
         if let Some(index) = focused {
             match self.rows.borrow().get(index).or(self.rows.borrow().last()) {
-                Some(row) => row.grab_focus(),
-                None => self.pairing.toggle().grab_focus(),
-            };
+                Some(row) => {
+                    row.grab_focus();
+                }
+                None => self.pairing.take_focus(),
+            }
         }
         for row in old_rows {
             self.group.remove(&row);

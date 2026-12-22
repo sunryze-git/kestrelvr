@@ -478,7 +478,12 @@ pub trait Server {
     /// caller leaves the bus, whichever comes first.
     fn start_pairing(&self, seconds: u32) -> Result<(), Error>;
 
-    /// Turns pairing off and turns away the open requests.
+    /// Takes pairing requests until the caller leaves the bus, without
+    /// opening a pairing window. An older server lacks this method.
+    fn accept_pairing_requests(&self) -> Result<(), Error>;
+
+    /// Turns pairing off. The open requests are turned away unless a client
+    /// called [`accept_pairing_requests`](Self::accept_pairing_requests).
     fn stop_pairing(&self) -> Result<(), Error>;
 
     /// Runs pairing for request `id` with the code the user typed and

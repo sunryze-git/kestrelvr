@@ -5,7 +5,7 @@ use std::fmt;
 use std::io::{self, BufRead, Write};
 use std::net::SocketAddr;
 use std::str::FromStr;
-use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
 use std::thread;
 
 use chacha20poly1305::aead::AeadInOut;
@@ -286,6 +286,16 @@ impl PairingRequest {
     #[must_use]
     pub fn peer_addr(&self) -> SocketAddr {
         self.peer
+    }
+
+    /// Why the request ended without a code, or `None` while it waits for one.
+    #[must_use]
+    pub fn ended(&self) -> Option<PairingError> {
+        match self.outcome.try_recv() {
+            Ok(outcome) => outcome.err(),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(PairingError::Disconnected),
+        }
     }
 
     /// Runs pairing with the code the user entered and waits until the

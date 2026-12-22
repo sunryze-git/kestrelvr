@@ -28,7 +28,7 @@ pub(super) fn pairing(kit: &mut Kit<'_>, lobby: &mut Lobby, now: Instant) {
     let mut job = LayoutJob::default();
     let body = format(30.0, Weight::Regular, TEXT, 1.45);
     job.append(
-        &format!("On {}, choose Pair\u{a0}a\u{a0}Headset in the KestrelVR dashboard, or run ", pc.name),
+        &format!("On {}, open the KestrelVR\u{a0}Dashboard or run ", pc.name),
         0.0,
         body.clone(),
     );

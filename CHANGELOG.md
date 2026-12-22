@@ -10,11 +10,13 @@ User-visible changes to KestrelVR. The format follows [Keep a Changelog](https:/
 
 ### Changed
 
+- While the dashboard is open, a pairing request appears there without choosing Pair a Headset first.
 - The headset tries for 30 s instead of 15 s to get a lost stream back.
 
 ### Fixed
 
 - A paired PC connects at a new address without pairing again, also when you type the address. The headset lists it once.
+- A headset that gives up pairing disappears from the PC's requests at once. Its request stayed for up to 2 minutes.
 - When pairing fails, the headset shows the reason the PC gave.
 - Foveation no longer blurs the area you look at. The Strong and Light levels resampled it on eye sizes such as 2704x2704 on a Steam Frame at 125% and the Quest 3's 2064x2208.
 - Apps get all ten SlimeVR tracker slots from the start of the session. Trackers that SlimeVR sends later work without a server restart.

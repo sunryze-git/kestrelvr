@@ -509,7 +509,9 @@ fn bind_with(
         config.max_parity_ratio = max_parity;
     }
     let (server, link) = if let Some((listener, link)) = linked {
-        config.pairing_off_detail = "Pairing is off on this PC. Run kestrel pair on the PC.".into();
+        config.pairing_off_detail = "Pairing is off on this PC. Open the KestrelVR Dashboard \
+                                     there or run kestrel pair, then try again."
+            .into();
         let server = Server::from_listener(listener, config).with_context(|| {
             format!("cannot bind UDP port {} for kestrel-server", args.udp_port)
         })?;

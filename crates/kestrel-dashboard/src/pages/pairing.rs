@@ -1,5 +1,6 @@
-//! The pairing page: turns pairing on and off, and takes the code of each
-//! headset that asks to pair.
+//! The pairing page: takes the code of each headset that asks to pair. With a
+//! server that passes requests on only while pairing is on, it also turns
+//! pairing on and off.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -113,15 +114,25 @@ impl PairingPage {
             self.started_here.set(false);
         }
         *self.port.borrow_mut() = format::port(&snapshot.address);
-        self.show_state(snapshot.pairing);
+        if snapshot.takes_requests {
+            self.description.set_visible(true);
+            self.description.set_label(
+                "To pair a headset, open KestrelVR on it and choose this PC. The headset shows a \
+                 code to enter here.",
+            );
+        } else {
+            self.show_state(snapshot.pairing);
+        }
         let toggle_focused = holds_focus(&self.start) || holds_focus(&self.stop);
-        self.start.set_visible(!snapshot.pairing);
-        self.stop.set_visible(snapshot.pairing);
+        self.start
+            .set_visible(!snapshot.takes_requests && !snapshot.pairing);
+        self.stop
+            .set_visible(!snapshot.takes_requests && snapshot.pairing);
         if toggle_focused {
-            self.toggle().grab_focus();
+            self.take_focus();
         }
         self.requests_group
-            .set_visible(snapshot.pairing || !snapshot.requests.is_empty());
+            .set_visible(!snapshot.requests.is_empty() || self.stop.get_visible());
         self.no_requests.set_visible(snapshot.requests.is_empty());
 
         let mut rows = self.requests.borrow_mut();
@@ -133,9 +144,11 @@ impl PairingPage {
             .any(|(id, row)| !is_open(*id) && holds_focus(&row.row))
         {
             match rows.iter().find(|(id, _)| is_open(**id)) {
-                Some((_, row)) => row.row.grab_focus(),
-                None => self.toggle().grab_focus(),
-            };
+                Some((_, row)) => {
+                    row.row.grab_focus();
+                }
+                None => self.take_focus(),
+            }
         }
         rows.retain(|id, row| {
             let open = is_open(*id);
@@ -156,12 +169,16 @@ impl PairingPage {
         }
     }
 
-    /// The pairing button on show: Start Pairing or Stop Pairing.
-    pub(super) fn toggle(&self) -> &gtk::Button {
-        if self.stop.get_visible() {
-            &self.stop
-        } else {
-            &self.start
+    /// Moves the focus from a widget about to go to the pairing button on
+    /// show, or to nothing without one.
+    pub(super) fn take_focus(&self) {
+        if let Some(button) = [&self.start, &self.stop]
+            .into_iter()
+            .find(|button| button.get_visible())
+        {
+            button.grab_focus();
+        } else if let Some(root) = self.page.root() {
+            root.set_focus(None::<&gtk::Widget>);
         }
     }
 

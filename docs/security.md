@@ -17,7 +17,7 @@ This is the threat model for pairing and encryption, and the reasons behind the 
 |---|---|---|
 | Passive observer on the LAN or Wi-Fi | See addresses, ports, sizes and timing of all packets. Read `Hello` and `Welcome` (versions, capabilities, device name, server name) and the pairing and handshake messages. | Read anything sealed or learn the pairing code. |
 | Active attacker on the path (ARP spoofing, a rogue access point) | Drop, delay, reorder and replay packets, cut the link, make one guess per pairing code, and send a plaintext `AUTH_FAILED` before authentication to make the headset offer pairing again. | Read or forge sealed traffic, take over or end a session (an injected frame only cuts the link, which then resumes), or pair without the code. |
-| Unpaired device on the LAN | Connect to port 9770, start pairing while the user has it turned on, and make the server run one Noise handshake per connection. | Pair without the user typing its code on the PC, or authenticate. |
+| Unpaired device on the LAN | Connect to port 9770, ask to pair while the dashboard is open or `kestrel pair` runs, and make the server run one Noise handshake per connection. | Pair without the user typing its code on the PC, or authenticate. |
 | Another user account on the PC | See the process list. | Read the key files or the pairing code: the files are private to the owner, and the code is read from standard input instead of the command line. |
 
 ## Not protected
@@ -84,12 +84,12 @@ The Linux clients, on the Steam Frame and the desktop, use the same directory wi
 
 `kestrel-server` owns pairing, and the session it starts for a headset runs the exchange on that headset's connection ([server.md](server.md#pairing)):
 
-1. On the PC, the user runs `kestrel pair`, which turns pairing on for 5 minutes.
+1. On the PC, the user opens the dashboard, which takes requests while it is open, or runs `kestrel pair`, which turns pairing on for 5 minutes. The steps below show `kestrel pair`.
 2. On the headset, the user chooses the PC or enters its address. The headset shows a code such as `483 920` and connects.
 3. When the headset's `PairStart` arrives, `kestrel pair` prints `Pairing request from Steam Frame (10.26.0.80). Enter the code shown on the headset:` and reads one line from standard input, ignoring whitespace. A line that is not six digits gets `A pairing code is six digits, such as 483 920.` and the prompt again; it does not use up the code.
 4. Once the headset has authenticated with the new keys and its key is stored, `kestrel pair` prints `Paired with Steam Frame.`, pairing turns off, and the connection goes on to stream. If the code did not match, it prints `The code did not match. Start pairing again on the headset to get a new code.` and waits for the next request.
 
-Pairing also turns off when its time runs out, on `kestrel pair` exiting, and on `StopPairing`. While it is off, a `PairStart` gets `PAIRING_FAILED` with the detail `Pairing is off on this PC. Run kestrel pair on the PC.`, which the headset shows. A `kestrel-session` started without the daemon cannot pair and answers `Pairing needs kestrel-server on this PC. Start it and run kestrel pair.`
+Pairing also turns off when its time runs out, on `kestrel pair` exiting, and on `StopPairing`. While it is off and no dashboard is open, a `PairStart` gets `PAIRING_FAILED` with the detail `Pairing is off on this PC. Open the KestrelVR Dashboard there or run kestrel pair, then try again.`, which the headset shows. A `kestrel-session` started without the daemon cannot pair and answers `Pairing needs kestrel-server on this PC. Start it and run kestrel pair.`
 
 The code is read from standard input rather than taken as an argument because other users can read a process's command line in `/proc`; scripts pipe it in. It travels from `kestrel pair` to the daemon on the session bus and from the daemon to the session over a private socket pair. Any process of the same user can call the daemon's methods and watch the session bus, so it can turn pairing on, enter codes and revoke headsets; that is the compromised endpoint of [Not protected](#not-protected). `kestrel-test-server --pair` pairs on its own with a prompt on standard input, and `kestrel-client --pair` prints its code to standard output.
 
