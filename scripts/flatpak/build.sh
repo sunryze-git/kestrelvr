@@ -22,7 +22,11 @@ server)
     permissions+=(--device=dri --own-name="$base" --filesystem=xdg-config/openxr:create
         --filesystem=xdg-run/wivrn:create
         --filesystem=xdg-run/SlimeVRRpc --filesystem=xdg-run/SlimeVRInput
-        --filesystem=xdg-run/.flatpak/dev.slimevr.SlimeVR/xdg-run)
+        --filesystem=xdg-run/.flatpak/dev.slimevr.SlimeVR/xdg-run
+        # Finding the host's VR apps, and starting them with flatpak-spawn --host.
+        --talk-name=org.freedesktop.Flatpak --filesystem=host-os:ro
+        --filesystem=xdg-data/applications:ro --filesystem=xdg-data/Steam:ro
+        --filesystem=~/.steam:ro --filesystem=~/.var/app/com.valvesoftware.Steam:ro)
     session=build/flatpak/session
     # Flatpak shares a socket with the host only through a directory. This is the one path in a
     # directory that Steam's pressure-vessel shares with games.
