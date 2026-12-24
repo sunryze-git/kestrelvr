@@ -1365,6 +1365,7 @@ mod tests {
         any::<[u8; 16]>().prop_map(SessionToken)
     }
 
+    #[expect(clippy::too_many_lines, reason = "one strategy per message type")]
     fn message() -> impl Strategy<Value = ControlMessage> {
         prop_oneof![
             (
