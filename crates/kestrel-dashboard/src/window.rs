@@ -9,11 +9,11 @@ use gtk::{gio, glib};
 
 use crate::bridge::{self, Bridge, Command, Event};
 use crate::format;
-use crate::pages::{DevicesPage, PairingPage, SettingsPage, StatusPage, VrViewPage};
+use crate::pages::{AppsPage, DevicesPage, PairingPage, SettingsPage, StatusPage, VrViewPage};
 use crate::view_feed::ViewFeed;
 
 /// The names of the pages, in switcher order.
-pub const PAGES: [&str; 4] = ["status", "headsets", "settings", "vr-view"];
+pub const PAGES: [&str; 5] = ["status", "headsets", "apps", "settings", "vr-view"];
 
 /// What every page may use: the daemon, page navigation and toasts.
 #[derive(Debug, Clone)]
@@ -61,6 +61,7 @@ struct Window {
     status: Rc<StatusPage>,
     pairing: Rc<PairingPage>,
     devices: Rc<DevicesPage>,
+    apps: Rc<AppsPage>,
     settings: Rc<SettingsPage>,
     vr_view: Rc<VrViewPage>,
     pairing_tab: adw::ViewStackPage,
@@ -81,6 +82,7 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
     let status = StatusPage::new(&context);
     let pairing = PairingPage::new(&context);
     let devices = DevicesPage::new(&context, &pairing);
+    let apps = AppsPage::new(&context);
     let settings = SettingsPage::new(&context);
     let vr_view = VrViewPage::new(&context, &ViewFeed::default());
     let tab = |widget: &gtk::Widget, index: usize, title: &str, icon: &str| {
@@ -102,8 +104,9 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
         "_Headsets",
         "video-joined-displays-symbolic",
     );
-    tab(settings.widget(), 2, "S_ettings", "emblem-system-symbolic");
-    tab(vr_view.widget(), 3, "VR _View", "video-display-symbolic");
+    tab(apps.widget(), 2, "_Apps", "applications-games-symbolic");
+    tab(settings.widget(), 3, "S_ettings", "emblem-system-symbolic");
+    tab(vr_view.widget(), 4, "VR _View", "video-display-symbolic");
 
     let no_bus = adw::StatusPage::builder()
         .icon_name("dialog-error-symbolic")
@@ -155,6 +158,7 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
         status,
         pairing,
         devices,
+        apps,
         settings,
         vr_view,
         pairing_tab,
@@ -287,6 +291,7 @@ impl Window {
                 self.status.update(&snapshot);
                 self.pairing.update(&snapshot);
                 self.devices.update(&snapshot);
+                self.apps.update(&snapshot);
                 self.settings.update(&snapshot);
                 self.vr_view.update(&snapshot);
                 let waiting = u32::try_from(snapshot.requests.len()).unwrap_or(u32::MAX);
@@ -310,6 +315,7 @@ impl Window {
             } => self.pairing_finished(id, &result, &message),
             Event::Done { command, result } => {
                 self.pairing.done(&command, &result);
+                self.apps.done(&command, &result);
                 self.settings.done(&command, &result);
                 self.vr_view.done(&command, &result);
                 self.command_done(&command, &result);
@@ -367,6 +373,12 @@ impl Window {
             (Command::RevokeDevice { name, .. }, Ok(())) => {
                 self.context
                     .toast(&format!("Unpaired {}", format::device_name(name)));
+            }
+            (Command::AddApp { name, .. }, Ok(())) => {
+                self.context.toast(&format!("Added {name}"));
+            }
+            (Command::RemoveApp { name, .. }, Ok(())) => {
+                self.context.toast(&format!("Removed {name}"));
             }
             (Command::StopSession, Ok(())) => self.context.toast("Headset disconnected"),
             (Command::RestorePreviousRuntime, Ok(())) => {

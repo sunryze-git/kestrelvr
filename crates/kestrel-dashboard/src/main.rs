@@ -28,7 +28,7 @@ fn main() -> glib::ExitCode {
         glib::Char::from(0),
         glib::OptionFlags::NONE,
         glib::OptionArg::String,
-        "Open a page: status, headsets, settings or vr-view",
+        "Open a page: status, headsets, apps, settings or vr-view",
         Some("PAGE"),
     );
     app.connect_startup(|app| {
@@ -109,7 +109,10 @@ mod tests {
 
     #[test]
     fn legacy_links_open_the_combined_headsets_tab() {
-        assert_eq!(window::PAGES, ["status", "headsets", "settings", "vr-view"]);
+        assert_eq!(
+            window::PAGES,
+            ["status", "headsets", "apps", "settings", "vr-view"]
+        );
         for page in ["pairing", "devices", "headsets"] {
             assert_eq!(canonical_page(page), "headsets");
         }

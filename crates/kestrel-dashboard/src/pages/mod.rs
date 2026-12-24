@@ -1,5 +1,6 @@
 //! The pages of the main window.
 
+mod apps;
 mod devices;
 mod pairing;
 mod settings;
@@ -8,6 +9,7 @@ mod vr_view;
 
 use adw::prelude::*;
 
+pub use apps::AppsPage;
 pub use devices::DevicesPage;
 pub use pairing::PairingPage;
 pub use settings::SettingsPage;

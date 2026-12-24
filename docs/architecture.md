@@ -36,7 +36,7 @@ Status: draft for maintainer review. The decisions taken so far are listed in se
 - Implementing an OpenXR runtime from scratch.
 - Local tethered headsets (DRM lease, direct mode). KestrelVR runs headless.
 - Windows or macOS servers.
-- Desktop-in-VR, overlays and app launchers in early phases.
+- Desktop-in-VR and overlays of its own in early phases. WayVR runs on the session instead ([session.md](session.md#layers)).
 
 ## 2. Differences from WiVRn and ALVR
 
@@ -71,7 +71,7 @@ flowchart LR
       Core["Streaming core<br/>packetizer, FEC, pacer, congestion control,<br/>clock sync, pose prediction, telemetry"]
       Audio["Audio<br/>Opus encode/decode"]
     end
-    Daemon["kestrel-server daemon<br/>discovery, pairing, config, runtime switching,<br/>PipeWire devices, CLI/D-Bus"]
+    Daemon["kestrel-server daemon<br/>discovery, pairing, config, runtime switching,<br/>app launching, PipeWire devices, CLI/D-Bus"]
     PW["PipeWire"]
   end
   subgraph HMD["Headset (Steam Frame: SteamOS ARM64; later headsets: Android)"]
@@ -117,7 +117,7 @@ KestrelVR is a Monado-based OpenXR runtime. The server-side integration is a Mon
 
 Follow WiVRn's split of a daemon and a Monado process, because it keeps Monado's process-global state out of the daemon:
 
-- `kestrel-server`: long-lived user service. Handles discovery, pairing, config and runtime switching, and exposes all of it on a D-Bus API. Holds no Vulkan device. It binds the listening socket and starts `kestrel-session` on it when it starts, before any headset connects ([server.md](server.md#sessions)). Pairing, settings, session status, mDNS discovery and OpenXR runtime switching are done; the OpenVR runtime is not.
+- `kestrel-server`: long-lived user service. Handles discovery, pairing, config and runtime switching, and exposes all of it on a D-Bus API. Holds no Vulkan device. It binds the listening socket and starts `kestrel-session` on it when it starts, before any headset connects ([server.md](server.md#sessions)). Pairing, settings, session status, mDNS discovery, OpenXR runtime switching and starting apps are done; the OpenVR runtime is not.
 - `kestrel` (CLI) and `kestrel-dashboard` (desktop GUI) are both clients of that D-Bus API. They have the same capabilities, so anything the dashboard does can be scripted, and the dashboard can be closed without affecting a session.
 - `kestrel-session`: the OpenXR runtime. It runs while the daemon runs, and headsets connect and disconnect under it, one at a time, so an app started before a headset connects streams once one does and keeps running while none is connected. It runs Monado's IPC server, the compositor stage, encoders, the streaming core and the PipeWire devices in one process, so the compositor to encoder hop shares one `VkDevice`. The app to compositor hop still crosses a process boundary (Monado IPC swapchains and sync primitives). Cross-process semaphore and sync-fd behavior on NVIDIA proprietary is unverified and is checked once NVIDIA hardware is available.
 
@@ -479,6 +479,8 @@ The headset microphone streams to a PipeWire source while the PC's `microphone` 
 `kestrel-client --openxr` without a server starts in the headset lobby ([lobby.md](lobby.md)): the PCs found over mDNS with their paired state, pairing with the code in large digits, connecting, the errors for a PC that does not answer or refuses the headset, the settings with an Advanced page, address entry on a number pad, and a menu on the left menu button during a stream. The controller's aim ray is the pointer. The lobby blends with the room through `XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND` where the runtime has it, as SteamVR on the Frame does. On the Frame, with nobody wearing it, a screen took 0.28 to 0.48 ms of CPU and 0.34 to 0.40 ms of GPU time at the median when it drew, and a still screen drew 3 of 300 frames. Read backs of every screen from the Frame show the design's layout, with the differences lobby.md lists. The lobby adds 3.0 MB to the stripped client. On a worn Frame, the wearer connected from it with the controller and changed the fovea and fixed gaze during a stream ([results/frame-worn.md](results/frame-worn.md)).
 
 The session streams every layer apps submit, which overlays such as WayVR need. A frame that is one projection layer filling images of the stream's eye size goes to the encoder in place. Every other frame, including those of an `XR_EXTX_overlay` session without a primary app, is composited with Monado's own compute layer squasher into one image per eye ([session.md](session.md#layers)). With a test app's projection layer and two quads at 2160x2160 per eye, compositing took 0.16 ms of GPU time and 0.05 ms of CPU time per frame on average on an RX 9070 XT, and the quads landed within 1.5 pixels of where the app's views put them, with and without the projection layer. In two loopback runs each, `hello_xr`, which takes the in-place path, took 2.07 to 2.14 ms at p50 to encode the first eye with the compositing code and 2.06 to 2.09 ms without it. WayVR streams alone and over a game. Cylinder and equirect2 layers have not been tested.
+
+While no app runs, the headset lists the VR apps on the PC and starts the one chosen (protocol 1.12, [lobby.md](lobby.md#apps)). The autostart apps start when a headset connects ([server.md](server.md#apps)). Both have run against scripted sessions and in the lobby's tests. Neither has run with a headset yet.
 
 Not done: opt-in latency reports, and Flatpak and AUR packages. Nothing has run on Intel Arc.
 

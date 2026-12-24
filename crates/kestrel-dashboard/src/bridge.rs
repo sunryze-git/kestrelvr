@@ -12,7 +12,8 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use kestrel_dbus::{
-    BUS_NAME, Device, Headset, OBJECT_PATH, OpenXrRuntime, PairingRequest, ServerProxy, SlimeVr,
+    App, BUS_NAME, Device, Headset, OBJECT_PATH, OpenXrRuntime, PairingRequest, ServerProxy,
+    SlimeVr,
 };
 use tokio::sync::mpsc;
 use zbus::Connection;
@@ -34,6 +35,8 @@ pub struct Snapshot {
     pub state: String,
     pub headset: Headset,
     pub apps: u32,
+    /// The apps that can start, or `None` from an older server.
+    pub app_list: Option<Vec<App>>,
     pub last_error: String,
     pub pairing: bool,
     /// The server passes pairing requests on for as long as the dashboard
@@ -84,6 +87,10 @@ pub enum Command {
     SetSetting { key: String, value: String },
     ResetSetting(String),
     StopSession,
+    StartApp(String),
+    AddApp { name: String, command: String },
+    RemoveApp { id: String, name: String },
+    SetAutostart { id: String, on: bool },
     MakeDefaultRuntime,
     RestorePreviousRuntime,
 }
@@ -270,6 +277,7 @@ async fn read_snapshot(server: &ServerProxy<'_>) -> zbus::Result<Snapshot> {
         state: server.state().await?,
         headset: server.headset().await?,
         apps: server.apps().await?,
+        app_list: read_app_list(server).await?,
         last_error: server.last_error().await?,
         pairing: server.pairing().await?,
         takes_requests: server.accept_pairing_requests().await.is_ok(),
@@ -283,6 +291,15 @@ async fn read_snapshot(server: &ServerProxy<'_>) -> zbus::Result<Snapshot> {
     })
 }
 
+/// Reads the apps, or `None` from a server without them.
+async fn read_app_list(server: &ServerProxy<'_>) -> zbus::Result<Option<Vec<App>>> {
+    match server.app_list().await {
+        Ok(apps) => Ok(Some(apps)),
+        Err(error) if is_timeout(&error) => Err(error),
+        Err(_) => Ok(None),
+    }
+}
+
 /// Reads property `name` into `snapshot`.
 async fn update(server: &ServerProxy<'_>, snapshot: &mut Snapshot, name: &str) -> zbus::Result<()> {
     match name {
@@ -290,6 +307,7 @@ async fn update(server: &ServerProxy<'_>, snapshot: &mut Snapshot, name: &str) -
         "State" => snapshot.state = server.state().await?,
         "Headset" => snapshot.headset = server.headset().await?,
         "Apps" => snapshot.apps = server.apps().await?,
+        "AppList" => snapshot.app_list = read_app_list(server).await?,
         "LastError" => snapshot.last_error = server.last_error().await?,
         "Pairing" => snapshot.pairing = server.pairing().await?,
         "PairingRequests" => snapshot.requests = server.pairing_requests().await?,
@@ -315,6 +333,10 @@ async fn call(server: &ServerProxy<'_>, command: &Command) -> Result<(), kestrel
         Command::SetSetting { key, value } => server.set_setting(key, value).await,
         Command::ResetSetting(key) => server.reset_setting(key).await,
         Command::StopSession => server.stop_session().await,
+        Command::StartApp(id) => server.start_app(id).await,
+        Command::AddApp { name, command } => server.add_app(name, command).await.map(drop),
+        Command::RemoveApp { id, .. } => server.remove_app(id).await,
+        Command::SetAutostart { id, on } => server.set_autostart(id, *on).await,
         Command::MakeDefaultRuntime => server.make_default_runtime().await,
         Command::RestorePreviousRuntime => server.restore_previous_runtime().await,
     }

@@ -19,7 +19,7 @@ nix develop --command cargo run -p kestrel-dashboard
 nix develop --command cargo run -p kestrel-dashboard -- --page headsets
 ```
 
-`--page` opens `status`, `headsets`, `settings` or `vr-view`. Older links to `pairing` and `devices` open Headsets. A second start raises the window that is already open, on the page it names. The dashboard needs GTK 4.16, libadwaita 1.6 and GLib 2.80 or later.
+`--page` opens `status`, `headsets`, `apps`, `settings` or `vr-view`. Older links to `pairing` and `devices` open Headsets. A second start raises the window that is already open, on the page it names. The dashboard needs GTK 4.16, libadwaita 1.6 and GLib 2.80 or later.
 
 To add it to the desktop's application menu with a build from this tree:
 
@@ -38,6 +38,7 @@ The desktop file's "Pair a Headset" action opens Headsets. The application id, `
 |---|---|---|---|
 | Status | Session state, errors, latency, frame rate, video sent and packet loss. Frame latency divides the median frame into four stages. Measured stages shows medians and 99th percentiles. Stream details includes the negotiated settings, network and recovery statistics and PC status. | Disconnect | `kestrel status --watch`, `kestrel disconnect` |
 | Headsets | Pending requests above the paired list, with a badge on the tab and a Streaming label on the active headset | Enter a six-digit code or reject a request. Each headset's menu offers Copy key and Unpair with confirmation. | `kestrel pair`, `kestrel pair stop`, `kestrel pair reject ID`, `kestrel devices`, `kestrel devices revoke DEVICE` |
+| Apps | The apps the PC can start ([server.md](server.md#apps)), with their source, which of them start by themselves, and which are starting | Start and an Autostart switch on each app, Remove on an added app, and a form that adds an app by name and command | `kestrel apps`, `kestrel apps start ID`, `kestrel apps autostart ID on` or `off`, `kestrel apps add NAME COMMAND`, `kestrel apps remove ID` |
 | Settings | PC name, discovery, microphone access, finger tracking and OpenXR runtime. Advanced holds the listen address, UDP ports and per-eye bitrate limit. Choose codec, color and foveation on the headset. | Apply an entry with Enter or the apply button, reset a field, change a switch, make KestrelVR the default runtime or restore the previous one | `kestrel config set KEY VALUE`, `kestrel config reset KEY`, `kestrel runtime make-default`, `kestrel runtime restore` |
 | VR View | One eye from the session's `kestrelvr.view` PipeWire node | Left eye, Right eye, Pop out | `kestrel config set view-eye left` or `right`. `kestrel view snapshot PATH` saves one frame. |
 
@@ -48,6 +49,8 @@ While the dashboard is open, a headset can ask to pair at any time ([server.md](
 While KestrelVR is not the default OpenXR runtime ([server.md](server.md#runtime-switching)), a banner under the header bar says "Kestrel is currently not the default OpenXR runtime." with a Make Default button, on every page. The banner goes away once the daemon reports KestrelVR as the default, also when another program made the change.
 
 ![Headsets with the OpenXR runtime banner](images/dashboard-runtime-banner.png)
+
+Start works whenever the session runs, with or without a headset. The app's button says Starting until the app connects. If the start fails while the Apps page is open, the daemon's reason appears as a toast. Status shows it too. Without apps, the page says how to get one. With a server that lacks `AppList`, it asks for a server restart.
 
 When a control fails, the daemon's error message appears as a toast at the bottom of the window, wrapped over as many lines as it needs. A call that gets no answer within 25 s fails with a message that says so.
 
@@ -82,7 +85,7 @@ The picture's accessible name is "Headset view", and each change of state is sen
 
 | Keys | Action |
 |---|---|
-| Alt+1 to Alt+4 | Status, Headsets, Settings, VR View |
+| Alt+1 to Alt+5 | Status, Headsets, Apps, Settings, VR View |
 | Alt and the underlined letter | The page or button with that letter, such as Alt+M for Make Default, or Alt+L and Alt+R for the VR View page's Left and Right. Where several buttons share it, such as Reject on two requests, it moves the focus between them |
 | F11 | In the VR View pop-out, enter or leave fullscreen |
 | Escape | In the VR View pop-out, leave fullscreen |
@@ -114,5 +117,6 @@ The crate links the system GTK, so it builds only where GTK 4 and libadwaita are
 - On KDE Plasma the dashboard looks like a GNOME app: libadwaita does not follow the Breeze style ([spikes/dashboard-toolkit.md](spikes/dashboard-toolkit.md)).
 - No screen reader has been run against it. The accessible names, descriptions, states and announcements were read from the AT-SPI tree with a script, and the keyboard was driven with `wtype`, in a headless sway session against `kestrel-server` on a private bus.
 - The runtime banner and the Settings controls were checked in the same kind of session against a daemon with temporary XDG directories: Alt+M on the banner with KestrelVR's manifest missing showed the error toast with its fix, with the manifest in place it made the link and the banner went away, and Alt+R put the earlier file back. Clicks did not reach the window in that session, so the banner's button was pressed through its keyboard shortcut only.
+- The Apps page was checked in the same kind of session against `kestrel-session`, with apps that never open OpenXR. No VR app has been started from it.
 - The VR View page and the pop-out have not been run against a session that publishes `kestrelvr.view`. The dashboard was started in a headless sway session with no daemon, where the page is not shown, and the frame handling and the state logic have unit tests. Fullscreen, the pop-out's window capture and the announcements are unchecked.
 - The VR View copies each frame out of PipeWire's buffer into the viewer's memory, and GTK then uploads that memory as a texture. A DMA-BUF texture would avoid the copy and the upload.

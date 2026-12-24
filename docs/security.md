@@ -29,6 +29,7 @@ This is the threat model for pairing and encryption, and the reasons behind the 
 - A compromised endpoint. Malware running as the user on the PC can read the server key and add headsets to the paired list. A lost headset stays paired until its entry is removed on the PC.
 - Someone who reads the code off the headset display and completes pairing first. The PC shows the name and address of the device that asks to pair, and the user should check them.
 - A future quantum computer. X25519 and ristretto255 are not post-quantum, so recorded traffic could be decrypted later (draft-irtf-cfrg-cpace section 10.12).
+- Apps on the PC, from a paired headset. It can start every app in the PC's list ([server.md](server.md#apps)), also while nobody is at the PC. It names an app by its id and cannot add one or send a command.
 - OpenXR apps and Monado's IPC socket on the PC. They run as the same user and are outside this model.
 
 ## Design choices

@@ -6,12 +6,14 @@ User-visible changes to KestrelVR. The format follows [Keep a Changelog](https:/
 
 ### Added
 
+- The dashboard's Apps page starts the PC's VR apps, adds others by command, and sets which start when a headset connects.
 - The headset lists the PC's VR apps after it connects and starts the one you choose. The in-stream menu opens the same list.
 - `kestrel apps` lists the PC's VR apps from Steam and the application menu, starts them, adds others by command, and chooses which start by themselves when a headset connects.
 - A PC that the headset reaches over two networks, such as the router and the Steam Frame's own Wi-Fi, shows both links with their response times. Connect uses the fastest one, or the one you choose.
 
 ### Changed
 
+- The PC Flatpak asks for access to the host's Steam and application directories, and to start programs on the host, so that it can start VR apps.
 - While the dashboard is open, a pairing request appears there without choosing Pair a Headset first.
 - The headset tries for 30 s instead of 15 s to get a lost stream back.
 
