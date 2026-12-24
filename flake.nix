@@ -62,6 +62,8 @@
             (rust-bin.fromRustupToolchainFile ./rust-toolchain.toml)
             cargo-deny
             cargo-nextest
+            ccache
+            sccache
             cmake
             ninja
             pkg-config
@@ -101,6 +103,18 @@
           };
           # The probe and the desktop client load these with dlopen.
           shellHook = ''
+            # Compiler caches shared by every worktree. CI caches the target directory instead.
+            if [ -z "''${CI:-}" ] && [ "''${KESTREL_NO_CACHE:-0}" != 1 ]; then
+              export RUSTC_WRAPPER="''${RUSTC_WRAPPER-sccache}"
+              # Worktrees share objects only when neither absolute paths nor the working directory
+              # are hashed. Nix gives every compiler the same mtime, so its content is hashed.
+              export CCACHE_BASEDIR="''${CCACHE_BASEDIR:-$(git rev-parse --show-toplevel 2>/dev/null)}"
+              export CCACHE_NOHASHDIR="''${CCACHE_NOHASHDIR:-1}"
+              export CCACHE_COMPILERCHECK="''${CCACHE_COMPILERCHECK:-content}"
+              export CCACHE_MAXSIZE="''${CCACHE_MAXSIZE:-20G}"
+              export CMAKE_C_COMPILER_LAUNCHER="''${CMAKE_C_COMPILER_LAUNCHER-ccache}"
+              export CMAKE_CXX_COMPILER_LAUNCHER="''${CMAKE_CXX_COMPILER_LAUNCHER-ccache}"
+            fi
             export LD_LIBRARY_PATH=${
               pkgs.lib.makeLibraryPath [
                 pkgs.openxr-loader

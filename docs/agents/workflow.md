@@ -65,6 +65,8 @@ Run checks from cheapest to most expensive, starting with the lowest tier that c
 2. **Per goal:** run the workspace gates once before finishing (`cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo nextest run --workspace`, `cargo deny check`, plus C++ `clang-format` / Monado build or Android checks when those targets changed).
 3. **Independent review:** use a fresh context with only the contract and the diff on risky changes (protocol, cryptography, transport, unsafe FFI, Monado integration), followed by one fix round.
 
+The dev shell compiles Rust through sccache and the session server through ccache, so a new worktree reuses what others built. Set `KESTREL_NO_CACHE=1` before entering the shell to measure build times or rule out a cache.
+
 Verification rules:
 
 - Run tests in the shipping default configuration. Add a test for every new default.
