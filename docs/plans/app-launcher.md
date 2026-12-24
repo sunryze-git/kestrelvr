@@ -1,0 +1,52 @@
+# App launcher and autostart
+
+## Goal and contract
+Goal: after a headset connects, the lobby lists the PC's VR apps and starts the one chosen. The dashboard sets which apps start by themselves.
+Owned paths: kestrel-proto, kestrel-transport, kestrel-session, kestrel-session-link, kestrel-server, kestrel-dbus, kestrel-cli, kestrel-dashboard, the kestrel-client lobby and its callers, scripts/flatpak, their tests and docs, changelog and this plan.
+Out of scope: stopping apps from the headset, cover art, changing the default OpenXR runtime automatically.
+Done when: the criteria below pass and the PR is open with green CI.
+Stop for: headset or Flatpak installs, and a protocol change beyond section Design.
+
+## Starting point
+`claude/vr-app-launcher-autostart-6adc24` (5 commits, 26 November, never pushed) implements a launcher with one autostart app. It is 160 commits behind and conflicts in 28 files. Its commits are ported onto this branch and changed as follows.
+
+## Design
+- Protocol 1.12 adds `Apps` (server to client) and `StartApp` (client to server). The old branch used 1.9, which has since been released with other fields. Each app record says whether it is starting, since several can start at once. Older peers get neither message.
+- Apps come from three sources:
+  - Installed Steam games that `steamapps.vrmanifest` lists or that `appinfo` marks with `openvrsupport` or `openxrsupport`. Both `appinfo` layouts are read: the single file and the shards of version 42. An unreadable `appinfo` leaves the manifest's games.
+  - Desktop entries with the `X-WiVRn-VR` category, such as WayVR. `X-XR-Plugin-Exec` is used before `Exec`. This replaces the old branch's fixed WayVR entry.
+  - Commands the user adds.
+- A headset can start only ids from the list. It never sends a command.
+- Apps can start without a headset, because the session now always runs.
+- Autostart is a list. All of its apps start when a headset connects and no app runs. Resuming a lost link starts nothing.
+- The PC Flatpak reads the Steam and desktop entry directories and starts apps with `flatpak-spawn --host`, which needs `--talk-name=org.freedesktop.Flatpak`. WiVRn's Flatpak does the same.
+
+## Done criteria
+1. Protocol: round trip, limits and older peers. `cargo nextest run -p kestrel-proto -p kestrel-transport`.
+2. Discovery: both `appinfo` layouts, manifest, uninstalled games, desktop entries, added commands and damaged files, against temporary directories. `cargo nextest run -p kestrel-server`.
+3. On a private bus with a scripted session, a headset starts a listed app, an unlisted id is ignored, and a failed start reports its reason. Same command.
+4. Two autostart apps both start once when a headset connects. Neither starts after a resumed link or while an app runs. Same command.
+5. The lobby opens the app list after connecting when no app runs, closes it when an app connects, and reaches it from the menu. `cargo nextest run -p kestrel-client --features lobby`, plus test renders.
+6. The dashboard's Apps page starts, adds and removes apps and sets autostart, and `kestrel apps` does the same. Dashboard and CLI tests, plus a GTK render.
+7. In the built PC Flatpak, `kestrel apps` lists this PC's VRChat, Resonite and WayVR. `scripts/flatpak/smoke.sh` covers a host start with a stand-in.
+8. The default workspace checks, session build, clang-format, Android check, scope gate and repository gate pass, and CI is green on the PR.
+9. Manual (user): on the Frame, connect, start a Steam game and WayVR from the list, and reconnect with autostart set.
+
+## Chunks
+- [ ] Port the protocol and transport, then make starting a state of each app.
+- [ ] Port the server, session and CLI. Add `appinfo`, desktop entries and the autostart list.
+- [ ] Port the lobby page.
+- [ ] Port the dashboard page to the redesigned window, with an autostart switch per app.
+- [ ] Flatpak permissions and host starts.
+- [ ] Docs, changelog, full checks, one independent review, PR.
+
+## Progress
+Planned on d1cab82. On this PC `steamapps.vrmanifest` and `appinfo` (version 42 shards) both give VRChat and Resonite of 27 installed Steam apps.
+
+## Friction
+None.
+
+## Later
+- Cover art in the app list.
+- Stop an app from the headset.
+- Non-Steam games in Steam's `shortcuts.vdf` marked as VR.
