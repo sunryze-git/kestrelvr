@@ -33,18 +33,24 @@ Stop for: headset or Flatpak installs, and a protocol change beyond section Desi
 9. Manual (user): on the Frame, connect, start a Steam game and WayVR from the list, and reconnect with autostart set.
 
 ## Chunks
-- [ ] Port the protocol and transport, then make starting a state of each app.
-- [ ] Port the server, session and CLI. Add `appinfo`, desktop entries and the autostart list.
-- [ ] Port the lobby page.
-- [ ] Port the dashboard page to the redesigned window, with an autostart switch per app.
-- [ ] Flatpak permissions and host starts.
+- [x] Port the protocol and transport, then make starting a state of each app.
+- [x] Port the server, session and CLI. Add `appinfo`, desktop entries and the autostart list.
+- [x] Port the lobby page.
+- [x] Port the dashboard page to the redesigned window, with an autostart switch per app.
+- [x] Flatpak permissions and host starts.
 - [ ] Docs, changelog, full checks, one independent review, PR.
 
 ## Progress
 Planned on d1cab82. On this PC `steamapps.vrmanifest` and `appinfo` (version 42 shards) both give VRChat and Resonite of 27 installed Steam apps.
 
+All chunks are on the branch. Checked on the combined work: workspace tests (1029 passed), clippy, clang-format, session build, Android check, `cargo deny check`, and the PC Flatpak's build and smoke test. In the built bundle, with its read access to this PC, `kestrel apps` lists VRChat, Resonite and WayVR. The dashboard page was run in headless sway against the built `kestrel-session`, with apps that never open OpenXR: add, start, failed start, autostart and remove, partly by keyboard. No real VR app has been started, and nothing has run with a headset.
+
 ## Friction
-None.
+- The guard blocked a `cp` with a shell variable in its path. A literal path worked.
+- The old branch conflicted in 28 files, since it was never pushed or rebased.
+- `kestrel_pair_pairs_the_desktop_client_and_revoke_unpairs_it` needs `cargo build --workspace` first, which `cargo nextest run -p kestrel-cli` does not do.
+- `scripts/flatpak/smoke.sh` left its display server running after a failure, which made the next run fail on its port. Fixed on this branch.
+- Scripted key presses in the dashboard once landed on the Start button of the real WayVR. It did not start. Later runs used a stand-in home directory.
 
 ## Later
 - Cover art in the app list.
