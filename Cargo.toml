@@ -75,6 +75,10 @@ winit = { version = "0.30", default-features = false, features = ["rwh_06", "way
 zbus = { version = "6.5", default-features = false, features = ["tokio", "proxy", "service"] }
 zeroize = "1.9"
 
+# Backtraces keep file and line. For variables in a debugger, set CARGO_PROFILE_DEV_DEBUG=full.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package.reed-solomon-simd]
 opt-level = 3
 
