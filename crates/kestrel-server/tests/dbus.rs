@@ -697,6 +697,65 @@ async fn autostart_apps_start_for_a_new_headset_while_no_app_runs() {
     server.stop();
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn a_start_that_fails_after_a_later_app_connected_is_still_reported() {
+    let bus = PrivateBus::start();
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let server = Server::start(&bus, &scripted_session(dir.path()));
+    let connection = bus.connect().await;
+    let proxy = proxy(&connection).await;
+    let fail = dir.path().join("fail");
+    let command = format!(
+        "until [ -e '{}' ]; do sleep 0.05; done; exit 7",
+        fail.display()
+    );
+    let slow = proxy.add_app("Slow", &command).await.expect("added");
+    let fast = proxy.add_app("Fast", "sleep 30").await.expect("added");
+    report(dir.path(), &[a_headset()]);
+    wait_until("the headset", || async {
+        proxy.state().await.expect("state") == "streaming"
+    })
+    .await;
+    proxy.start_app(&slow).await.expect("started");
+    proxy.start_app(&fast).await.expect("started");
+
+    report(dir.path(), &[FromSession::Apps { count: 1 }]);
+    wait_until("one app to connect", || async {
+        starting(&proxy).await.len() == 1
+    })
+    .await;
+    fs::write(&fail, "").expect("written");
+    wait_until("the failed start", || async {
+        proxy.last_error().await.expect("error") == "Slow exited with status 7 before it connected."
+    })
+    .await;
+    assert_eq!(starting(&proxy).await, Vec::<String>::new());
+    server.stop();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_app_added_again_while_the_removed_one_starts_can_start() {
+    let bus = PrivateBus::start();
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let server = Server::start(&bus, &scripted_session(dir.path()));
+    let connection = bus.connect().await;
+    let proxy = proxy(&connection).await;
+    let starts = dir.path().join("app-starts");
+    report(dir.path(), &[a_headset()]);
+    wait_until("the headset", || async {
+        proxy.state().await.expect("state") == "streaming"
+    })
+    .await;
+    for word in ["first", "second"] {
+        let command = format!("echo {word} >> '{}'", starts.display());
+        let id = proxy.add_app("Marker", &command).await.expect("added");
+        proxy.start_app(&id).await.expect("started");
+        wait_until(word, || async { read(&starts).contains(word) }).await;
+        proxy.remove_app(&id).await.expect("removed");
+    }
+    server.stop();
+}
+
 /// Writes an OpenXR runtime manifest named `name` that loads `library`.
 fn write_manifest(path: &Path, name: &str, library: &str) {
     fs::create_dir_all(path.parent().expect("parent")).expect("directory");

@@ -396,7 +396,7 @@ Records of other tags in field 2 are skipped, so a later version can add to the 
 |---|---|---|---|
 | 1 | the id of an app in the last `Apps` | `string` | yes |
 
-The server sends `Apps` after the session's `Settings` when it has apps to offer, and again whenever one of its fields changes. A client that resumes gets the last `Apps` again after `Settings`. Each `Apps` replaces the last. A server that sends none offers no apps, and the client shows no list.
+The server sends `Apps` after the session's `Settings` when it has apps to offer, and again whenever one of its fields changes. A client that resumes gets the last `Apps` again after `Settings`. Each `Apps` replaces the last. KestrelVR's server keeps the message within a control frame by sending at most 200 apps, with ids, names and the error at most 120 bytes each ([server.md](server.md#apps)). A server that sends none offers no apps, and the client shows no list.
 
 The client sends `StartApp` when the user chooses an app. For an app in its list, the server answers with an `Apps` that marks the app as starting. A later `Apps` clears the mark once an app connects, or when the start failed, with field 3 saying why. Several apps can be starting at once. The server ignores an id it did not list. A side sends neither message to a peer older than 1.12.
 

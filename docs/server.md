@@ -180,11 +180,11 @@ The Steam installations are `~/.local/share/Steam`, `~/.steam/steam` and the Ste
 
 An app can start whenever a session runs, with or without a headset. It runs in its own process group with its output discarded, and `XR_RUNTIME_JSON` names KestrelVR's manifest ([Runtime switching](#runtime-switching)), so it finds the session also while another runtime is the default. Steam starts its games in its own environment, so they find KestrelVR only as the default runtime. In the [PC Flatpak](flatpak.md) the daemon starts apps on the host with `flatpak-spawn --host`.
 
-An app's `starting` flag is set until the session reports one more connected app. With several starting, the one started first counts as connected, since the session does not tell which app it was. A start fails when the process exits with a status other than 0 before that, or when no app connects within 2 minutes. `LastError` then says why, and so does the headset's list.
+An app's `starting` flag is set until the session reports one more connected app. With several starting, the one started first counts as connected, since the session does not tell which app it was. If its process then fails while no app has disconnected, the next one counts as connected instead. A start fails when the process exits with a status other than 0 before that, or when no app connects within 2 minutes. `LastError` then says why, and so does the headset's list. After an ambiguous connection, the message for a start that ran out of time names each app it may be.
 
 `SetAutostart` chooses apps that start by themselves. All of them start when a headset connects, unless an app is connected or starting. A link that resumes starts nothing. An autostart app that is not installed is skipped and keeps its place in `apps.json`.
 
-The headset can name only the id of a listed app. It cannot add apps or send a command.
+The headset can name only the id of a listed app. It cannot add apps or send a command. Its list holds the first 200 apps and leaves out those with an id over 120 bytes. Names and errors are cut to 120 bytes.
 
 ## Pairing
 

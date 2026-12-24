@@ -38,12 +38,14 @@ Stop for: headset or Flatpak installs, and a protocol change beyond section Desi
 - [x] Port the lobby page.
 - [x] Port the dashboard page to the redesigned window, with an autostart switch per app.
 - [x] Flatpak permissions and host starts.
-- [ ] Docs, changelog, full checks, one independent review, PR.
+- [x] Docs, changelog, full checks, one independent review, PR.
 
 ## Progress
 Planned on d1cab82. On this PC `steamapps.vrmanifest` and `appinfo` (version 42 shards) both give VRChat and Resonite of 27 installed Steam apps.
 
-All chunks are on the branch. Checked on the combined work: workspace tests (1029 passed), clippy, clang-format, session build, Android check, `cargo deny check`, and the PC Flatpak's build and smoke test. In the built bundle, with its read access to this PC, `kestrel apps` lists VRChat, Resonite and WayVR. The dashboard page was run in headless sway against the built `kestrel-session`, with apps that never open OpenXR: add, start, failed start, autostart and remove, partly by keyboard. No real VR app has been started, and nothing has run with a headset.
+All chunks are on the branch. Checked on the combined work: workspace tests (1031 passed), clippy, clang-format, session build, Android check, `cargo deny check`, and the PC Flatpak's build and smoke test. In the built bundle, with its read access to this PC, `kestrel apps` lists VRChat, Resonite and WayVR. The dashboard page was run in headless sway against the built `kestrel-session`, with apps that never open OpenXR: add, start, failed start, autostart and remove, partly by keyboard. No real VR app has been started, and nothing has run with a headset.
+
+The independent review (gpt-6.3-astra) passed criteria 1 to 6 on 7100d56 and reproduced two defects in the start tracking: a failure lost when apps connect out of order, and an app added again under the id of a removed one that was starting. Both are fixed, each with a test that failed before the fix.
 
 ## Friction
 - The guard blocked a `cp` with a shell variable in its path. A literal path worked.
@@ -55,4 +57,7 @@ All chunks are on the branch. Checked on the combined work: workspace tests (102
 ## Later
 - Cover art in the app list.
 - Stop an app from the headset.
+- `%i` and `%k` in a desktop entry's `Exec`, which are left out now.
+- Save `apps.json` outside the daemon's state lock.
+- Learn from Monado which process connected, instead of counting apps.
 - Non-Steam games in Steam's `shortcuts.vdf` marked as VR.

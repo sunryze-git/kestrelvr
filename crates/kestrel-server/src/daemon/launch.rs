@@ -18,6 +18,10 @@ use crate::apps::{self, App, Catalog, Choices};
 /// first.
 const STARTING_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// How long the session may take to report that an app has gone after its
+/// process exited.
+const DISCONNECT_DELAY: Duration = Duration::from_secs(1);
+
 /// Where the daemon finds apps and keeps the user's choices.
 #[derive(Debug)]
 pub struct AppFiles {
@@ -33,6 +37,10 @@ pub struct Launcher {
     apps: Vec<App>,
     /// The apps that were started and have not connected, oldest first.
     starting: Vec<Starting>,
+    /// Starts taken as connected while others still waited, so one of the
+    /// others may have connected instead. An app that disconnects clears
+    /// them, since it may be any of them.
+    guessed: Vec<Starting>,
     /// Why the last start failed, for the headset.
     error: Option<String>,
     /// Counts starts, so a start's timer and process leave later ones alone.
@@ -56,6 +64,20 @@ impl Launcher {
 
     pub fn is_starting(&self) -> bool {
         !self.starting.is_empty()
+    }
+
+    /// Takes the `count` oldest starts as connected.
+    fn connected(&mut self, count: usize) {
+        let count = count.min(self.starting.len());
+        self.guessed.extend(self.starting.drain(..count));
+        self.settle();
+    }
+
+    /// With no start waiting, every guess was right.
+    fn settle(&mut self) {
+        if self.starting.is_empty() {
+            self.guessed.clear();
+        }
     }
 
     fn starts(&self, id: &str) -> bool {
@@ -150,6 +172,11 @@ impl Daemon {
                 )));
             }
             self.save_choices(&mut state, choices)?;
+            // A new app can take the id, and its start is another one.
+            let launcher = &mut state.launcher;
+            launcher.starting.retain(|start| start.id != id);
+            launcher.guessed.retain(|start| start.id != id);
+            launcher.settle();
         }
         info!("removed the app {id}");
         self.refresh_apps().await;
@@ -279,7 +306,7 @@ impl Daemon {
                 match child.wait().await {
                     // A program that hands over to another, as Steam's does.
                     Ok(status) if status.success() => {}
-                    Ok(status) => daemon.end_start(number, |name| exited(name, status)).await,
+                    Ok(status) => daemon.start_exited(number, status).await,
                     Err(error) => warn!("cannot wait for an app's process: {error}"),
                 }
             }
@@ -288,31 +315,65 @@ impl Daemon {
             let daemon = Arc::clone(self);
             async move {
                 tokio::time::sleep(STARTING_TIMEOUT).await;
-                daemon
-                    .end_start(number, |name| {
-                        format!(
-                            "{name} did not connect within {} minutes. Check that KestrelVR is \
-                             the default OpenXR runtime.",
-                            STARTING_TIMEOUT.as_secs() / 60
-                        )
-                    })
-                    .await;
+                daemon.start_timed_out(number).await;
             }
         });
         Ok(())
     }
 
-    /// Start `number` failed, if it still waits for its app to connect.
-    async fn end_start(&self, number: u64, message: impl FnOnce(&str) -> String) {
+    /// The process of start `number` failed. The start did too if its app
+    /// had not connected.
+    async fn start_exited(&self, number: u64, status: ExitStatus) {
+        let is_start = |start: &Starting| start.number == number;
+        if self.state().launcher.guessed.iter().any(is_start) {
+            tokio::time::sleep(DISCONNECT_DELAY).await;
+        }
         let mut announcements = Announcements::default();
         {
             let mut state = self.state();
-            let starting = &mut state.launcher.starting;
-            let Some(index) = starting.iter().position(|start| start.number == number) else {
+            let launcher = &mut state.launcher;
+            let start = if let Some(index) = launcher.starting.iter().position(is_start) {
+                launcher.starting.remove(index)
+            } else if let Some(index) = launcher.guessed.iter().position(is_start) {
+                // No app has disconnected, so another start's app connected.
+                let start = launcher.guessed.remove(index);
+                launcher.connected(1);
+                start
+            } else {
                 return;
             };
-            let name = starting.remove(index).name;
-            state.start_failed(message(&name), &mut announcements);
+            launcher.settle();
+            state.start_failed(exited(&start.name, status), &mut announcements);
+            state.apps_changed(&mut announcements);
+        }
+        self.announce(announcements).await;
+    }
+
+    /// The time for start `number` is up, if it still waits for its app.
+    async fn start_timed_out(&self, number: u64) {
+        let mut announcements = Announcements::default();
+        {
+            let mut state = self.state();
+            let launcher = &mut state.launcher;
+            let waiting = &mut launcher.starting;
+            let Some(index) = waiting.iter().position(|start| start.number == number) else {
+                return;
+            };
+            let start = waiting.remove(index);
+            let names: Vec<&str> = launcher
+                .guessed
+                .iter()
+                .chain([&start])
+                .map(|start| start.name.as_str())
+                .collect();
+            let message = format!(
+                "{} did not connect within {} minutes. Check that KestrelVR is the default \
+                 OpenXR runtime.",
+                names.join(" or "),
+                STARTING_TIMEOUT.as_secs() / 60
+            );
+            launcher.settle();
+            state.start_failed(message, &mut announcements);
             state.apps_changed(&mut announcements);
         }
         self.announce(announcements).await;
@@ -320,18 +381,20 @@ impl Daemon {
 }
 
 impl State {
-    /// `count` apps are connected. Each one more ends the oldest start,
-    /// since the session does not tell which app connected.
+    /// `count` apps are connected. Each one more is taken for the oldest
+    /// start's, since the session does not tell which app connected.
     pub(super) fn set_apps(&mut self, count: u32, announcements: &mut Announcements) {
         if self.apps == count {
             return;
         }
         let connected = usize::try_from(count.saturating_sub(self.apps)).unwrap_or(usize::MAX);
+        if connected == 0 {
+            self.launcher.guessed.clear();
+        }
         self.apps = count;
         announcements.change(Change::Apps);
         if connected > 0 && self.launcher.is_starting() {
-            let starting = &mut self.launcher.starting;
-            starting.drain(..connected.min(starting.len()));
+            self.launcher.connected(connected);
             self.apps_changed(announcements);
         }
     }
@@ -340,6 +403,7 @@ impl State {
     pub(super) fn forget_starts(&mut self, announcements: &mut Announcements) {
         if self.launcher.is_starting() {
             self.launcher.starting.clear();
+            self.launcher.guessed.clear();
             announcements.change(Change::AppList);
         }
     }
