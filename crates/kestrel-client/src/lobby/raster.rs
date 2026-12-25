@@ -37,7 +37,7 @@ impl Textures {
     fn set(&mut self, id: TextureId, delta: &ImageDelta) {
         let ImageData::Color(image) = &delta.image;
         let pixels = image
-            .pixels
+            .pixels()
             .iter()
             .map(|pixel| pixel.to_array().map(|channel| f32::from(channel) / 255.0));
         match delta.pos {
@@ -45,7 +45,7 @@ impl Textures {
                 self.0.insert(
                     id,
                     Texture {
-                        size: image.size,
+                        size: image.resolution(),
                         pixels: pixels.collect(),
                         linear: delta.options.magnification == TextureFilter::Linear,
                     },
@@ -54,7 +54,7 @@ impl Textures {
             Some([x, y]) => {
                 let texture = self.0.get_mut(&id).expect("egui updates a texture it set");
                 for (index, pixel) in pixels.enumerate() {
-                    let (dx, dy) = (index % image.size[0], index / image.size[0]);
+                    let (dx, dy) = (index % image.width(), index / image.width());
                     texture.pixels[(y + dy) * texture.size[0] + x + dx] = pixel;
                 }
             }

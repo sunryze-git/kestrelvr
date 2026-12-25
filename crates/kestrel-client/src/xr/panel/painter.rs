@@ -291,6 +291,10 @@ impl Painter {
                     tracing::warn!("the lobby painter does not run egui paint callbacks");
                     None
                 }
+                Primitive::Clear(_) => {
+                    tracing::warn!("the lobby painter does not clear egui rects");
+                    None
+                }
             })
             .collect();
         prepared.vertices = meshes.iter().map(|(_, mesh)| mesh.vertices.len()).sum();
@@ -376,7 +380,7 @@ impl Painter {
     /// stages its pixels. Returns the bytes staged.
     fn stage_texture(&mut self, id: TextureId, delta: &ImageDelta) -> Result<usize, Error> {
         let ImageData::Color(image) = &delta.image;
-        let size = image.size;
+        let size = image.resolution();
         let whole = delta.pos.is_none();
         if whole
             && self
@@ -403,7 +407,7 @@ impl Painter {
         )?;
         // SAFETY: the buffer is new, so the GPU does not use it.
         let bytes = unsafe { staging.bytes_mut() };
-        for (pixel, bytes) in image.pixels.iter().zip(bytes.as_chunks_mut::<4>().0) {
+        for (pixel, bytes) in image.pixels().iter().zip(bytes.as_chunks_mut::<4>().0) {
             *bytes = pixel.to_array();
         }
         self.uploads.push(Upload {

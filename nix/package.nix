@@ -50,9 +50,9 @@ let
     src = fetchCrate {
       pname = "cxxbridge-cmd";
       version = cxxVersion;
-      hash = "sha256-FoJLgJM+rBwOZasK5XdwTERE94Amm6wXQgCaa4+kTZ0=";
+      hash = "sha256-WDAa2lyng0kGsoniaUq5wnSzMLuArdXHXQ5KxLZcagw=";
     };
-    cargoHash = "sha256-EivjOBEm3C46dv5uxRul6QbHKKfH9zNvlNN+wOIVFRo=";
+    cargoHash = "sha256-ErUHUhWVG/a/4Qrdg76jdZyGczckNU30ZQhAsmwrMyM=";
   };
   binaries = [
     "kestrel-server"

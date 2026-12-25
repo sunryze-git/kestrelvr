@@ -22,7 +22,7 @@ command-fds = { version = "0.3", features = ["tokio"] }
 criterion = { version = "0.8", default-features = false }
 curve25519-dalek = "5.1"
 cxx = "1.0"
-egui = { version = "0.37", default-features = false }
+egui = { version = "0.38", default-features = false }
 fastrand = "2.5"
 ffmpeg-next = { version = "9.1", default-features = false, features = ["format"] }
 font8x8 = { version = "0.3", default-features = false }
@@ -50,10 +50,10 @@ kestrel-test-server = { path = "crates/kestrel-test-server" }
 kestrel-transport = { path = "crates/kestrel-transport" }
 kestrel-view = { path = "crates/kestrel-view" }
 libc = "0.2"
-mdns-sd = { version = "0.22", default-features = false }
+mdns-sd = { version = "0.23", default-features = false }
 ndk = { version = "0.9", default-features = false }
 nix = "0.32"
-openxr = { version = "0.22", default-features = false, features = ["loaded"] }
+openxr = { version = "0.23", default-features = false, features = ["loaded"] }
 opus = "0.4"
 paranoid-android = "0.2"
 pipewire = { version = "0.10", features = ["v0_3_50"] }
