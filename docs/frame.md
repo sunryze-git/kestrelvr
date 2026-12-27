@@ -47,20 +47,20 @@ SteamVR switches the display to the entry's refresh rate when the client starts,
 
 ## Test the renderer on the Frame
 
-The renderer's dmabuf path is checked on the Frame by `samples_v4l2_pictures_like_uploaded_copies` ([client.md](client.md#openxr)), a unit test of `kestrel-client` that needs the Iris decoder. Build the test binary for the Frame:
+The renderer's dmabuf path is checked on the Frame by `samples_v4l2_pictures_like_uploaded_copies` ([client.md](client.md#openxr)), a unit test of `kestrel-client-xr` that needs the Iris decoder. Build the core, lobby and renderer test binaries for the Frame:
 
 ```sh
 nix develop --command cargo xtask frame-tests
 ```
 
-Cargo prints the path of the binary, under `target/aarch64-unknown-linux-gnu/release/`. Copy it to the Frame and run the ignored renderer tests inside SLR4:
+Cargo prints the three paths under `target/aarch64-unknown-linux-gnu/release/`. Copy the renderer test binary to the Frame and run the ignored renderer tests inside SLR4:
 
 ```sh
 ~/.local/share/Steam/steamapps/common/SteamLinuxRuntime_4-arm64/run -- \
-  ./kestrel_client-<hash> --ignored --test-threads 1 --nocapture renderer
+  ./kestrel_client_xr-<hash> --ignored --test-threads 1 --nocapture renderer
 ```
 
-The Main 10 renderer tests are `samples_v4l2_main_10_pictures_like_uploaded_copies`, which needs Iris to decode Main 10 into P010, `samples_p010_dmabufs_in_place` and `draws_p010_pictures_as_bt709_colour`; the first prints the decoder's answer to the Main 10 check and the decode time. The three 8-bit renderer tests pass on Turnip ([results/frame-client.md](results/frame-client.md)). The same binary holds the lobby's headset test, which draws every lobby screen into a quad layer and reads it back ([lobby.md](lobby.md#tests)). Copy it as `kestrel-client`, so SteamVR applies the client's settings, and run it with `--ignored --exact xr::panel::tests::headset::lobby_screens_on_the_headset --nocapture`. SLR4 and SteamOS 0.5.10 ship no Khronos validation layer, so they ran without one.
+The Main 10 renderer tests are `samples_v4l2_main_10_pictures_like_uploaded_copies`, which needs Iris to decode Main 10 into P010, `samples_p010_dmabufs_in_place` and `draws_p010_pictures_as_bt709_colour`; the first prints the decoder's answer to the Main 10 check and the decode time. The three 8-bit renderer tests pass on Turnip ([results/frame-client.md](results/frame-client.md)). `kestrel_client_lobby-<hash>` holds the lobby's headset test, which draws every lobby screen into a quad layer and reads it back ([lobby.md](lobby.md#tests)). Copy it as `kestrel-client`, so SteamVR applies the client's settings, and run it with `--ignored --exact headset::lobby_screens_on_the_headset --nocapture`. SLR4 and SteamOS 0.5.10 ship no Khronos validation layer, so they ran without one.
 
 ## Run the probe on the Frame
 

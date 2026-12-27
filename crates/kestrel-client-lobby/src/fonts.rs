@@ -77,7 +77,7 @@ impl std::fmt::Debug for Fonts {
 
 impl Fonts {
     /// Reads the fonts from [`FONT_DIR_VAR`]'s directory if it is set, else
-    /// from [`HOST_ADWAITA_DIR`], else from [`DEFAULT_FONT_DIR`].
+    /// from `/run/host/fonts/Adwaita`, else from [`DEFAULT_FONT_DIR`].
     ///
     /// # Errors
     ///

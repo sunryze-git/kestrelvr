@@ -1154,7 +1154,7 @@ impl Lobby {
             .map(|share| Thousandths(kestrel_foveation::fovea_limit(share.0)))
     }
 
-    /// Moves the band's reach by `steps` of [`FOVEA_STEP`] from the choice,
+    /// Moves the band's reach by 1% of the eye per step from the choice,
     /// or else from the reach in effect, within
     /// `kestrel_foveation::FOVEA_RANGE` and the share's limit. The choice
     /// counts first, so steps taken before the PC answers add up.

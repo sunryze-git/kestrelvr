@@ -4,20 +4,20 @@ The Quest 3 and Quest 3S join as Android headsets in phase 4 ([architecture.md](
 
 ## Shared and Android-only parts
 
-`kestrel-client` already holds most of the client:
+The Quest and Steam Frame clients share three crates.
 
-- the OpenXR session and Vulkan renderer
-- transport, clock sync and the lobby
-- the eye size base and the display rate handling
+- `kestrel-client-core` runs the client loop, discovers PCs and manages stream settings and eye sizes.
+- `kestrel-client-xr` runs the OpenXR session, tracks the headset and controllers, and renders with Vulkan.
+- `kestrel-client-lobby` draws the screens with egui and handles connections.
 
-All of it builds for `aarch64-linux-android` today with the `openxr` and `lobby` features. So do `kestrel-proto`, `kestrel-transport`, `kestrel-fec`, `kestrel-decode` with its `mediacodec` feature, and `kestrel-audio`. `kestrel-audio` needs `cmake` on the path to build libopus.
+The Android build also uses `kestrel-proto`, `kestrel-transport`, `kestrel-fec`, `kestrel-decode` with `mediacodec` and `kestrel-audio` with `aaudio`. `kestrel-audio` needs `cmake` on the path to build libopus.
 
 Android-only parts:
 
-- **`kestrel-client-android`.** A cdylib with a NativeActivity through `android-activity`. It runs `kestrel_client::lobby::driver` with the Android pieces, as `kestrel-client-linux` does with the Linux ones.
-- **OpenXR start-up.** On Android, `HeadsetOptions::activity` holds an `xr::AndroidActivity` built from the activity's `JavaVM` and `Activity`. `Headset::new` passes it as the `openxr` crate's `AndroidPlatformInfo` to `Entry::load` and `create_instance`, and requires `XR_KHR_android_create_instance` ([client.md](client.md#openxr)).
+- **`kestrel-client-android`.** A cdylib with a NativeActivity through `android-activity`. It runs `kestrel_client_lobby::driver` with the Android pieces, as `kestrel-client-linux` does with the Linux ones.
+- **OpenXR start-up.** On Android, `HeadsetOptions::activity` holds an `kestrel_client_xr::AndroidActivity` built from the activity's `JavaVM` and `Activity`. `Headset::new` passes it as the `openxr` crate's `AndroidPlatformInfo` to `Entry::load` and `create_instance`, and requires `XR_KHR_android_create_instance` ([client.md](client.md#openxr)).
 - **The `mediacodec` backend in `kestrel-decode`.** It decodes into an `AImageReader` with format `PRIVATE` and usage `GPU_SAMPLED_IMAGE`, and hands out `FrameStorage::HardwareBuffer` frames ([decode.md](decode.md#mediacodec-backend)).
-- **A hardware buffer import in the renderer.** The renderer imports each buffer through `VK_ANDROID_external_memory_android_hardware_buffer` with an external format, and samples it through a YCbCr conversion built from that format, with a pipeline per format ([client.md](client.md#openxr)). The import lives in `crates/kestrel-client/src/xr/hardware_buffer.rs`, behind `cfg(target_os = "android")`. Its choices of conversion, rebuild and crop are plain functions in `external_format.rs` beside it, tested on the host.
+- **A hardware buffer import in the renderer.** The renderer imports each buffer through `VK_ANDROID_external_memory_android_hardware_buffer` with an external format, and samples it through a YCbCr conversion built from that format, with a pipeline per format ([client.md](client.md#openxr)). The import lives in `crates/kestrel-client-xr/src/hardware_buffer.rs`, behind `cfg(target_os = "android")`. Its choices of conversion, rebuild and crop are plain functions in `external_format.rs` beside it, tested on the host.
 - **The `aaudio` backend in `kestrel-audio`.** `aaudio::Playback` and `aaudio::Capture` have the shape of the PipeWire ones, with low-latency 48 kHz stereo `f32` streams that reopen after a device disconnects ([audio.md](audio.md#aaudio)). The client asks the user for `RECORD_AUDIO` at start-up ([Client behaviour on the Quest](#client-behaviour-on-the-quest)). Without the permission, `Capture::start` fails with `Error::MicrophonePermission`.
 - **An APK build in `cargo xtask android-build`.** `cargo-ndk` compiles the Rust library, and the xtask packages, aligns and signs the APK with `aapt2`, `zipalign` and `apksigner` from the SDK's build tools, without Gradle.
 
@@ -36,7 +36,7 @@ The `android` CI job checks the headset crates:
 
 ```sh
 nix develop .#android --command cargo ndk -t arm64-v8a -P 32 check \
-  -p kestrel-client --features openxr,lobby,kestrel-decode/mediacodec,kestrel-audio/aaudio \
+  -p kestrel-client-core -p kestrel-client-lobby -p kestrel-client-xr --features kestrel-decode/mediacodec,kestrel-audio/aaudio \
   -p kestrel-proto -p kestrel-transport -p kestrel-fec -p kestrel-decode -p kestrel-audio -p kestrel-client-android
 ```
 
@@ -85,9 +85,9 @@ These entries come from WiVRn's manifest and Meta's documentation. The probe APK
   - Neither the low-latency component nor the key changed decode latency, which stays about 4 ms at 1680x1760.
   - The client leaves out `operating-rate` and `priority`, which added about 1.4 ms.
 - **YCbCr range.** For the decoded buffers, `vkGetAndroidHardwareBufferPropertiesANDROID` suggests BT.709 narrow range, which matched the limited-range test clips. The KestrelVR encoder writes full range ([encode.md](encode.md)), so the client sets BT.709 full range itself.
-- **Fonts.** The APK ships the DejaVu fonts as assets in `assets/fonts/`, and the client passes their bytes to `lobby::Fonts::from_bytes`.
+- **Fonts.** The APK ships the DejaVu fonts as assets in `assets/fonts/`, and the client passes their bytes to `kestrel_client_lobby::Fonts::from_bytes`.
 - **Audio.** Each stream opens an `aaudio::Playback` on the default output for the PC's audio, with the lobby's audio buffer. The microphone thread opens an `aaudio::Capture` while the PC turns the microphone on. When `Capture::start` fails with `Error::MicrophonePermission`, the client logs it once per process and streams without the microphone until the next connection.
-- **Discovery.** The lobby browses for PCs with `mdns-sd` on every interface through `kestrel_client::discovery`, without a Wi-Fi multicast lock. Add Manually connects by address with the number pad.
+- **Discovery.** The lobby browses for PCs with `mdns-sd` on every interface through `kestrel_client_core::discovery`, without a Wi-Fi multicast lock. Add Manually connects by address with the number pad.
 - **Config directory.** Keys, `servers.json`, `stream-settings.json` and the lobby's `lobby.json` live in `config/` in the app's internal data directory. Android creates that directory with mode 0771, and the key store accepts only a directory no other user can write, so `ClientKeys::open` creates `config/` with mode 0700.
 - **`android-activity`.** The workspace uses 0.6.1, which `winit` already brings in. ALVR pins `=0.6.0` because 0.6.1 froze with one of its dependencies ([research.md](research.md#rust-tooling)). If the Quest client freezes, pinning `=0.6.0` is compatible with `winit`'s requirement of 0.6.0.
 - **Event polling.** The NativeActivity glue in `android-activity` holds the activity's lifecycle callbacks until `android_main` polls for events (`set_activity_state` in `native_activity/glue.rs`), so the frame loop polls them each frame. While the session is not running, the client polls them through `XrSink::wait_frame_with` in place of the sink's 50 ms sleep.
@@ -101,7 +101,7 @@ Each step is its own pull request. Each keeps the default build, clippy and test
 1. **Android check in CI.**
    - Add the `android` dev shell to `flake.nix`.
    - Add a CI job that runs `cargo ndk check` for the crates above.
-2. **Portable fixes in `kestrel-client`.**
+2. **Portable fixes in `kestrel-client-lobby` and `kestrel-client-xr`.**
    - A way to give the lobby its fonts as bytes, such as from the APK's assets. `Fonts::from_dir` reads only files in a directory.
    - A way for the Android event loop to poll between frames instead of the sink's idle sleep.
    - A loader error message that names the platform's library and is not about the Steam Frame.
@@ -118,7 +118,7 @@ Each step is its own pull request. Each keeps the default build, clippy and test
    - First against `kestrel-test-server --size 1680x1760 --refresh 90 --pair`, which pairs the headset on its first connection ([First stream](#first-stream)).
    - Then against `kestrel-session` with `hello_xr`, connecting by address and pairing with `kestrel pair`.
    - Hello carries the fields that [Client behaviour on the Quest](#client-behaviour-on-the-quest) lists.
-   - `kestrel-client-android` runs `lobby::driver` with a `MediaCodecDecoder` factory. Its hardware buffer frames reach the renderer's import through `Client` and `XrSink`.
+   - `kestrel-client-android` runs `kestrel_client_lobby::driver` with a `MediaCodecDecoder` factory. Its hardware buffer frames reach the renderer's import through `Client` and `XrSink`.
 7. **Hardware buffer import.**
    - The renderer builds its YCbCr conversion, sampler and pipeline from the buffer's external format, and builds new ones if it changes. The old ones go after the GPU has finished with them.
    - Imports are cached per buffer, as dmabufs are.
@@ -134,7 +134,7 @@ Each step is its own pull request. Each keeps the default build, clippy and test
     - `kestrel-client-android` plays the PC's audio through `Playback` and records the microphone through `Capture` while the PC turns it on ([Client behaviour on the Quest](#client-behaviour-on-the-quest)).
     - It asks for `RECORD_AUDIO` at start-up through JNI and checks it again each time the activity resumes.
 11. **The lobby on the Quest.**
-    - The lobby driver is in `kestrel-client` as `lobby::driver`. The headset with its panel source, the audio backend, fonts, config directory and a function that polls the platform's events are parameters. `kestrel-client-android` runs it.
+    - `kestrel_client_lobby::driver` runs the lobby. The headset with its panel source, the audio backend, fonts, config directory and a function that polls the platform's events are parameters. `kestrel-client-android` runs it.
     - Text entry goes through an in-headset keyboard, since NativeActivity has no input method.
     - Discovery uses `mdns-sd`, which found a PC on the Quest 3 without a Wi-Fi multicast lock.
 

@@ -26,7 +26,7 @@ Stop for: headset or Flatpak installs, and a protocol change beyond section Desi
 2. Discovery: both `appinfo` layouts, manifest, uninstalled games, desktop entries, added commands and damaged files, against temporary directories. `cargo nextest run -p kestrel-server`.
 3. On a private bus with a scripted session, a headset starts a listed app, an unlisted id is ignored, and a failed start reports its reason. Same command.
 4. Two autostart apps both start once when a headset connects. Neither starts after a resumed link or while an app runs. Same command.
-5. The lobby opens the app list after connecting when no app runs, closes it when an app connects, and reaches it from the menu. `cargo nextest run -p kestrel-client --features lobby`, plus test renders.
+5. The lobby opens the app list after connecting when no app runs, closes it when an app connects, and reaches it from the menu. `cargo nextest run -p kestrel-client-lobby`, plus test renders.
 6. The dashboard's Apps page starts, adds and removes apps and sets autostart, and `kestrel apps` does the same. Dashboard and CLI tests, plus a GTK render.
 7. In the built PC Flatpak, `kestrel apps` lists this PC's VRChat, Resonite and WayVR. `scripts/flatpak/smoke.sh` covers a host start with a stand-in.
 8. The default workspace checks, session build, clang-format, Android check, scope gate and repository gate pass, and CI is green on the PR.

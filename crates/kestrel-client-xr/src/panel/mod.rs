@@ -1,7 +1,6 @@
-//! The lobby's panel: egui output drawn by [`painter::Painter`] into a
-//! swapchain of its own and shown as an `XrCompositionLayerQuad`, and the
-//! controller's aim ray shown as a thin quad in front of it
-//! ([docs/lobby.md]).
+//! The lobby panel draws egui output into its own swapchain and shows it
+//! as an `XrCompositionLayerQuad`. A thin quad in front of the panel shows
+//! the controller's aim ray ([docs/lobby.md]).
 //!
 //! The panel draws only when the lobby hands it new output. In frames
 //! between, [`XrSink`](super::XrSink) submits the quad with the image

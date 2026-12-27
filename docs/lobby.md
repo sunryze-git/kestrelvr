@@ -92,29 +92,29 @@ Unknown keys are ignored and missing ones take the default.
 
 ## Code
 
+Paths are relative to `crates/kestrel-client-lobby/src/` unless they start with `crates/`.
+
 | Part | Where |
 |---|---|
-| State: the connection, the list, the choices and the commands for the application | `crates/kestrel-client/src/lobby/model.rs` |
-| A PC's links and which one Connect takes, their response times | `lobby/pc.rs`, `lobby/meter.rs` |
-| Screens, laid out at the design's pixel positions | `lobby/screens/`, with colours and controls in `lobby/kit.rs`. The Apps page is `screens/apps.rs` |
-| Rays to panel points, the pointer's owner, scrolling, moving the panel, the ray's quad | `lobby/input.rs` |
-| egui frames: when to draw, the pointer dot, the hover tick | `lobby/ui.rs` |
-| Address entry, `lobby.json`, fonts | `lobby/address.rs`, `lobby/prefs.rs`, `lobby/fonts.rs` |
-| Painter and quad layers | `crates/kestrel-client/src/xr/panel/` |
-| Driver: discovery, connections, audio and the microphone, the menu button, saving choices | `lobby/driver.rs` |
+| State: the connection, the list, the choices and the commands for the application | `model.rs` |
+| A PC's links and which one Connect takes, their response times | `pc.rs`, `meter.rs` |
+| Screens, laid out at the design's pixel positions | `screens/`, with colours and controls in `kit.rs`. The Apps page is `screens/apps.rs` |
+| Rays to panel points, the pointer's owner, scrolling, moving the panel, the ray's quad | `input.rs` |
+| egui frames: when to draw, the pointer dot, the hover tick | `ui.rs` |
+| Address entry, `lobby.json`, fonts | `address.rs`, `prefs.rs`, `fonts.rs` |
+| Painter and quad layers | `crates/kestrel-client-xr/src/panel/` |
+| Driver: discovery, connections, audio and the microphone, the menu button, saving choices | `driver.rs` |
 | Lobby mode of the binary: the DRM panel sizes, PipeWire audio, the command line's options | `crates/kestrel-client-linux/src/lobby.rs` |
 | The lobby on the Quest: the runtime's recommended eye size, MediaCodec decoders, AAudio, the app's config directory | `crates/kestrel-client-android/src/lobby.rs`, with audio in `audio.rs` and `microphone.rs` beside it |
 
 The platform creates the `Headset`, with the eye sizes its panel source reads, and passes the rest in `driver::Setup`: the config directory, keys, fonts, saved stream settings, codecs and decoder factory, and the network options. Audio goes through the `driver::StreamAudio` trait, which opens the output, plays a connection's audio and follows the PC's microphone setting. `kestrel-client-linux` implements it with PipeWire, and `kestrel-client-android` with AAudio. `driver::run` also takes a function that polls the platform's events: before each frame, and in place of the sink's sleep while the session is not running. It stops the lobby when it breaks. Linux sleeps there. Android polls the activity, whose lifecycle callbacks wait until they are polled ([quest.md](quest.md#client-behaviour-on-the-quest)).
 
-The lobby is the `lobby` feature of `kestrel-client`, not a crate of its own. The painter uses the renderer's Vulkan device, buffers and read backs, which are private to `kestrel-client`. The state drives `kestrel_client::Client`, `discovery` and `settings`, so a separate crate would depend on `kestrel-client` while `kestrel-client`'s headset test needs the screens. Builds without the feature have no egui. The driver also needs the `openxr` feature. `kestrel-client-linux` and `kestrel-client-android` turn both on.
-
-The painter is the spike's ([spikes/headset-lobby.md](spikes/headset-lobby.md)). It shares `xr/memory.rs` with the eye renderer: mapped buffers, read backs and the conversion of swapchain pixels to sRGB.
+`kestrel-client-lobby` uses `kestrel-client-core` for discovery, stream settings and the client loop. It passes egui output to the panel in `kestrel-client-xr`, where the [painter](spikes/headset-lobby.md) shares the eye renderer's Vulkan device, mapped buffers and read backs. The headset test lives with the lobby so it can use the same screens and CPU rasterizer as the desktop tests.
 
 ## Tests
 
 ```sh
-nix develop --command cargo nextest run -p kestrel-client --features lobby,openxr lobby
+nix develop --command cargo nextest run -p kestrel-client-lobby
 ```
 
 - The state machine runs against a stand-in transport that carries out the lobby's commands and reports scripted connection states: pairing to streaming to Disconnect, a PC that does not answer, one that refuses the headset, a lost link that resumes, settings changed during a stream, an older PC, and the Apps page showing while no app runs, starting an app, and closing when one connects.
@@ -127,7 +127,7 @@ nix develop --command cargo nextest run -p kestrel-client --features lobby,openx
 
 ```sh
 ~/.local/share/Steam/steamapps/common/SteamLinuxRuntime_4-arm64/run -- \
-  ./kestrel-client --ignored --exact xr::panel::tests::headset::lobby_screens_on_the_headset --nocapture
+  ./kestrel-client --ignored --exact headset::lobby_screens_on_the_headset --nocapture
 ```
 
 ## Measurements
