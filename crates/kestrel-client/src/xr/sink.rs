@@ -10,6 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 use ash::vk::{self, Handle as _};
+use kestrel_client_core::{EyeView, EyeViews, FrameSink, FrameTiming, PictureError, SinkError};
 use kestrel_proto::frame::{FrameFlags, FrameMetadata};
 use kestrel_proto::{Fov, ViewSize, feedback};
 use openxr as xr;
@@ -19,7 +20,6 @@ use super::input::to_posef;
 use super::panel::Panel;
 use super::renderer::{Picture, Renderer, Target, color_range};
 use super::{Call as _, Error};
-use crate::sink::{EyeView, EyeViews, FrameSink, FrameTiming, PictureError, SinkError};
 
 pub(crate) const VIEW_CONFIGURATION: xr::ViewConfigurationType =
     xr::ViewConfigurationType::PRIMARY_STEREO;

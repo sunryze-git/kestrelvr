@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail};
-use kestrel_client::{Client, FrameSink, PoseSource, State};
+use kestrel_client_core::{Client, FrameSink, PoseSource, State};
 
 use crate::telemetry::{Counts, Interval, Telemetry};
 

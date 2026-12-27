@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use kestrel_client::bench_support::{SlotPairingHarness, pair_frames};
-use kestrel_client::{
+use kestrel_client_core::bench_support::{SlotPairingHarness, pair_frames};
+use kestrel_client_core::{
     Client, DecoderFactory, EyeView, FrameSink, FrameTiming, PoseSource, SinkError, State,
 };
 use kestrel_decode::{AccessUnit, DecodeError, DecodedFrame, Decoder, FrameStorage, Nv12Planes};

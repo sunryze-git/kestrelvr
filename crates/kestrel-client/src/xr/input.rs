@@ -4,6 +4,7 @@ use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use kestrel_client_core::PoseSource;
 use kestrel_proto::input::{
     Buttons, ControllerInput, ControllerPose, EyeGaze, Haptics, HeadPose, InputRecord,
 };
@@ -12,7 +13,6 @@ use openxr as xr;
 
 use super::hands::HandTrackers;
 use super::{Call as _, Error};
-use crate::PoseSource;
 
 /// Oculus Touch bindings of each button, on the left and the right hand.
 /// The Steam Frame's controllers emulate this profile by default

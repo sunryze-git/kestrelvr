@@ -185,7 +185,11 @@ pub fn save(dir: &Path, choices: &Settings) -> Result<(), SettingsFileError> {
 
 /// Writes `value` as JSON to `name` in `dir`, creating the directory. A
 /// rename replaces the file whole, so a crash leaves the old or the new.
-pub(crate) fn save_json(dir: &Path, name: &str, value: &impl Serialize) -> io::Result<()> {
+///
+/// # Errors
+///
+/// Fails if serialization, directory creation, writing or renaming fails.
+pub fn save_json(dir: &Path, name: &str, value: &impl Serialize) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let mut json = serde_json::to_vec_pretty(value)?;
     json.push(b'\n');

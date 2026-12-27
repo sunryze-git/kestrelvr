@@ -7,6 +7,10 @@ use std::mem;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use kestrel_client_core::State;
+use kestrel_client_core::discovery::{DiscoveredServer, MAX_SERVERS};
+use kestrel_client_core::display::EyeBase;
+use kestrel_client_core::settings::{DEFAULT_FOVEATION, Setting, headset_defaults};
 use kestrel_proto::control::{
     Apps, CloseReason, Codec, CodecSet, ProtocolVersion, Settings, Thousandths, TrackingSet,
 };
@@ -18,10 +22,6 @@ use kestrel_transport::{ClientKeys, CloseCause, Pair, SessionInfo};
 use super::address::{AddressForm, Field, Key};
 use super::pc::Pc;
 use super::prefs::{AUDIO_BUFFER_MS, Performance, Prefs};
-use crate::State;
-use crate::discovery::{DiscoveredServer, MAX_SERVERS};
-use crate::display::EyeBase;
-use crate::settings::{DEFAULT_FOVEATION, Setting, headset_defaults};
 
 /// How long a pairing code stays valid on the PC (protocol.md section 9.3).
 pub const PAIRING_TIME: Duration = Duration::from_secs(120);
@@ -568,7 +568,7 @@ impl Lobby {
         self.changed = true;
     }
 
-    /// Follows the connection's state, as [`Client::state`](crate::Client::state)
+    /// Follows the connection's state, as [`Client::state`](kestrel_client_core::Client::state)
     /// reports it, at `now`.
     pub fn client_state(&mut self, state: &State, now: Instant) {
         let connection = mem::replace(&mut self.connection, Connection::Idle);
@@ -1558,13 +1558,13 @@ fn failure(name: &str, cause: &CloseCause) -> Failure {
 mod tests {
     use std::collections::VecDeque;
 
+    use kestrel_client_core::discovery::FoundAddress;
+    use kestrel_client_core::display::EyeBaseSource;
     use kestrel_proto::control::{AudioSet, Capabilities, FecSet, GazeOffset};
     use kestrel_proto::discovery::Advertisement;
     use kestrel_transport::PublicKey;
 
     use super::*;
-    use crate::discovery::FoundAddress;
-    use crate::display::EyeBaseSource;
 
     const DESK_PC_KEY: PublicKey = PublicKey([7; 32]);
     const WORKSHOP_KEY: PublicKey = PublicKey([8; 32]);

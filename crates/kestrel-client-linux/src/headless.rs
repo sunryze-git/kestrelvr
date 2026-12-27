@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use kestrel_client::{Client, EyeView, FrameSink, FrameTiming, SinkError};
+use kestrel_client_core::{Client, EyeView, FrameSink, FrameTiming, SinkError};
 use kestrel_transport::XrClock;
 
 use crate::console::{self, Snapshot};

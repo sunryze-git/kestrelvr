@@ -9,7 +9,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use kestrel_client::{Client, DisplayStats, FrameOutcome, FrameRecord, Stats, Summary};
+use kestrel_client_core::{Client, DisplayStats, FrameOutcome, FrameRecord, Stats, Summary};
 use kestrel_transport::{Eye, ReassemblyStats};
 use serde::Serialize;
 use serde_json::json;

@@ -1,0 +1,31 @@
+[package]
+name = "kestrel-client-core"
+version.workspace = true
+description = "Platform-independent headset client: transport, decoding, presentation and pose upload"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kestrel-decode.workspace = true
+kestrel-foveation.workspace = true
+kestrel-proto.workspace = true
+kestrel-transport.workspace = true
+mdns-sd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+kestrel-netsim.workspace = true
+tempfile.workspace = true
+
+[[bench]]
+name = "client"
+harness = false
+
+[lints]
+workspace = true

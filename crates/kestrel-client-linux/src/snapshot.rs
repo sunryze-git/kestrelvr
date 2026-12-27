@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use kestrel_client::EyeFrame;
+use kestrel_client_core::EyeFrame;
 use kestrel_proto::control::AlphaFormat;
 use kestrel_transport::Eye;
 

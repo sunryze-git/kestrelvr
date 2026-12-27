@@ -5,6 +5,10 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use egui::{Pos2, Rect, pos2};
+use kestrel_client_core::State;
+use kestrel_client_core::discovery::{DiscoveredServer, FoundAddress};
+use kestrel_client_core::display::{EyeBase, EyeBaseSource};
+use kestrel_client_core::settings::Setting;
 use kestrel_proto::ViewSize;
 use kestrel_proto::control::{
     App, AppSource, Apps, AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, GazeOffset,
@@ -20,10 +24,6 @@ use super::kit::PANEL;
 use super::model::{GazeAxis, HeadsetInfo, Lobby, Page, StreamStats};
 use super::prefs::Prefs;
 use super::ui::{Drawn, LobbyUi, PANEL_DISTANCE_M, PANEL_WIDTH_M};
-use crate::State;
-use crate::discovery::{DiscoveredServer, FoundAddress};
-use crate::display::{EyeBase, EyeBaseSource};
-use crate::settings::Setting;
 
 /// The design's page is the panel's 1280 by 800 points at this offset.
 const DESIGN_OFFSET: egui::Vec2 = egui::vec2(320.0, 200.0);

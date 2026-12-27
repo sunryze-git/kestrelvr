@@ -8,8 +8,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use kestrel_client::settings::{Setting, offered_by};
-use kestrel_client::{
+use kestrel_client_core::settings::{Setting, offered_by};
+use kestrel_client_core::{
     Client, DecoderFactory, EyeView, FrameOutcome, FrameRecord, FrameSink, FrameTiming,
     PictureError, PoseSource, SinkError, State,
 };

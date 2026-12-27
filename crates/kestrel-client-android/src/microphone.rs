@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use kestrel_audio::aaudio::Capture;
 use kestrel_audio::{CHANNELS, PACKET_FRAMES, Packetizer, Quantum, SAMPLE_RATE, quantum_queue};
-use kestrel_client::MicrophoneLink;
+use kestrel_client_core::MicrophoneLink;
 use kestrel_proto::feedback::AudioCapture;
 use kestrel_transport::{XrClock, monotonic_ns};
 

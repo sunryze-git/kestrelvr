@@ -4,10 +4,10 @@
 use std::path::PathBuf;
 
 use anyhow::Context;
-use kestrel_client::display::{DrmPanels, PanelSource as _};
-use kestrel_client::settings;
 use kestrel_client::xr::{self, Headset, HeadsetOptions, XrSink};
-use kestrel_client::{EyeView, FrameSink, FrameTiming, SinkError};
+use kestrel_client_core::display::{DrmPanels, PanelSource as _};
+use kestrel_client_core::settings;
+use kestrel_client_core::{EyeView, FrameSink, FrameTiming, SinkError};
 use kestrel_proto::ViewSize;
 use kestrel_proto::control::{BlendSet, Capabilities, FecSet, Settings};
 use kestrel_transport::{ClientKeys, Eye};
@@ -151,8 +151,8 @@ pub fn run(
 /// is how a user quits from the headset.
 fn session_ended(error: &anyhow::Error) -> bool {
     matches!(
-        error.downcast_ref::<kestrel_client::Error>(),
-        Some(kestrel_client::Error::Sink(sink))
+        error.downcast_ref::<kestrel_client_core::Error>(),
+        Some(kestrel_client_core::Error::Sink(sink))
             if matches!(sink.downcast_ref::<xr::Error>(), Some(xr::Error::SessionEnded))
     )
 }

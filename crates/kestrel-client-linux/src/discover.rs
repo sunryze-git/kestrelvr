@@ -6,7 +6,7 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use kestrel_client::discovery::{Browser, DiscoveredServer, DiscoveryError};
+use kestrel_client_core::discovery::{Browser, DiscoveredServer, DiscoveryError};
 use kestrel_proto::{PROTOCOL_MAJOR, PROTOCOL_MINOR};
 use kestrel_transport::{ClientKeys, PublicKey};
 
@@ -166,7 +166,7 @@ fn table(servers: &[DiscoveredServer], paired: &[bool]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use kestrel_client::discovery::FoundAddress;
+    use kestrel_client_core::discovery::FoundAddress;
     use kestrel_proto::control::ProtocolVersion;
     use kestrel_proto::discovery::{Advertisement, Fingerprint};
 

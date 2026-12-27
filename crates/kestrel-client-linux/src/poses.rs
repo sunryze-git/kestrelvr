@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use glam::{Quat, Vec3};
-use kestrel_client::PoseSource;
+use kestrel_client_core::PoseSource;
 use kestrel_proto::input::{
     ControllerPose, EyeGaze, HandJointFlags, HandJoints, Haptics, HeadPose, InputRecord,
 };

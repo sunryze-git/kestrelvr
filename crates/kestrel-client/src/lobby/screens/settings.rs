@@ -2,6 +2,8 @@
 //! "Next stream" tag, a line under it and a control on the right.
 
 use egui::{Align2, Color32, Id, Rect, pos2, vec2};
+use kestrel_client_core::display::EyeBaseSource;
+use kestrel_client_core::settings::{DEFAULT_FOVEATION, Setting};
 use kestrel_foveation::{FOVEA_RANGE, Level, MAX_GAZE_OFFSET};
 use kestrel_proto::control::{BitrateMode, Codec, CodecSet, Settings, Thousandths};
 use kestrel_proto::feedback;
@@ -21,8 +23,6 @@ use super::{
     HEADER, RIGHT, SIDE, ScreenState, TWO_LINES, advanced_button, back_header, group_title, list,
     row_text, tab_header,
 };
-use crate::display::EyeBaseSource;
-use crate::settings::{DEFAULT_FOVEATION, Setting};
 
 /// A row of a settings page.
 struct Row {
@@ -1044,13 +1044,13 @@ fn performance_row(lobby: &Lobby) -> Row {
 
 #[cfg(test)]
 mod tests {
+    use kestrel_client_core::display::EyeBase;
     use kestrel_proto::ViewSize;
     use kestrel_transport::ClientKeys;
 
     use super::super::super::model::HeadsetInfo;
     use super::super::super::prefs::Prefs;
     use super::*;
-    use crate::display::EyeBase;
 
     fn lobby(dir: &std::path::Path, rates: Vec<u32>, runtime: &str) -> Lobby {
         lobby_decoding(dir, rates, runtime, CodecSet::H265)

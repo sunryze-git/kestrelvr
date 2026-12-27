@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use ash::vk;
+use kestrel_client_core::display::EyeBase;
 use kestrel_proto::ViewSize;
 use kestrel_proto::control::TrackingSet;
 use kestrel_transport::XrClock;
@@ -18,7 +19,6 @@ use super::picture::{PictureFormat, PictureMemory};
 use super::renderer::{Renderer, TARGET_FORMATS};
 use super::sink::{EyeImages, EyeSwapchain, SinkParts, VIEW_CONFIGURATION, XrSink};
 use super::{Call as _, Error};
-use crate::display::EyeBase;
 
 /// How the headset is set up.
 #[derive(Debug, Clone)]
@@ -28,7 +28,7 @@ pub struct HeadsetOptions {
     /// [`XrSink::capture_next_frame`] works.
     pub capture: bool,
     /// The native size per eye of the displays the platform can read, from
-    /// a [`PanelSource`](crate::display::PanelSource).
+    /// a [`PanelSource`](kestrel_client_core::display::PanelSource).
     pub panels: Vec<ViewSize>,
     /// The activity the OpenXR loader and instance are created for.
     #[cfg(target_os = "android")]
@@ -69,7 +69,7 @@ impl AndroidActivity {
 }
 
 /// An OpenXR session on the headset, split into the frame sink and the pose
-/// source the [`Client`](crate::Client) drives.
+/// source the [`Client`](kestrel_client_core::Client) drives.
 pub struct Headset {
     pub sink: XrSink,
     pub poses: XrPoses,

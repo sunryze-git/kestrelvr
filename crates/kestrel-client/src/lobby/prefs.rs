@@ -8,9 +8,8 @@ use std::io::ErrorKind;
 use std::net::SocketAddrV4;
 use std::path::Path;
 
+use kestrel_client_core::settings::{self, SettingsFileError};
 use serde::{Deserialize, Serialize};
-
-use crate::settings::{self, SettingsFileError};
 
 /// The file in the config directory that holds the choices.
 pub const FILE_NAME: &str = "lobby.json";

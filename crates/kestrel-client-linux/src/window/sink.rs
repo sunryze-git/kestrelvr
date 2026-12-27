@@ -4,7 +4,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kestrel_client::{EyeView, FrameSink, FrameTiming, SinkError, Summary};
+use kestrel_client_core::{EyeView, FrameSink, FrameTiming, SinkError, Summary};
 use kestrel_proto::frame::Foveation;
 use kestrel_transport::XrClock;
 use softbuffer::{SoftBufferError, Surface};

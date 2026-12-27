@@ -3,8 +3,8 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use kestrel_client::FrameTiming;
-use kestrel_client::bench_support::{SlotPairingHarness, pair_frames};
+use kestrel_client_core::FrameTiming;
+use kestrel_client_core::bench_support::{SlotPairingHarness, pair_frames};
 
 struct CountingAlloc;
 

@@ -1855,14 +1855,12 @@ name = "kestrel-client"
 version = "26.12.0"
 dependencies = [
  "ash",
- "criterion",
  "egui",
+ "kestrel-client-core",
  "kestrel-decode",
  "kestrel-foveation",
- "kestrel-netsim",
  "kestrel-proto",
  "kestrel-transport",
- "mdns-sd",
  "ndk",
  "nix",
  "openxr",
@@ -1883,12 +1881,31 @@ dependencies = [
  "jni",
  "kestrel-audio",
  "kestrel-client",
+ "kestrel-client-core",
  "kestrel-decode",
  "kestrel-proto",
  "kestrel-transport",
  "paranoid-android",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "kestrel-client-core"
+version = "26.12.0"
+dependencies = [
+ "criterion",
+ "kestrel-decode",
+ "kestrel-foveation",
+ "kestrel-netsim",
+ "kestrel-proto",
+ "kestrel-transport",
+ "mdns-sd",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tracing",
 ]
 
 [[package]]
@@ -1901,6 +1918,7 @@ dependencies = [
  "glam",
  "kestrel-audio",
  "kestrel-client",
+ "kestrel-client-core",
  "kestrel-decode",
  "kestrel-netsim",
  "kestrel-proto",

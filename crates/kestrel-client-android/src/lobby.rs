@@ -10,7 +10,7 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use kestrel_client::lobby::driver;
 use kestrel_client::xr::{self, Headset, HeadsetOptions, PictureMemory};
-use kestrel_client::{DecoderFactory, settings};
+use kestrel_client_core::{DecoderFactory, settings};
 use kestrel_decode::mediacodec::{MediaCodecDecoder, MediaCodecOptions};
 use kestrel_decode::{Codec, DecodeError, Decoder};
 use kestrel_proto::ViewSize;

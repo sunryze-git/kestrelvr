@@ -26,7 +26,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use clap::{ArgGroup, Parser};
 use kestrel_client::xr::PictureMemory;
-use kestrel_client::{Client, DecoderFactory, State, settings};
+use kestrel_client_core::{Client, DecoderFactory, State, settings};
 #[cfg(feature = "ffmpeg")]
 use kestrel_decode::ffmpeg::FfmpegDecoder;
 #[cfg(feature = "v4l2")]
@@ -350,7 +350,9 @@ fn connect(
 ) -> anyhow::Result<Client> {
     match Client::connect(config, decoders) {
         Ok(client) => Ok(client),
-        Err(kestrel_client::Error::Transport(kestrel_transport::Error::NotPaired { .. })) => {
+        Err(kestrel_client_core::Error::Transport(kestrel_transport::Error::NotPaired {
+            ..
+        })) => {
             let server = &target.entered;
             bail!(
                 "not paired with {server}; run `kestrel-client --pair {server}` and enter the \

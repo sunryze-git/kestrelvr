@@ -19,6 +19,11 @@ use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use kestrel_client_core::discovery::{Browser, DiscoveryEvent};
+use kestrel_client_core::{
+    AudioLink, Client, DecoderFactory, EyeView, FrameOutcome, FrameSink, FrameTiming,
+    MicrophoneLink, PoseSource, SinkError, State, settings,
+};
 use kestrel_proto::control::{
     AudioSet, BlendSet, Capabilities, CodecSet, FecSet, Settings, TrackingSet,
 };
@@ -34,13 +39,8 @@ use super::prefs::Performance;
 use super::{
     Command, ControllerState, Fonts, HeadsetInfo, Lobby, LobbyUi, Pc, Prefs, Screen, StreamStats,
 };
-use crate::discovery::{Browser, DiscoveryEvent};
 use crate::xr::panel::{PanelOptions, QuadPose};
 use crate::xr::{self, Headset, XrPoses, XrSink};
-use crate::{
-    AudioLink, Client, DecoderFactory, EyeView, FrameOutcome, FrameSink, FrameTiming,
-    MicrophoneLink, PoseSource, SinkError, State, settings,
-};
 
 /// How long a new connection tries to reach the PC before the lobby says
 /// the PC is not answering. After a lost link it tries for the longer
@@ -304,14 +304,16 @@ pub fn run<A: StreamAudio>(
 /// Returns to the lobby after a stream's frame failed with `error`, or
 /// breaks if the error stops the lobby.
 fn stream_stopped<A: StreamAudio>(
-    error: crate::Error,
+    error: kestrel_client_core::Error,
     session: &mut Option<Session<A>>,
     lobby: &mut Lobby,
     sink: &mut dyn FrameSink,
 ) -> ControlFlow<()> {
     match error {
-        crate::Error::Sink(sink) if stops_the_lobby(&*sink) => return ControlFlow::Break(()),
-        crate::Error::Closed(cause) => {
+        kestrel_client_core::Error::Sink(sink) if stops_the_lobby(&*sink) => {
+            return ControlFlow::Break(());
+        }
+        kestrel_client_core::Error::Closed(cause) => {
             lobby.client_state(&State::Closed(cause), Instant::now());
         }
         error => {
@@ -518,7 +520,7 @@ impl<A: StreamAudio> Connector<A> {
         pair: Pair,
         lobby: &Lobby,
         sink: &dyn FrameSink,
-    ) -> Result<Session<A>, crate::Error> {
+    ) -> Result<Session<A>, kestrel_client_core::Error> {
         let prefs = lobby.prefs();
         let output = self
             .audio
@@ -599,7 +601,7 @@ fn hello_refresh_millihertz(sink: &dyn FrameSink, lobby: &Lobby) -> Option<u32> 
 }
 
 /// `error` and the errors that caused it, on one line.
-fn with_causes(error: &crate::Error) -> String {
+fn with_causes(error: &kestrel_client_core::Error) -> String {
     let mut text = error.to_string();
     let mut cause = error.source();
     while let Some(error) = cause {
@@ -798,6 +800,7 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
     use std::sync::Arc;
 
+    use kestrel_client_core::display::{EyeBase, EyeBaseSource};
     use kestrel_decode::{AccessUnit, DecodeError, DecodedFrame, Decoder};
     use kestrel_proto::PoseFlags;
     use kestrel_proto::control::{BitrateMode, CloseReason, Codec};
@@ -805,7 +808,6 @@ mod tests {
     use kestrel_transport::{CloseCause, Server, ServerConfig, ServerEvent, ServerKeys};
 
     use super::*;
-    use crate::display::{EyeBase, EyeBaseSource};
     use crate::lobby::address::Key;
     use crate::lobby::{Connection, Page};
 

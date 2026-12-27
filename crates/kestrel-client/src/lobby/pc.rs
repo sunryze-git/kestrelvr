@@ -6,13 +6,12 @@ use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use kestrel_client_core::discovery::DiscoveredServer;
 use kestrel_proto::PROTOCOL_MAJOR;
 use kestrel_proto::control::ProtocolVersion;
 use kestrel_proto::discovery::Fingerprint;
 use kestrel_transport::keys::{PairedServer, server_at};
 use kestrel_transport::{Pair, PublicKey};
-
-use crate::discovery::DiscoveredServer;
 
 /// A link's response time is the median of this many measurements.
 const MEASUREMENTS: usize = 5;

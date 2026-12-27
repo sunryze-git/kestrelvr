@@ -10,11 +10,11 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::Context;
-use kestrel_client::display::{DrmPanels, PanelSource as _};
 use kestrel_client::lobby::Fonts;
 use kestrel_client::lobby::driver::{self, StreamAudio};
 use kestrel_client::xr::{Headset, HeadsetOptions};
-use kestrel_client::{AudioLink, MicrophoneLink};
+use kestrel_client_core::display::{DrmPanels, PanelSource as _};
+use kestrel_client_core::{AudioLink, MicrophoneLink};
 use kestrel_transport::{ClientKeys, XrClock, keys};
 
 use crate::audio::{Audio, Playing};

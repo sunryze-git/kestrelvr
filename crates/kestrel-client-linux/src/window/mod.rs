@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use anyhow::{Context, anyhow};
-use kestrel_client::{Client, FrameSink, State};
+use kestrel_client_core::{Client, FrameSink, State};
 use kestrel_proto::Hand;
 use kestrel_transport::XrClock;
 use winit::application::ApplicationHandler;
@@ -229,7 +229,7 @@ fn render(
                         State::Streaming(_) => Connection::Streaming,
                         State::Reconnecting => Connection::Reconnecting,
                         State::Closed(cause) => Connection::Stopped(
-                            kestrel_client::Error::Closed(cause.clone()).to_string(),
+                            kestrel_client_core::Error::Closed(cause.clone()).to_string(),
                         ),
                     };
                 }

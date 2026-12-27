@@ -668,10 +668,10 @@ mod tests {
         use std::time::Instant;
 
         use super::*;
-        use crate::FrameSink as _;
         use crate::lobby::raster::{Canvas, Textures, save_png};
         use crate::lobby::{Fonts, LobbyUi, scenes};
         use crate::xr::{Headset, HeadsetOptions};
+        use kestrel_client_core::FrameSink as _;
 
         /// One frame's lobby work.
         #[derive(Default)]

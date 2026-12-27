@@ -4,7 +4,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::Duration;
 
-use kestrel_client::discovery::{Browser, DiscoveryEvent};
+use kestrel_client_core::discovery::{Browser, DiscoveryEvent};
 use kestrel_proto::control::ProtocolVersion;
 use kestrel_proto::discovery::{Advertisement, SERVICE_TYPE};
 use kestrel_transport::{ClientKeys, PublicKey};
