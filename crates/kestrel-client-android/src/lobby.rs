@@ -1,5 +1,5 @@
 //! The lobby ([docs/lobby.md]) and the stream in the headset, run by
-//! `kestrel_client::lobby::driver` with the runtime's recommended eye size,
+//! `kestrel_client_lobby::driver` with the runtime's recommended eye size,
 //! `MediaCodec` decoders and AAudio ([docs/quest.md]).
 //!
 //! [docs/lobby.md]: ../../../docs/lobby.md
@@ -8,9 +8,9 @@
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use kestrel_client::lobby::driver;
-use kestrel_client::xr::{self, Headset, HeadsetOptions, PictureMemory};
 use kestrel_client_core::{DecoderFactory, settings};
+use kestrel_client_lobby::driver;
+use kestrel_client_xr::{self as xr, Headset, HeadsetOptions, PictureMemory};
 use kestrel_decode::mediacodec::{MediaCodecDecoder, MediaCodecOptions};
 use kestrel_decode::{Codec, DecodeError, Decoder};
 use kestrel_proto::ViewSize;

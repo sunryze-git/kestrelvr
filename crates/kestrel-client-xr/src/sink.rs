@@ -16,7 +16,6 @@ use kestrel_proto::{Fov, ViewSize, feedback};
 use openxr as xr;
 
 use super::input::to_posef;
-#[cfg(feature = "lobby")]
 use super::panel::Panel;
 use super::renderer::{Picture, Renderer, Target, color_range};
 use super::{Call as _, Error};
@@ -76,7 +75,6 @@ pub struct XrSink {
     swapchains: [EyeSwapchain; 2],
     eye_images: EyeImages,
     renderer: Renderer,
-    #[cfg(feature = "lobby")]
     panel: Option<Panel>,
     events: xr::EventDataBuffer,
     running: bool,
@@ -170,7 +168,6 @@ impl XrSink {
             swapchains: parts.swapchains,
             eye_images: parts.eye_images,
             renderer: parts.renderer,
-            #[cfg(feature = "lobby")]
             panel: None,
             events: xr::EventDataBuffer::new(),
             running: false,
@@ -450,9 +447,7 @@ impl XrSink {
                 .space(&self.space)
                 .views(views)
         });
-        #[cfg(feature = "lobby")]
         let mut quads: [Option<xr::CompositionLayerQuad<'_, xr::Vulkan>>; 2] = [None, None];
-        #[cfg(feature = "lobby")]
         if let Some(panel) = &self.panel {
             for (slot, quad) in quads.iter_mut().zip(panel.layers(&self.space)) {
                 *slot = Some(quad);
@@ -465,7 +460,6 @@ impl XrSink {
             layer_storage[layer_count] = Some(projection);
             layer_count += 1;
         }
-        #[cfg(feature = "lobby")]
         for quad in quads.iter().flatten() {
             layer_storage[layer_count] = Some(quad);
             layer_count += 1;
@@ -530,7 +524,6 @@ impl XrSink {
     }
 }
 
-#[cfg(feature = "lobby")]
 impl XrSink {
     pub(crate) fn add_panel(&mut self, panel: Panel) {
         self.panel = Some(panel);

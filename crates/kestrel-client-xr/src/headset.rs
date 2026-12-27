@@ -13,7 +13,6 @@ use openxr as xr;
 
 use super::gpu::Gpu;
 use super::input::XrPoses;
-#[cfg(feature = "lobby")]
 use super::panel::{Panel, PanelOptions};
 use super::picture::{PictureFormat, PictureMemory};
 use super::renderer::{Renderer, TARGET_FORMATS};
@@ -269,7 +268,6 @@ impl Headset {
     }
 }
 
-#[cfg(feature = "lobby")]
 impl Headset {
     /// Creates the lobby's panel on the session's device and adds it to the
     /// sink, which shows it on top of every frame while it is shown.

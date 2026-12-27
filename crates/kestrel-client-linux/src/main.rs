@@ -25,8 +25,8 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use clap::{ArgGroup, Parser};
-use kestrel_client::xr::PictureMemory;
 use kestrel_client_core::{Client, DecoderFactory, State, settings};
+use kestrel_client_xr::PictureMemory;
 #[cfg(feature = "ffmpeg")]
 use kestrel_decode::ffmpeg::FfmpegDecoder;
 #[cfg(feature = "v4l2")]

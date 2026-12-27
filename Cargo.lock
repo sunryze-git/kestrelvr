@@ -1851,28 +1851,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kestrel-client"
-version = "26.12.0"
-dependencies = [
- "ash",
- "egui",
- "kestrel-client-core",
- "kestrel-decode",
- "kestrel-foveation",
- "kestrel-proto",
- "kestrel-transport",
- "ndk",
- "nix",
- "openxr",
- "png",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.24",
- "tracing",
-]
-
-[[package]]
 name = "kestrel-client-android"
 version = "26.12.0"
 dependencies = [
@@ -1880,8 +1858,9 @@ dependencies = [
  "anyhow",
  "jni",
  "kestrel-audio",
- "kestrel-client",
  "kestrel-client-core",
+ "kestrel-client-lobby",
+ "kestrel-client-xr",
  "kestrel-decode",
  "kestrel-proto",
  "kestrel-transport",
@@ -1917,8 +1896,9 @@ dependencies = [
  "font8x8",
  "glam",
  "kestrel-audio",
- "kestrel-client",
  "kestrel-client-core",
+ "kestrel-client-lobby",
+ "kestrel-client-xr",
  "kestrel-decode",
  "kestrel-netsim",
  "kestrel-proto",
@@ -1932,6 +1912,44 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "winit",
+]
+
+[[package]]
+name = "kestrel-client-lobby"
+version = "26.12.0"
+dependencies = [
+ "egui",
+ "kestrel-client-core",
+ "kestrel-client-xr",
+ "kestrel-decode",
+ "kestrel-foveation",
+ "kestrel-proto",
+ "kestrel-transport",
+ "openxr",
+ "png",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tracing",
+]
+
+[[package]]
+name = "kestrel-client-xr"
+version = "26.12.0"
+dependencies = [
+ "ash",
+ "egui",
+ "kestrel-client-core",
+ "kestrel-decode",
+ "kestrel-foveation",
+ "kestrel-proto",
+ "kestrel-transport",
+ "ndk",
+ "nix",
+ "openxr",
+ "thiserror 2.0.24",
+ "tracing",
 ]
 
 [[package]]

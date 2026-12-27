@@ -1,5 +1,5 @@
 // Places egui's vertices, given in points with the origin at the top left, on the target. Rebuild
-// egui.vert.spv after editing; the command is in src/xr/panel/painter.rs.
+// egui.vert.spv after editing; the command is in src/panel/painter.rs.
 
 #version 460
 

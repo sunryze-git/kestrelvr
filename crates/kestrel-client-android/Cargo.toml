@@ -15,8 +15,9 @@ android-activity = { workspace = true, features = ["native-activity"] }
 anyhow.workspace = true
 jni.workspace = true
 kestrel-audio = { workspace = true, features = ["aaudio"] }
-kestrel-client = { workspace = true, features = ["lobby", "openxr"] }
 kestrel-client-core.workspace = true
+kestrel-client-lobby.workspace = true
+kestrel-client-xr.workspace = true
 kestrel-decode = { workspace = true, features = ["mediacodec"] }
 kestrel-proto.workspace = true
 kestrel-transport.workspace = true

@@ -18,7 +18,7 @@ jobs:
   android-build build the Quest client's APK, signed with a debug key, inside
                 `nix develop .#android`; `--release` builds the library with the release profile
   frame-build   build the Steam Frame binaries for aarch64 against the Steam Linux Runtime 4 SDK
-  frame-tests   build the kestrel-client unit tests the same way, to run on a Steam Frame
+  frame-tests   build the core, lobby and renderer tests for a Steam Frame
   loopback      stream on this machine through kestrel-netsim profiles and summarize what the
                 client showed; `cargo xtask loopback --help` lists its options
   release VERSION

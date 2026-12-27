@@ -34,8 +34,9 @@ hkdf = "0.13"
 hmac = "0.13"
 jni = "0.22"
 kestrel-audio = { path = "crates/kestrel-audio" }
-kestrel-client = { path = "crates/kestrel-client" }
 kestrel-client-core = { path = "crates/kestrel-client-core" }
+kestrel-client-lobby = { path = "crates/kestrel-client-lobby" }
+kestrel-client-xr = { path = "crates/kestrel-client-xr" }
 kestrel-dbus = { path = "crates/kestrel-dbus" }
 kestrel-decode = { path = "crates/kestrel-decode" }
 kestrel-doctor = { path = "crates/kestrel-doctor" }

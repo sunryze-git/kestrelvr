@@ -38,7 +38,7 @@ use super::{Call as _, Error};
 /// SPIR-V for `shaders/eye.vert` and `shaders/eye.frag`, checked in so the
 /// crate builds without a shader compiler. Regenerate them from the
 /// repository root with
-/// `glslangValidator --target-env vulkan1.3 -o crates/kestrel-client/src/xr/shaders/eye.vert.spv crates/kestrel-client/src/xr/shaders/eye.vert`,
+/// `glslangValidator --target-env vulkan1.3 -o crates/kestrel-client-xr/src/shaders/eye.vert.spv crates/kestrel-client-xr/src/shaders/eye.vert`,
 /// and the same for `eye.frag`; the `spirv_matches_source` test fails until
 /// they are.
 const VERTEX_SHADER: &[u8] = include_bytes!("shaders/eye.vert.spv");
@@ -2079,22 +2079,22 @@ pub(crate) mod tests {
     };
 
     use super::*;
-    use crate::xr::foreign;
+    use crate::foreign;
 
     #[test]
     fn spirv_matches_source() {
         check_spirv(
             &[("eye.vert", VERTEX_SHADER), ("eye.frag", FRAGMENT_SHADER)],
-            "src/xr/renderer.rs",
+            "src/renderer.rs",
         );
     }
 
-    /// Compiles each shader in `src/xr/shaders` and checks that its
+    /// Compiles each shader in `src/shaders` and checks that its
     /// checked-in SPIR-V matches. `module` holds the command that
     /// regenerates them.
     pub(crate) fn check_spirv(shaders: &[(&str, &[u8])], module: &str) {
         for (name, spirv) in shaders {
-            let source = format!("{}/src/xr/shaders/{name}", env!("CARGO_MANIFEST_DIR"));
+            let source = format!("{}/src/shaders/{name}", env!("CARGO_MANIFEST_DIR"));
             let output = std::env::temp_dir()
                 .join(format!("kestrel-client-{name}-{}.spv", std::process::id()));
             let status = match Command::new("glslangValidator")
@@ -2119,7 +2119,7 @@ pub(crate) mod tests {
             std::fs::remove_file(&output).expect("the output file can be removed");
             assert!(
                 compiled == *spirv,
-                "src/xr/shaders/{name}.spv is stale; regenerate it with the command in {module}"
+                "src/shaders/{name}.spv is stale; regenerate it with the command in {module}"
             );
         }
     }
@@ -3028,7 +3028,7 @@ pub(crate) mod tests {
     /// 60 frames of H.265 Main at 2160x2160 with an IDR every 30, the clip
     /// `kestrel-probe --decode` checks the decoder with.
     #[cfg(target_os = "linux")]
-    const CLIP: &[u8] = include_bytes!("../../../kestrel-probe/assets/decode-test.h265");
+    const CLIP: &[u8] = include_bytes!("../../kestrel-probe/assets/decode-test.h265");
 
     /// Splits an H.265 Annex B stream before each access unit delimiter.
     #[cfg(target_os = "linux")]
@@ -3049,7 +3049,7 @@ pub(crate) mod tests {
     /// 60 frames of H.265 Main 10 at 2160x2160 from `kestrel-encode`, with an
     /// IDR first and access unit delimiters added (docs/frame.md).
     #[cfg(target_os = "linux")]
-    const MAIN_10_CLIP: &[u8] = include_bytes!("../../assets/main10-test.h265");
+    const MAIN_10_CLIP: &[u8] = include_bytes!("../assets/main10-test.h265");
 
     /// Copies the visible rows of an NV12 or P010 dmabuf into system memory,
     /// read through a CPU mapping bracketed by `DMA_BUF_IOCTL_SYNC`.

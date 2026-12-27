@@ -6,7 +6,7 @@ use std::io::Read as _;
 
 use android_activity::AndroidApp;
 use anyhow::Context as _;
-use kestrel_client::lobby::Fonts;
+use kestrel_client_lobby::Fonts;
 
 /// The lobby's fonts, from `assets/fonts/`. As assets, they are not needed
 /// to compile the library, so the Android check in CI builds without them.

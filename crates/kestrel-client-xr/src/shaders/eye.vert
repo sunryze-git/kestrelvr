@@ -1,5 +1,5 @@
 // Covers the viewport with one triangle and passes the picture coordinates on. Rebuild eye.vert.spv
-// after editing; the command is in src/xr/renderer.rs.
+// after editing; the command is in src/renderer.rs.
 
 #version 460
 

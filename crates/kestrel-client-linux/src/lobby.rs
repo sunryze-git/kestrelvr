@@ -1,5 +1,5 @@
 //! Lobby mode: `kestrel-client --openxr` without a server. The headset
-//! shows the lobby ([docs/lobby.md]), which `kestrel_client::lobby::driver`
+//! shows the lobby ([docs/lobby.md]), which `kestrel_client_lobby::driver`
 //! runs with the panels DRM reports, PipeWire audio and the command line's
 //! network and audio options.
 //!
@@ -10,11 +10,11 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::Context;
-use kestrel_client::lobby::Fonts;
-use kestrel_client::lobby::driver::{self, StreamAudio};
-use kestrel_client::xr::{Headset, HeadsetOptions};
 use kestrel_client_core::display::{DrmPanels, PanelSource as _};
 use kestrel_client_core::{AudioLink, MicrophoneLink};
+use kestrel_client_lobby::Fonts;
+use kestrel_client_lobby::driver::{self, StreamAudio};
+use kestrel_client_xr::{Headset, HeadsetOptions};
 use kestrel_transport::{ClientKeys, XrClock, keys};
 
 use crate::audio::{Audio, Playing};

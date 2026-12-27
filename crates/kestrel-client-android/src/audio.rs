@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use kestrel_audio::aaudio::Playback;
 use kestrel_audio::{Playout, PlayoutMark};
-use kestrel_client::lobby::driver::StreamAudio;
 use kestrel_client_core::{AudioLink, MicrophoneLink};
+use kestrel_client_lobby::driver::StreamAudio;
 use kestrel_proto::feedback::AudioPlayback;
 use kestrel_transport::{XrClock, monotonic_ns};
 

@@ -1,7 +1,7 @@
 // Multiplies the vertex colour by the texture, as egui expects, in gamma-encoded values. Writes
 // linear colour premultiplied by alpha, like eye.frag writes linear colour, so the panel blends with
 // the room or the stream as its colours say. Rebuild egui.frag.spv after editing; the command is in
-// src/xr/panel/painter.rs.
+// src/panel/painter.rs.
 
 #version 460
 

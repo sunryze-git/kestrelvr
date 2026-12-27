@@ -6,28 +6,28 @@
 //! [`Lobby`] is the state: what the user chose and where the connection
 //! stands. It does no I/O; the application carries out its [`Command`]s.
 //! [`LobbyUi`] runs egui over it with controller input and hands back the
-//! panel's tessellated image when it changed, which the OpenXR panel
-//! ([`xr::panel`](crate::xr::panel)) shows as a quad layer. With the
-//! `openxr` feature, `driver` runs both in the headset and carries out the
-//! commands.
+//! panel's tessellated image when it changed. [`kestrel_client_xr::panel`]
+//! shows it as a quad layer. The [`driver`] runs the lobby in the headset
+//! and carries out its commands.
 //!
-//! [docs/lobby.md]: ../../../../docs/lobby.md
+//! [docs/lobby.md]: ../../../docs/lobby.md
 
 pub mod address;
-#[cfg(feature = "openxr")]
 pub mod driver;
 mod fonts;
+// An Android session needs the app's activity, which a test does not have.
+#[cfg(all(test, not(target_os = "android")))]
+mod headset;
 mod input;
 mod kit;
-#[cfg(feature = "openxr")]
 mod meter;
 mod model;
 mod pc;
 mod prefs;
 #[cfg(test)]
-pub(crate) mod raster;
+mod raster;
 #[cfg(test)]
-pub(crate) mod scenes;
+mod scenes;
 mod screens;
 mod ui;
 

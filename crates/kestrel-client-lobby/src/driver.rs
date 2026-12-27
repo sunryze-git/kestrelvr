@@ -24,6 +24,8 @@ use kestrel_client_core::{
     AudioLink, Client, DecoderFactory, EyeView, FrameOutcome, FrameSink, FrameTiming,
     MicrophoneLink, PoseSource, SinkError, State, settings,
 };
+use kestrel_client_xr::panel::{PanelOptions, QuadPose};
+use kestrel_client_xr::{self as xr, Headset, XrPoses, XrSink};
 use kestrel_proto::control::{
     AudioSet, BlendSet, Capabilities, CodecSet, FecSet, Settings, TrackingSet,
 };
@@ -39,8 +41,6 @@ use super::prefs::Performance;
 use super::{
     Command, ControllerState, Fonts, HeadsetInfo, Lobby, LobbyUi, Pc, Prefs, Screen, StreamStats,
 };
-use crate::xr::panel::{PanelOptions, QuadPose};
-use crate::xr::{self, Headset, XrPoses, XrSink};
 
 /// How long a new connection tries to reach the PC before the lobby says
 /// the PC is not answering. After a lost link it tries for the longer
@@ -808,8 +808,8 @@ mod tests {
     use kestrel_transport::{CloseCause, Server, ServerConfig, ServerEvent, ServerKeys};
 
     use super::*;
-    use crate::lobby::address::Key;
-    use crate::lobby::{Connection, Page};
+    use crate::address::Key;
+    use crate::{Connection, Page};
 
     const TIMEOUT: Duration = Duration::from_secs(30);
 

@@ -4,10 +4,10 @@
 use std::path::PathBuf;
 
 use anyhow::Context;
-use kestrel_client::xr::{self, Headset, HeadsetOptions, XrSink};
 use kestrel_client_core::display::{DrmPanels, PanelSource as _};
 use kestrel_client_core::settings;
 use kestrel_client_core::{EyeView, FrameSink, FrameTiming, SinkError};
+use kestrel_client_xr::{self as xr, Headset, HeadsetOptions, XrSink};
 use kestrel_proto::ViewSize;
 use kestrel_proto::control::{BlendSet, Capabilities, FecSet, Settings};
 use kestrel_transport::{ClientKeys, Eye};

@@ -4,7 +4,7 @@
 #   check-scope.sh [--staged | --since REV] GLOB...
 #
 # Globs are repo-relative, matched with bash patterns where * also crosses /, so 'crates/kestrel-proto',
-# 'crates/kestrel-proto/' and 'crates/kestrel-client/src/lobby/*' all work.
+# 'crates/kestrel-proto/' and 'crates/kestrel-client-lobby/src/*' all work.
 #   (default)  working tree, staged and untracked, compared with HEAD
 #   --since    the same, compared with REV (use it on a delegate's branch)
 #   --staged   only what is staged: use it in a shared checkout, together with

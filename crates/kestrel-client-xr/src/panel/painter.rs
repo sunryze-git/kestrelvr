@@ -26,7 +26,7 @@ use super::super::{Call as _, Error};
 
 /// SPIR-V for `shaders/egui.vert` and `shaders/egui.frag`. Regenerate them
 /// from the repository root with
-/// `glslangValidator --target-env vulkan1.3 -o crates/kestrel-client/src/xr/shaders/egui.vert.spv crates/kestrel-client/src/xr/shaders/egui.vert`,
+/// `glslangValidator --target-env vulkan1.3 -o crates/kestrel-client-xr/src/shaders/egui.vert.spv crates/kestrel-client-xr/src/shaders/egui.vert`,
 /// and the same for `egui.frag`; the `spirv_matches_source` test fails until
 /// they are.
 const VERTEX_SHADER: &[u8] = include_bytes!("../shaders/egui.vert.spv");
@@ -845,7 +845,7 @@ mod tests {
     fn spirv_matches_source() {
         super::super::super::renderer::tests::check_spirv(
             &[("egui.vert", VERTEX_SHADER), ("egui.frag", FRAGMENT_SHADER)],
-            "src/xr/panel/painter.rs",
+            "src/panel/painter.rs",
         );
     }
 }
