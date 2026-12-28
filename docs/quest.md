@@ -40,7 +40,7 @@ nix develop .#android --command cargo ndk -t arm64-v8a -P 32 check \
   -p kestrel-proto -p kestrel-transport -p kestrel-fec -p kestrel-decode -p kestrel-audio -p kestrel-client-android
 ```
 
-**OpenXR loader.** The APK ships the Khronos OpenXR loader for Android. It is `libopenxr_loader.so` from `org.khronos.openxr:openxr_loader_for_android` 1.1.65 on Maven Central. It links only Android system libraries, so the APK needs no `libc++_shared.so`. The client keeps the `openxr` crate's `loaded` feature. The flake's `openxr-loader-android` package fetches the AAR by hash and extracts `jni/arm64-v8a/libopenxr_loader.so`. The `android` shell names that file in `KESTREL_OPENXR_LOADER_ANDROID`. If the loader fails to load, the error names `libopenxr_loader.so` and says to reinstall the app.
+**OpenXR loader.** The APK ships the Khronos OpenXR loader for Android. It is `libopenxr_loader.so` from `org.khronos.openxr:openxr_loader_for_android` 1.1.67 on Maven Central. It links only Android system libraries, so the APK needs no `libc++_shared.so`. The client keeps the `openxr` crate's `loaded` feature. The flake's `openxr-loader-android` package fetches the AAR by hash and extracts `jni/arm64-v8a/libopenxr_loader.so`. The `android` shell names that file in `KESTREL_OPENXR_LOADER_ANDROID`. If the loader fails to load, the error names `libopenxr_loader.so` and says to reinstall the app.
 
 **APK.** `cargo xtask android-build` builds the APK, and `--release` builds the library with the release profile:
 

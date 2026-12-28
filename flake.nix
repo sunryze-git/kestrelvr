@@ -31,12 +31,12 @@
       # The Khronos OpenXR loader for Android, which the Quest APK ships.
       openxrLoaderAndroid =
         pkgs:
-        pkgs.runCommand "openxr-loader-android-1.1.65"
+        pkgs.runCommand "openxr-loader-android-1.1.67"
           {
             nativeBuildInputs = [ pkgs.unzip ];
             src = pkgs.fetchurl {
-              url = "https://repo1.maven.org/maven2/org/khronos/openxr/openxr_loader_for_android/1.1.65/openxr_loader_for_android-1.1.65.aar";
-              hash = "sha256-opjDJghbCRgchSNfsE03UQk5vTCTjtQyLAk8CXgOhkM=";
+              url = "https://repo1.maven.org/maven2/org/khronos/openxr/openxr_loader_for_android/1.1.67/openxr_loader_for_android-1.1.67.aar";
+              hash = "sha256-CSLWwqslGRQ3zGdljoU6uuhdTn6Jh3MLLzNOgFO6cS4=";
             };
           }
           ''
