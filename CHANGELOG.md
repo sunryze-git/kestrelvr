@@ -13,6 +13,7 @@ User-visible changes to KestrelVR. The format follows [Keep a Changelog](https:/
 
 ### Changed
 
+- A headset waiting for the stream to resume checks idle decoders less often.
 - Foveated video takes less GPU time and power to sharpen on the Steam Frame.
 - The PC Flatpak asks for access to the host's Steam and application directories, and to start programs on the host, so that it can start VR apps.
 - While the dashboard is open, a pairing request appears there without choosing Pair a Headset first.

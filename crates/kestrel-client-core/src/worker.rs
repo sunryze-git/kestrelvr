@@ -27,6 +27,10 @@ const POLL: Duration = Duration::from_millis(20);
 /// while waiting for the next network frame.
 const DRAIN_POLL: Duration = Duration::from_micros(200);
 
+/// Both hardware backends allow 40 ms for a frame. After a gap that long,
+/// a decoder may need more input, which wakes the worker immediately.
+const FAST_DRAIN_WINDOW: Duration = Duration::from_millis(40);
+
 /// A jump in frame index larger than this is a new stream, not lost frames.
 const MAX_GAP: u32 = 100_000;
 
@@ -216,10 +220,14 @@ impl DecodeLoop {
                 self.fail(error);
                 return;
             }
-            let wait = if self.pending.is_empty() {
-                POLL
-            } else {
+            let wait = if !self.pending.is_empty()
+                && self
+                    .last_frame_at
+                    .is_some_and(|at| at.elapsed() < FAST_DRAIN_WINDOW)
+            {
                 DRAIN_POLL
+            } else {
+                POLL
             };
             let waited_from = Instant::now();
             let frame = match frames.recv_timeout(wait) {

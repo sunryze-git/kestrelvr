@@ -4,6 +4,7 @@
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -936,7 +937,9 @@ fn a_ten_bit_decoder_that_fails_brings_the_client_back_in_eight_bit() {
 }
 
 /// A decoder that takes every access unit and returns no picture.
-struct SilentDecoder;
+struct SilentDecoder {
+    polls: Arc<AtomicUsize>,
+}
 
 impl Decoder for SilentDecoder {
     fn decode(
@@ -947,21 +950,32 @@ impl Decoder for SilentDecoder {
         Ok(())
     }
 
+    fn poll(&mut self, _output: &mut Vec<DecodedFrame>) -> Result<(), DecodeError> {
+        self.polls.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
     fn flush(&mut self, _output: &mut Vec<DecodedFrame>) -> Result<(), DecodeError> {
         Ok(())
     }
 }
 
-fn silent_ten_bit() -> Harness {
-    let decoders: DecoderFactory = Arc::new(|_| Ok(Box::new(SilentDecoder) as Box<dyn Decoder>));
+fn silent_ten_bit() -> (Harness, Arc<AtomicUsize>) {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&polls);
+    let decoders: DecoderFactory = Arc::new(move |_| {
+        Ok(Box::new(SilentDecoder {
+            polls: Arc::clone(&counter),
+        }))
+    });
     let harness = Harness::ten_bit(RecordingSink::default(), decoders);
     harness.wait_for_datagrams();
-    harness
+    (harness, polls)
 }
 
 #[test]
 fn a_ten_bit_decoder_without_pictures_brings_the_client_back_in_eight_bit() {
-    let mut harness = silent_ten_bit();
+    let (mut harness, _) = silent_ten_bit();
     let deadline = Instant::now() + TIMEOUT;
     while harness.client.ten_bit_failure().is_none() {
         assert!(
@@ -982,7 +996,7 @@ fn a_ten_bit_decoder_without_pictures_brings_the_client_back_in_eight_bit() {
 
 #[test]
 fn a_pause_in_a_ten_bit_stream_does_not_count_against_its_decoder() {
-    let mut harness = silent_ten_bit();
+    let (mut harness, polls) = silent_ten_bit();
     harness.send(Eye::Left, b'K');
     harness.send(Eye::Right, b'K');
     let quiet_until = Instant::now() + Duration::from_secs(4);
@@ -994,6 +1008,9 @@ fn a_pause_in_a_ten_bit_stream_does_not_count_against_its_decoder() {
         thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(harness.client.ten_bit_failure(), None);
+    let calls = polls.load(Ordering::Relaxed);
+    eprintln!("{calls} decoder polls across both eyes in a four-second pause");
+    assert!((2..=2_000).contains(&calls), "decoder polls: {calls}");
 }
 
 #[test]
