@@ -514,6 +514,21 @@ fn first_av1_keyframe_is_decoded_twice_and_shown_once() {
 }
 
 #[test]
+fn an_empty_last_buffer_does_not_consume_the_av1_keyframe_at_the_new_size() {
+    let mut machine = av1_machine(Codec::Av1, FakeDevice::default());
+    assert_eq!(decode(&mut machine, 0, &AV1_KEY), [0]);
+    machine
+        .device
+        .change_resolution_at_next_keyframe(nv12(1280, 720), (1280, 720));
+
+    let mut output = Vec::new();
+    machine.decode(&unit(1, &AV1_KEY), &mut output).unwrap();
+    assert_eq!(ids(&output), [1]);
+    assert_eq!((output[0].width, output[0].height), (1280, 720));
+    assert_eq!(decode(&mut machine, 2, &AV1_INTER), [2]);
+}
+
+#[test]
 fn a_failed_priming_picture_is_not_an_error() {
     let mut machine = av1_machine(
         Codec::Av1,

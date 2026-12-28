@@ -238,9 +238,16 @@ impl FakeDevice {
 
     fn mark_last(&mut self) {
         if let Some(index) = self.capture_queued.pop_front() {
+            // Iris copies the incoming AV1 keyframe's timestamp onto the
+            // empty LAST buffer that ends the previous resolution.
+            let sequence = if self.output_format == Some(PIX_FMT_AV1) {
+                self.input.front().map_or(0, |input| input.1)
+            } else {
+                0
+            };
             self.done_capture.push_back(DoneBuffer {
                 index,
-                sequence: 0,
+                sequence,
                 bytes_used: 0,
                 error: false,
                 last: true,

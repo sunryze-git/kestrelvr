@@ -80,6 +80,11 @@ impl Pictures {
     }
 
     pub(super) fn complete(&mut self, done: DoneBuffer) -> Option<Pending> {
+        // An empty LAST marks the end of a queue. Iris can give it the
+        // timestamp of the first AV1 picture at the new resolution.
+        if done.last && done.bytes_used == 0 {
+            return None;
+        }
         let pending = self.match_input(done)?;
         if pending.purpose == Purpose::Prime {
             return None;
