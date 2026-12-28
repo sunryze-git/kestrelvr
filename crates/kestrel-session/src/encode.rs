@@ -527,16 +527,19 @@ fn send_encoded(eye: Eye, mut job: SendJob) {
     }
 }
 
-/// Sets the encoder to the connection's bitrate, unless it is within 1/32
-/// of it, which saves a rate control command on most frames. The most
-/// bitrate is always set, so a rate that grows back reaches it.
+/// Apply cuts immediately so that even a small reduction can drain a queue.
+/// Batch small increases to save a rate control command on most frames.
 fn follow_bitrate(encoder: &mut Encoder, connection: &Connection) {
     let wanted = connection.session().video_bitrate();
     let current = encoder.config().bitrate;
     let most = connection.encoder_config().bitrate;
-    if wanted != current && (wanted.abs_diff(current) > current / 32 || wanted == most) {
+    if bitrate_needs_update(current, wanted, most) {
         encoder.set_bitrate(wanted);
     }
+}
+
+fn bitrate_needs_update(current: u64, wanted: u64, most: u64) -> bool {
+    wanted < current || (wanted > current && (wanted - current > current / 128 || wanted == most))
 }
 
 /// Sets the encoder's rate control to the connection's refresh rate, which
@@ -585,6 +588,18 @@ mod tests {
     use super::*;
     use crate::display::Display;
     use crate::stream::{Listening, StreamOptions};
+
+    #[test]
+    fn a_small_rate_cut_reaches_the_encoder_without_waiting_for_another() {
+        let most = 60_000_000;
+        assert!(bitrate_needs_update(52_500_000, 50_900_000, most));
+        assert!(!bitrate_needs_update(50_900_000, 51_000_000, most));
+        // A 1% probe must reach the encoder before the controller checks
+        // the resulting loss. Stacking three probes can fill a short queue.
+        assert!(bitrate_needs_update(50_000_000, 50_500_000, most));
+        assert!(bitrate_needs_update(59_000_000, most, most));
+        assert!(!bitrate_needs_update(most, most, most));
+    }
 
     fn padded_to(frame: &[u8], size: usize) -> Vec<u8> {
         let mut padded = frame.to_vec();
