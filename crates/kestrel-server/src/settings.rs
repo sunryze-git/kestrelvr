@@ -4,13 +4,13 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::ops::RangeInclusive;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use anyhow::Context;
 use kestrel_proto::DEFAULT_PORT;
-use kestrel_session_link::{StreamDefaults, ViewEye};
+use kestrel_session_link::ViewEye;
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 pub const LISTEN: &str = "listen";
@@ -19,23 +19,17 @@ pub const ADVERTISED_UDP_PORT: &str = "advertised-udp-port";
 pub const NAME: &str = "name";
 pub const ADVERTISE: &str = "advertise";
 pub const MICROPHONE: &str = "microphone";
-pub const BITRATE: &str = "bitrate";
-pub const FOVEATION: &str = "foveation";
-pub const TEN_BIT: &str = "ten-bit";
 pub const VIEW_EYE: &str = "view-eye";
 pub const FINGER_TRACKING: &str = "finger-tracking";
 
 /// Every setting, in the order `kestrel config get` lists them.
-pub const KEYS: [&str; 11] = [
+pub const KEYS: [&str; 8] = [
     LISTEN,
     UDP_PORT,
     ADVERTISED_UDP_PORT,
     NAME,
     ADVERTISE,
     MICROPHONE,
-    BITRATE,
-    FOVEATION,
-    TEN_BIT,
     VIEW_EYE,
     FINGER_TRACKING,
 ];
@@ -43,15 +37,8 @@ pub const KEYS: [&str; 11] = [
 /// Longest server name, in bytes.
 const MAX_NAME_BYTES: usize = 255;
 
-/// The bitrate setting's value for the session's default.
-const AUTO: &str = "auto";
-
-/// Bitrates the bitrate setting takes, in Mbit/s per eye: the range of the
-/// headset lobby's bitrate stepper.
-const BITRATES_MBPS: RangeInclusive<u32> = 10..=200;
-
 /// The values the user set. A missing value means the default.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -66,45 +53,19 @@ pub struct Settings {
     advertise: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     microphone: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    bitrate: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    foveation: Option<Foveation>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    ten_bit: Option<bool>,
-    // Keep loading settings files written before tracker discovery was automatic.
+    // Keep loading settings files with settings that were removed.
     #[serde(default, rename = "slimevr", skip_serializing)]
-    legacy_slimevr: Option<bool>,
+    legacy_slimevr: IgnoredAny,
+    #[serde(default, rename = "bitrate", skip_serializing)]
+    legacy_bitrate: IgnoredAny,
+    #[serde(default, rename = "foveation", skip_serializing)]
+    legacy_foveation: IgnoredAny,
+    #[serde(default, rename = "ten-bit", skip_serializing)]
+    legacy_ten_bit: IgnoredAny,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     view_eye: Option<ViewEye>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     finger_tracking: Option<bool>,
-}
-
-/// The foveation setting's values: off, or a strength the session and the
-/// headset's lobby know by name (`kestrel_foveation::Level`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Foveation {
-    Off,
-    Light,
-    Medium,
-    Strong,
-}
-
-impl Foveation {
-    const ALL: [Self; 4] = [Self::Off, Self::Light, Self::Medium, Self::Strong];
-
-    /// The value as `kestrel config` and kestrel-session's `--foveation`
-    /// take it.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Light => "light",
-            Self::Medium => "medium",
-            Self::Strong => "strong",
-        }
-    }
 }
 
 impl Settings {
@@ -149,27 +110,6 @@ impl Settings {
         self.microphone.unwrap_or(false)
     }
 
-    /// Each eye's bitrate in Mbit/s: fixed, or the most in adaptive mode.
-    /// `None` leaves the session's default, which scales with the display
-    /// rate. The session holds the bitrate a headset asks for to at most
-    /// this.
-    pub fn bitrate(&self) -> Option<u32> {
-        self.bitrate
-    }
-
-    /// The foveation a session uses for a headset that does not ask for
-    /// its own. Medium unless set (results/frame-worn.md).
-    pub fn foveation(&self) -> Foveation {
-        self.foveation.unwrap_or(Foveation::Medium)
-    }
-
-    /// Whether a session streams 10-bit to a headset that leaves the bit
-    /// depth to the PC, where both sides support it. On unless set
-    /// (results/ten-bit.md).
-    pub fn ten_bit(&self) -> bool {
-        self.ten_bit.unwrap_or(true)
-    }
-
     /// The headset eye the VR View shows (docs/view.md). Left unless set.
     pub fn view_eye(&self) -> ViewEye {
         self.view_eye.unwrap_or_default()
@@ -179,15 +119,6 @@ impl Settings {
     /// controllers send (docs/session.md). Off unless set.
     pub fn finger_tracking(&self) -> bool {
         self.finger_tracking.unwrap_or(false)
-    }
-
-    /// The settings a running session applies to the next headset.
-    pub fn stream_defaults(&self) -> StreamDefaults {
-        StreamDefaults {
-            bitrate_mbps: self.bitrate(),
-            foveation: self.foveation().name().into(),
-            ten_bit: self.ten_bit(),
-        }
     }
 
     /// Every setting with its current value as text.
@@ -207,11 +138,6 @@ impl Settings {
             NAME => self.name(),
             ADVERTISE => on_off(self.advertise()).into(),
             MICROPHONE => on_off(self.microphone()).into(),
-            BITRATE => self
-                .bitrate
-                .map_or_else(|| AUTO.to_owned(), |mbps| mbps.to_string()),
-            FOVEATION => self.foveation().name().to_owned(),
-            TEN_BIT => on_off(self.ten_bit()).into(),
             VIEW_EYE => self.view_eye().name().to_owned(),
             FINGER_TRACKING => on_off(self.finger_tracking()).into(),
             _ => return None,
@@ -256,49 +182,12 @@ impl Settings {
                     _ => return Err(format!("The {MICROPHONE} setting takes on or off.")),
                 });
             }
-            TEN_BIT => {
-                self.ten_bit = Some(match value {
-                    "on" => true,
-                    "off" => false,
-                    _ => return Err(format!("The {TEN_BIT} setting takes on or off.")),
-                });
-            }
             FINGER_TRACKING => {
                 self.finger_tracking = Some(match value {
                     "on" => true,
                     "off" => false,
                     _ => return Err(format!("The {FINGER_TRACKING} setting takes on or off.")),
                 });
-            }
-            BITRATE => {
-                self.bitrate = if value == AUTO {
-                    None
-                } else {
-                    Some(
-                        value
-                            .parse()
-                            .ok()
-                            .filter(|mbps| BITRATES_MBPS.contains(mbps))
-                            .ok_or_else(|| {
-                                format!(
-                                    "The {BITRATE} setting takes {AUTO} or a bitrate in Mbit/s \
-                                     per eye from {} to {}.",
-                                    BITRATES_MBPS.start(),
-                                    BITRATES_MBPS.end()
-                                )
-                            })?,
-                    )
-                };
-            }
-            FOVEATION => {
-                self.foveation = Some(
-                    Foveation::ALL
-                        .into_iter()
-                        .find(|level| level.name() == value)
-                        .ok_or_else(|| {
-                            format!("The {FOVEATION} setting takes off, light, medium or strong.")
-                        })?,
-                );
             }
             VIEW_EYE => {
                 self.view_eye = Some(
@@ -320,9 +209,6 @@ impl Settings {
             NAME => self.name = None,
             ADVERTISE => self.advertise = None,
             MICROPHONE => self.microphone = None,
-            BITRATE => self.bitrate = None,
-            FOVEATION => self.foveation = None,
-            TEN_BIT => self.ten_bit = None,
             VIEW_EYE => self.view_eye = None,
             FINGER_TRACKING => self.finger_tracking = None,
             _ => return Err(unknown(key)),
@@ -405,10 +291,6 @@ mod tests {
         assert_eq!(values[NAME], host_name());
         assert_eq!(values[ADVERTISE], "off");
         assert_eq!(values[MICROPHONE], "off");
-        assert_eq!(values[BITRATE], "auto");
-        assert_eq!(values[FOVEATION], "medium");
-        assert_eq!(values[TEN_BIT], "on");
-        assert!(!values.contains_key("slimevr"));
         assert_eq!(values[VIEW_EYE], "left");
         assert_eq!(values[FINGER_TRACKING], "off");
         assert_eq!(values.len(), KEYS.len());
@@ -486,31 +368,6 @@ mod tests {
     }
 
     #[test]
-    fn ten_bit_is_on_unless_turned_off() {
-        let mut settings = Settings::default();
-        assert!(settings.ten_bit());
-        assert_eq!(settings.values()[TEN_BIT], "on");
-        settings.set(TEN_BIT, "off").unwrap();
-        assert!(!settings.ten_bit());
-        assert!(settings.set(TEN_BIT, "10").is_err());
-        settings.reset(TEN_BIT).unwrap();
-        assert!(settings.ten_bit());
-    }
-
-    #[test]
-    fn slimevr_is_automatic_even_with_a_legacy_setting() {
-        let mut settings: Settings =
-            serde_json::from_str(r#"{"slimevr":false,"name":"VR"}"#).unwrap();
-        assert!(!settings.values().contains_key("slimevr"));
-        assert!(settings.set("slimevr", "off").is_err());
-        assert!(settings.reset("slimevr").is_err());
-        assert_eq!(
-            serde_json::to_value(settings).unwrap(),
-            serde_json::json!({"name":"VR"})
-        );
-    }
-
-    #[test]
     fn the_view_eye_is_left_unless_set() {
         let mut settings = Settings::default();
         assert_eq!(settings.view_eye(), ViewEye::Left);
@@ -527,41 +384,20 @@ mod tests {
     }
 
     #[test]
-    fn foveation_is_off_or_a_level_the_session_knows() {
-        let mut settings = Settings::default();
-        assert_eq!(settings.foveation(), Foveation::Medium);
-        for level in kestrel_foveation::Level::ALL {
-            settings.set(FOVEATION, level.name()).unwrap();
-            assert_eq!(settings.values()[FOVEATION], level.name());
+    fn removed_settings_still_load_and_are_not_saved() {
+        let mut settings: Settings = serde_json::from_str(
+            r#"{"slimevr":false,"bitrate":70,"foveation":"strong","ten-bit":false,"name":"VR"}"#,
+        )
+        .unwrap();
+        for removed in ["slimevr", "bitrate", "foveation", "ten-bit"] {
+            assert!(!settings.values().contains_key(removed));
+            assert!(settings.set(removed, "off").is_err());
+            assert!(settings.reset(removed).is_err());
         }
-        assert_eq!(settings.foveation(), Foveation::Strong);
-        let error = settings.set(FOVEATION, "70").unwrap_err();
-        assert!(error.contains("off, light, medium or strong"), "{error}");
-        settings.set(FOVEATION, " light ").unwrap();
-        assert_eq!(settings.foveation(), Foveation::Light);
-        settings.reset(FOVEATION).unwrap();
-        assert_eq!(settings, Settings::default());
-    }
-
-    #[test]
-    fn the_bitrate_is_auto_or_10_to_200_mbit() {
-        let mut settings = Settings::default();
-        assert_eq!(settings.bitrate(), None);
-        settings.set(BITRATE, " 80 ").unwrap();
-        assert_eq!(settings.bitrate(), Some(80));
-        assert_eq!(settings.values()[BITRATE], "80");
-        for wrong in ["9", "201", "80.5", "-1", "fast", ""] {
-            let error = settings.set(BITRATE, wrong).unwrap_err();
-            assert!(error.contains("auto or a bitrate"), "{wrong}: {error}");
-        }
-        assert_eq!(settings.bitrate(), Some(80));
-        settings.set(BITRATE, "10").unwrap();
-        settings.set(BITRATE, "200").unwrap();
-        settings.set(BITRATE, "auto").unwrap();
-        assert_eq!(settings.bitrate(), None);
-        settings.set(BITRATE, "60").unwrap();
-        settings.reset(BITRATE).unwrap();
-        assert_eq!(settings, Settings::default());
+        assert_eq!(
+            serde_json::to_value(settings).unwrap(),
+            serde_json::json!({"name":"VR"})
+        );
     }
 
     #[test]

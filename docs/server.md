@@ -105,16 +105,14 @@ Once the daemon has bound the `listen` setting, it starts the session program, b
 | `KESTREL_MICROPHONE` | The `microphone` setting, `on` or `off` |
 | `KESTREL_VIEW_EYE` | The `view-eye` setting, `left` or `right` |
 | `KESTREL_FINGER_TRACKING` | The `finger-tracking` setting, `on` or `off` |
-| `KESTREL_BITRATE` | The `bitrate` setting, unset if `auto` |
-| `KESTREL_FOVEATION` | The `foveation` setting |
-| `KESTREL_TEN_BIT` | The `ten-bit` setting |
+| `KESTREL_FOVEATION` | `medium`, for a headset that does not ask for its own ([session.md](session.md#foveation)) |
 | `KESTREL_SLIMEVR` | Always `on` for older session binaries |
 
 The session runs as [session.md](session.md) describes: apps can connect to it at once, and it accepts headsets on the listener with `Server::from_listener`, one after another, until the daemon stops it. When a headset disconnects, fails to pair, or its link stays lost for the 30 s grace period, the session waits for the next headset, and its apps keep running.
 
 If the program cannot be started, the daemon sets `LastError` and tries again 5 s later, and meanwhile closes each connection that arrives, so the headset fails at once instead of timing out. If the session exits with a status other than 0 or a signal other than the daemon's SIGTERM, `LastError` names it. The daemon starts the session again when it exits, and waits 5 s first if it exited within 5 s of its start. Stopping the daemon sends the session SIGTERM, and SIGKILL 10 s later if it is still running.
 
-`StopSession` and revoking the streaming headset end the headset's connection, through the link, and leave the session running. `microphone`, `view-eye`, `finger-tracking`, `bitrate`, `foveation` and `ten-bit` reach the running session over the link: the first three at once, the others from the next headset on. `listen`, `udp-port`, `advertised-udp-port` and `name` belong to the session's transport server, which it creates at start. For them the daemon starts the session again, binding a new `listen` address first, once the session reports no app and no headset. It does the same when the session reports that a headset's display differs from the one Monado's system was created for ([session.md](session.md#connections)). Until then the session keeps running with what it started with.
+`StopSession` and revoking the streaming headset end the headset's connection, through the link, and leave the session running. `microphone`, `view-eye` and `finger-tracking` reach the running session over the link and apply at once. `listen`, `udp-port`, `advertised-udp-port` and `name` belong to the session's transport server, which it creates at start. For them the daemon starts the session again, binding a new `listen` address first, once the session reports no app and no headset. It does the same when the session reports that a headset's display differs from the one Monado's system was created for ([session.md](session.md#connections)). Until then the session keeps running with what it started with.
 
 ### Link
 
@@ -128,7 +126,6 @@ Each side writes one JSON object per line. The daemon's first message is always 
 | Daemon | `microphone` | `on` | Turn the headset's microphone on or off in the running session |
 | Daemon | `view-eye` | `eye` (`left` or `right`) | Show that eye in the VR View from the next frame on |
 | Daemon | `finger-tracking` | `on` | Give apps the hand joints the headset sends with its controllers, or stop |
-| Daemon | `stream` | `bitrate_mbps` (`null` for `auto`), `foveation`, `ten_bit` | The `bitrate`, `foveation` and `ten-bit` settings for the next headset |
 | Daemon | `disconnect` | | End the streaming headset's connection |
 | Daemon | `app-list` | `apps`, each with `id`, `name`, `steam` and `starting`; `error` | The apps the headset can start and why the last start failed ([Apps](#apps)). Sent when the session starts and whenever one of them changes |
 | Session | `pairing` | `on` | Pairing is on or off as the daemon's last `pairing` message said. `StartPairing` waits up to 2 s for it, so a headset that connects at once finds pairing on. |
@@ -314,9 +311,6 @@ The daemon keeps the settings that were set in `settings.json` in the key direct
 | `name` | the host name | Server name shown on the headset, 1 to 255 bytes. Applies when the session starts again ([Sessions](#sessions)). |
 | `advertise` | `off` | `on` advertises the PC over mDNS on every network it listens on, so headsets can find it by name ([Discovery](#discovery)); without it they connect by address |
 | `microphone` | `off` | `on` streams the headset's microphone to the "KestrelVR headset microphone" source while a headset that offers it streams ([audio.md](audio.md#microphone)). Off by default, since it records the room around the headset. Takes effect at once, also in a running session. |
-| `bitrate` | `auto` | Each eye's bitrate in Mbit/s, 10 to 200: fixed, or the most in adaptive mode. `auto` leaves the session's default of two thirds of a megabit per frame at the display rate the stream starts at, 60 Mbit/s at 90 Hz and 80 at 120 Hz, which holds when the display rate changes during the stream ([session.md](session.md#running)). A headset can ask for another bitrate during the stream. The session holds what it asks for to at most this one, or with `auto` to 200 Mbit/s ([session.md](session.md#settings-from-the-headset)). |
-| `foveation` | `medium` | `light`, `medium` or `strong` encodes each eye at 0.8, 0.75 or 0.7 of its width and height, and `off` encodes the whole eye, with the edges at lower resolution and the center at full resolution ([session.md](session.md#foveation)). A headset of protocol 1.6 or later can choose its own, and from 1.7 also the band's size and the fixed center it uses without eye tracking, which have no daemon setting. Medium by default, between the 0.8 a wearer did not notice ([results/frame-worn.md](results/frame-worn.md)) and the 0.7 that blurred the edges more than it sharpened the center at 60 Mbit/s ([results/foveation.md](results/foveation.md)). Applies from the next headset on. |
-| `ten-bit` | `on` | `on` streams H.265 10-bit to a headset that leaves the bit depth to the PC, where the GPU encodes Main 10 and the headset decodes and shows it ([session.md](session.md#bit-depth)). A headset can ask for 8-bit or 10-bit itself, and the headset lobby always does. On by default, since 10-bit cost no encode time and cut banding in gradients ([results/ten-bit.md](results/ten-bit.md)). Applies from the next headset on. |
 | `view-eye` | `left` | `right` shows the headset's right eye in the VR View ([view.md](view.md)). Takes effect at once, also in a running session. |
 | `finger-tracking` | `off` | `on` gives apps hand tracking through `XR_EXT_hand_tracking` from the hand joints a headset sends with its controllers. The Steam Frame client sends them ([session.md](session.md#hands)). Takes effect at once, also in a running session. OpenVR apps through stock xrizer, such as VRChat, then ignore controller gestures ([session.md](session.md#hands)). |
 

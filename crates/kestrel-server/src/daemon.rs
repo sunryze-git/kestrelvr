@@ -566,9 +566,6 @@ impl Daemon {
                 settings::FINGER_TRACKING => state.send(ToSession::FingerTracking {
                     on: settings.finger_tracking(),
                 }),
-                settings::BITRATE | settings::FOVEATION | settings::TEN_BIT => {
-                    state.send(ToSession::Stream(settings.stream_defaults()));
-                }
                 _ => {}
             }
             state.settings = settings;

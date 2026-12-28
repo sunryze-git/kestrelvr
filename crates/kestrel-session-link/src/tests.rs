@@ -365,16 +365,9 @@ fn view_eyes_have_names_and_indices() {
 }
 
 #[test]
-fn the_daemon_sets_the_next_stream_and_ends_the_connection() {
+fn the_daemon_ends_the_connection() {
     let mut fixture = Fixture::new(false);
-    assert_eq!(fixture.link.stream_defaults(), None);
     assert!(!fixture.link.take_disconnect());
-    let defaults = StreamDefaults {
-        bitrate_mbps: Some(70),
-        foveation: "light".into(),
-        ten_bit: false,
-    };
-    fixture.send(&ToSession::Stream(defaults.clone()));
     fixture.send(&ToSession::Disconnect);
     fixture.send(&ToSession::Code {
         request: 1,
@@ -384,13 +377,8 @@ fn the_daemon_sets_the_next_stream_and_ends_the_connection() {
         fixture.receive(),
         FromSession::PairingResult { .. }
     ));
-    assert_eq!(fixture.link.stream_defaults(), Some(defaults.clone()));
     assert!(fixture.link.take_disconnect());
     assert!(!fixture.link.take_disconnect());
-    assert_eq!(
-        encode(&ToSession::Stream(defaults)),
-        b"{\"type\":\"stream\",\"bitrate_mbps\":70,\"foveation\":\"light\",\"ten_bit\":false}\n"
-    );
     assert_eq!(
         encode(&FromSession::Apps { count: 2 }),
         b"{\"type\":\"apps\",\"count\":2}\n"

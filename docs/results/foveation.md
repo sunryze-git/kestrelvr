@@ -50,7 +50,7 @@ VMAF 4K is `vmaf_4k_v0.6.1`, VMAF is `vmaf_v0.6.1`. Mean and lowest-percentile (
 
 ## Default
 
-Foveation stays off by default. At the default bitrate the center gained on text and lost slightly on the film clip, and the edges lost far more than the center gained on both. It is a choice for saving encode time, and possibly for links that cannot carry the default bitrate. At 30 Mbit/s share 0.7 raised the center of text from 98.13 to 99.02. The film clip's center rose by 0.19 at 30 Mbit/s, from one run per setting, and unfoveated that clip sent 22.4 of the 30 Mbit/s, so the gain did not come from bits the smaller picture freed. The session's `--foveation`, the daemon's `foveation` setting and the headset lobby's Foveated encoding row turn it on ([session.md](../session.md#foveation)). The band reaches 0.15 of the eye to each side of the center, since 0.10 lowered the center's score.
+Foveation stays off by default. At the default bitrate the center gained on text and lost slightly on the film clip, and the edges lost far more than the center gained on both. It is a choice for saving encode time, and possibly for links that cannot carry the default bitrate. At 30 Mbit/s share 0.7 raised the center of text from 98.13 to 99.02. The film clip's center rose by 0.19 at 30 Mbit/s, from one run per setting, and unfoveated that clip sent 22.4 of the 30 Mbit/s, so the gain did not come from bits the smaller picture freed. The session's `--foveation` and the headset lobby's Foveated encoding row turn it on ([session.md](../session.md#foveation)). The band reaches 0.15 of the eye to each side of the center, since 0.10 lowered the center's score.
 
 ## Not measured
 

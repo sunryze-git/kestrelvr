@@ -84,7 +84,7 @@ in
         {
           name = "Desk";
           advertise = true;
-          foveation = "medium";
+          finger-tracking = true;
         }
       '';
       type = types.submodule {

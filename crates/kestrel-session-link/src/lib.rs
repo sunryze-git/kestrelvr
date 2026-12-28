@@ -65,9 +65,6 @@ pub enum ToSession {
     /// stop.
     /// The session starts with the setting from its environment.
     FingerTracking { on: bool },
-    /// The settings the next headset streams with. The session starts with
-    /// those from its environment.
-    Stream(StreamDefaults),
     /// End the connection to the headset streaming now. Monado and its apps
     /// keep running.
     Disconnect,
@@ -133,18 +130,6 @@ impl ViewEye {
             Self::Right => 1,
         }
     }
-}
-
-/// The daemon's settings for a stream, which apply from the next headset
-/// on.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StreamDefaults {
-    /// Each eye's bitrate in Mbit/s, or `None` for the session's default.
-    pub bitrate_mbps: Option<u32>,
-    /// `off`, `light`, `medium` or `strong`, as `KESTREL_FOVEATION` takes it.
-    pub foveation: String,
-    /// Stream 10-bit to a headset that leaves the bit depth to the PC.
-    pub ten_bit: bool,
 }
 
 /// What the session tells the daemon.
@@ -456,8 +441,6 @@ pub struct SessionLink {
     view_eye: AtomicU8,
     /// The daemon's last word on finger tracking.
     finger_tracking: Mutex<Option<bool>>,
-    /// The daemon's last word on the stream's settings.
-    stream: Mutex<Option<StreamDefaults>>,
     /// The daemon asked to end the headset's connection.
     disconnect: AtomicBool,
     /// The apps the daemon sent last.
@@ -509,7 +492,6 @@ impl SessionLink {
             microphone: Mutex::new(None),
             view_eye: AtomicU8::new(NO_VIEW_EYE),
             finger_tracking: Mutex::new(None),
-            stream: Mutex::new(None),
             disconnect: AtomicBool::new(false),
             app_list: Mutex::new(None),
         })
@@ -539,13 +521,6 @@ impl SessionLink {
     #[must_use]
     pub fn finger_tracking(&self) -> Option<bool> {
         *lock(&self.finger_tracking)
-    }
-
-    /// The settings the daemon last sent for the next headset, or `None` if
-    /// it has sent none since the session started.
-    #[must_use]
-    pub fn stream_defaults(&self) -> Option<StreamDefaults> {
-        lock(&self.stream).clone()
     }
 
     /// Whether the daemon asked to end the headset's connection since the
@@ -702,7 +677,6 @@ impl Pairing {
                 self.link.view_eye.store(stored, Ordering::Relaxed);
             }
             ToSession::FingerTracking { on } => *lock(&self.link.finger_tracking) = Some(on),
-            ToSession::Stream(defaults) => *lock(&self.link.stream) = Some(defaults),
             ToSession::Disconnect => self.link.disconnect.store(true, Ordering::Relaxed),
             ToSession::AppList(apps) => *lock(&self.link.app_list) = Some(Arc::new(apps)),
         }

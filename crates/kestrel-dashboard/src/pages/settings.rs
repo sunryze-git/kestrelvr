@@ -12,11 +12,10 @@ use crate::bridge::{Command, Snapshot};
 use crate::format;
 use crate::window::Context;
 
-const ADVANCED: [(&str, &str); 4] = [
+const ADVANCED: [(&str, &str); 3] = [
     ("listen", "Listen address"),
     ("udp-port", "UDP port"),
     ("advertised-udp-port", "Advertised UDP port"),
-    ("bitrate", "Bitrate limit per eye (Mbit/s or auto)"),
 ];
 
 #[derive(Debug)]

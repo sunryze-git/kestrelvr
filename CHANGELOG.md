@@ -20,6 +20,10 @@ User-visible changes to KestrelVR. The format follows [Keep a Changelog](https:/
 - While the dashboard is open, a pairing request appears there without choosing Pair a Headset first.
 - The headset tries for 30 s instead of 15 s to get a lost stream back.
 
+### Removed
+
+- The PC's `bitrate`, `foveation` and `ten-bit` settings. The bitrate adjusts itself, up to a limit you can change on the headset. Foveated encoding and 10-bit color are also set on the headset. The server ignores the old settings in saved configurations. Remove `kestrel config set` for them from startup scripts, and take them out of `services.kestrelvr.settings` on NixOS.
+
 ### Fixed
 
 - Setting both error correction limits to the same value on the headset keeps that value when you connect to another PC.

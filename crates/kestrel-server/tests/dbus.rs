@@ -315,10 +315,10 @@ async fn slimevr_starts_with_the_session_and_survives_a_restart() {
     server.stop();
 }
 
-/// A session program that appends its `KESTREL_BITRATE`, `KESTREL_FOVEATION`,
-/// `KESTREL_VIEW_EYE` and `KESTREL_FINGER_TRACKING` to `starts` in `dir` when
-/// it starts, reports `reports`, and appends the daemon's messages to `link`
-/// in `dir` until it is stopped.
+/// A session program that appends its `KESTREL_FOVEATION`, `KESTREL_VIEW_EYE`
+/// and `KESTREL_FINGER_TRACKING` to `starts` in `dir` when it starts, reports
+/// `reports`, and appends the daemon's messages to `link` in `dir` until it
+/// is stopped.
 fn recording_session(dir: &Path, reports: &[FromSession]) -> std::path::PathBuf {
     let reports = String::from_utf8(reports.iter().flat_map(encode).collect()).expect("UTF-8");
     let script = dir.join("session");
@@ -326,7 +326,7 @@ fn recording_session(dir: &Path, reports: &[FromSession]) -> std::path::PathBuf 
         &script,
         format!(
             "#!/bin/sh\n\
-             printf '%s %s %s %s\\n' \"${{KESTREL_BITRATE-unset}}\" \"$KESTREL_FOVEATION\" \"$KESTREL_VIEW_EYE\" \"$KESTREL_FINGER_TRACKING\" >> '{starts}'\n\
+             printf '%s %s %s\\n' \"$KESTREL_FOVEATION\" \"$KESTREL_VIEW_EYE\" \"$KESTREL_FINGER_TRACKING\" >> '{starts}'\n\
              printf '%s' '{reports}' >&4\n\
              exec cat <&4 >> '{link}'\n",
             starts = dir.join("starts").display(),
@@ -359,28 +359,8 @@ async fn stream_settings_reach_the_running_session_and_others_restart_it() {
         proxy.state().await.expect("state") == "waiting"
     })
     .await;
-    assert_eq!(read(&starts), "unset medium left off\n");
+    assert_eq!(read(&starts), "medium left off\n");
 
-    assert_eq!(proxy.settings().await.expect("settings")["bitrate"], "auto");
-    assert_eq!(
-        proxy.set_setting("bitrate", "500").await.unwrap_err(),
-        Error::InvalidSetting(
-            "The bitrate setting takes auto or a bitrate in Mbit/s per eye from 10 to 200.".into()
-        )
-    );
-    proxy
-        .set_setting("bitrate", "70")
-        .await
-        .expect("setting changes");
-    assert_eq!(proxy.settings().await.expect("settings")["bitrate"], "70");
-    assert_eq!(
-        proxy.set_setting("foveation", "heavy").await.unwrap_err(),
-        Error::InvalidSetting("The foveation setting takes off, light, medium or strong.".into())
-    );
-    proxy
-        .set_setting("foveation", "strong")
-        .await
-        .expect("setting changes");
     assert_eq!(
         proxy.settings().await.expect("settings")["view-eye"],
         "left"
@@ -409,8 +389,6 @@ async fn stream_settings_reach_the_running_session_and_others_restart_it() {
         .await
         .expect("setting changes");
     let stored = fs::read_to_string(server.config.path().join("settings.json")).expect("file");
-    assert!(stored.contains("\"bitrate\": 70"), "{stored}");
-    assert!(stored.contains("\"foveation\": \"strong\""), "{stored}");
     assert!(stored.contains("\"view-eye\": \"right\""), "{stored}");
     assert!(stored.contains("\"finger-tracking\": true"), "{stored}");
     wait_until("the eye on the link", || async {
@@ -421,18 +399,12 @@ async fn stream_settings_reach_the_running_session_and_others_restart_it() {
         read(&link).contains("{\"type\":\"finger-tracking\",\"on\":true}")
     })
     .await;
-    wait_until("the settings on the link", || async {
-        read(&link).contains(
-            "{\"type\":\"stream\",\"bitrate_mbps\":70,\"foveation\":\"strong\",\"ten_bit\":true}",
-        )
-    })
-    .await;
     proxy.stop_session().await.expect("headset disconnected");
     wait_until("the disconnect on the link", || async {
         read(&link).contains("{\"type\":\"disconnect\"}")
     })
     .await;
-    assert_eq!(read(&starts), "unset medium left off\n");
+    assert_eq!(read(&starts), "medium left off\n");
 
     // The name is part of the transport server, which the session creates
     // at start.
@@ -441,7 +413,7 @@ async fn stream_settings_reach_the_running_session_and_others_restart_it() {
         .await
         .expect("setting changes");
     wait_until("the next session", || async {
-        read(&starts) == "unset medium left off\n70 strong right on\n"
+        read(&starts) == "medium left off\nmedium right on\n"
     })
     .await;
     server.stop();

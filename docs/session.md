@@ -20,7 +20,7 @@ Each headset's stream is set up from its own `Hello` and the settings in effect 
 - The eye size, fields of view and IPD are Monado's, whatever the headset reported, since Monado's HMD keeps the ones it was created with.
 - The display rate is the one the headset names ([Display rate](#display-rate)), or Monado's if it names none.
 - The codec is H.265, 10-bit where both sides support it, or AV1 where the headset asks for it and the GPU encodes it ([Bit depth](#bit-depth)).
-- The bitrate starts at two thirds of a megabit per eye frame at that display rate unless `--bitrate` or kestrel-server's `bitrate` sets another: 60 Mbit/s per eye at 90 Hz and 80 Mbit/s at 120 Hz. Without either, a headset can ask for up to 200 Mbit/s per eye ([Settings from the headset](#settings-from-the-headset)).
+- The bitrate starts at two thirds of a megabit per eye frame at that display rate unless `--bitrate` sets another: 60 Mbit/s per eye at 90 Hz and 80 Mbit/s at 120 Hz. Without `--bitrate`, a headset can ask for up to 200 Mbit/s per eye ([Settings from the headset](#settings-from-the-headset)).
 - The foveation share is the one the headset asks for or the PC's ([Foveation](#foveation)), and the alpha band follows [Passthrough](#passthrough).
 
 On a headset's first frame, each eye's encoder thread creates its encoder if the one it has was created with other settings: another picture size, codec, bit depth, alpha band, bitrate, frame rate or quality level. A headset that reconnects with the same settings keeps the encoders, and its first frame of each eye is an IDR picture.
@@ -166,7 +166,7 @@ In a foveated H.265 stream, each frame also carries a QP ramp around its band ([
 
 The session logs when the band starts or stops following the gaze and tells kestrel-server, whose `StreamSettings` property shows it ([server.md](server.md#stream-settings)).
 
-Without `--foveation` and without a share from the headset, the session encodes the whole eye. kestrel-server passes `medium` unless its `foveation` setting says otherwise, and the headset lobby asks for Medium unless the user chose another level ([server.md](server.md#settings), [lobby.md](lobby.md)). At 60 Mbit/s and 90 Hz, a share of 0.7 sharpened the center of text and blurred the edges of every clip ([results/foveation.md](results/foveation.md)). On a worn Frame, the wearer did not notice a share of 0.8 that followed the eyes ([results/frame-worn.md](results/frame-worn.md)).
+Without `--foveation` and without a share from the headset, the session encodes the whole eye. kestrel-server passes `medium`, and the headset lobby asks for Medium unless the user chose another level ([lobby.md](lobby.md)). At 60 Mbit/s and 90 Hz, a share of 0.7 sharpened the center of text and blurred the edges of every clip ([results/foveation.md](results/foveation.md)). On a worn Frame, the wearer did not notice a share of 0.8 that followed the eyes ([results/frame-worn.md](results/frame-worn.md)).
 
 ## Bit depth
 

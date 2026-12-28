@@ -93,14 +93,6 @@ fn stand_in_stream(server: &Mutex<Server>, link: &SessionLink) {
         address: incoming.peer_addr(),
         public_key: incoming.client_key(),
     };
-    let bitrate_mbps = link.stream_defaults().map_or_else(
-        || {
-            std::env::var("KESTREL_BITRATE")
-                .ok()
-                .and_then(|mbps| mbps.parse().ok())
-        },
-        |defaults| defaults.bitrate_mbps,
-    );
     let (session, events) = incoming
         .accept(Settings {
             codec: Some(Codec::H265),
@@ -109,7 +101,7 @@ fn stand_in_stream(server: &Mutex<Server>, link: &SessionLink) {
                 height: 1920,
             }),
             refresh_millihertz: Some(90_000),
-            bitrate_bps: Some(bitrate_mbps.map_or(10_000_000, |mbps| u64::from(mbps) * 1_000_000)),
+            bitrate_bps: Some(20_000_000),
             bitrate_mode: Some(BitrateMode::Fixed),
             microphone: None,
             ..Default::default()
@@ -381,17 +373,14 @@ fn kestrel_pair_pairs_the_desktop_client_and_revoke_unpairs_it() {
     let (_bus, bus) = start_bus(bus_dir.path());
     let cli = Cli { bus };
     let (mut server, address) = start_server(&cli, server_dir.path(), bus_dir.path());
-    let set = cli.run(&["config", "set", "bitrate", "5"]);
-    assert!(!set.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&set.stderr),
-        "kestrel: The bitrate setting takes auto or a bitrate in Mbit/s per eye from 10 to 200.\n"
-    );
     let set = cli.run(&["config", "set", "bitrate", "20"]);
-    assert!(set.status.success(), "{set:?}");
-    assert_eq!(cli.run(&["config", "get", "bitrate"]).stdout, b"20\n");
+    assert!(!set.status.success());
+    assert!(
+        String::from_utf8_lossy(&set.stderr).contains("There is no setting \"bitrate\"."),
+        "{set:?}"
+    );
     // The client asks for the stream settings saved on the headset. The
-    // session holds its bitrate to the PC's setting.
+    // session holds its bitrate to the one it started with.
     fs::write(
         client_dir.path().join("stream-settings.json"),
         r#"{"bitrate-bps": 30000000, "pacing-thousandths": 500}"#,

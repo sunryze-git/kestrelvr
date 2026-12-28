@@ -396,8 +396,7 @@ fn default_bitrate_bps(frame_rate: u32) -> u64 {
     u64::from(frame_rate) * 2_000_000 / 3
 }
 
-/// The most a headset asks for: the top of its lobby's bitrate stepper and
-/// of kestrel-server's `bitrate` setting.
+/// The most a headset asks for: the top of its lobby's bitrate stepper.
 const MOST_ASKED_BITRATE_BPS: u64 = 200_000_000;
 
 impl Default for StreamOptions {
@@ -838,33 +837,10 @@ impl StreamState {
             .clone()
     }
 
-    /// The command line's options with kestrel-server's settings for the
-    /// next headset.
-    fn options(&self) -> StreamOptions {
-        let Some(defaults) = self.link.as_deref().and_then(SessionLink::stream_defaults) else {
-            return self.options;
-        };
-        let foveation = parse_foveation(&defaults.foveation).unwrap_or_else(|error| {
-            warn!(
-                "kestrel-server sent foveation {:?}: {error}",
-                defaults.foveation
-            );
-            self.options.foveation
-        });
-        StreamOptions {
-            bitrate_bps: defaults
-                .bitrate_mbps
-                .map(|mbps| u64::from(mbps) * 1_000_000),
-            foveation,
-            ten_bit: defaults.ten_bit,
-            ..self.options
-        }
-    }
-
     /// Starts streaming to `incoming` with `codec` at Monado's eye size and
     /// the headset's display rate, and returns the connection's events.
     fn connect(&self, incoming: Incoming, codec: Codec) -> Result<Receiver<ServerEvent>> {
-        let options = self.options();
+        let options = self.options;
         let display = Display::of(incoming.hello());
         let refresh_millihertz = display
             .refresh_millihertz
@@ -1464,7 +1440,7 @@ fn next_headset(state: &Weak<StreamState>) -> Result<Option<(Incoming, Codec)>> 
             }
             Ok(Some(incoming)) => {
                 let shared = incoming.capabilities().codecs;
-                let codec = stream_codec(shared, incoming.hello().codec, state.options().ten_bit);
+                let codec = stream_codec(shared, incoming.hello().codec, state.options.ten_bit);
                 if shared.contains(codec.flag()) {
                     return Ok(Some((incoming, codec)));
                 }
@@ -2010,7 +1986,7 @@ mod tests {
         HandJoints,
     };
     use kestrel_proto::{Fov, Hand, Pose, PoseFlags, Velocity};
-    use kestrel_session_link::{SlimeVrState, StreamDefaults, ToSession};
+    use kestrel_session_link::{SlimeVrState, ToSession};
     use kestrel_transport::{
         Client, ClientConfig, ClientEvent, ClientKeys, ClientReceivers, CloseCause, XrClock,
     };
@@ -2901,28 +2877,6 @@ mod tests {
                 Err(error) => panic!("the headset was not told: {error}"),
             }
         }
-    }
-
-    #[test]
-    fn kestrel_server_settings_apply_to_the_next_headset() {
-        let mut linked = Linked::new(None);
-        assert_eq!(linked.next(), FromSession::Waiting);
-        linked.send(&ToSession::Stream(StreamDefaults {
-            bitrate_mbps: Some(40),
-            foveation: "light".into(),
-            ten_bit: false,
-        }));
-        let config = client_config(linked.address, &linked.keys);
-        wait_until("the settings on the link", || {
-            linked.stream.state.options().bitrate_bps == Some(40_000_000)
-        });
-        let (_client, _receivers) = linked.connect(config);
-        let connection = connected(&linked.stream);
-        assert_eq!(connection.encoder_config().bitrate, 40_000_000);
-        assert_eq!(
-            connection.session().settings().foveation,
-            Some(Thousandths(800))
-        );
     }
 
     #[test]

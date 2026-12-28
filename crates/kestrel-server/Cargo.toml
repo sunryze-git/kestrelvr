@@ -27,7 +27,6 @@ tracing-subscriber.workspace = true
 zbus.workspace = true
 
 [dev-dependencies]
-kestrel-foveation.workspace = true
 tempfile.workspace = true
 
 [lints]

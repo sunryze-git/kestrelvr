@@ -265,15 +265,8 @@ fn spawn(
         Some(port) => process.env("KESTREL_ADVERTISE_UDP_PORT", port.to_string()),
         None => process.env_remove("KESTREL_ADVERTISE_UDP_PORT"),
     };
-    match settings.bitrate() {
-        Some(mbps) => process.env("KESTREL_BITRATE", mbps.to_string()),
-        None => process.env_remove("KESTREL_BITRATE"),
-    };
-    process.env("KESTREL_FOVEATION", settings.foveation().name());
-    process.env(
-        "KESTREL_TEN_BIT",
-        crate::settings::on_off(settings.ten_bit()),
-    );
+    // For a headset that does not ask for its own. The session's default is off.
+    process.env("KESTREL_FOVEATION", "medium");
     // Older session binaries still require an explicit opt-in.
     process.env("KESTREL_SLIMEVR", "on");
     process.env("KESTREL_VIEW_EYE", settings.view_eye().name());
