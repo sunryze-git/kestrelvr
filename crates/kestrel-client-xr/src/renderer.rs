@@ -4107,30 +4107,26 @@ void main() {
         }
     }
 
-    #[test]
-    #[ignore = "needs a GPU with Vulkan 1.3"]
-    fn headset_power_workload_matches_the_reference_shader() {
-        let gpu = Gpu::standalone().expect("a Vulkan 1.3 GPU");
-        let format = vk::Format::R8G8B8A8_SRGB;
-        let mut renderer = Renderer::new(&gpu, format).expect("renderer");
-        let (extent, frame, warp) = headset_picture();
+    fn verify_parity_cases(
+        gpu: &Gpu,
+        mut renderer: Renderer,
+        extent: vk::Extent2D,
+        cases: &[ParityCase<'_>],
+    ) {
+        let format = renderer.target_format;
         let targets = [0, 1].map(|_| TestTarget::new(&renderer, format, extent));
         let reference = TestTarget::new(&renderer, format, extent);
-        let case = ParityCase::new(
-            "p010_foveated_cubic_2704",
-            &frame,
-            PictureFormat::P010,
-            Some(warp),
-            true,
-        );
-        verify_parity_case(
-            &mut renderer,
-            &compile_reference_fragment_spirv(),
-            targets.each_ref().map(TestTarget::target),
-            reference.target(),
-            format,
-            &case,
-        );
+        let ref_spirv = compile_reference_fragment_spirv();
+        for case in cases {
+            verify_parity_case(
+                &mut renderer,
+                &ref_spirv,
+                targets.each_ref().map(TestTarget::target),
+                reference.target(),
+                format,
+                case,
+            );
+        }
         drop(renderer);
         reference.destroy(&gpu.device);
         for target in targets {
@@ -4140,17 +4136,30 @@ void main() {
 
     #[test]
     #[ignore = "needs a GPU with Vulkan 1.3"]
+    fn headset_power_workload_matches_the_reference_shader() {
+        let gpu = Gpu::standalone().expect("a Vulkan 1.3 GPU");
+        let renderer = Renderer::new(&gpu, vk::Format::R8G8B8A8_SRGB).expect("renderer");
+        let (extent, frame, warp) = headset_picture();
+        let case = ParityCase::new(
+            "p010_foveated_cubic_2704",
+            &frame,
+            PictureFormat::P010,
+            Some(warp),
+            true,
+        );
+        verify_parity_cases(&gpu, renderer, extent, &[case]);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU with Vulkan 1.3"]
     fn optimized_shader_matches_reference_pixel_parity() {
         let gpu = Gpu::standalone().expect("a Vulkan 1.3 GPU");
-        let ref_spirv = compile_reference_fragment_spirv();
         let format = vk::Format::R8G8B8A8_SRGB;
         let extent = vk::Extent2D {
             width: 256,
             height: 256,
         };
-        let mut renderer = Renderer::new(&gpu, format).expect("renderer");
-        let opt_targets = [0, 1].map(|_| TestTarget::new(&renderer, format, extent));
-        let ref_target = TestTarget::new(&renderer, format, extent);
+        let renderer = Renderer::new(&gpu, format).expect("renderer");
 
         let warp = Foveation {
             x: kestrel_foveation::Axis::aligned(256, 160, 0.42, 0.25),
@@ -4226,23 +4235,40 @@ void main() {
                 true,
             ));
         }
+        verify_parity_cases(&gpu, renderer, extent, &cases);
+    }
 
-        let opt_handles = opt_targets.each_ref().map(TestTarget::target);
-        for case in &cases {
-            verify_parity_case(
-                &mut renderer,
-                &ref_spirv,
-                opt_handles,
-                ref_target.target(),
-                format,
-                case,
-            );
-        }
-
-        drop(renderer);
-        ref_target.destroy(&gpu.device);
-        for target in opt_targets {
-            target.destroy(&gpu.device);
+    #[test]
+    #[ignore = "needs a GPU with Vulkan 1.3 and P010 sampling"]
+    fn half_resolution_p010_alpha_matches_the_reference_shader() {
+        let gpu = Gpu::standalone().expect("a Vulkan 1.3 GPU");
+        let half = AlphaFormat {
+            picture_height: 160,
+            scale: 2,
+        };
+        let height = half.band(160).expect("alpha band").picture_height();
+        let frame = pattern_frame(PictureFormat::P010, 160, height, 5);
+        let warp = Foveation {
+            x: kestrel_foveation::Axis::aligned(256, 160, 0.42, 0.25),
+            y: kestrel_foveation::Axis::aligned(256, 160, 0.58, 0.25),
+        };
+        // The reference's bilinear path reads beyond the last colour row
+        // when enlarged. Compare it at native size and test padding separately.
+        for (name, size, warp) in [
+            ("p010_alpha_bilinear", 160, None),
+            ("p010_alpha_cubic", 256, Some(warp)),
+        ] {
+            let renderer = Renderer::new(&gpu, vk::Format::R8G8B8A8_SRGB).expect("renderer");
+            let extent = vk::Extent2D {
+                width: size,
+                height: size,
+            };
+            let case = ParityCase {
+                alpha: Some(half),
+                alpha_blended: true,
+                ..ParityCase::new(name, &frame, PictureFormat::P010, warp, warp.is_some())
+            };
+            verify_parity_cases(&gpu, renderer, extent, &[case]);
         }
     }
 }

@@ -141,8 +141,7 @@ vec3 show_band(vec3 shown) {
 }
 
 // The alpha at picture position `at`, a fraction of the colour's width and height, filtered
-// bilinearly between alpha texels. The strips are not adjacent in the band, so the filter is
-// done here.
+// bilinearly between alpha texels. Consecutive rows can lie in separate strips.
 float alpha_at(vec2 at) {
     vec2 inv_size = pc.inv_image_size;
     vec2 texel = at * pc.sizes.xy * pc.alpha_band.w - 0.5;
@@ -158,6 +157,13 @@ float alpha_at(vec2 at) {
     int y1 = clamp(low.y + 1, 0, max_y);
     int strip0 = y0 / rows;
     int strip1 = y1 / rows;
+    // The cubic pipeline always has a linear sampler. Within one strip it
+    // can filter the four neighbours in one fetch.
+    if (USE_CUBIC && strip0 == strip1) {
+        vec2 origin = vec2(float(strip0 * strip_width), pc.alpha_band.x - float(strip0 * rows));
+        vec2 sample_at = origin + clamp(texel, vec2(0.0), vec2(max_x, max_y)) + 0.5;
+        return clamp(dot(textureLod(picture, sample_at * inv_size, 0.0).rgb, BT709_LUMA), 0.0, 1.0);
+    }
     float base_x0 = float(strip0 * strip_width) + 0.5;
     float base_x1 = float(strip1 * strip_width) + 0.5;
     float band_y0 = (pc.alpha_band.x + float(y0 - strip0 * rows) + 0.5) * inv_size.y;

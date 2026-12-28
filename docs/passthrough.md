@@ -21,6 +21,8 @@ The band adds a quarter of the picture's rows for the whole session once the hea
 
 The encoder's rate control shares each eye's bitrate between colour and alpha within the picture. Colour is premultiplied, so pixels that show only the room are black. A frame that shows nothing but the room, such as an overlay with no visible panel, is a black picture with a zero band.
 
+The sharp filter uses one linear texture sample for the mask when both rows lie in the same strip. At a strip boundary the shader blends the four neighbouring texels itself.
+
 ## Options compared
 
 | Option | Cost | Problem |
