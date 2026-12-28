@@ -3452,19 +3452,12 @@ pub(crate) mod tests {
         // Keep the number of draws per second fixed while sampling the headset's power rails.
         let gpu = Gpu::standalone().expect("a Vulkan 1.3 GPU");
         let format = vk::Format::R8G8B8A8_SRGB;
-        let extent = vk::Extent2D {
-            width: 2704,
-            height: 2704,
-        };
+        let (extent, frame, foveation) = headset_picture();
         let mut renderer = Renderer::new(&gpu, format).expect("renderer");
         let targets = [0, 1].map(|_| TestTarget::new(&renderer, format, extent));
-        let frame = pattern_frame(PictureFormat::P010, 2024, 2028, 1);
         let case = DrawCase {
             name: "foveated_p010_90hz_2704",
-            foveation: Some(Foveation {
-                x: kestrel_foveation::Axis::aligned(extent.width, frame.width, 0.5, 0.15),
-                y: kestrel_foveation::Axis::aligned(extent.height, frame.height, 0.5, 0.15),
-            }),
+            foveation: Some(foveation),
             sharp: true,
             alpha: None,
             alpha_blended: false,
@@ -3480,6 +3473,19 @@ pub(crate) mod tests {
         for target in targets {
             target.destroy(&gpu.device);
         }
+    }
+
+    fn headset_picture() -> (vk::Extent2D, DecodedFrame, Foveation) {
+        let extent = vk::Extent2D {
+            width: 2704,
+            height: 2704,
+        };
+        let frame = pattern_frame(PictureFormat::P010, 2024, 2028, 1);
+        let foveation = Foveation {
+            x: kestrel_foveation::Axis::aligned(extent.width, frame.width, 0.5, 0.15),
+            y: kestrel_foveation::Axis::aligned(extent.height, frame.height, 0.5, 0.15),
+        };
+        (extent, frame, foveation)
     }
 
     #[test]
@@ -4098,6 +4104,37 @@ void main() {
                 max_a.saturating_sub(min_a) > 32,
                 "alpha band must vary across pixels: min={min_a}, max={max_a}"
             );
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU with Vulkan 1.3"]
+    fn headset_power_workload_matches_the_reference_shader() {
+        let gpu = Gpu::standalone().expect("a Vulkan 1.3 GPU");
+        let format = vk::Format::R8G8B8A8_SRGB;
+        let mut renderer = Renderer::new(&gpu, format).expect("renderer");
+        let (extent, frame, warp) = headset_picture();
+        let targets = [0, 1].map(|_| TestTarget::new(&renderer, format, extent));
+        let reference = TestTarget::new(&renderer, format, extent);
+        let case = ParityCase::new(
+            "p010_foveated_cubic_2704",
+            &frame,
+            PictureFormat::P010,
+            Some(warp),
+            true,
+        );
+        verify_parity_case(
+            &mut renderer,
+            &compile_reference_fragment_spirv(),
+            targets.each_ref().map(TestTarget::target),
+            reference.target(),
+            format,
+            &case,
+        );
+        drop(renderer);
+        reference.destroy(&gpu.device);
+        for target in targets {
+            target.destroy(&gpu.device);
         }
     }
 
