@@ -104,7 +104,7 @@ The client names the rate its display refreshes at in `Hello` field 10 ([protoco
 
 ## Eye views
 
-The client names each eye's field of view and the IPD in `Hello` fields 14 and 15 ([protocol.md](protocol.md) section 4.5), and the PC renders for them ([session.md](session.md#views)). `FrameSink::eye_views` reports them. `XrSink` calls `xrLocateViews` for the current time in its reference space, takes each view's `fov`, and takes the distance between the two view positions when the runtime marks them valid. The client reads them when it connects: with `--openxr` and a server after `xrCreateSession`, before the session begins, and in the lobby each time it connects to a PC. A reconnect names the same values. The desktop modes send neither. Whether the Quest 3 and SteamVR report valid eye positions before the session begins has not been tested.
+The client names each eye's field of view and the IPD in `Hello` fields 14 and 15 ([protocol.md](protocol.md) section 4.5), and the PC renders for them ([session.md](session.md#views)). `FrameSink::eye_views` reports them. `XrSink` calls `xrLocateViews` for the current time in its reference space, takes each view's `fov`, and takes the distance between the two view positions when the runtime marks them valid. With `--openxr` and a server on the command line, the client completes one frame before it reads the views for `Hello`. This gives `xrBeginSession` the stereo view configuration that `xrLocateViews` needs. The lobby reads the views each time it connects to a PC. A reconnect sends the same values. The two desktop modes omit these fields.
 
 ## Core loop
 

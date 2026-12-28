@@ -84,6 +84,15 @@ pub fn run(
         panels: DrmPanels::system().eye_sizes(),
     })
     .context("cannot start the OpenXR session")?;
+    // xrLocateViews needs the view configuration passed to xrBeginSession.
+    // Complete the first frame before asking for the views to send in Hello.
+    if let Err(error) = headset
+        .sink
+        .wait_frame()
+        .and_then(|timing| headset.sink.present(&timing, [None, None]))
+    {
+        return session_result(args, Err(kestrel_client_core::Error::Sink(error).into()));
+    }
     let choices = &settings::headset_defaults(*choices);
     let audio = args.audio();
     let mut config = client_config(
@@ -138,6 +147,10 @@ pub fn run(
         tracing::warn!("no snapshot saved: no frame was drawn since the request");
     }
     tracing::info!("OpenXR frames: {}", headset.sink.counts());
+    session_result(args, result)
+}
+
+fn session_result(args: &Args, result: anyhow::Result<()>) -> anyhow::Result<()> {
     match result {
         Err(error) if args.frames.is_none() && session_ended(&error) => {
             tracing::info!("the OpenXR runtime ended the session");

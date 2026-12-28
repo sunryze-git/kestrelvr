@@ -115,6 +115,10 @@ impl Config {
 /// What happened during one session.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Report {
+    /// Per-eye fields of view from the client's Hello.
+    pub eye_fovs: Option<[Fov; 2]>,
+    /// Eye separation from the client's Hello, if the runtime tracked it.
+    pub ipd_micrometers: Option<u32>,
     /// Frames sent per eye, left first.
     pub frames_sent: [u32; 2],
     /// Eye and frame index of every IDR frame sent.
@@ -317,6 +321,8 @@ impl TestServer {
                 position: [0.0, 1.6, 0.0],
             },
             report: Report {
+                eye_fovs: session.hello().eye_fovs,
+                ipd_micrometers: session.hello().ipd_micrometers,
                 frames_sent: [0; 2],
                 keyframes: Vec::new(),
                 idr_requests: Vec::new(),

@@ -18,7 +18,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use kestrel_test_server::{Config, TestServer};
+use kestrel_test_server::{Config, Report, TestServer};
 use kestrel_transport::{ClientKeys, ServerKeys};
 
 const FRAMES: u32 = 60;
@@ -127,6 +127,24 @@ fn parse(field: Option<&[u8]>) -> usize {
         .expect("the field is a number")
 }
 
+fn assert_headset_views_and_tracking(report: &Report) {
+    let fovs = report
+        .eye_fovs
+        .expect("the headset sent both fields of view");
+    for fov in fovs {
+        assert!(fov.angle_left < fov.angle_right && fov.angle_down < fov.angle_up);
+    }
+    assert!(
+        matches!(report.ipd_micrometers, Some(30_000..=100_000)),
+        "the simulated headset tracks both eyes"
+    );
+    assert!(report.head_poses > 0, "no head poses reached the server");
+    assert!(
+        report.controller_poses > 0,
+        "no controller poses reached the server"
+    );
+}
+
 #[test]
 #[ignore = "needs a GPU with Vulkan Video H.265 encode and monado-service"]
 fn presents_the_stream_through_openxr() {
@@ -201,11 +219,7 @@ fn presents_the_stream_through_openxr() {
 
     assert!(status.success(), "the client failed");
     assert!(stdout.contains("missing frames: 0 left, 0 right"));
-    assert!(report.head_poses > 0, "no head poses reached the server");
-    assert!(
-        report.controller_poses > 0,
-        "no controller poses reached the server"
-    );
+    assert_headset_views_and_tracking(&report);
 
     // The test server tints the left eye red-ward and the right eye blue-ward;
     // the snapshots are read back from the swapchains.

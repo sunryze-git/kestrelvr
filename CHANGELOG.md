@@ -22,6 +22,7 @@ User-visible changes to KestrelVR. The format follows [Keep a Changelog](https:/
 
 ### Fixed
 
+- When you connect directly with `--openxr`, the PC gets the headset's field of view and eye separation when the runtime provides them.
 - After a stall, the headset shows a stereo pair before the next frame pushes it out of the queue.
 - On Steam Frame, changing the resolution of an AV1 stream no longer triggers an unnecessary keyframe request.
 - Enlarging a picture no longer draws a dark line along its bottom edge when the decoder adds black padding.
