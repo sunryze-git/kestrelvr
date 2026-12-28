@@ -1326,14 +1326,15 @@ impl Lobby {
                 pacing: Some(share(effective.pacing, 0, 1000)),
                 ..Settings::default()
             },
-            // The other bound follows, so the least stays at most the most.
+            // Save both bounds when they meet so fixed parity survives a
+            // connection to a PC with different defaults.
             Setting::MinParity => {
                 let least = share(effective.min_parity, 0, 1000);
                 Settings {
                     min_parity: Some(least),
                     max_parity: effective
                         .max_parity
-                        .filter(|most| most.0 < least.0)
+                        .filter(|most| most.0 <= least.0)
                         .map(|_| least),
                     ..Settings::default()
                 }
@@ -1343,7 +1344,7 @@ impl Lobby {
                 Settings {
                     min_parity: effective
                         .min_parity
-                        .filter(|least| least.0 > most.0)
+                        .filter(|least| least.0 >= most.0)
                         .map(|_| most),
                     max_parity: Some(most),
                     ..Settings::default()
@@ -2422,6 +2423,17 @@ mod tests {
         assert_eq!(lobby.display_refresh_millihertz(), Some(90_000));
         lobby.display_period(0);
         assert_eq!(lobby.display_refresh_millihertz(), Some(90_000));
+    }
+
+    #[test]
+    fn lowering_the_maximum_to_the_minimum_saves_fixed_error_correction() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut lobby, _) = lobby(dir.path());
+        lobby.step(Setting::MaxParity, 2);
+        assert_eq!(lobby.choices().min_parity, None);
+        lobby.step(Setting::MaxParity, -2);
+        assert_eq!(lobby.choices().min_parity, Some(Thousandths(100)));
+        assert_eq!(lobby.choices().max_parity, Some(Thousandths(100)));
     }
 
     #[test]
