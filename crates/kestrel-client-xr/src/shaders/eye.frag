@@ -76,12 +76,14 @@ float warp(float source, float center, float inv_scale, vec4 sides) {
 vec3 colour_at(vec2 at) {
     vec2 inv_size = pc.inv_image_size;
     vec2 position = at * pc.sizes.xy;
+    // The colour can end before decoder padding or an alpha band.
+    vec2 last = pc.sizes.xy - 0.5;
     if (!USE_CUBIC) {
-        return textureLod(picture, position * inv_size, 0.0).rgb;
+        return textureLod(picture, min(position, last) * inv_size, 0.0).rgb;
     }
     vec2 covered = max(abs(dFdx(position)), abs(dFdy(position)));
     if (all(greaterThanEqual(covered, vec2(ENLARGED)))) {
-        return textureLod(picture, position * inv_size, 0.0).rgb;
+        return textureLod(picture, min(position, last) * inv_size, 0.0).rgb;
     }
     vec2 first = floor(position - 0.5) + 0.5;
     vec2 t = position - first;
@@ -91,12 +93,21 @@ vec3 colour_at(vec2 at) {
     vec2 after = 0.5 * t2 * (t - 1.0);
     vec2 before = (1.0 - middle) - after;
     vec2 middle_at = first + w2 / middle;
-    // The rows below the colour hold the alpha band. Pre-clamp and scale the 1D coordinates once
-    // before the 9 taps.
-    vec2 last = pc.sizes.xy - 0.5;
     vec2 uv0 = clamp(first - 1.0, vec2(0.5), last) * inv_size;
     vec2 uv1 = clamp(middle_at, vec2(0.5), last) * inv_size;
     vec2 uv2 = clamp(first + 2.0, vec2(0.5), last) * inv_size;
+    // In a full-resolution row or column the two outer weights vanish.
+    // Allow for warp rounding when their combined weight is at most 1/4096.
+    if (USE_WARP && min(middle.x, middle.y) <= 1.0 + 1.0 / 4096.0) {
+        bool row = middle.y <= middle.x;
+        vec2 lo = row ? vec2(uv0.x, uv1.y) : vec2(uv1.x, uv0.y);
+        vec2 hi = row ? vec2(uv2.x, uv1.y) : vec2(uv1.x, uv2.y);
+        vec3 weights = row ? vec3(before.x, middle.x, after.x) : vec3(before.y, middle.y, after.y);
+        vec3 line = weights.x * textureLod(picture, lo, 0.0).rgb
+                  + weights.y * textureLod(picture, uv1, 0.0).rgb
+                  + weights.z * textureLod(picture, hi, 0.0).rgb;
+        return clamp(line, 0.0, 1.0);
+    }
     vec3 sum = before.y * (
         before.x * textureLod(picture, vec2(uv0.x, uv0.y), 0.0).rgb
         + middle.x * textureLod(picture, vec2(uv1.x, uv0.y), 0.0).rgb

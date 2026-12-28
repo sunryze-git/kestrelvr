@@ -13,6 +13,7 @@ User-visible changes to KestrelVR. The format follows [Keep a Changelog](https:/
 
 ### Changed
 
+- Foveated video takes less GPU time and power to sharpen on the Steam Frame.
 - The PC Flatpak asks for access to the host's Steam and application directories, and to start programs on the host, so that it can start VR apps.
 - While the dashboard is open, a pairing request appears there without choosing Pair a Headset first.
 - The headset tries for 30 s instead of 15 s to get a lost stream back.
@@ -20,6 +21,7 @@ User-visible changes to KestrelVR. The format follows [Keep a Changelog](https:/
 ### Fixed
 
 - On Steam Frame, changing the resolution of an AV1 stream no longer triggers an unnecessary keyframe request.
+- Enlarging a picture no longer draws a dark line along its bottom edge when the decoder adds black padding.
 - The headset keeps the passthrough mask out of the picture while reconnecting.
 - A paired PC connects at a new address without pairing again, also when you type the address. The headset lists it once.
 - A headset that gives up pairing disappears from the PC's requests at once. Its request stayed for up to 2 minutes.

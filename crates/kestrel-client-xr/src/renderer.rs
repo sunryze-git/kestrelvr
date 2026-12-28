@@ -2594,6 +2594,52 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "needs a GPU with Vulkan 1.3"]
+    fn bilinear_upscaling_keeps_padding_out_of_the_last_row() {
+        let gpu = Gpu::standalone().expect("a Vulkan 1.3 GPU");
+        let format = vk::Format::R8G8B8A8_SRGB;
+        let mut renderer = Renderer::new(&gpu, format).expect("renderer");
+        renderer.filter_budget.sharp = false;
+        let targets = [0, 1].map(|_| TestTarget::new(&renderer, format, TEST_EXTENT));
+        let alpha = AlphaFormat {
+            picture_height: 24,
+            scale: 2,
+        };
+        let height = alpha.band(32).expect("alpha band").picture_height();
+        let mut frame = quadrant_frame(32, height);
+        let FrameStorage::Cpu(planes) = &mut frame.storage else {
+            unreachable!()
+        };
+        planes.y[..32 * 24].fill(192);
+        planes.y[32 * 24..].fill(0);
+        planes.uv.fill(128);
+        let picture = Picture {
+            frame: &frame,
+            is_new: true,
+            foveation: None,
+            alpha_blended: false,
+            alpha: Some(alpha),
+        };
+        let [left, _] = renderer
+            .draw(
+                [Some(picture), None],
+                targets.each_ref().map(TestTarget::target),
+                true,
+            )
+            .expect("draw")
+            .expect("read back");
+        for target in targets {
+            target.destroy(&gpu.device);
+        }
+        let last = &left.rgb[left.rgb.len() - 3 * left.width as usize..];
+        assert!(
+            last.iter().all(|&v| v.abs_diff(192) <= 2),
+            "{:?}",
+            &last[..3]
+        );
+    }
+
+    #[test]
+    #[ignore = "needs a GPU with Vulkan 1.3"]
     fn enlarges_a_picture_with_a_sharper_edge_than_bilinear() {
         // A grey picture, dark on the left half and light on the right, shown at four
         // times its size. A bilinear filter crosses the edge in steps of a quarter of
@@ -3272,6 +3318,7 @@ pub(crate) mod tests {
         frame: &DecodedFrame,
         targets: [Target; 2],
         case: &DrawCase,
+        period: Option<Duration>,
     ) {
         renderer.filter_budget.sharp = case.sharp;
         let picture = Picture {
@@ -3281,6 +3328,12 @@ pub(crate) mod tests {
             alpha: case.alpha,
             alpha_blended: case.alpha_blended,
         };
+        assert_eq!(
+            PictureLayout::of(picture).band.is_some(),
+            case.alpha_blended,
+            "{} alpha layout",
+            case.name
+        );
         let initial = Picture {
             is_new: true,
             ..picture
@@ -3295,9 +3348,15 @@ pub(crate) mod tests {
                 .expect("warmup");
             renderer.finish_pending().expect("warmup finish");
         }
-        let mut gpu_us = Vec::with_capacity(100);
-        let mut submit_us = Vec::with_capacity(100);
-        for _ in 0..100 {
+        let count = if period.is_some() { 2700 } else { 100 };
+        let mut gpu_us = Vec::with_capacity(count);
+        let mut submit_us = Vec::with_capacity(count);
+        let mut next = Instant::now();
+        for _ in 0..count {
+            if let Some(period) = period {
+                std::thread::sleep(next.saturating_duration_since(Instant::now()));
+                next += period;
+            }
             let start = Instant::now();
             renderer
                 .draw([Some(picture), Some(picture)], targets, false)
@@ -3338,9 +3397,11 @@ pub(crate) mod tests {
         let targets = test_targets.each_ref().map(TestTarget::target);
         let frame = quadrant_frame(encoded_width, encoded_height);
         let alpha_format = AlphaFormat {
-            picture_height: 1920,
-            scale: 4,
+            picture_height: u16::try_from(encoded_height).unwrap(),
+            scale: AlphaBand::DEFAULT_SCALE,
         };
+        let band = alpha_format.band(encoded_width).expect("valid alpha band");
+        let with_alpha = quadrant_frame(encoded_width, band.picture_height());
         let cases = [
             DrawCase {
                 name: "foveated_cubic_2704",
@@ -3372,10 +3433,51 @@ pub(crate) mod tests {
             },
         ];
         for case in &cases {
-            time_draw_case(&mut renderer, &frame, targets, case);
+            let picture = if case.alpha.is_some() {
+                &with_alpha
+            } else {
+                &frame
+            };
+            time_draw_case(&mut renderer, picture, targets, case, None);
         }
         drop(renderer);
         for target in test_targets {
+            target.destroy(&gpu.device);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan GPU with P010 sampling and an external power measurement"]
+    fn gpu_draw_power_at_90_hz() {
+        // Keep the number of draws per second fixed while sampling the headset's power rails.
+        let gpu = Gpu::standalone().expect("a Vulkan 1.3 GPU");
+        let format = vk::Format::R8G8B8A8_SRGB;
+        let extent = vk::Extent2D {
+            width: 2704,
+            height: 2704,
+        };
+        let mut renderer = Renderer::new(&gpu, format).expect("renderer");
+        let targets = [0, 1].map(|_| TestTarget::new(&renderer, format, extent));
+        let frame = pattern_frame(PictureFormat::P010, 2024, 2028, 1);
+        let case = DrawCase {
+            name: "foveated_p010_90hz_2704",
+            foveation: Some(Foveation {
+                x: kestrel_foveation::Axis::aligned(extent.width, frame.width, 0.5, 0.15),
+                y: kestrel_foveation::Axis::aligned(extent.height, frame.height, 0.5, 0.15),
+            }),
+            sharp: true,
+            alpha: None,
+            alpha_blended: false,
+        };
+        time_draw_case(
+            &mut renderer,
+            &frame,
+            targets.each_ref().map(TestTarget::target),
+            &case,
+            Some(Duration::from_secs(1) / 90),
+        );
+        drop(renderer);
+        for target in targets {
             target.destroy(&gpu.device);
         }
     }
