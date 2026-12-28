@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use kestrel_decode::{DecodeError, Decoder};
-use kestrel_proto::control::{Apps, Codec, CodecSet, Settings};
+use kestrel_proto::control::{AlphaFormat, Apps, Codec, CodecSet, Settings};
 use kestrel_proto::feedback::{AudioCapture, AudioPlayback, DisplayTiming};
 use kestrel_proto::input::InputRecord;
 use kestrel_transport::{
@@ -68,6 +68,8 @@ pub struct Client {
     generation: u64,
     /// The codec the running decoders were opened for.
     decoder_codec: Option<Codec>,
+    /// Queued pictures keep this layout while the link is down.
+    alpha: Option<AlphaFormat>,
     /// The failure of the current decoders, returned by every `run_frame`
     /// until they restart.
     decoder_failure: Option<(Eye, DecodeError)>,
@@ -173,8 +175,9 @@ struct EyeState {
     frames: Arc<Mutex<Receiver<ReceivedFrame>>>,
     worker: Option<Worker>,
     slot: Slot,
-    /// The frame presented last, kept alive for the sink.
-    shown: Option<EyeFrame>,
+    /// The frame presented last and its layout, even if the next stream
+    /// has different settings.
+    shown: Option<(EyeFrame, Option<AlphaFormat>)>,
     display: DisplayStats,
 }
 
@@ -212,6 +215,7 @@ impl Client {
             state: State::Connecting,
             generation: 0,
             decoder_codec: None,
+            alpha: None,
             decoder_failure: None,
             codecs,
             ten_bit_failure: None,
@@ -349,21 +353,20 @@ impl Client {
         let latch_time = self.shared.clock.now();
         let new = self.choose_frames(&timing);
         self.count_refresh(&timing, &new);
-        let alpha = match &self.state {
-            State::Streaming(info) => info.settings.alpha,
-            _ => None,
-        };
         let views = [0, 1].map(|index| match &new[index] {
             Some(frame) => Some(EyeView {
                 frame,
                 is_new: true,
-                alpha,
+                alpha: self.alpha,
             }),
-            None => self.eyes[index].shown.as_ref().map(|frame| EyeView {
-                frame,
-                is_new: false,
-                alpha,
-            }),
+            None => self.eyes[index]
+                .shown
+                .as_ref()
+                .map(|(frame, alpha)| EyeView {
+                    frame,
+                    is_new: false,
+                    alpha: *alpha,
+                }),
         });
         let composited = match sink.present(&timing, views) {
             Ok(composited) => composited,
@@ -389,7 +392,9 @@ impl Client {
                 &frame.metadata,
                 frame.times,
             ));
-            if let (Some(previous), Some(worker)) = (eye.shown.replace(frame), &eye.worker) {
+            if let (Some((previous, _)), Some(worker)) =
+                (eye.shown.replace((frame, self.alpha)), &eye.worker)
+            {
                 worker.recycle(previous);
             }
         }
@@ -414,10 +419,11 @@ impl Client {
     /// Older frames before the chosen ones count as superseded, and newer
     /// unpaired frames stay in their slots.
     fn choose_frames(&mut self, timing: &FrameTiming) -> [Option<EyeFrame>; 2] {
-        let shown = self
-            .eyes
-            .each_ref()
-            .map(|eye| eye.shown.as_ref().map(|frame| frame.metadata.display_time));
+        let shown = self.eyes.each_ref().map(|eye| {
+            eye.shown
+                .as_ref()
+                .map(|(frame, _)| frame.metadata.display_time)
+        });
         let chosen = choose_from_slots(
             [&self.eyes[0].slot, &self.eyes[1].slot],
             shown,
@@ -518,6 +524,7 @@ impl Client {
                     if !resumed {
                         self.apps = None;
                     }
+                    self.alpha = info.settings.alpha;
                     self.state = State::Streaming(info);
                 }
                 ClientEvent::PairingCode(code) => self.state = State::Pairing(code),
@@ -570,6 +577,7 @@ impl Client {
         }
         let codec_changed = settings.codec.is_some() && settings.codec != current.codec;
         *current = current.merged(settings);
+        self.alpha = current.alpha;
         if codec_changed {
             sink.wait_idle();
             for eye in &mut self.eyes {

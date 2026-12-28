@@ -20,6 +20,7 @@ User-visible changes to KestrelVR. The format follows [Keep a Changelog](https:/
 ### Fixed
 
 - On Steam Frame, changing the resolution of an AV1 stream no longer triggers an unnecessary keyframe request.
+- The headset keeps the passthrough mask out of the picture while reconnecting.
 - A paired PC connects at a new address without pairing again, also when you type the address. The headset lists it once.
 - A headset that gives up pairing disappears from the PC's requests at once. Its request stayed for up to 2 minutes.
 - When pairing fails, the headset shows the reason the PC gave.

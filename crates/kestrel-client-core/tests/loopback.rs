@@ -16,8 +16,8 @@ use kestrel_client_core::{
 use kestrel_decode::{AccessUnit, DecodeError, DecodedFrame, Decoder, FrameStorage, Nv12Planes};
 use kestrel_netsim::TcpProxy;
 use kestrel_proto::control::{
-    AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, Settings, Thousandths,
-    TrackingSet,
+    AlphaFormat, AudioSet, BitrateMode, Capabilities, Codec, CodecSet, FecSet, Settings,
+    Thousandths, TrackingSet,
 };
 use kestrel_proto::feedback::{FeedbackRecord, FrameTimes};
 use kestrel_proto::frame::{FrameFlags, FrameMetadata};
@@ -91,6 +91,7 @@ impl Decoder for FakeDecoder {
 #[derive(Default)]
 struct RecordingSink {
     shown: Vec<(Eye, u32)>,
+    alpha: [Option<AlphaFormat>; 2],
     refresh_millihertz: Option<u32>,
     eye_size: Option<ViewSize>,
     fails_pictures: bool,
@@ -126,6 +127,7 @@ impl FrameSink for RecordingSink {
         if self.fails_pictures && eyes.iter().any(Option::is_some) {
             return Err(Box::new(PictureError("test import failure".to_owned())));
         }
+        self.alpha = eyes.map(|eye| eye.and_then(|view| view.alpha));
         for view in eyes.into_iter().flatten().filter(|view| view.is_new) {
             assert_eq!(view.frame.decoded.width, 2);
             self.shown.push((view.frame.eye, view.frame.frame_index));
@@ -657,6 +659,52 @@ fn dropping_the_client_ends_its_audio_stream() {
         audio.packets.recv_timeout(TIMEOUT),
         Err(RecvTimeoutError::Disconnected)
     ));
+}
+
+#[test]
+fn repeated_pictures_keep_their_alpha_band_while_reconnecting() {
+    let mut harness = Harness::new();
+    let set_layout = |harness: &mut Harness, scale| {
+        let alpha = Some(AlphaFormat {
+            scale,
+            picture_height: 64,
+        });
+        harness
+            .session
+            .send_settings(Settings {
+                alpha,
+                ..Settings::default()
+            })
+            .expect("sent the alpha layout");
+        harness.run_until("the alpha layout", |harness| {
+            matches!(harness.client.state(), State::Streaming(info) if info.settings.alpha == alpha)
+        });
+        alpha
+    };
+    let alpha = set_layout(&mut harness, 2);
+    let display = XrClock::monotonic().now();
+    for eye in Eye::BOTH {
+        harness.send_for(eye, b'K', display);
+    }
+    harness.run_until("the first pair", |harness| harness.sink.shown.len() == 2);
+    assert_eq!(harness.sink.alpha, [alpha; 2]);
+
+    // Settings for the next pictures can arrive before the pictures do.
+    let next = set_layout(&mut harness, 4);
+    assert_eq!(harness.sink.alpha, [alpha; 2]);
+    let display = XrClock::monotonic().now();
+    for eye in Eye::BOTH {
+        harness.send_for(eye, b'K', display);
+    }
+    harness.run_until("the next pair", |harness| harness.sink.shown.len() == 4);
+    assert_eq!(harness.sink.alpha, [next; 2]);
+
+    harness.tcp.set_stalled(true);
+    harness.tcp.cut();
+    harness.run_until("a lost link", |harness| {
+        matches!(harness.client.state(), State::Reconnecting)
+    });
+    assert_eq!(harness.sink.alpha, [next; 2]);
 }
 
 #[test]
