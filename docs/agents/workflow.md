@@ -17,13 +17,14 @@ Stop and ask if: the task needs a path outside Owns, a headset or system deploy,
 Rules from the contract:
 
 - The contract sets the limit of the diff. Delegated, unattended, and multi-crate work must pass `scripts/check-scope.sh <Owns globs>` before committing.
-- Out-of-scope observations belong in the final report or an issue, not in the diff.
+- A delegate reports out-of-scope observations instead of putting them in its diff.
 - Unattended runs need all five answers: what done looks like, how the agent checks itself, what it may touch, what stops it, and who signs off.
 - State preferences between reasonable approaches in the contract when the code cannot decide between them.
 
 ## Scope
 
-- Make the smallest change that meets the goal. A bug fix changes the failing path and adds a regression test.
+- A bug fix changes the failing path and adds a regression test.
+- A fix for an unrelated problem goes in its own commit.
 - Add no new dependency, abstraction layer, config option, or document unless the goal needs it.
 - Callers, tests, and docs of what you changed are in scope.
 - Review prompts say "skip style, report only defects that change behavior". Broad prompts produce extra abstractions and tests for cases that cannot happen.
@@ -46,7 +47,6 @@ Agents copy existing patterns, including clutter, so file placement is enforced 
 - Never track `__pycache__`, `.pyc`, editor backups, or core dumps.
 - Empty tracked files (other than `.gitkeep` and `__init__.py`) are refused.
 - `scripts/check-repo.sh` has four modes: default checks the whole tree, `--staged` runs in `.githooks/pre-commit` on staged files only, `--root` checks root layout in the Claude Code `Stop` hook (`scripts/stop-hook.sh`), and `--done [PATH...]` verifies clean committed state at task end.
-- Ask before deleting anything you did not create.
 
 ## Checkpoints and commits
 
@@ -61,7 +61,7 @@ Agents copy existing patterns, including clutter, so file placement is enforced 
 
 Run checks from cheapest to most expensive, starting with the lowest tier that covers the change.
 
-1. **Per edit:** compile and run targeted crate tests (`cargo nextest run -p <crate>`). State any pre-existing failure in the commit body and report rather than hiding it or fixing unrelated code in the same diff.
+1. **Per edit:** compile and run targeted crate tests (`cargo nextest run -p <crate>`). State any pre-existing failure in the commit body and report. Fix it only in a separate commit.
 2. **Per goal:** run the workspace gates once before finishing (`cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo nextest run --workspace`, `cargo deny check`, plus C++ `clang-format` / Monado build or Android checks when those targets changed).
 3. **Independent review:** use a fresh context with only the contract and the diff on risky changes (protocol, cryptography, transport, unsafe FFI, Monado integration), followed by one fix round.
 

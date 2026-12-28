@@ -4,28 +4,13 @@ KestrelVR streams OpenXR and OpenVR games from a Linux PC to a standalone VR hea
 
 Code, docs, UI text and commit messages should read as if one careful engineer wrote them.
 
-## Start of every task
-
-1. Run `git status` and preserve edits from other people or agents.
-2. Write a five-line task contract for delegated, unattended or multi-crate work ([workflow.md](docs/agents/workflow.md#task-contract)): goal, owned paths, out of scope, done-when, stop conditions. A small direct fix needs only its goal and done-when.
-3. Read only the docs the task needs.
-
 ## Workflow
 
-- **Scope.** Make the smallest change that meets the goal. No drive-by refactors, renames, reformatting, new dependencies, abstractions or unasked features. Report out-of-scope findings separately instead of putting them in the diff. Callers, tests and docs of what you changed are in scope. Delegated, unattended and multi-crate work run `scripts/check-scope.sh GLOB...`.
-- **Files.** Nothing new lands in the repository root. Put scratch, probes and one-off scripts in `.scratch/<task>/` and delete them when done. Leave no `old`, `new`, `v2`, `final`, `backup` or `tmp` copies. Enforced by `scripts/check-repo.sh` ([workflow.md](docs/agents/workflow.md#files-and-cleanliness)).
-- **Verification.** A claim of done needs the command and its output. Run tests in the shipping default configuration, add a test for every new default, and show a new bug test or blocking gate failing once before relying on it. Never delete, skip or loosen a test to get green. State what was not run.
-- **Pace.** Act inside authorized scope without asking permission for routine choices or confirming each stage. Stop for contract stop conditions, hardware or system actions (headset installs, deploys, system service changes) and unsettled design decisions. Time-box investigations (not authorized builds or tests): after two attempts or about 20 tool calls with no new evidence, report findings, options and a recommendation. Measure before changing performance behavior and test one hypothesis at a time.
-- **Delegation.** Delegate only independent, bounded work via [delegate-brief](.agents/skills/delegate-brief/SKILL.md) and [delegation.md](docs/agents/delegation.md). Keep one writer per file. Code-writing delegates get their own worktree or disjoint paths. The parent reads the diff, runs the checks and integrates.
-- **Sessions.** Use one session per goal. Compaction is not a handoff. After two failed corrections in a session, stop and start fresh with what was learned. After the same mistake twice, update these docs or add a check to `scripts/check-repo.sh`.
-
-## End of every task
-
-Run [finish-task](.agents/skills/finish-task/SKILL.md) before reporting done:
-1. Run `scripts/check-scope.sh` (for delegated, unattended or multi-crate work) and the required build, lint and test checks.
-2. Delete `.scratch/<task>/` (and delegates' scratch once read).
-3. Commit only your own paths and pass `scripts/check-repo.sh --done <your paths>`.
-4. Report what changed, the commands run with their output, what was not run and open items.
+- Stop and ask before headset installs, deploys, system service changes and unsettled design decisions.
+- Nothing new lands in the repository root. Scratch, probes and one-off scripts go in `.scratch/<task>/` ([workflow.md](docs/agents/workflow.md#files-and-cleanliness)).
+- Run tests in the shipping default configuration and add a test for every new default.
+- Delegated, unattended and multi-crate work needs a [task contract](docs/agents/workflow.md#task-contract) and must pass `scripts/check-scope.sh GLOB...`. Load [delegate-brief](.agents/skills/delegate-brief/SKILL.md) before spawning or reviewing a delegate.
+- Load [finish-task](.agents/skills/finish-task/SKILL.md) before reporting a task as done.
 
 ## Commands
 
@@ -46,21 +31,6 @@ Run Rust, C++ and Nix commands inside the dev shell, `nix develop --command <cmd
 | Session server (C++ and Monado) | `cmake -S server/monado -B build/session -G Ninja` then `cmake --build build/session`; format C++ with `clang-format` |
 
 CI runs format, lint, test and dependency checks. It also checks C++ formatting, builds the session server and checks the headset crates for Android.
-
-## Skills
-
-Repo skills live in `.agents/skills/` (symlinked at `.claude/skills/`): load [finish-task](.agents/skills/finish-task/SKILL.md) before reporting done and [delegate-brief](.agents/skills/delegate-brief/SKILL.md) before spawning or reviewing a delegate. Use these Claude Code skills when your tool provides them:
-
-| Task | Skill |
-|---|---|
-| Any prose a person will read: docs, README, UI text, commit messages, PR descriptions, release notes | `declauding`, on the draft before it is saved or posted |
-| Dashboard or any other UI | `frontend-design` for direction; `design:ux-copy`, `design:accessibility-review` and `design:design-critique` before calling it done |
-| Bugs, crashes, latency regressions | `systematic-debugging` |
-| Checking that docs still match the code | `verifying-claims` |
-| Reviewing a diff | `code-review`, then `simplify` |
-| Before reporting work as finished | `verification-before-completion` |
-
-Without skills, follow the rules in this file and [docs/agents/](docs/agents/) directly.
 
 ## Code
 
@@ -91,9 +61,7 @@ The dashboard should feel like a native Linux app made with care: consistent spa
 
 ## Git
 
-- Commit at each green checkpoint, one logical change per commit. Short imperative subject; a body only when the why is not obvious. State any failing or skipped checks in the body.
-- Never commit a file that depends on an uncommitted one. Stage and commit only your own paths (`git add <paths>`, then `git commit -m ... -- <paths>`). Never use `git add -A` or `git commit -a`.
 - Enable `git config core.hooksPath .githooks` once per clone. Fix blocked staged files instead of using `--no-verify`.
+- Stage and commit only your own paths (`git add <paths>`, then `git commit -m ... -- <paths>`). Other agents may share the checkout.
 - A change users would notice adds a line under Unreleased in [CHANGELOG.md](CHANGELOG.md), in the same commit, under Added, Changed, Deprecated, Removed, Fixed or Security.
 - Contributions are GPL-3.0-or-later. Code taken from WiVRn or other GPL projects keeps its copyright header, and the commit names its origin.
-- Sources and tool support for these rules are in [docs/agents/sources.md](docs/agents/sources.md).
