@@ -768,8 +768,9 @@ pub(crate) fn choose_from_slots(
 
 /// Picks which queued frame (by index in each eye's slot) to present at
 /// `timing`. Prefers the newest due pair whose display times are within a
-/// quarter refresh period. Without a pair, shows a due frame alone only when
-/// its partner cannot arrive.
+/// quarter refresh period. If neither eye is due and a slot is full, take
+/// the oldest matching pair before another decoded picture displaces it.
+/// A due frame shows alone only when its partner cannot arrive.
 pub(crate) fn select_frames(
     slots: [&[i64]; 2],
     shown: [Option<i64>; 2],
@@ -784,6 +785,19 @@ pub(crate) fn select_frames(
         slots[0].iter().take_while(|&&t| is_due(t)).count(),
         slots[1].iter().take_while(|&&t| is_due(t)).count(),
     ];
+
+    // After a stall the PC can predict farther ahead than the slots
+    // hold. Waiting for those timestamps would evict every pair in turn.
+    if due_len == [0, 0] && slots.iter().any(|slot| slot.len() == SLOT_FRAMES) {
+        for (li, &left) in slots[0].iter().enumerate() {
+            if let Some(ri) = slots[1]
+                .iter()
+                .position(|&right| frames_pair(left, right, pair_tolerance))
+            {
+                return [Some(li), Some(ri)];
+            }
+        }
+    }
 
     let mut best_pair: Option<(usize, usize, i64)> = None;
     for (li, &lt) in slots[0][..due_len[0]].iter().enumerate() {
@@ -867,6 +881,22 @@ mod tests {
             select_frames([&[t0, t2], &[t0, t2]], [None, None], &timing(t0)),
             [Some(0), Some(0)]
         );
+    }
+
+    #[test]
+    fn full_slots_show_the_oldest_matching_pair_before_it_gets_evicted() {
+        let now = 1_000_000_000;
+        // After a stall, the PC can keep rendering seven periods ahead
+        // even once both decoders have caught up.
+        let times = [7, 8, 9, 10].map(|n| now + n * PERIOD_NS);
+        let pick =
+            |left: &[i64], right: &[i64]| select_frames([left, right], [None, None], &timing(now));
+        assert_eq!(pick(&times[..3], &times[..3]), [None, None]);
+        assert_eq!(pick(&times, &times), [Some(0), Some(0)]);
+        assert_eq!(pick(&times[1..], &times), [Some(0), Some(1)]);
+        assert_eq!(pick(&times, &[]), [None, None]);
+        let later = times.map(|t| t + PERIOD_NS / 2);
+        assert_eq!(pick(&times, &later), [None, None]);
     }
 
     #[test]
