@@ -5,7 +5,7 @@ description: Writes a delegation brief for a subagent or delegated task in the k
 
 # Delegation brief
 
-First check whether delegation is justified in `docs/agents/delegation.md`. Handle small reads and dependent steps directly. Never run more than five concurrent writers, and keep one writer per file.
+Read `docs/agents/delegation.md` first. Handle small reads and dependent steps directly. Never run more than five concurrent writers, and keep one writer per file.
 
 Fill in every field so the delegate does not duplicate work or drift out of scope:
 
@@ -21,7 +21,7 @@ Report:        under 300 words: what ran, what passed, what was not run, open it
                Put bulk output in .scratch/<task>/ and name the path in the report.
 Limits:        no headset or system deploys, no secrets to external providers,
                do not delegate further, use edit tools rather than shell rewrites of files
-Model/effort:  set explicitly
+Model/effort:  from the user's global instructions
 ```
 
 After the delegate returns:
