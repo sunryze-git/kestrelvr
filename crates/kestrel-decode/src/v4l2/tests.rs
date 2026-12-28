@@ -1,11 +1,13 @@
 #![allow(clippy::unwrap_used, reason = "tests fail by panicking")]
 
+use super::capture::RENDERER_FRAMES;
+use super::device::{CaptureFormat, PIX_FMT_NV12};
 use super::fake::{
     CORRUPT, EXTRA_FAILED_PICTURE, FAILED_WITHOUT_TIMESTAMP, FakeDevice, NO_PICTURE,
     OUTPUT_BUFFER_SIZE, nv12,
 };
 use super::*;
-use crate::{DRM_FORMAT_NV12, DRM_FORMAT_P010};
+use crate::{DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_NV12, DRM_FORMAT_P010, Dmabuf, FrameStorage};
 
 const IDR: [u8; 7] = [0, 0, 0, 1, 19 << 1, 1, 0xaa];
 const TRAIL: [u8; 7] = [0, 0, 0, 1, 1 << 1, 1, 0xaa];
@@ -71,7 +73,7 @@ fn a_device_without_display_delay_control_still_opens() {
 fn input_before_the_first_keyframe_is_discarded() {
     let mut machine = machine(FakeDevice::default());
     assert_eq!(decode(&mut machine, 1, &TRAIL), NOTHING);
-    assert_eq!(machine.pending.len(), 0);
+    assert_eq!(machine.pictures.pending(), 0);
     assert_eq!(machine.free_output.len(), OUTPUT_BUFFERS as usize);
 }
 
@@ -134,14 +136,7 @@ fn frames_skipped_before_a_recovery_frame_are_not_missing_pictures() {
 }
 
 fn held_buffers(machine: &Machine<FakeDevice>) -> usize {
-    machine
-        .capture
-        .as_ref()
-        .unwrap()
-        .buffers
-        .iter()
-        .filter(|buffer| buffer.state == BufferState::Held)
-        .count()
+    machine.device.capture_count.unwrap() - machine.device.queued_capture()
 }
 
 #[test]
@@ -163,12 +158,20 @@ fn held_frames_keep_their_buffer_while_newer_ones_come_out() {
     machine.decode(&unit(1, &IDR), &mut held).unwrap();
     machine.decode(&unit(2, &TRAIL), &mut held).unwrap();
     machine.decode(&unit(3, &TRAIL), &mut held).unwrap();
-    // The fake panics if a buffer is queued while a frame still holds it.
+    // Held buffers must stay out of the driver's queue even after it cycles
+    // through all the remaining buffers.
     for frame_id in 4..100 {
         assert_eq!(decode(&mut machine, frame_id, &TRAIL), [frame_id]);
     }
     machine.requeue_released();
     assert_eq!(held_buffers(&machine), 3);
+    assert!(
+        machine
+            .device
+            .capture_queued
+            .iter()
+            .all(|&index| index >= 3)
+    );
 
     drop(held);
     machine.requeue_released();
@@ -499,15 +502,15 @@ fn first_av1_keyframe_is_decoded_twice_and_shown_once() {
     let mut machine = av1_machine(Codec::Av1, FakeDevice::default());
     assert_eq!(machine.device.output_format, Some(PIX_FMT_AV1));
     assert_eq!(decode(&mut machine, 0, &AV1_KEY), [0]);
-    assert_eq!(machine.next_sequence, 3);
+    assert_eq!(machine.pictures.next_sequence(), 3);
     let held = 1;
     assert_eq!(
         machine.device.queued_capture(),
-        machine.capture.as_ref().unwrap().buffers.len() - held
+        machine.device.capture_count.unwrap() - held
     );
     assert_eq!(decode(&mut machine, 1, &AV1_INTER), [1]);
     assert_eq!(decode(&mut machine, 2, &AV1_KEY), [2]);
-    assert_eq!(machine.next_sequence, 5);
+    assert_eq!(machine.pictures.next_sequence(), 5);
 }
 
 #[test]
@@ -620,14 +623,14 @@ fn poll_returns_pictures_that_finished_after_decode_returned() {
     });
     assert_eq!(decode(&mut machine, 1, &IDR), NOTHING);
     assert_eq!(decode(&mut machine, 2, &TRAIL), [1]);
-    assert_eq!(machine.pending.len(), 1);
+    assert_eq!(machine.pictures.pending(), 1);
 
     // Frame 2 finishes asynchronously with no further input.
     machine.device.release_held();
     let mut output = Vec::new();
     machine.poll(&mut output).unwrap();
     assert_eq!(ids(&output), [2]);
-    assert!(machine.pending.is_empty());
+    assert_eq!(machine.pictures.pending(), 0);
 
     output.clear();
     machine.poll(&mut output).unwrap();
@@ -651,7 +654,57 @@ fn poll_reports_a_delayed_failure_as_need_keyframe() {
         DecodeError::NeedKeyframe { frame_id: 2, .. }
     ));
     assert!(output.is_empty());
-    assert!(machine.pending.is_empty());
+    assert_eq!(machine.pictures.pending(), 0);
+}
+
+#[test]
+fn a_failed_batch_returns_only_its_own_buffers() {
+    let mut machine = machine(FakeDevice::default());
+    let mut output = Vec::new();
+    machine.decode(&unit(1, &IDR), &mut output).unwrap();
+    let queued = machine.device.queued_capture();
+
+    machine.device.hold = 3;
+    for (id, data) in [
+        (2, TRAIL.to_vec()),
+        (3, with_marker(CORRUPT)),
+        (4, TRAIL.to_vec()),
+    ] {
+        machine.decode(&unit(id, &data), &mut output).unwrap();
+    }
+    machine.device.release_held();
+    let error = machine.poll(&mut output).unwrap_err();
+    assert!(matches!(
+        error,
+        DecodeError::NeedKeyframe { frame_id: 3, .. }
+    ));
+    assert_eq!(ids(&output), [1]);
+    assert_eq!(machine.device.queued_capture(), queued);
+    assert_eq!(decode(&mut machine, 5, &TRAIL), NOTHING);
+    assert_eq!(decode(&mut machine, 6, &IDR), [6]);
+}
+
+#[test]
+fn releases_on_both_sides_of_a_word_boundary_are_independent() {
+    let mut machine = machine(FakeDevice {
+        min_buffers: 64,
+        ..FakeDevice::default()
+    });
+    let mut held = Vec::new();
+    machine.decode(&unit(0, &IDR), &mut held).unwrap();
+    for id in 1..=64 {
+        machine.decode(&unit(id, &TRAIL), &mut held).unwrap();
+    }
+    assert_eq!(held.len(), 65);
+    let queued = machine.device.queued_capture();
+    held.truncate(63);
+    machine.requeue_released();
+    assert_eq!(machine.device.queued_capture(), queued + 2);
+    assert!(machine.device.capture_queued.contains(&63));
+    assert!(machine.device.capture_queued.contains(&64));
+    drop(held);
+    machine.requeue_released();
+    assert_eq!(machine.device.queued_capture(), queued + 65);
 }
 
 #[test]

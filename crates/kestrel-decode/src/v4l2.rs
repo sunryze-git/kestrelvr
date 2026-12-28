@@ -5,55 +5,38 @@
 //! CAPTURE buffers exported with `VIDIOC_EXPBUF` and handed to the renderer as
 //! linear NV12 dmabufs, or P010 for H.265 Main 10 and AV1 10-bit and where
 //! the driver picks it for a 10-bit stream.
-//! The behaviour follows WiVRn's `client/decoder/v4l2/v4l2_decoder.cpp`
-//! (GPL-3.0-or-later) and the kernel's stateful decoder interface
-//! (`Documentation/userspace-api/media/v4l/dev-decoder.rst`).
+//! See the kernel's stateful decoder interface in
+//! `Documentation/userspace-api/media/v4l/dev-decoder.rst`.
 
+mod capture;
 mod device;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod fake;
 mod ioctl;
+mod pictures;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashSet, VecDeque};
 use std::fmt;
-use std::os::fd::{AsFd as _, OwnedFd};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use self::capture::CaptureQueue;
 use self::device::{
-    CaptureFormat, Command, Dequeued, Device, DeviceError, DoneBuffer, Event, ExportedBuffer,
-    PIX_FMT_AV1, PIX_FMT_H264, PIX_FMT_HEVC, PIX_FMT_NV12, PIX_FMT_P010, Queue, ReadyFlags, Wait,
+    Command, Dequeued, Device, DeviceError, Event, PIX_FMT_AV1, PIX_FMT_H264, PIX_FMT_HEVC,
+    PIX_FMT_P010, Queue, ReadyFlags, Wait,
 };
 pub use self::ioctl::DeviceInfo;
 use self::ioctl::IoctlDevice;
-use crate::frame::DmabufRelease;
-use crate::{
-    AccessUnit, Codec, DRM_FORMAT_MOD_LINEAR, DecodeError, DecodedFrame, Decoder, Dmabuf,
-    DmabufPlane, FrameStorage, contains_keyframe, h265_sps,
-};
+use self::pictures::{Pictures, Purpose};
+use crate::{AccessUnit, Codec, DecodeError, DecodedFrame, Decoder, contains_keyframe, h265_sps};
 
 /// Bitstream buffers. Decoding is synchronous, so one is in flight at a time
 /// unless the decoder holds input.
 const OUTPUT_BUFFERS: u32 = 4;
 
-/// Smallest bitstream buffer requested; WiVRn uses the same floor.
+/// Smallest bitstream buffer requested from the driver.
 const MIN_OUTPUT_BUFFER_SIZE: u32 = 4 << 20;
-
-/// CAPTURE buffers allocated beyond the driver's minimum, for decoded frames
-/// the renderer holds: `kestrel-client` keeps up to four per eye waiting for
-/// their display time, one on screen and one on its way back, and its worker
-/// delivers a new frame before it recycles the one that frame superseded. The
-/// last two buffers are margin. While the renderer holds more, the decoder
-/// waits for buffers.
-const RENDERER_FRAMES: u32 = 8;
-
-/// CAPTURE buffers the driver needs queued when it does not report
-/// `V4L2_CID_MIN_BUFFERS_FOR_CAPTURE`; the Iris driver's default.
-const DEFAULT_MIN_CAPTURE_BUFFERS: u32 = 4;
 
 /// How long [`Decoder::decode`] waits for the picture of its access unit.
 /// A picture that takes longer is returned by a later call.
@@ -213,83 +196,27 @@ fn coded_fourcc(codec: Codec) -> u32 {
     }
 }
 
-/// How an access unit is queued; see [`Pending`].
-#[derive(Clone, Copy)]
-struct Queued {
-    discard: bool,
-    restart: bool,
+/// A pixel format's four characters, such as `NV12`.
+fn fourcc_name(fourcc: u32) -> String {
+    String::from_utf8_lossy(&fourcc.to_le_bytes()).into_owned()
 }
 
-/// The decoder state machine over any [`Device`].
+/// OUTPUT buffers carry compressed data. Their lifetime is independent of
+/// the pictures the driver returns on CAPTURE.
 pub(crate) struct Machine<D: Device> {
     pub(crate) device: D,
     codec: Codec,
     free_output: Vec<usize>,
     output_count: usize,
+    pictures: Pictures,
     capture: Option<CaptureQueue>,
-    /// Access units queued and not yet returned, oldest first.
-    pending: VecDeque<Pending>,
-    next_sequence: u64,
-    /// Newer access units queued when the last picture came out. A decoder
-    /// that holds pictures back is not waited for.
-    output_delay: usize,
-    awaiting_keyframe: bool,
-    /// A resolution change arrived; the CAPTURE queue is rebuilt once the
-    /// buffer marked last comes back.
-    resolution_change: bool,
-    /// The buffer marked last has come back since the last drain started.
-    drained: bool,
-    /// A picture went wrong since the last call; reported as
-    /// [`DecodeError::NeedKeyframe`].
-    failure: Option<(u64, String)>,
-    /// The visible size of the latest H.265 sequence parameter set.
     stream_visible: Option<(u32, u32)>,
 }
 
-struct CaptureQueue {
-    drm_fourcc: u32,
-    width: u32,
-    height: u32,
-    stride: u32,
-    chroma_offset: u32,
-    buffers: Vec<CaptureBuffer>,
-    /// Bitmask of CAPTURE buffer indices whose [`Dmabuf`] has been dropped.
-    /// Replacing the queue drops this `Arc`, so frames from an old queue never
-    /// requeue into the new one.
-    released: Arc<[AtomicU64]>,
-}
-
-impl CaptureQueue {
-    fn take_released_word(&self, word: usize) -> u64 {
-        if self.released[word].load(Ordering::Relaxed) == 0 {
-            return 0;
-        }
-        self.released[word].swap(0, Ordering::AcqRel)
-    }
-}
-
-struct CaptureBuffer {
-    fd: OwnedFd,
-    state: BufferState,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BufferState {
-    Queued,
-    /// Handed to the renderer in a frame that has not been dropped yet.
-    Held,
-}
-
-struct Pending {
-    sequence: u64,
-    frame_id: u64,
-    timestamp_us: u64,
-    started: Instant,
-    /// A copy decoded only to prime the decoder; its picture is dropped.
-    discard: bool,
-    /// The keyframe decoding restarts from, after opening or after a lost
-    /// picture.
-    restart: bool,
+#[derive(PartialEq, Eq)]
+enum Progress {
+    Streaming,
+    Drained,
 }
 
 impl<D: Device> Machine<D> {
@@ -334,13 +261,7 @@ impl<D: Device> Machine<D> {
             free_output: (0..output_count).collect(),
             output_count,
             capture: None,
-            pending: VecDeque::with_capacity(output_count),
-            next_sequence: 1,
-            output_delay: 0,
-            awaiting_keyframe: true,
-            resolution_change: false,
-            drained: false,
-            failure: None,
+            pictures: Pictures::new(output_count),
             stream_visible: None,
         })
     }
@@ -352,12 +273,7 @@ impl<D: Device> Machine<D> {
     ) -> Result<(), DecodeError> {
         let first_new = output.len();
         let result = self.decode_unit(unit, output);
-        if matches!(result, Err(DecodeError::NeedKeyframe { .. })) {
-            // The caller drops every frame in flight when it asks for an IDR.
-            output.truncate(first_new);
-            self.requeue_released();
-        }
-        result
+        self.finish_batch(first_new, output, result)
     }
 
     fn decode_unit(
@@ -365,67 +281,47 @@ impl<D: Device> Machine<D> {
         unit: &AccessUnit<'_>,
         output: &mut Vec<DecodedFrame>,
     ) -> Result<(), DecodeError> {
-        let started = Instant::now();
-        let deadline = started + FRAME_WAIT;
-        let active = !self.pending.is_empty() || self.resolution_change || self.awaiting_keyframe;
-        self.service_ready(
-            ReadyFlags {
-                event: self.capture.is_none() || active,
-                output: self.free_output.len() < self.output_count,
-                capture: self.capture.is_some(),
-            },
-            output,
-        )?;
-        self.report_failure()?;
-        let restart = self.awaiting_keyframe;
-        if restart {
+        let mut started = Instant::now();
+        self.service(self.ready_queues(), output)?;
+        self.pictures.check()?;
+
+        let purpose = if self.pictures.awaiting_keyframe() {
             if !contains_keyframe(self.codec, unit.data) {
                 return Ok(());
             }
-            self.awaiting_keyframe = false;
-        }
+            Purpose::Restart
+        } else {
+            Purpose::Picture
+        };
         if unit.data.is_empty() {
-            return Err(self.recover(unit.frame_id, "empty access unit".to_owned()));
+            return Err(DecodeError::NeedKeyframe {
+                frame_id: unit.frame_id,
+                reason: "empty access unit".to_owned(),
+            });
         }
         if matches!(self.codec, Codec::H265 | Codec::H265Main10)
             && let Some(size) = h265_sps::visible_size(unit.data)
         {
             self.stream_visible = Some(size);
         }
-        // Iris on SteamOS 0.5.10 (kernel 7.2) sometimes corrupts the first
-        // AV1 keyframe it decodes before the CAPTURE queue exists, and every
-        // picture predicted from it. A second decode of that keyframe once
-        // the queue runs comes out right (docs/results/frame-av1.md).
+
+        // Iris can corrupt the first AV1 keyframe before CAPTURE starts
+        // and every picture predicted from it (docs/results/frame-av1.md).
         if self.codec.is_av1() && self.capture.is_none() {
-            let priming = Queued {
-                discard: true,
-                restart,
-            };
-            self.queue_and_wait(unit, started, priming, deadline, output)?;
-            let started = Instant::now();
-            let deadline = started + FRAME_WAIT;
-            let queued = Queued {
-                discard: false,
-                restart,
-            };
-            return self.queue_and_wait(unit, started, queued, deadline, output);
+            self.submit(unit, Purpose::Prime, started, output)?;
+            started = Instant::now();
         }
-        let queued = Queued {
-            discard: false,
-            restart,
-        };
-        self.queue_and_wait(unit, started, queued, deadline, output)
+        self.submit(unit, purpose, started, output)
     }
 
-    /// Queues `unit` and waits until `deadline` for its picture.
-    fn queue_and_wait(
+    fn submit(
         &mut self,
         unit: &AccessUnit<'_>,
+        purpose: Purpose,
         started: Instant,
-        queued: Queued,
-        deadline: Instant,
         output: &mut Vec<DecodedFrame>,
     ) -> Result<(), DecodeError> {
+        let deadline = started + FRAME_WAIT;
         let index = self.free_output_buffer(deadline, output)?;
         let buffer = self.device.output_buffer(index);
         if unit.data.len() > buffer.len() {
@@ -437,35 +333,53 @@ impl<D: Device> Machine<D> {
             )));
         }
         buffer[..unit.data.len()].copy_from_slice(unit.data);
-        let sequence = self.next_sequence;
+        let sequence = self.pictures.next_sequence();
         if let Err(error) = self.device.queue_output(index, unit.data.len(), sequence) {
             self.free_output.push(index);
             return Err(error.into());
         }
-        self.next_sequence += 1;
-        self.pending.push_back(Pending {
-            sequence,
-            frame_id: unit.frame_id,
-            timestamp_us: unit.timestamp_us,
-            started,
-            discard: queued.discard,
-            restart: queued.restart,
-        });
+        self.pictures.queued(unit, purpose, started);
 
-        while self.failure.is_none() && self.pending.len() > self.output_delay {
+        while self.pictures.should_wait() {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
             match self.device.wait(remaining)? {
-                Wait::Ready(ready) => self.service_ready(ready, output)?,
+                Wait::Ready(ready) => {
+                    self.service(ready, output)?;
+                }
                 Wait::TimedOut => break,
                 Wait::Idle => {
-                    self.service(output)?;
+                    self.service(ReadyFlags::ALL, output)?;
                     break;
                 }
             }
         }
-        self.report_failure()
+        self.pictures.check()
+    }
+
+    pub(crate) fn poll(&mut self, output: &mut Vec<DecodedFrame>) -> Result<(), DecodeError> {
+        if self.pictures.pending() == 0 {
+            return Ok(());
+        }
+        let first_new = output.len();
+        self.service(ReadyFlags::ALL, output)?;
+        let result = self.pictures.check();
+        self.finish_batch(first_new, output, result)
+    }
+
+    fn finish_batch(
+        &mut self,
+        first_new: usize,
+        output: &mut Vec<DecodedFrame>,
+        result: Result<(), DecodeError>,
+    ) -> Result<(), DecodeError> {
+        if matches!(result, Err(DecodeError::NeedKeyframe { .. })) {
+            self.pictures.reset();
+            output.truncate(first_new);
+            self.requeue_released();
+        }
+        result
     }
 
     fn flush(&mut self, output: &mut Vec<DecodedFrame>) -> Result<(), DecodeError> {
@@ -476,12 +390,10 @@ impl<D: Device> Machine<D> {
             self.free_output = (0..self.output_count).collect();
         } else {
             self.device.command(Command::Stop)?;
-            self.drained = false;
             let deadline = Instant::now() + DRAIN_WAIT;
             let mut ready = ReadyFlags::ALL;
             loop {
-                self.service_ready(ready, output)?;
-                if self.drained {
+                if self.service(ready, output)? == Progress::Drained {
                     break;
                 }
                 let remaining = deadline
@@ -500,90 +412,43 @@ impl<D: Device> Machine<D> {
             }
             self.device.command(Command::Start)?;
         }
-        self.failure = None;
-        self.pending.clear();
-        self.awaiting_keyframe = true;
+        self.pictures.reset();
         Ok(())
     }
 
-    pub(crate) fn poll(&mut self, output: &mut Vec<DecodedFrame>) -> Result<(), DecodeError> {
-        if self.pending.is_empty() {
-            return Ok(());
-        }
-        let first_new = output.len();
-        let result = self.service(output).and_then(|()| self.report_failure());
-        if matches!(result, Err(DecodeError::NeedKeyframe { .. })) {
-            output.truncate(first_new);
-            self.requeue_released();
-        }
-        result
-    }
-
-    /// Requeues the CAPTURE buffers of frames dropped since the last call.
     pub(crate) fn requeue_released(&mut self) {
-        if let Err(error) = self.try_requeue_released() {
+        if let Some(queue) = &self.capture
+            && let Err(error) = queue.recycle(&mut self.device)
+        {
             tracing::warn!("cannot return a V4L2 CAPTURE buffer: {error}");
         }
     }
 
-    fn try_requeue_released(&mut self) -> Result<(), DecodeError> {
-        let Some(words) = self.capture.as_ref().map(|capture| capture.released.len()) else {
-            return Ok(());
-        };
-        for word in 0..words {
-            let Some(mut bits) = self
-                .capture
-                .as_ref()
-                .map(|capture| capture.take_released_word(word))
-            else {
-                return Ok(());
-            };
-            while bits != 0 {
-                let bit = bits.trailing_zeros() as usize;
-                let mask = 1u64 << bit;
-                bits &= !mask;
-                let index = word * 64 + bit;
-                let held = self.capture.as_ref().is_some_and(|capture| {
-                    capture
-                        .buffers
-                        .get(index)
-                        .is_some_and(|buffer| buffer.state == BufferState::Held)
-                });
-                if held && let Err(error) = self.requeue(index) {
-                    if let Some(capture) = &self.capture {
-                        capture.released[word].fetch_or(bits | mask, Ordering::Release);
-                    }
-                    return Err(error);
-                }
-            }
+    fn ready_queues(&self) -> ReadyFlags {
+        ReadyFlags {
+            event: self.capture.as_ref().is_none_or(|queue| queue.retiring)
+                || self.pictures.pending() != 0
+                || self.pictures.awaiting_keyframe(),
+            output: self.free_output.len() < self.output_count,
+            capture: self.capture.is_some(),
         }
-        Ok(())
     }
 
-    /// Takes everything the device has ready without blocking.
-    fn service(&mut self, output: &mut Vec<DecodedFrame>) -> Result<(), DecodeError> {
-        self.service_ready(ReadyFlags::ALL, output)
-    }
-
-    /// Takes what `ready` says the device has available without blocking.
-    fn service_ready(
+    /// Service events before CAPTURE so LAST is interpreted against the
+    /// format change it belongs to, even if both arrive in the same poll.
+    fn service(
         &mut self,
-        ready: ReadyFlags,
+        mut ready: ReadyFlags,
         output: &mut Vec<DecodedFrame>,
-    ) -> Result<(), DecodeError> {
-        self.try_requeue_released()?;
-        let mut check_capture = ready.capture;
+    ) -> Result<Progress, DecodeError> {
+        if let Some(queue) = &self.capture {
+            queue.recycle(&mut self.device)?;
+        }
         if ready.event {
             while let Some(event) = self.device.dequeue_event()? {
                 if event == Event::ResolutionChange {
-                    if self.capture.is_some() {
-                        tracing::info!("V4L2 decoder resolution change");
-                        self.resolution_change = true;
-                        check_capture = true;
-                    } else {
-                        self.configure_capture()?;
-                        check_capture = true;
-                    }
+                    self.source_changed()?;
+                    ready.capture = true;
                 }
             }
         }
@@ -592,293 +457,61 @@ impl<D: Device> Machine<D> {
                 self.free_output.push(index);
             }
         }
-        if check_capture {
-            while self.capture.is_some() {
-                match self.device.dequeue_capture()? {
-                    Dequeued::Buffer(done) => self.take_capture(done, output)?,
-                    Dequeued::Empty => break,
-                    Dequeued::Drained => {
-                        self.on_last()?;
-                        break;
+        if ready.capture {
+            return self.receive_pictures(output);
+        }
+        Ok(Progress::Streaming)
+    }
+
+    fn source_changed(&mut self) -> Result<(), DecodeError> {
+        if let Some(queue) = &mut self.capture {
+            tracing::info!("V4L2 decoder resolution change");
+            queue.retiring = true;
+        } else {
+            self.start_capture()?;
+        }
+        Ok(())
+    }
+
+    fn start_capture(&mut self) -> Result<(), DecodeError> {
+        self.capture = Some(CaptureQueue::start(
+            &mut self.device,
+            self.codec,
+            self.stream_visible,
+        )?);
+        Ok(())
+    }
+
+    fn receive_pictures(
+        &mut self,
+        output: &mut Vec<DecodedFrame>,
+    ) -> Result<Progress, DecodeError> {
+        let mut progress = Progress::Streaming;
+        while let Some(queue) = &self.capture {
+            match self.device.dequeue_capture()? {
+                Dequeued::Empty => break,
+                Dequeued::Drained => {}
+                Dequeued::Buffer(done) => {
+                    let end = Instant::now();
+                    queue.check_index(done.index)?;
+                    if let Some(picture) = self.pictures.complete(done) {
+                        output.push(queue.frame(done.index, &picture, end)?);
+                    } else if !(done.last && queue.retiring) {
+                        self.device.queue_capture(done.index)?;
+                    }
+                    if !done.last {
+                        continue;
                     }
                 }
             }
-        }
-        Ok(())
-    }
-
-    fn take_capture(
-        &mut self,
-        done: DoneBuffer,
-        output: &mut Vec<DecodedFrame>,
-    ) -> Result<(), DecodeError> {
-        let decode_end = Instant::now();
-        let Some(capture) = &self.capture else {
-            return Ok(());
-        };
-        if done.index >= capture.buffers.len() {
-            return Err(DecodeError::Backend(format!(
-                "the V4L2 decoder returned CAPTURE buffer {} of {}",
-                done.index,
-                capture.buffers.len()
-            )));
-        }
-        match self.take_pending(done.sequence) {
-            Some(pending) if !pending.discard && !done.error && done.bytes_used > 0 => {
-                self.output_delay = self.pending.len();
-                self.deliver(done.index, &pending, decode_end, output)?;
-            }
-            pending => {
-                // Iris returns a picture it failed with timestamp 0, which
-                // matches no input, so it is charged to the oldest input
-                // still waiting. After a broken AV1 frame it fails every
-                // frame up to the next keyframe this way. It may also
-                // return one such picture beside a good one for the keyframe
-                // decoding restarts from, which is therefore not charged.
-                let failed = pending.or_else(|| {
-                    let charged = self.pending.front().is_some_and(|front| !front.restart);
-                    (done.error && charged)
-                        .then(|| self.pending.pop_front())
-                        .flatten()
-                });
-                // A discarded copy may come back empty and flagged.
-                if let Some(pending) = failed.filter(|pending| !pending.discard) {
-                    let reason = if done.error {
-                        "the decoder flagged the picture as corrupt"
-                    } else {
-                        "the decoder returned an empty picture"
-                    };
-                    self.fail(pending.frame_id, reason);
-                }
-                // A buffer marked last before a resolution change is freed
-                // with the rest of the queue instead.
-                if !(done.last && self.resolution_change) {
-                    self.requeue(done.index)?;
-                }
-            }
-        }
-        if done.last {
-            self.on_last()?;
-        }
-        Ok(())
-    }
-
-    /// Removes the pending entry for `sequence`. Entries before it got no
-    /// picture, which breaks the reference chain.
-    fn take_pending(&mut self, sequence: u64) -> Option<Pending> {
-        let front = self.pending.front()?;
-        if front.sequence == sequence {
-            return self.pending.pop_front();
-        }
-        if sequence < front.sequence {
-            return None;
-        }
-        let position = self.pending.iter().position(|p| p.sequence == sequence)?;
-        for _ in 0..position {
-            if let Some(skipped) = self.pending.pop_front()
-                && !skipped.discard
-            {
-                self.fail(skipped.frame_id, "the decoder returned no picture for it");
-            }
-        }
-        self.pending.pop_front()
-    }
-
-    fn deliver(
-        &mut self,
-        index: usize,
-        pending: &Pending,
-        decode_end: Instant,
-        output: &mut Vec<DecodedFrame>,
-    ) -> Result<(), DecodeError> {
-        let Some(capture) = &mut self.capture else {
-            return Ok(());
-        };
-        let fd = capture.buffers[index].fd.try_clone().map_err(|error| {
-            DecodeError::Backend(format!("cannot duplicate a dmabuf descriptor: {error}"))
-        })?;
-        capture.buffers[index].state = BufferState::Held;
-        output.push(DecodedFrame {
-            frame_id: pending.frame_id,
-            timestamp_us: pending.timestamp_us,
-            width: capture.width,
-            height: capture.height,
-            decode_start: pending.started,
-            decode_end,
-            storage: FrameStorage::Dmabuf(Dmabuf {
-                fd,
-                fourcc: capture.drm_fourcc,
-                modifier: DRM_FORMAT_MOD_LINEAR,
-                planes: vec![
-                    DmabufPlane {
-                        offset: 0,
-                        stride: capture.stride,
-                    },
-                    DmabufPlane {
-                        offset: capture.chroma_offset,
-                        stride: capture.stride,
-                    },
-                ],
-                _release: Some(DmabufRelease::new(Arc::clone(&capture.released), index)),
-            }),
-        });
-        Ok(())
-    }
-
-    fn requeue(&mut self, index: usize) -> Result<(), DecodeError> {
-        self.device.queue_capture(index)?;
-        if let Some(capture) = &mut self.capture {
-            capture.buffers[index].state = BufferState::Queued;
-        }
-        Ok(())
-    }
-
-    fn on_last(&mut self) -> Result<(), DecodeError> {
-        self.drained = true;
-        if self.resolution_change {
-            self.resolution_change = false;
-            self.device.stream_off(Queue::Capture)?;
-            // Frames the renderer still holds keep their dmabufs alive; the
-            // driver orphans the buffers instead of freeing them.
-            self.capture = None;
-            self.device.release_capture_buffers()?;
-            self.configure_capture()?;
-        }
-        Ok(())
-    }
-
-    /// Sets up the CAPTURE queue for the stream the decoder has just parsed.
-    fn configure_capture(&mut self) -> Result<(), DecodeError> {
-        let format = self.capture_format()?;
-        if format.num_planes != 1 || format.bytes_per_line == 0 {
-            return Err(DecodeError::Backend(format!(
-                "the V4L2 decoder reports {} memory planes and a {}-byte stride; \
-                 one plane with a stride is needed",
-                format.num_planes, format.bytes_per_line
-            )));
-        }
-        let reported = self.device.visible_size().unwrap_or_else(|error| {
-            tracing::debug!("{error}; using the coded size");
-            (format.width, format.height)
-        });
-        // Iris on SteamOS 0.5.10 reports H.265's coded size as the visible
-        // one, ignoring the SPS conformance window, so the stream's own size
-        // wins where it fits.
-        let (width, height) = self
-            .stream_visible
-            .filter(|&(width, height)| width <= format.width && height <= format.height)
-            .unwrap_or(reported);
-        let min_buffers = self.device.min_capture_buffers().unwrap_or_else(|error| {
-            tracing::debug!("{error}; assuming {DEFAULT_MIN_CAPTURE_BUFFERS}");
-            DEFAULT_MIN_CAPTURE_BUFFERS
-        });
-        let exported = self
-            .device
-            .request_capture_buffers(min_buffers + RENDERER_FRAMES)?;
-        if exported.is_empty() {
-            return Err(DecodeError::Backend(
-                "the V4L2 decoder allocated no CAPTURE buffers".to_owned(),
-            ));
-        }
-        ensure_distinct_inodes(&exported)?;
-        let stride = format.bytes_per_line;
-        let chroma_offset = stride.checked_mul(format.height);
-        let needed = chroma_offset
-            .and_then(|offset| offset.checked_add(stride.checked_mul(format.height.div_ceil(2))?));
-        let (Some(chroma_offset), Some(needed)) = (chroma_offset, needed) else {
-            return Err(DecodeError::Backend(format!(
-                "the V4L2 decoder reports an impossible {}x{} layout",
-                format.width, format.height
-            )));
-        };
-        if let Some(short) = exported
-            .iter()
-            .find(|buffer| buffer.length < needed as usize)
-        {
-            return Err(DecodeError::Backend(format!(
-                "V4L2 CAPTURE buffers hold {} bytes; {}x{} at stride {stride} needs {needed}",
-                short.length, format.width, format.height
-            )));
-        }
-        let count = exported.len();
-        let released: Arc<[AtomicU64]> =
-            (0..count.div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
-        self.capture = Some(CaptureQueue {
-            // V4L2 and DRM share the codes of NV12 and P010.
-            drm_fourcc: format.fourcc,
-            width,
-            height,
-            stride,
-            chroma_offset,
-            buffers: exported
-                .into_iter()
-                .map(|buffer| CaptureBuffer {
-                    fd: buffer.fd,
-                    state: BufferState::Queued,
-                })
-                .collect(),
-            released,
-        });
-        for index in 0..count {
-            self.device.queue_capture(index)?;
-        }
-        self.device.stream_on(Queue::Capture)?;
-        tracing::info!(
-            "V4L2 decoder output: {width}x{height} {}, coded {}x{}, stride {stride}, {count} buffers",
-            if format.fourcc == PIX_FMT_P010 {
-                "P010"
-            } else {
-                "NV12"
-            },
-            format.width,
-            format.height,
-        );
-        Ok(())
-    }
-
-    /// The CAPTURE format. A 10-bit codec must come out as P010, which is
-    /// asked for if the driver proposes another format, as Iris proposes its
-    /// compressed Q10C for AV1 10-bit. For other codecs a format other than
-    /// NV12 or P010 is switched to NV12, or else P010, since a driver may
-    /// refuse NV12 for a 10-bit stream.
-    fn capture_format(&mut self) -> Result<CaptureFormat, DecodeError> {
-        let wanted: &[u32] = if self.codec.is_ten_bit() {
-            &[PIX_FMT_P010]
-        } else {
-            &[PIX_FMT_NV12, PIX_FMT_P010]
-        };
-        let proposed = self.device.capture_format()?;
-        if wanted.contains(&proposed.fourcc) {
-            return Ok(proposed);
-        }
-        let offered = self.device.capture_pixel_formats()?;
-        for &fourcc in wanted {
-            if offered.contains(&fourcc) {
-                let format = self.device.set_capture_pixel_format(fourcc)?;
-                if format.fourcc == fourcc {
-                    return Ok(format);
-                }
-            }
-        }
-        let names: Vec<String> = offered.iter().map(|fourcc| fourcc_name(*fourcc)).collect();
-        Err(DecodeError::Backend(if self.codec.is_ten_bit() {
-            let refusal = if offered.contains(&PIX_FMT_P010) {
-                "did not switch to P010"
-            } else {
-                "offers no P010 output"
+            progress = Progress::Drained;
+            let Some(queue) = self.capture.take_if(|queue| queue.retiring) else {
+                break;
             };
-            format!(
-                "the V4L2 decoder gives {} pictures for {} and {refusal} (it offers {})",
-                fourcc_name(proposed.fourcc),
-                self.codec,
-                names.join(", ")
-            )
-        } else {
-            format!(
-                "the V4L2 decoder offers {} output and accepted neither NV12 nor P010",
-                names.join(", ")
-            )
-        }))
+            queue.retire(&mut self.device)?;
+            self.start_capture()?;
+        }
+        Ok(progress)
     }
 
     /// Returns a free OUTPUT buffer, waiting until `deadline` for the device
@@ -906,54 +539,10 @@ impl<D: Device> Machine<D> {
                 Wait::Ready(flags) => flags,
                 Wait::Idle | Wait::TimedOut => ReadyFlags::ALL,
             };
-            self.service_ready(ready, output)?;
+            self.service(ready, output)?;
+            self.pictures.check()?;
         }
     }
-
-    fn fail(&mut self, frame_id: u64, reason: &str) {
-        if self.failure.is_none() {
-            self.failure = Some((frame_id, reason.to_owned()));
-        }
-    }
-
-    fn report_failure(&mut self) -> Result<(), DecodeError> {
-        match self.failure.take() {
-            Some((frame_id, reason)) => Err(self.recover(frame_id, reason)),
-            None => Ok(()),
-        }
-    }
-
-    /// Forgets the input in flight and waits for the next keyframe. Pictures
-    /// of that input still coming out of the decoder are requeued unseen.
-    fn recover(&mut self, frame_id: u64, reason: String) -> DecodeError {
-        self.pending.clear();
-        self.awaiting_keyframe = true;
-        DecodeError::NeedKeyframe { frame_id, reason }
-    }
-}
-
-/// A pixel format's four characters, such as `NV12`.
-fn fourcc_name(fourcc: u32) -> String {
-    String::from_utf8_lossy(&fourcc.to_le_bytes()).into_owned()
-}
-
-/// `kestrel-client` tells dmabufs apart by inode, which a kernel that gives
-/// them all one inode would make every frame look like the first.
-fn ensure_distinct_inodes(buffers: &[ExportedBuffer]) -> Result<(), DecodeError> {
-    let mut seen = HashSet::new();
-    for buffer in buffers {
-        let stat = nix::sys::stat::fstat(buffer.fd.as_fd()).map_err(|error| {
-            DecodeError::Backend(format!("cannot stat a V4L2 CAPTURE dmabuf: {error}"))
-        })?;
-        if !seen.insert((stat.st_dev, stat.st_ino)) {
-            return Err(DecodeError::Backend(
-                "the kernel gives two V4L2 CAPTURE dmabufs the same inode, so frames cannot be \
-                 told apart by buffer; use a kernel that numbers each dmabuf"
-                    .to_owned(),
-            ));
-        }
-    }
-    Ok(())
 }
 
 impl<D: Device> Drop for Machine<D> {
