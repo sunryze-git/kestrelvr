@@ -35,7 +35,7 @@ Agents copy existing patterns, including clutter, so file placement is enforced 
 
 | Kind of file | Where it goes |
 |---|---|
-| Scratch, probes, one-off scripts, temporary dumps | `build/scratch/<task>/` (gitignored). Delete when the task ends. Delegators delete delegates' scratch after reading their reports. |
+| Scratch, probes, one-off scripts, temporary dumps | `.scratch/<task>/` (gitignored). Delete when the task ends; `ws clean` trashes it after 14 idle days. Delegators delete delegates' scratch after reading their reports. |
 | Reusable repository scripts | `scripts/`, with a header comment stating what it does and how to run it. |
 | Documentation and design notes | Existing page under `docs/`. Create a new page only when no existing page fits. |
 | Build outputs and large binaries | `build/` or `target/` (gitignored). Tracked files over 5 MiB are refused by `scripts/check-repo.sh`. |
@@ -80,7 +80,7 @@ Verification rules:
 - Time-box investigations (not authorized builds or tests). After two attempts or about 20 tool calls with no new evidence, stop and report findings, options, and a recommendation.
 - Measure before changing performance or latency behavior. Test one hypothesis at a time.
 - Use one session per goal. Compaction is not a handoff.
-- Delegates return a short report and put bulk output in `build/scratch/<task>/`. The delegator reads the file and deletes it.
+- Delegates return a short report and put bulk output in `.scratch/<task>/`. The delegator reads the file and deletes it.
 - After two failed corrections in a session, stop, rewrite the prompt with what was learned, and start fresh.
 - After the same mistake twice, add a rule to these docs or a mechanical check to `scripts/check-repo.sh`. Rules that must always hold belong in code, not prose.
 - Keep `AGENTS.md` under 120 lines and 24,000 bytes (`scripts/check-repo.sh` enforces both). Put detail in `docs/agents/` and link to it.

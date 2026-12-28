@@ -1,5 +1,7 @@
 /target
 /build
+/.scratch/
+/.worktrees/
 /result*
 
 # Local agent state

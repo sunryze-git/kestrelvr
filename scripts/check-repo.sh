@@ -7,7 +7,7 @@
 #   check-repo.sh --done [PATH]  whole tree, then PATH... (default: everything) must be committed and clean
 #
 # Prints one line per problem and exits 1 when there is any. A root layout failure means moving the
-# file under an existing directory or build/scratch/<task>/.
+# file under an existing directory or .scratch/<task>/.
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
@@ -47,7 +47,7 @@ candidates() {
 check_root_layout() {
     local entry
     while IFS= read -r -d '' entry; do
-        [[ -n ${root_allowed[$entry]:-} ]] || bad "unexpected root entry $(printf '%q' "$entry"): put it under an existing directory or build/scratch/<task>/"
+        [[ -n ${root_allowed[$entry]:-} ]] || bad "unexpected root entry $(printf '%q' "$entry"): put it under an existing directory or .scratch/<task>/"
     done < <(candidates | cut -z -d/ -f1 | sort -zu)
 }
 

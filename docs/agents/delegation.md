@@ -26,7 +26,7 @@ Every delegation includes the five-line [task contract](workflow.md#task-contrac
 
 - Exact question and already-established facts (paths, commits, findings) so nothing is re-derived.
 - Allowed reads, edits, commands, owned path globs, and worktree or branch.
-- Output format: a report under 300 words stating what ran, what passed, what was not run, and open items. Bulk output goes to `build/scratch/<task>/`, which the parent deletes after reading.
+- Output format: a report under 300 words stating what ran, what passed, what was not run, and open items. Bulk output goes to `.scratch/<task>/`, which the parent deletes after reading.
 - Limits: no headset or system deploys, no secrets to external providers, do not delegate further, use edit tools rather than shell rewrites of files.
 - Model and effort set explicitly. Use a smaller model for mechanical triage or log reading, and reserve stronger models or a second model family for deep reviews of risky changes.
 
@@ -47,7 +47,7 @@ Every delegation includes the five-line [task contract](workflow.md#task-contrac
 
 ## Integration
 
-The parent reads the full diff, runs the scope gate and the task's verification commands, and commits in logical pieces. A delegate stopped before reporting has not finished. Check its worktree with `git status` before assuming its state. After integration, delete its scratch directory under `build/scratch/`, remove its worktree, and delete its merged branch with `git branch -d`.
+The parent reads the full diff, runs the scope gate and the task's verification commands, and commits in logical pieces. A delegate stopped before reporting has not finished. Check its worktree with `git status` before assuming its state. After integration, delete its scratch directory under `.scratch/`, remove its worktree, and delete its merged branch with `git branch -d`.
 
 ## T3 Code
 

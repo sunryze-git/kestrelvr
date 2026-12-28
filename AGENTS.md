@@ -13,7 +13,7 @@ Code, docs, UI text and commit messages should read as if one careful engineer w
 ## Workflow
 
 - **Scope.** Make the smallest change that meets the goal. No drive-by refactors, renames, reformatting, new dependencies, abstractions or unasked features. Report out-of-scope findings separately instead of putting them in the diff. Callers, tests and docs of what you changed are in scope. Delegated, unattended and multi-crate work run `scripts/check-scope.sh GLOB...`.
-- **Files.** Nothing new lands in the repository root. Put scratch, probes and one-off scripts in `build/scratch/<task>/` and delete them when done. Leave no `old`, `new`, `v2`, `final`, `backup` or `tmp` copies. Enforced by `scripts/check-repo.sh` ([workflow.md](docs/agents/workflow.md#files-and-cleanliness)).
+- **Files.** Nothing new lands in the repository root. Put scratch, probes and one-off scripts in `.scratch/<task>/` and delete them when done. Leave no `old`, `new`, `v2`, `final`, `backup` or `tmp` copies. Enforced by `scripts/check-repo.sh` ([workflow.md](docs/agents/workflow.md#files-and-cleanliness)).
 - **Verification.** A claim of done needs the command and its output. Run tests in the shipping default configuration, add a test for every new default, and show a new bug test or blocking gate failing once before relying on it. Never delete, skip or loosen a test to get green. State what was not run.
 - **Pace.** Act inside authorized scope without asking permission for routine choices or confirming each stage. Stop for contract stop conditions, hardware or system actions (headset installs, deploys, system service changes) and unsettled design decisions. Time-box investigations (not authorized builds or tests): after two attempts or about 20 tool calls with no new evidence, report findings, options and a recommendation. Measure before changing performance behavior and test one hypothesis at a time.
 - **Delegation.** Delegate only independent, bounded work via [delegate-brief](.agents/skills/delegate-brief/SKILL.md) and [delegation.md](docs/agents/delegation.md). Keep one writer per file. Code-writing delegates get their own worktree or disjoint paths. The parent reads the diff, runs the checks and integrates.
@@ -23,7 +23,7 @@ Code, docs, UI text and commit messages should read as if one careful engineer w
 
 Run [finish-task](.agents/skills/finish-task/SKILL.md) before reporting done:
 1. Run `scripts/check-scope.sh` (for delegated, unattended or multi-crate work) and the required build, lint and test checks.
-2. Delete `build/scratch/<task>/` (and delegates' scratch once read).
+2. Delete `.scratch/<task>/` (and delegates' scratch once read).
 3. Commit only your own paths and pass `scripts/check-repo.sh --done <your paths>`.
 4. Report what changed, the commands run with their output, what was not run and open items.
 

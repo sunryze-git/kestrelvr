@@ -18,7 +18,7 @@ Out of scope:  paths and topics it must not touch
 May run:       commands and tests it is allowed to run, and its build directory if building C++
 Done when:     commands and expected output
 Report:        under 300 words: what ran, what passed, what was not run, open items.
-               Put bulk output in build/scratch/<task>/ and name the path in the report.
+               Put bulk output in .scratch/<task>/ and name the path in the report.
 Limits:        no headset or system deploys, no secrets to external providers,
                do not delegate further, use edit tools rather than shell rewrites of files
 Model/effort:  set explicitly
@@ -31,4 +31,4 @@ After the delegate returns:
 3. Read the diff. Verify consequential claims against the code or measurements instead of the summary.
 4. Run the verification commands yourself. Do not accept "tests pass" without command output.
 5. For review tasks, give the reviewer only the contract and the diff, and ask for behavior-changing defects with a failing input or file and line number. Say "skip style".
-6. Delete its `build/scratch/<task>/` once read. After integration, remove its worktree and merged branch (`git branch -d`).
+6. Delete its `.scratch/<task>/` once read. After integration, remove its worktree and merged branch (`git branch -d`).
