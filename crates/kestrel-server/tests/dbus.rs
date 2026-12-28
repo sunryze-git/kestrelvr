@@ -130,6 +130,9 @@ impl Server {
                 "KESTREL_RUNTIME_MANIFEST",
                 xdg.path().join("openxr_kestrel.json"),
             )
+            // The daemon keeps these from the session.
+            .env("KESTREL_BITRATE", "20")
+            .env("KESTREL_TEN_BIT", "off")
             .stderr(Stdio::piped())
             .spawn()
             .expect("kestrel-server starts");
@@ -315,10 +318,10 @@ async fn slimevr_starts_with_the_session_and_survives_a_restart() {
     server.stop();
 }
 
-/// A session program that appends its `KESTREL_FOVEATION`, `KESTREL_VIEW_EYE`
-/// and `KESTREL_FINGER_TRACKING` to `starts` in `dir` when it starts, reports
-/// `reports`, and appends the daemon's messages to `link` in `dir` until it
-/// is stopped.
+/// A session program that appends its `KESTREL_BITRATE`, `KESTREL_TEN_BIT`,
+/// `KESTREL_FOVEATION`, `KESTREL_VIEW_EYE` and `KESTREL_FINGER_TRACKING` to
+/// `starts` in `dir` when it starts, reports `reports`, and appends the
+/// daemon's messages to `link` in `dir` until it is stopped.
 fn recording_session(dir: &Path, reports: &[FromSession]) -> std::path::PathBuf {
     let reports = String::from_utf8(reports.iter().flat_map(encode).collect()).expect("UTF-8");
     let script = dir.join("session");
@@ -326,7 +329,7 @@ fn recording_session(dir: &Path, reports: &[FromSession]) -> std::path::PathBuf 
         &script,
         format!(
             "#!/bin/sh\n\
-             printf '%s %s %s\\n' \"$KESTREL_FOVEATION\" \"$KESTREL_VIEW_EYE\" \"$KESTREL_FINGER_TRACKING\" >> '{starts}'\n\
+             printf '%s %s %s %s %s\\n' \"${{KESTREL_BITRATE-unset}}\" \"${{KESTREL_TEN_BIT-unset}}\" \"$KESTREL_FOVEATION\" \"$KESTREL_VIEW_EYE\" \"$KESTREL_FINGER_TRACKING\" >> '{starts}'\n\
              printf '%s' '{reports}' >&4\n\
              exec cat <&4 >> '{link}'\n",
             starts = dir.join("starts").display(),
@@ -359,7 +362,7 @@ async fn stream_settings_reach_the_running_session_and_others_restart_it() {
         proxy.state().await.expect("state") == "waiting"
     })
     .await;
-    assert_eq!(read(&starts), "medium left off\n");
+    assert_eq!(read(&starts), "unset unset medium left off\n");
 
     assert_eq!(
         proxy.settings().await.expect("settings")["view-eye"],
@@ -404,7 +407,7 @@ async fn stream_settings_reach_the_running_session_and_others_restart_it() {
         read(&link).contains("{\"type\":\"disconnect\"}")
     })
     .await;
-    assert_eq!(read(&starts), "medium left off\n");
+    assert_eq!(read(&starts), "unset unset medium left off\n");
 
     // The name is part of the transport server, which the session creates
     // at start.
@@ -413,7 +416,7 @@ async fn stream_settings_reach_the_running_session_and_others_restart_it() {
         .await
         .expect("setting changes");
     wait_until("the next session", || async {
-        read(&starts) == "medium left off\nmedium right on\n"
+        read(&starts) == "unset unset medium left off\nunset unset medium right on\n"
     })
     .await;
     server.stop();

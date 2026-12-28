@@ -259,6 +259,8 @@ fn spawn(
             crate::settings::on_off(settings.microphone()),
         )
         .env_remove("KESTREL_LISTEN")
+        .env_remove("KESTREL_BITRATE")
+        .env_remove("KESTREL_TEN_BIT")
         .stdin(Stdio::null())
         .kill_on_drop(true);
     match settings.advertised_udp_port() {
