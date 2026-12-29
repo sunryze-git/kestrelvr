@@ -556,6 +556,10 @@ async fn the_headset_starts_listed_apps_and_hears_why_a_start_failed() {
             app(&id, "Marker", "added"),
         ]
     );
+    wait_until("the session", || async {
+        proxy.state().await.expect("state") == "waiting"
+    })
+    .await;
     assert!(matches!(
         proxy.start_app("steam:1").await,
         Err(Error::NoSuchApp(_))
