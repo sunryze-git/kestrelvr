@@ -9,6 +9,7 @@ Code, docs, UI text and commit messages should read as if one careful engineer w
 - Stop and ask before headset installs, deploys, system service changes and unsettled design decisions.
 - Nothing new lands in the repository root. Scratch, probes and one-off scripts go in `.scratch/<task>/` ([workflow.md](docs/agents/workflow.md#files-and-cleanliness)).
 - Run tests in the shipping default configuration and add a test for every new default.
+- Before calling a feature or fix done, check each place it applies: dashboard, `kestrel` CLI and headset lobby; Steam Frame and Quest. Report which you tested, which don't apply and which are missing. Anything a user can turn on needs a way to see it and turn it off. When a setting moves, remove the old one.
 - Delegated, unattended and multi-crate work needs a [task contract](docs/agents/workflow.md#task-contract) and must pass `scripts/check-scope.sh GLOB...`. Load [delegate-brief](.agents/skills/delegate-brief/SKILL.md) before spawning or reviewing a delegate.
 - Load [finish-task](.agents/skills/finish-task/SKILL.md) before reporting a task as done.
 
