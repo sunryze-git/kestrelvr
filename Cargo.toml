@@ -14,7 +14,7 @@ adw = { package = "libadwaita", version = "0.9", features = ["gio_v2_80", "v1_6"
 android-activity = "0.6"
 anyhow = "1.0"
 async-channel = "2.5"
-ash = { git = "https://github.com/ash-rs/ash", rev = "80e5856982af6651d56337f9a10e46308145c2d2" }
+ash = { git = "https://github.com/ash-rs/ash", rev = "262b731dca440eba411f2abd70cbfc3c7edec0d2" }
 bitflags = "2.13"
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["zeroize"] }
 clap = { version = "4.6", features = ["derive"] }

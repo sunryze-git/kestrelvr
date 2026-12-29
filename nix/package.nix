@@ -66,7 +66,7 @@ stdenv.mkDerivation {
 
   cargoDeps = rustPlatform.importCargoLock {
     lockFile = ../Cargo.lock;
-    outputHashes."ash-0.38.0+1.4.352" = "sha256-tq/WozqxpZHRAG8dtVtAYADM058f5hfMsyQsU5EwIGY=";
+    outputHashes."ash-0.38.0+1.4.352" = "sha256-0mVFWUpoSAfm+P3pTG92+GFX0SSJcLaZM7nMntpiWGQ=";
   };
 
   nativeBuildInputs = [
