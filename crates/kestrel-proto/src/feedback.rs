@@ -528,7 +528,7 @@ mod tests {
         #[test]
         fn unknown_tags_are_skipped(
             records in proptest::collection::vec(record(), 1..4),
-            tag in 6u16..,
+            tag in FeedbackRecord::AUDIO_CAPTURE + 1..,
             value in proptest::collection::vec(any::<u8>(), 0..32),
         ) {
             let mut out = Vec::new();
