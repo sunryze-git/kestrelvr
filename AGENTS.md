@@ -1,17 +1,15 @@
 # Agent instructions
 
-KestrelVR streams OpenXR and OpenVR games from a Linux PC to a standalone VR headset. It has a server daemon, a `kestrel` CLI and a desktop dashboard on the PC, and a client on the headset. Read [docs/architecture.md](docs/architecture.md) before changing anything structural; [docs/research.md](docs/research.md) holds the sources behind it. Workflow detail lives in [docs/agents/](docs/agents/).
+KestrelVR streams OpenXR and OpenVR games from a Linux PC to a standalone VR headset. It has a server daemon, a `kestrel` CLI and a desktop dashboard on the PC, and a client on the headset. Read [docs/architecture.md](docs/architecture.md) before changing anything structural; [docs/research.md](docs/research.md) holds the sources behind it.
 
 Code, docs, UI text and commit messages should read as if one careful engineer wrote them.
 
 ## Workflow
 
 - Stop and ask before headset installs, deploys, system service changes and unsettled design decisions.
-- Nothing new lands in the repository root. Scratch, probes and one-off scripts go in `.scratch/<task>/` ([workflow.md](docs/agents/workflow.md#files-and-cleanliness)).
-- Run tests in the shipping default configuration and add a test for every new default.
+- Keep scratch, probes and one-off scripts in `.scratch/`, which git ignores.
+- Run tests in the shipping default configuration.
 - Before calling a feature or fix done, check each place it applies: dashboard, `kestrel` CLI and headset lobby; Steam Frame and Quest. Report which you tested, which don't apply and which are missing. Anything a user can turn on needs a way to see it and turn it off. When a setting moves, remove the old one.
-- Delegated, unattended and multi-crate work needs a [task contract](docs/agents/workflow.md#task-contract) and must pass `scripts/check-scope.sh GLOB...`. Load [delegate-brief](.agents/skills/delegate-brief/SKILL.md) before spawning or reviewing a delegate.
-- Load [finish-task](.agents/skills/finish-task/SKILL.md) before reporting a task as done.
 
 ## Commands
 
@@ -23,13 +21,13 @@ Run Rust, C++ and Nix commands inside the dev shell, `nix develop --command <cmd
 | Lint | `cargo clippy --workspace --all-targets -- -D warnings` |
 | Test | `cargo nextest run --workspace` |
 | Dependency policy | `cargo deny check` |
-| Hygiene gate | `scripts/check-repo.sh` (`--staged` in pre-commit; `--done [PATH...]` at task end) |
-| Scope gate | `scripts/check-scope.sh [--staged \| --since REV] GLOB...` |
 | Steam Frame build | `cargo xtask frame-build` |
 | Quest APK | `cargo xtask android-build`, inside `nix develop .#android` |
 | Android check | `cargo ndk -t arm64-v8a -P 32 check -p kestrel-client-core -p kestrel-client-lobby -p kestrel-client-xr --features kestrel-decode/mediacodec,kestrel-audio/aaudio -p kestrel-proto -p kestrel-transport -p kestrel-fec -p kestrel-decode -p kestrel-audio -p kestrel-client-android`, inside `nix develop .#android` |
 | Release | `cargo xtask release 26.11`, then `git push origin HEAD v26.11` ([CONTRIBUTING.md](CONTRIBUTING.md#releases)) |
 | Session server (C++ and Monado) | `cmake -S server/monado -B build/session -G Ninja` then `cmake --build build/session`; format C++ with `clang-format` |
+
+The dev shell caches compiler output across worktrees. Set `KESTREL_NO_CACHE=1` before entering it to measure build times or rule out a cache. Parallel C++ builds need separate directories under `build/`.
 
 CI runs format, lint, test and dependency checks. It also checks C++ formatting, builds the session server and checks the headset crates for Android.
 
@@ -62,7 +60,7 @@ The dashboard should feel like a native Linux app made with care: consistent spa
 
 ## Git
 
-- Enable `git config core.hooksPath .githooks` once per clone. Fix blocked staged files instead of using `--no-verify`.
+- `git config core.hooksPath .githooks` enables a pre-commit check that refuses files over 5 MiB, backups and caches.
 - Stage and commit only your own paths (`git add <paths>`, then `git commit -m ... -- <paths>`). Other agents may share the checkout.
 - A change users would notice adds a line under Unreleased in [CHANGELOG.md](CHANGELOG.md), in the same commit, under Added, Changed, Deprecated, Removed, Fixed or Security.
 - Contributions are GPL-3.0-or-later. Code taken from WiVRn or other GPL projects keeps its copyright header, and the commit names its origin.
