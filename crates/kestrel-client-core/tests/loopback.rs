@@ -88,7 +88,8 @@ impl Decoder for FakeDecoder {
 }
 
 /// Paces at 500 Hz and remembers which frames it showed. With
-/// `fails_pictures`, it cannot draw any picture.
+/// `fails_pictures`, it cannot draw any picture. With `frozen_at`, it
+/// predicts that display time for every frame.
 #[derive(Default)]
 struct RecordingSink {
     shown: Vec<(Eye, u32)>,
@@ -96,6 +97,7 @@ struct RecordingSink {
     refresh_millihertz: Option<u32>,
     eye_size: Option<ViewSize>,
     fails_pictures: bool,
+    frozen_at: Option<i64>,
     wait_idle_calls: usize,
 }
 
@@ -115,7 +117,9 @@ impl FrameSink for RecordingSink {
     fn wait_frame(&mut self) -> Result<FrameTiming, SinkError> {
         thread::sleep(Duration::from_millis(2));
         Ok(FrameTiming {
-            predicted_display_time: XrClock::monotonic().now() + 1_000_000,
+            predicted_display_time: self
+                .frozen_at
+                .unwrap_or_else(|| XrClock::monotonic().now() + 1_000_000),
             predicted_display_period_ns: 11_111_111,
         })
     }
@@ -1146,9 +1150,11 @@ fn eyes_wait_for_matching_display_time_before_presenting() {
     let mut harness = Harness::new();
     harness.wait_for_datagrams();
     let display_time = XrClock::monotonic().now();
+    // The client shows an eye alone after 30 ms, which a busy machine can take
+    // for a few refreshes.
+    harness.sink.frozen_at = Some(display_time);
     let left = harness.send_for(Eye::Left, b'K', display_time);
-    // Run several refreshes (under the 30 ms pair wait) with only the left eye sent.
-    for _ in 0..5 {
+    for _ in 0..50 {
         harness
             .client
             .run_frame(&mut harness.sink, &mut harness.poses)
