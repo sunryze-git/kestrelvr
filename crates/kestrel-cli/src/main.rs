@@ -9,6 +9,7 @@ mod view;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use futures_util::StreamExt;
@@ -64,6 +65,9 @@ enum ViewCommand {
 enum ServerCommand {
     /// Start the local KestrelVR server.
     Start,
+    /// Stop the KestrelVR server. The headset disconnects, and running VR
+    /// apps lose their session.
+    Stop,
     /// Show the session, the listening address, pairing and the stream's
     /// statistics.
     Status {
@@ -201,6 +205,9 @@ enum ConfigCommand {
 
 const NOT_RUNNING: &str = "kestrel-server is not running. Run kestrel start to start it.";
 
+/// How long the server may take to stop. It gives the session 10 s.
+const STOP_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Moves the cursor home and clears the terminal.
 const CLEAR_SCREEN: &str = "\x1b[H\x1b[2J";
 
@@ -286,6 +293,7 @@ async fn run(command: ServerCommand) -> Result<(), Failure> {
         .await?;
     match command {
         ServerCommand::Start => unreachable!(),
+        ServerCommand::Stop => stop(&server).await?,
         ServerCommand::Status { json, watch: false } => {
             print!("{}", output::status(&read_status(&server).await?, json));
         }
@@ -350,6 +358,28 @@ async fn run(command: ServerCommand) -> Result<(), Failure> {
         }
     }
     Ok(())
+}
+
+/// Stops the server and returns once it has left the bus, so that
+/// `kestrel start` can follow.
+async fn stop(server: &ServerProxy<'_>) -> Result<(), Failure> {
+    let mut owners = server.inner().receive_owner_changed().await?;
+    server.stop_server().await?;
+    let stopped = async {
+        while let Some(owner) = owners.next().await {
+            if owner.is_none() {
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(STOP_TIMEOUT, stopped)
+        .await
+        .map_err(|_| {
+            Failure::Failed(format!(
+                "kestrel-server did not stop within {} seconds. Check it with kestrel status.",
+                STOP_TIMEOUT.as_secs()
+            ))
+        })
 }
 
 async fn apps(

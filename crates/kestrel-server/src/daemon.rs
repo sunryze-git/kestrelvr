@@ -590,6 +590,11 @@ impl Daemon {
         self.state().send(ToSession::Disconnect);
     }
 
+    /// Stops the session, then the daemon.
+    pub fn stop_server(&self) {
+        self.command(Command::Shutdown);
+    }
+
     fn command(&self, command: Command) {
         let _ = self.commands.send(command);
     }

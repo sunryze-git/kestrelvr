@@ -97,6 +97,23 @@ pub fn pairing_code(text: &str) -> Option<String> {
     (digits.len() == 6 && digits.chars().all(|c| c.is_ascii_digit())).then_some(digits)
 }
 
+/// What stopping the server interrupts, or `None` if neither a headset nor
+/// an app uses the session.
+pub fn stop_interrupts(snapshot: &Snapshot) -> Option<String> {
+    let headset = matches!(
+        snapshot.state.parse(),
+        Ok(SessionState::Streaming | SessionState::LinkLost)
+    )
+    .then(|| format!("{} disconnects.", device_name(&snapshot.headset.name)));
+    let apps = match snapshot.apps {
+        0 => None,
+        1 => Some("1 running app loses its VR session.".to_owned()),
+        count => Some(format!("{count} running apps lose their VR session.")),
+    };
+    let parts: Vec<_> = headset.into_iter().chain(apps).collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
 /// The headline of the status page and the line under it.
 pub fn session_headline(snapshot: &Snapshot) -> (String, String) {
     let headset = device_name(&snapshot.headset.name);
@@ -329,6 +346,29 @@ mod tests {
                 paired_at: "2026-11-23T10:00:00Z".into(),
             }],
             ..Snapshot::default()
+        }
+    }
+
+    #[test]
+    fn stopping_names_the_headset_and_apps_it_interrupts() {
+        let mut snapshot = Snapshot {
+            state: "waiting".into(),
+            ..Snapshot::default()
+        };
+        assert_eq!(stop_interrupts(&snapshot), None);
+        snapshot.apps = 2;
+        assert_eq!(
+            stop_interrupts(&snapshot).as_deref(),
+            Some("2 running apps lose their VR session.")
+        );
+        snapshot.apps = 1;
+        snapshot.headset.name = "Frame".into();
+        for state in ["streaming", "link-lost"] {
+            snapshot.state = state.into();
+            assert_eq!(
+                stop_interrupts(&snapshot).as_deref(),
+                Some("Frame disconnects. 1 running app loses its VR session.")
+            );
         }
     }
 

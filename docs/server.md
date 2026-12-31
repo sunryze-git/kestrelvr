@@ -13,7 +13,7 @@
 
 ## Running
 
-Open **KestrelVR Dashboard** or run `kestrel start`. Both check for an owner on the session bus first. A native installation starts the systemd user unit when available. Without the unit, or in the [PC Flatpak](flatpak.md), the launcher runs the server next to its own executable. A masked or failed unit reports an error. Starting the server does not enable it at login.
+Open **KestrelVR Dashboard** or run `kestrel start`. Both check for an owner on the session bus first. A native installation starts the systemd user unit when available. Without the unit, or in the [PC Flatpak](flatpak.md), the launcher runs the server next to its own executable. A masked or failed unit reports an error. Starting the server does not enable it at login. **Stop Server** on the dashboard's Status page and `kestrel stop` stop it, and systemd does not start it again.
 
 During development, build the workspace and the session ([session.md](session.md#running)), then start the daemon in a terminal:
 
@@ -213,6 +213,7 @@ Bus name `io.github.sunryze_git.KestrelVR`, object `/io/github/sunryze_git/Kestr
 | `SetSetting` | `s key`, `s value` | `InvalidSetting`, `Failed` |
 | `ResetSetting` | `s key` | `InvalidSetting`, `Failed` |
 | `StopSession` | | |
+| `StopServer` | | |
 | `StartApp` | `s id` | `NoSuchApp`, `Failed` |
 | `AddApp` | `s name`, one line of 1 to 100 bytes, `s command`; returns `s id` | `InvalidArgument`, `Failed` |
 | `RemoveApp` | `s id` of an added app | `NoSuchApp`, `Failed` |
@@ -220,7 +221,7 @@ Bus name `io.github.sunryze_git.KestrelVR`, object `/io/github/sunryze_git/Kestr
 | `MakeDefaultRuntime` | | `Failed` |
 | `RestorePreviousRuntime` | | `NothingToRestore`, `Failed` |
 
-`RevokeDevice` removes the headset from `headsets.json` and disconnects it if it is the one streaming. `StopSession` disconnects the streaming headset; the session and its apps keep running. `StartPairing` while the window is open restarts its time and makes the caller its owner. Every method returns once its change is made.
+`RevokeDevice` removes the headset from `headsets.json` and disconnects it if it is the one streaming. `StopSession` disconnects the streaming headset; the session and its apps keep running. `StartPairing` while the window is open restarts its time and makes the caller its owner. `StopServer` stops the session and the daemon. It returns before they stop, and the bus name goes when they have. Every other method returns once its change is made.
 
 ### Properties
 
@@ -332,6 +333,8 @@ The daemon keeps the settings that were set in `settings.json` in the key direct
 | `kestrel config get [KEY] [--json]` | Prints every setting, or one value |
 | `kestrel config set KEY VALUE` | Changes a setting |
 | `kestrel config reset KEY` | Returns a setting to its default |
+| `kestrel start` | Starts the server if it is not running ([Running](#running)) |
+| `kestrel stop` | Stops the server and returns once it has left the bus. The headset disconnects, and running VR apps lose their session. |
 | `kestrel disconnect` | Disconnects the streaming headset. The session and its apps keep running. |
 | `kestrel runtime [--json]` | The default OpenXR runtime and its manifest, KestrelVR's manifest, and whether an earlier runtime is saved |
 | `kestrel runtime make-default` | Makes KestrelVR the default OpenXR runtime |

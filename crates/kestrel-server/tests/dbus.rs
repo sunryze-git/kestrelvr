@@ -423,6 +423,53 @@ async fn stream_settings_reach_the_running_session_and_others_restart_it() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn stop_server_ends_the_session_and_the_daemon() {
+    let bus = PrivateBus::start();
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let session = dir.path().join("session");
+    fs::write(
+        &session,
+        format!(
+            "#!/bin/sh\n\
+             trap 'echo stopped > \"{stopped}\"; exit 0' TERM\n\
+             printf '%s' '{waiting}' >&4\n\
+             while :; do sleep 0.05; done\n",
+            stopped = dir.path().join("stopped").display(),
+            waiting = String::from_utf8(encode(&FromSession::Waiting)).expect("UTF-8"),
+        ),
+    )
+    .expect("script written");
+    fs::set_permissions(&session, fs::Permissions::from_mode(0o755)).expect("executable");
+    let mut server = Server::start(&bus, &session);
+    let connection = bus.connect().await;
+    let proxy = proxy(&connection).await;
+    wait_until("the session", || async {
+        proxy.state().await.expect("state") == "waiting"
+    })
+    .await;
+
+    proxy.stop_server().await.expect("a reply before it exits");
+    let status = server.process.wait().expect("kestrel-server exits");
+    // systemd starts it again after any other status.
+    assert!(status.success(), "{status}");
+    assert_eq!(read(&dir.path().join("stopped")), "stopped\n");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stop_server_replies_while_no_session_runs() {
+    let bus = PrivateBus::start();
+    let mut server = Server::start(&bus, Path::new("/nonexistent/session"));
+    let connection = bus.connect().await;
+    let proxy = proxy(&connection).await;
+    wait_until("the failed start", || async {
+        !proxy.last_error().await.expect("error").is_empty()
+    })
+    .await;
+    proxy.stop_server().await.expect("a reply before it exits");
+    assert!(server.process.wait().expect("exits").success());
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_restart_waits_until_no_app_runs() {
     let bus = PrivateBus::start();
     let dir = tempfile::tempdir().expect("temporary directory");

@@ -553,6 +553,7 @@ pub trait Server {
     /// Disconnects the streaming headset. The session and its apps keep
     /// running.
     fn stop_session(&self) -> Result<(), Error>;
+    fn stop_server(&self) -> Result<(), Error>;
 
     /// Starts the app with `id`. Does nothing while it is starting.
     fn start_app(&self, id: &str) -> Result<(), Error>;

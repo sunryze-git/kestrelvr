@@ -270,6 +270,7 @@ impl Window {
             }
             Event::DaemonMissing(error) => {
                 self.request_names.clear();
+                self.status.server_left();
                 self.show_missing(error.as_deref());
             }
             Event::DaemonNotAnswering => {
@@ -314,6 +315,7 @@ impl Window {
                 message,
             } => self.pairing_finished(id, &result, &message),
             Event::Done { command, result } => {
+                self.status.done(&command, &result);
                 self.pairing.done(&command, &result);
                 self.apps.done(&command, &result);
                 self.settings.done(&command, &result);

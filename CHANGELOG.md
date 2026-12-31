@@ -6,6 +6,7 @@ User-visible changes to KestrelVR. The format follows [Keep a Changelog](https:/
 
 ### Added
 
+- Stop Server on the dashboard's Status page and `kestrel stop` stop the server, which keeps running after the dashboard closes.
 - The dashboard's Apps page starts the PC's VR apps, adds others by command, and sets which start when a headset connects.
 - The headset lists the PC's VR apps after it connects and starts the one you choose. The in-stream menu opens the same list.
 - `kestrel apps` lists the PC's VR apps from Steam and the application menu, starts them, adds others by command, and chooses which start by themselves when a headset connects.

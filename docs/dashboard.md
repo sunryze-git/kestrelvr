@@ -8,7 +8,7 @@ The screenshot uses sample telemetry and a pending pairing request.
 
 ## Running
 
-Open **KestrelVR Dashboard**. It connects to the running server or starts it once. Closing the window leaves the server running. If the server stops, choose **Start Server** to reconnect.
+Open **KestrelVR Dashboard**. It connects to the running server or starts it once. Closing the window leaves the server running. **Stop Server** at the bottom of Status stops it, and asks first while a headset or an app uses it. If the server stops, choose **Start Server** to reconnect.
 
 For a development build, [build the session](server.md#running) and set `KESTREL_SESSION` to its absolute path. Build the server next to the dashboard before the first launch.
 
@@ -36,7 +36,7 @@ The desktop file's "Pair a Headset" action opens Headsets. The application id, `
 
 | Page | Shows | Controls | `kestrel` command |
 |---|---|---|---|
-| Status | Session state, errors, latency, frame rate, video sent and packet loss. Frame latency divides the median frame into four stages. Measured stages shows medians and 99th percentiles. Stream details includes the negotiated settings, network and recovery statistics and PC status. | Disconnect | `kestrel status --watch`, `kestrel disconnect` |
+| Status | Session state, errors, latency, frame rate, video sent and packet loss. Frame latency divides the median frame into four stages. Measured stages shows medians and 99th percentiles. Stream details includes the negotiated settings, network and recovery statistics and PC status. | Disconnect, Stop Server | `kestrel status --watch`, `kestrel disconnect`, `kestrel stop` |
 | Headsets | Pending requests above the paired list, with a badge on the tab and a Streaming label on the active headset | Enter a six-digit code or reject a request. Each headset's menu offers Copy key and Unpair with confirmation. | `kestrel pair`, `kestrel pair stop`, `kestrel pair reject ID`, `kestrel devices`, `kestrel devices revoke DEVICE` |
 | Apps | The apps the PC can start ([server.md](server.md#apps)), with their source, which of them start by themselves, and which are starting | Start and an Autostart switch on each app, Remove on an added app, and a form that adds an app by name and command | `kestrel apps`, `kestrel apps start ID`, `kestrel apps autostart ID on` or `off`, `kestrel apps add NAME COMMAND`, `kestrel apps remove ID` |
 | Settings | PC name, discovery, microphone access, finger tracking and OpenXR runtime. Advanced holds the listen address and UDP ports. Choose bitrate, codec, color and foveation on the headset. | Apply an entry with Enter or the apply button, reset a field, change a switch, make KestrelVR the default runtime or restore the previous one | `kestrel config set KEY VALUE`, `kestrel config reset KEY`, `kestrel runtime make-default`, `kestrel runtime restore` |

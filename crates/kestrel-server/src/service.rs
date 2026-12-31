@@ -6,7 +6,7 @@ use std::sync::Arc;
 use kestrel_dbus::{App, Device, Error, Headset, OpenXrRuntime, PairingRequest, SlimeVr};
 use zbus::interface;
 use zbus::message::Header;
-use zbus::object_server::SignalEmitter;
+use zbus::object_server::{ResponseDispatchNotifier, SignalEmitter};
 
 use crate::daemon::Daemon;
 
@@ -68,6 +68,17 @@ impl ServerInterface {
 
     fn stop_session(&self) {
         self.daemon.stop_session();
+    }
+
+    /// Stops after the reply is sent, since the daemon may exit at once.
+    fn stop_server(&self) -> ResponseDispatchNotifier<()> {
+        let (reply, sent) = ResponseDispatchNotifier::new(());
+        let daemon = Arc::clone(&self.daemon);
+        tokio::spawn(async move {
+            sent.await;
+            daemon.stop_server();
+        });
+        reply
     }
 
     async fn start_app(&self, id: &str) -> Result<(), Error> {

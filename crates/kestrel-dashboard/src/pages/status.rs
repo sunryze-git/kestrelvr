@@ -1,6 +1,7 @@
 //! The status page: what the session does, its live statistics, and the
 //! daemon's address, pairing and headsets.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -23,6 +24,7 @@ pub struct StatusPage {
     stats: Vec<StatGroup>,
     stream_settings: StreamSettings,
     pc: Pc,
+    server: Server,
 }
 
 impl StatusPage {
@@ -34,6 +36,7 @@ impl StatusPage {
         let stats = stat_groups();
         let stream_settings = StreamSettings::new();
         let pc = Pc::new(context);
+        let server = Server::new(context);
         let page = adw::PreferencesPage::new();
         page.add(&session.group);
         page.add(&error.0);
@@ -53,6 +56,7 @@ impl StatusPage {
         let group = adw::PreferencesGroup::new();
         group.add(&details);
         page.add(&group);
+        page.add(&server.group);
         Rc::new(Self {
             page,
             session,
@@ -62,6 +66,7 @@ impl StatusPage {
             stats,
             stream_settings,
             pc,
+            server,
         })
     }
 
@@ -81,6 +86,17 @@ impl StatusPage {
         }
         self.stream_settings.update(&snapshot.stream_settings);
         self.pc.update(snapshot);
+        self.server.update(snapshot);
+    }
+
+    pub fn done(&self, command: &Command, result: &Result<(), String>) {
+        if *command == Command::StopServer && result.is_err() {
+            self.server.set_stopping(false);
+        }
+    }
+
+    pub fn server_left(&self) {
+        self.server.set_stopping(false);
     }
 }
 
@@ -562,6 +578,81 @@ impl Pc {
         self.slimevr.set(&format::slimevr(snapshot));
         self.version.set(&snapshot.version);
     }
+}
+
+/// Stops the server, which closing the window leaves running.
+#[derive(Debug)]
+struct Server {
+    group: adw::PreferencesGroup,
+    stop: gtk::Button,
+    /// What stopping interrupts, if anything.
+    interrupts: Rc<RefCell<Option<String>>>,
+}
+
+impl Server {
+    fn new(context: &Context) -> Self {
+        let interrupts = Rc::new(RefCell::new(None::<String>));
+        let stop = gtk::Button::builder()
+            .label("S_top Server")
+            .use_underline(true)
+            .valign(gtk::Align::Center)
+            .build();
+        stop.connect_clicked({
+            let context = context.clone();
+            let interrupts = Rc::clone(&interrupts);
+            move |button| match interrupts.borrow().as_deref() {
+                Some(interrupts) => confirm_stop(&context, button, interrupts),
+                None => stop_server(&context, button),
+            }
+        });
+        let row = adw::ActionRow::builder()
+            .title("KestrelVR Server")
+            .subtitle("Keeps running after this window closes.")
+            .build();
+        row.add_suffix(&stop);
+        let group = adw::PreferencesGroup::new();
+        group.add(&row);
+        Self {
+            group,
+            stop,
+            interrupts,
+        }
+    }
+
+    fn update(&self, snapshot: &Snapshot) {
+        self.interrupts.replace(format::stop_interrupts(snapshot));
+    }
+
+    fn set_stopping(&self, stopping: bool) {
+        set_stopping(&self.stop, stopping);
+    }
+}
+
+fn set_stopping(button: &gtk::Button, stopping: bool) {
+    button.set_sensitive(!stopping);
+    button.set_label(if stopping { "Stopping" } else { "S_top Server" });
+}
+
+fn stop_server(context: &Context, button: &gtk::Button) {
+    set_stopping(button, true);
+    context.bridge.send(Command::StopServer);
+}
+
+fn confirm_stop(context: &Context, button: &gtk::Button, interrupts: &str) {
+    let dialog = adw::AlertDialog::builder()
+        .heading("Stop KestrelVR Server?")
+        .body(interrupts)
+        .default_response("cancel")
+        .close_response("cancel")
+        .build();
+    dialog.add_responses(&[("cancel", "_Cancel"), ("stop", "_Stop Server")]);
+    dialog.set_response_appearance("stop", adw::ResponseAppearance::Destructive);
+    dialog.connect_response(Some("stop"), {
+        let context = context.clone();
+        let button = button.clone();
+        move |_, _| stop_server(&context, &button)
+    });
+    dialog.present(Some(button));
 }
 
 fn per_eye_mbps(mbps: f64) -> String {

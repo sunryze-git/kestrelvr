@@ -297,6 +297,23 @@ fn start_server(cli: &Cli, config_dir: &Path, script_dir: &Path) -> (Running, So
     (server, address)
 }
 
+#[test]
+fn kestrel_stop_returns_once_the_server_has_left() {
+    let dir = TempDir::new().unwrap();
+    let config = TempDir::new().unwrap();
+    let (_bus, bus) = start_bus(dir.path());
+    let cli = Cli { bus };
+    // A second start would fail if the first still owned the name.
+    for _ in 0..2 {
+        let (mut server, _) = start_server(&cli, config.path(), dir.path());
+        let output = cli.run(&["stop"]);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(cli.run(&["status"]).status.code(), Some(3));
+        assert!(server.0.wait().unwrap().success());
+    }
+    assert_eq!(cli.run(&["stop"]).status.code(), Some(3));
+}
+
 /// Runs `kestrel pair` and `kestrel-client --pair`, types the client's code
 /// into `kestrel pair` and returns the client, which goes on to stream.
 fn pair(cli: &Cli, address: SocketAddr, client_dir: &Path) -> Running {
